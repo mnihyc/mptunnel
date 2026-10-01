@@ -462,7 +462,6 @@ fn dashboard_auto_refresh_contract_is_bounded_and_includes_peer_status() {
         r#"appendCell(row, "Session", formatSessionId(session.session_id), "cell-mono");"#,
         r#"" / Session " + formatSessionId(session.session_id)"#,
         r#""Session " + formatSessionId(group.sessions[0].session_id)"#,
-        r#""Session " + formatSessionId(sessionId)"#,
         r#"appendMetric(elements.peerResultSummary, "Session", formatSessionId(result.session_id));"#,
     ] {
         assert!(
@@ -517,7 +516,7 @@ fn dashboard_auto_refresh_contract_is_bounded_and_includes_peer_status() {
         .expect("end of local path row renderer")
         .0;
     let peer_row = DASHBOARD_JS
-        .split_once("function appendPeerPathRow(body, pathValue, result, qualityValue, sessionId)")
+        .split_once("function appendPeerPathRow(body, pathValue, result, qualityValue)")
         .expect("peer path row renderer")
         .1
         .split_once("function renderPeerPaths")
@@ -532,10 +531,10 @@ fn dashboard_auto_refresh_contract_is_bounded_and_includes_peer_status() {
                 "Service",
                 "Carrier",
                 "Use",
-                "RTT",
-                "Transport rate",
-                "Transport loss",
-                "ACK share",
+                "Latency",
+                "Rate",
+                "Loss",
+                "Quality",
                 "Flight",
                 "Evidence",
                 "Flows",
@@ -548,10 +547,10 @@ fn dashboard_auto_refresh_contract_is_bounded_and_includes_peer_status() {
                 "Path",
                 "Carrier",
                 "Use",
-                "RTT",
-                "Transport rate",
-                "Transport loss",
-                "ACK share",
+                "Latency",
+                "Rate",
+                "Loss",
+                "Quality",
                 "Flight",
                 "Evidence",
             ][..],

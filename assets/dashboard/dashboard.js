@@ -1034,21 +1034,10 @@
     const reading = pathRoundTripReading(path, residenceMs, remote);
     cell.append(createElement("span", "cell-primary",
       formatOptionalMetric(reading ? reading.rttMs : null, formatRtt, snapshotStale)));
-    if (reading && reading.scope === "peer") {
-      cell.append(createElement("span", "cell-secondary",
-        "Last " + formatDuration(reading.ageMs) + " ago"));
-    }
-    const reportedRtt = remote ? path.srtt_us / 1000 : path.srtt_ms;
-    const source = String(path.latency_source || "unknown");
-    const hasReportedRtt = typeof reportedRtt === "number" && Number.isFinite(reportedRtt) && reportedRtt > 0;
-    const isPrior = ["configured_prior", "scheduler_default", "startup_prior"].includes(source);
-    const label = source === "native_carrier" ? carrierLabel(path.underlay) : isPrior ? "Prior" : "Model";
-    // Keep distinct measurements visible. A fallback already supplies the
-    // primary reading; repeating it below adds no information.
-    if (hasReportedRtt && ((reading && reading.scope === "peer") || (!reading && isPrior))) {
-      cell.append(createElement("span", "cell-secondary", label + " " +
-        formatOptionalMetric(reportedRtt, formatRtt, snapshotStale)));
-    }
+    cell.append(createElement("span", "cell-secondary", remote
+      ? formatOptionalMetric(path.rttvar_us, formatObservedLatencyMicros, snapshotStale) +
+        " / " + formatOptionalMetric(path.jitter_us, formatObservedLatencyMicros, snapshotStale)
+      : formatOptionalMetric(path.jitter_ms, formatObservedLatency, snapshotStale)));
     const details = reading && reading.scope === "peer" ? [
       "MPP peer round trip (" + titleCase(reading.source) + ")",
       "Measured " + formatDuration(reading.ageMs) + " ago",
@@ -1062,10 +1051,10 @@
       "May include transport or operation timing; not a separately timed MPP exchange"
     ] : ["No RTT measurement yet"];
     details.push(
-      "Reported source: " + titleCase(source),
-      "Reported RTT variation: " + formatOptionalMetric(
-        remote ? (metricAvailable(path.rttvar_us) ? finiteNumber(path.rttvar_us) / 1000 : null) : path.jitter_ms,
-        formatRtt, snapshotStale),
+      "Reported source: " + titleCase(path.latency_source || "unknown"),
+      "Reported RTT: " + formatOptionalMetric(remote ? path.srtt_us : path.srtt_ms,
+        remote ? formatRttMicros : formatRtt, snapshotStale),
+      remote ? "Secondary values: reported RTT variation / jitter" : "Secondary value: carrier/model RTT variation",
       "RTT variation is not packet jitter"
     );
     if (snapshotStale) details.push("Stale snapshot");
@@ -2236,11 +2225,11 @@
     ].join("\n");
     appendCell(row, "Use", usage);
 
-    appendCell(row, "RTT", pathRoundTripCell(
+    appendCell(row, "Latency", pathRoundTripCell(
       path, snapshotStale, statusResidenceMs(), false
     ));
 
-    appendCell(row, "Transport rate", nativeRateCell(path, qualityValueObject, rateStale, pacingStale));
+    appendCell(row, "Rate", nativeRateCell(path, qualityValueObject, rateStale, pacingStale));
 
     const loss = createElement("div");
     loss.append(createElement("span", "cell-primary", formatDiagnosticMetric(
@@ -2248,9 +2237,9 @@
     )));
     loss.append(createElement("span", "cell-secondary", formatOptionalMetric(path.ecn_ppm, formatPpm, ecnStale)));
     loss.title = lossCellTitle(path, lossStale, ecnStale);
-    appendCell(row, "Transport loss", loss);
+    appendCell(row, "Loss", loss);
 
-    appendCell(row, "ACK share", nativeQualityCell(path, qualityValueObject));
+    appendCell(row, "Quality", nativeQualityCell(path, qualityValueObject));
 
     const flight = createElement("div");
     flight.append(createElement("span", "cell-primary", formatOptionalMetric(path.queue_bytes, formatBytes, snapshotStale)));
@@ -2533,7 +2522,7 @@
     renderOverviewPeerResult();
   }
 
-  function appendPeerPathRow(body, pathValue, result, qualityValue, sessionId) {
+  function appendPeerPathRow(body, pathValue, result, qualityValue) {
     const path = asObject(pathValue);
     const qualityValueObject = asObject(qualityValue);
     const effectiveAgeMs = effectivePeerMetricAgeMs(path, result);
@@ -2555,7 +2544,6 @@
     const identityDetail = [
       formatIdentifier(path.path_id) + " / " + formatIdentifier(path.metric_epoch)
     ];
-    if (sessionId) identityDetail.push("Session " + formatSessionId(sessionId));
     if (path.port_hopping) {
       const activePort = formatOptionalMetric(
         path.active_port,
@@ -2574,7 +2562,7 @@
       "Configured endpoint: " + (path.endpoint || "-"),
       "Peer Path ID: " + formatIdentifier(path.path_id),
       "Metric epoch: " + formatIdentifier(path.metric_epoch),
-      sessionId ? "Peer session: " + formatSessionId(sessionId) : "",
+      "Peer session: " + formatSessionId(result.session_id),
       path.port_hopping
         ? "Active observed port: " + formatOptionalMetric(
           path.active_port,
@@ -2592,11 +2580,11 @@
     useDirection.title = "Usage direction: " + directionLabel(path.usage_direction);
     appendCell(row, "Use", useDirection);
 
-    appendCell(row, "RTT", pathRoundTripCell(
+    appendCell(row, "Latency", pathRoundTripCell(
       path, snapshotStale, peerResultResidenceMs(result), true
     ));
 
-    appendCell(row, "Transport rate", nativeRateCell(path, qualityValueObject, rateStale, rateStale));
+    appendCell(row, "Rate", nativeRateCell(path, qualityValueObject, rateStale, rateStale));
 
     const loss = createElement("div");
     loss.append(createElement("span", "cell-primary", formatDiagnosticMetric(
@@ -2604,9 +2592,9 @@
     )));
     loss.append(createElement("span", "cell-secondary", formatOptionalMetric(path.ecn_ppm, formatPpm, ecnStale)));
     loss.title = lossCellTitle(path, lossStale, ecnStale);
-    appendCell(row, "Transport loss", loss);
+    appendCell(row, "Loss", loss);
 
-    appendCell(row, "ACK share", nativeQualityCell(path, qualityValueObject));
+    appendCell(row, "Quality", nativeQualityCell(path, qualityValueObject));
 
     const flight = createElement("div");
     flight.append(createElement("span", "cell-primary", formatOptionalMetric(path.queue_bytes, formatBytes, snapshotStale)));
@@ -2777,7 +2765,6 @@
 
       let pathCount = 0;
       const entries = [];
-      const includeSession = peers.length > 1;
       peers.forEach(function (peer) {
         const peerResult = peer.result;
         if (!peerResult) return;
@@ -2792,8 +2779,7 @@
           body,
           entry.path,
           entry.result,
-          entry.quality,
-          includeSession ? entry.result.session_id : null
+          entry.quality
         );
         pathCount += 1;
       });

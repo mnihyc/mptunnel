@@ -47,6 +47,7 @@ function result(id, code = "ok", bytes = 0, atUs = 1_000_000, owner = session) {
     ...owner, request_id: String(id), received_unix_ms: 100_000 + Number(id) * 1000, code,
     paths: code === "ok" ? [{
       path: "path-1", path_id: "0", underlay: "tcp", state: "active",
+      port_hopping: true, active_port: 54689,
       direction: "server_to_client", usage: "available", usage_direction: "client_to_server",
       native_delivery: { epoch: "7", direction: "server_to_client", acked_bytes: String(bytes), sampled_at_us: String(atUs) }
     }] : []
@@ -130,7 +131,7 @@ function harness() {
     rate() {
       const row = h.rows()[0];
       if (!row) return null;
-      return row.children.find((cell) => cell.dataset.label === "Transport rate").children[0].children[0].textContent;
+      return row.children.find((cell) => cell.dataset.label === "Rate").children[0].children[0].textContent;
     },
     peer(owner = session) { return app.state.peerDiagnostics && app.state.peerDiagnostics.get(app.peerSessionKey(owner)); },
     snapshot(owner = session) { return h.peer(owner).snapshot; }
@@ -151,10 +152,14 @@ test("transient unavailable preserves rows and rate; recovery needs no second wa
   await h.deliver(result(3, "unavailable"));
   assert.equal(h.rows().length, 1, "a failed acquisition must not replace the last successful inventory");
   assert.equal(h.rate(), "↓ 8 Kbps");
+  assert.match(h.rows()[0].children.find(cell => cell.dataset.label === "Path").textContent, /:54689/);
   assert.match(h.elements.overviewPeerState.textContent, /Unavailable/);
   assert.match(h.elements.overviewPeerContext.textContent, /last successful sample/);
-  await h.deliver(result(4, "ok", 3000, 4_000_000));
+  const recovered = result(4, "ok", 3000, 4_000_000);
+  recovered.paths[0].active_port = 54656;
+  await h.deliver(recovered);
   assert.equal(h.rate(), "↓ 8 Kbps", "the prior native baseline survived the refusal");
+  assert.match(h.rows()[0].children.find(cell => cell.dataset.label === "Path").textContent, /:54656/);
 });
 
 test("rapid sequential clicks do not self-rate-limit or enqueue delayed work", async () => {

@@ -414,7 +414,7 @@ function peerEvidenceHarness() {
   const context = vm.createContext({ createElement: element });
   const names = [
     "asObject", "finiteNumber", "metricAvailable", "formatOptionalMetric",
-    "formatDuration", "formatRtt", "titleCase", "peerRoundTripEvidence",
+    "formatDuration", "formatRtt", "formatRttMicros", "formatObservedLatency", "formatObservedLatencyMicros", "titleCase", "peerRoundTripEvidence",
     "pathRoundTripReading", "pathRoundTripCell", "localPathSortValue", "peerPathSortValue",
     "formatDiagnosticMetric", "unsignedBigInt", "formatBigQuantity",
     "formatPpm", "formatCount", "formatBytes", "formatBitRate",
@@ -430,7 +430,7 @@ test("RTT shows available carrier readings without fabricating peer exchanges", 
     const path = { srtt_ms: 127, latency_source: source };
     assert.equal(h.peerRoundTripEvidence(path, 0), null);
     const cell = h.pathRoundTripCell(path, false, 0, false);
-    assert.equal(cell.children.length, 1);
+    assert.equal(cell.children.length, 2);
     assert.equal(cell.children[0].text, "127 ms");
     assert.equal(h.localPathSortValue("latency", { path }), 127);
   }
@@ -439,10 +439,11 @@ test("RTT shows available carrier readings without fabricating peer exchanges", 
     assert.equal(h.pathRoundTripCell(path, false, 0, false).children[0].text, "-");
     assert.equal(h.localPathSortValue("latency", { path }), null);
   }
-  const path = { srtt_us: 18200, latency_source: "peer_advisory" };
+  const path = { srtt_us: 18200, rttvar_us: 2500, jitter_us: 900, latency_source: "peer_advisory" };
   const remote = h.pathRoundTripCell(path, false, 0, true);
-  assert.equal(remote.children.length, 1);
+  assert.equal(remote.children.length, 2);
   assert.equal(remote.children[0].text, "18.2 ms");
+  assert.equal(remote.children[1].text, "2.50 ms / 0.90 ms");
   assert.match(remote.title, /reported by the remote carrier/);
   assert.equal(h.peerPathSortValue("latency", { path }), 18.2);
   for (const value of [null, undefined, 0, -1, NaN, Infinity, "18200"]) {
@@ -458,8 +459,8 @@ test("native RTT cannot replace an explicit slow peer observation", () => {
   };
   const cell = h.pathRoundTripCell(path, false, 2000, false);
   assert.equal(cell.children[0].text, "160 ms");
-  assert.deepEqual(Array.from(cell.children, child => child.text), ["160 ms", "Last 3.0 s ago", "TCP 0.10 ms"]);
-  assert.match(cell.title, /Reported RTT variation: 0.02 ms/);
+  assert.deepEqual(Array.from(cell.children, child => child.text), ["160 ms", "0.02 ms"]);
+  assert.match(cell.title, /Reported RTT: 0.10 ms/);
   assert.match(cell.title, /Measured 3.0 s ago/);
   assert.match(cell.title, /not application target latency/);
   assert.equal(h.localPathSortValue("latency", { path }), 160);
@@ -491,18 +492,18 @@ test("stale RTT keeps its value and independently aged sample", () => {
   };
   const stale = h.pathRoundTripCell(path, true, 1000, false);
   assert.equal(stale.children[0].text, "~160 ms");
-  assert.deepEqual(Array.from(stale.children, child => child.text), ["~160 ms", "Last 1m 1s ago", "TCP ~0.10 ms"]);
+  assert.deepEqual(Array.from(stale.children, child => child.text), ["~160 ms", "~0.02 ms"]);
   assert.match(stale.title, /Measured 1m 1s ago/);
   assert.match(stale.title, /Stale snapshot/);
   assert.equal(h.pathRoundTripCell(path, false, 0, true).children[0].text, "-");
 });
 
-test("all table headers distinguish peer evidence from transport counters", () => {
+test("v0.6.3 table headers retain current measurement semantics", () => {
   const html = fs.readFileSync("assets/dashboard/index.html", "utf8");
-  assert.doesNotMatch(html, /completion ETA|>Quality<|>Latency</);
-  assert.equal((html.match(/>RTT</g) || []).length, 4);
-  assert.equal((html.match(/>ACK share</g) || []).length, 4);
-  assert.equal((html.match(/>Transport rate</g) || []).length, 4);
+  assert.doesNotMatch(html, /completion ETA|>Transport rate<|>Last peer RTT</);
+  assert.equal((html.match(/>Latency</g) || []).length, 4);
+  assert.equal((html.match(/>Quality</g) || []).length, 4);
+  assert.equal((html.match(/>Rate</g) || []).length, 4);
   assert.match(dashboard, /not unique application payload/);
   assert.match(dashboard, /not a physical packet-loss probability or end-to-end MPP failure rate/);
 });

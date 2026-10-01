@@ -72,7 +72,6 @@ function makeHarness() {
   const context = vm.createContext({
     state,
     MIN_STALE_AFTER_MS: 6_500,
-    QUALITY_PAYLOAD_BYTES: 64 * 1024,
     Date: { now: () => clock.ms }
   });
   const names = [
@@ -375,34 +374,6 @@ test("quality tooltip names fresh-subset semantics and coverage", () => {
   assert.match(dashboard, /Share among fresh observed paths/);
   assert.match(dashboard, /Fresh rate coverage:/);
   assert.match(dashboard, /stale or missing observations are excluded, not treated as zero/);
-  assert.match(dashboard, /A \* on serialization marks an approximate fallback rate; ~ marks a stale input rate/);
-});
-
-test("approximate fallback marks the derived serialization estimate", () => {
-  const context = vm.createContext({});
-  const names = [
-    "finiteNumber",
-    "metricAvailable",
-    "formatOptionalMetric",
-    "formatDiagnosticMetric",
-    "formatDuration",
-    "formatRtt",
-    "formatQualitySerialization"
-  ];
-  vm.runInContext(names.map(extractFunction).join("\n"), context);
-
-  assert.equal(context.formatQualitySerialization({
-    etaMs: 1_500, stale: false, approximate: true
-  }), "1.5 s*");
-  assert.equal(context.formatQualitySerialization({
-    etaMs: 1_500, stale: false, approximate: false
-  }), "1.5 s");
-  assert.equal(context.formatQualitySerialization({
-    etaMs: 1_500, stale: true, approximate: true
-  }), "~1.5 s*");
-  assert.equal(context.formatQualitySerialization({
-    etaMs: null, stale: false, approximate: true
-  }), "-");
 });
 
 // These execute the production peer-evidence and rendering helpers. Native
@@ -415,24 +386,39 @@ function peerEvidenceHarness() {
   const names = [
     "asObject", "finiteNumber", "metricAvailable", "formatOptionalMetric",
     "formatDuration", "formatRtt", "titleCase", "peerRoundTripEvidence",
-    "pathRoundTripCell", "localPathSortValue", "peerPathSortValue"
+    "pathRoundTripReading", "pathRoundTripCell", "localPathSortValue", "peerPathSortValue",
+    "formatDiagnosticMetric", "unsignedBigInt", "formatBigQuantity",
+    "formatPpm", "formatCount", "formatBytes", "formatBitRate",
+    "directionLabel", "nativeQualityCell", "displayedPathRate", "nativeRateCell"
   ];
   vm.runInContext(names.map(extractFunction).join("\n"), context);
   return context;
 }
 
-test("peer RTT never falls back to native, model, prior or old peer reports", () => {
+test("RTT shows available carrier readings without fabricating peer exchanges", () => {
   const h = peerEvidenceHarness();
-  for (const source of ["native_carrier", "mpp_feedback", "configured_prior", "scheduler_default"]) {
-    const path = { srtt_ms: 0.1, latency_source: source };
+  for (const source of ["native_carrier", "mpp_feedback", "local_sender", "peer_advisory"]) {
+    const path = { srtt_ms: 127, latency_source: source };
     assert.equal(h.peerRoundTripEvidence(path, 0), null);
-    assert.equal(h.pathRoundTripCell(path, false, 0, false).children[0].text, "--");
+    const cell = h.pathRoundTripCell(path, false, 0, false);
+    assert.equal(cell.children.length, 1);
+    assert.equal(cell.children[0].text, "127 ms");
+    assert.equal(h.localPathSortValue("latency", { path }), 127);
+  }
+  for (const source of ["configured_prior", "scheduler_default", "startup_prior", "unknown"]) {
+    const path = { srtt_ms: 333, latency_source: source };
+    assert.equal(h.pathRoundTripCell(path, false, 0, false).children[0].text, "-");
     assert.equal(h.localPathSortValue("latency", { path }), null);
   }
-  const remote = h.pathRoundTripCell({ srtt_us: 100 }, false, 0, true);
-  assert.equal(remote.children[0].text, "--");
-  assert.equal(remote.children[2].text, "Reported RTT 0.10 ms");
-  assert.equal(h.peerPathSortValue("latency", { path: {} }), null);
+  const path = { srtt_us: 18200, latency_source: "peer_advisory" };
+  const remote = h.pathRoundTripCell(path, false, 0, true);
+  assert.equal(remote.children.length, 1);
+  assert.equal(remote.children[0].text, "18.2 ms");
+  assert.match(remote.title, /reported by the remote carrier/);
+  assert.equal(h.peerPathSortValue("latency", { path }), 18.2);
+  for (const value of [null, undefined, 0, -1, NaN, Infinity, "18200"]) {
+    assert.equal(h.pathRoundTripCell({ srtt_us: value }, false, 0, true).children[0].text, "-");
+  }
 });
 
 test("native RTT cannot replace an explicit slow peer observation", () => {
@@ -443,11 +429,10 @@ test("native RTT cannot replace an explicit slow peer observation", () => {
   };
   const cell = h.pathRoundTripCell(path, false, 2000, false);
   assert.equal(cell.children[0].text, "160 ms");
-  assert.equal(cell.children[1].text, "Last 3.0 s ago");
-  assert.equal(cell.children[2].text, "Transport RTT 0.10 ms");
-  assert.match(cell.title, /not one-way delay or application target latency/);
-  assert.match(cell.title, /last does not mean current/);
-  assert.deepEqual(Array.from(h.localPathSortValue("latency", { path })), [160, 1000]);
+  assert.equal(cell.children.length, 1);
+  assert.match(cell.title, /Measured 3.0 s ago/);
+  assert.match(cell.title, /not application target latency/);
+  assert.equal(h.localPathSortValue("latency", { path }), 160);
   path.srtt_ms = 0.01;
   assert.equal(h.peerRoundTripEvidence(path, 8000).ageMs, 9000);
   assert.equal(h.peerRoundTripEvidence(path, 8000).rttMs, 160);
@@ -468,7 +453,7 @@ test("invalid or unscoped samples stay unknown and do not affect RTT sorting", (
   assert.equal(h.peerRoundTripEvidence({ peer_round_trip: valid }, -100).ageMs, 0);
 });
 
-test("snapshot staleness and legacy-peer absence remain explicit", () => {
+test("stale RTT keeps its value and independently aged sample", () => {
   const h = peerEvidenceHarness();
   const path = {
     srtt_ms: 0.1, latency_source: "native_carrier",
@@ -476,16 +461,40 @@ test("snapshot staleness and legacy-peer absence remain explicit", () => {
   };
   const stale = h.pathRoundTripCell(path, true, 1000, false);
   assert.equal(stale.children[0].text, "~160 ms");
-  assert.equal(stale.children[1].text, "Last 1m 1s ago");
-  assert.equal(h.pathRoundTripCell(path, false, 0, true).children[0].text, "--");
+  assert.equal(stale.children.length, 1);
+  assert.match(stale.title, /Measured 1m 1s ago/);
+  assert.match(stale.title, /Stale snapshot/);
+  assert.equal(h.pathRoundTripCell(path, false, 0, true).children[0].text, "-");
 });
 
 test("all table headers distinguish peer evidence from transport counters", () => {
   const html = fs.readFileSync("assets/dashboard/index.html", "utf8");
   assert.doesNotMatch(html, /completion ETA|>Quality<|>Latency</);
-  assert.equal((html.match(/>Last peer RTT</g) || []).length, 4);
+  assert.equal((html.match(/>RTT</g) || []).length, 4);
   assert.equal((html.match(/>ACK share</g) || []).length, 4);
-  assert.equal((html.match(/>Transport rate</g) || []).length, 4);
+  assert.equal((html.match(/>ACK rate</g) || []).length, 4);
   assert.match(dashboard, /not unique application payload/);
   assert.match(dashboard, /not a physical packet-loss probability or end-to-end MPP failure rate/);
+});
+
+test("rate and share show one reading without duplicate estimates or serialization", () => {
+  const h = peerEvidenceHarness();
+  const quality = { rate: 8000, direction: "server_to_client", stale: false,
+    approximate: false, sharePpm: 850000, shareApproximate: true,
+    delta: 1000n, elapsedMs: 1000, coverageFresh: 2, coverageTotal: 2 };
+  const rate = h.nativeRateCell({ delivery_rate_bps: 8000, delivery_rate_observed: true,
+    pacing_rate_bps: 16000 }, quality, false, false);
+  assert.equal(rate.children.length, 1);
+  assert.equal(rate.children[0].text, "↓ 8 Kbps");
+  assert.match(rate.title, /Pacing: 16 Kbps/);
+  const retained = h.nativeRateCell({ delivery_rate_bps: 14000000, delivery_rate_observed: true },
+    { ...quality, rate: null }, true, false);
+  assert.equal(retained.children[0].text, "↓ ~14 Mbps*");
+  assert.match(retained.title, /Retained rate estimate/);
+  assert.equal(h.peerPathSortValue("rate", { path: { delivery_rate_bps: 14000000,
+    delivery_rate_observed: true }, quality: { ...quality, rate: null } }), 14000000);
+  const share = h.nativeQualityCell({}, quality);
+  assert.equal(share.children.length, 1);
+  assert.equal(share.children[0].text, "85.0%*");
+  assert.doesNotMatch(share.children[0].text, /^~/, "estimated does not mean stale");
 });

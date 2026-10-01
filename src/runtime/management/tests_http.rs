@@ -360,6 +360,7 @@ fn dashboard_auto_refresh_contract_is_bounded_and_includes_peer_status() {
     );
     assert!(DASHBOARD_JS.contains("path.delivery_rate_observed === true"));
     assert!(DASHBOARD_JS.contains("function pathQualities(paths, result, tableKey)"));
+    assert!(DASHBOARD_JS.contains("QUALITY_PAYLOAD_BYTES * 8 / rate * 1000"));
     assert!(DASHBOARD_JS.contains("quality.sharePpm = quality.rate * 1000000 / group.totalRate;"));
     assert!(DASHBOARD_JS.contains("if (quality.rateFresh && quality.rate !== null)"));
     assert!(DASHBOARD_JS.contains("quality.coverageFresh = group.freshCount;"));
@@ -392,7 +393,7 @@ fn dashboard_auto_refresh_contract_is_bounded_and_includes_peer_status() {
             2,
         ),
         (
-            r#"title="Unacknowledged transport bytes; hover for queued data, MPP-owned data and limit">In flight</th>"#,
+            r#"title="Queue / native carrier flight / MPP data flight / native limit">Flight</th>"#,
             2,
         ),
         (
@@ -400,7 +401,7 @@ fn dashboard_auto_refresh_contract_is_bounded_and_includes_peer_status() {
             2,
         ),
         (
-            r#"title="Unacknowledged transport bytes; hover for queued data and limit">In flight</th>"#,
+            r#"title="Queue / native carrier flight / native limit">Flight</th>"#,
             2,
         ),
     ] {
@@ -412,7 +413,7 @@ fn dashboard_auto_refresh_contract_is_bounded_and_includes_peer_status() {
     }
     assert!(DASHBOARD_HTML.contains(r#"<th scope="col">Source</th>"#));
     assert!(!DASHBOARD_HTML.contains("Queue / native / MPP / cap"));
-    assert!(DASHBOARD_CSS.contains("min-width: 1050px;"));
+    assert!(DASHBOARD_CSS.contains("min-width: 1640px;"));
     assert_eq!(
         DASHBOARD_HTML
             .matches("records-table--peer records-table--paths-complete")
@@ -422,12 +423,12 @@ fn dashboard_auto_refresh_contract_is_bounded_and_includes_peer_status() {
     let dashboard_css_lf = DASHBOARD_CSS.replace("\r\n", "\n");
     assert!(
         dashboard_css_lf
-            .contains(".records-table--peer {\n  min-width: 1050px;\n  table-layout: fixed;\n}")
+            .contains(".records-table--peer {\n  min-width: 1140px;\n  table-layout: fixed;\n}")
     );
     for width in [
-        ".peer-col--path { width: 27%; }",
-        ".peer-col--rate { width: 12%; }",
-        ".peer-col--quality { width: 9%; }",
+        ".peer-col--path { width: 19%; }",
+        ".peer-col--rate { width: 11%; }",
+        ".peer-col--quality { width: 10%; }",
     ] {
         assert!(
             DASHBOARD_CSS.contains(width),
@@ -436,6 +437,7 @@ fn dashboard_auto_refresh_contract_is_bounded_and_includes_peer_status() {
     }
     for peer_column in [
         "state", "path", "carrier", "use", "latency", "rate", "loss", "quality", "flight",
+        "evidence",
     ] {
         assert_eq!(
             DASHBOARD_HTML
@@ -456,11 +458,11 @@ fn dashboard_auto_refresh_contract_is_bounded_and_includes_peer_status() {
     assert!(DASHBOARD_JS.contains("sessionId.toString(16).padStart(16, \"0\")"));
     for visible_session_surface in [
         r#"flow.session_id ? formatSessionId(flow.session_id) : "Local""#,
-        r#"service.title = titleCase(path.service) + " / Session " + formatSessionId(path.session_id)"#,
+        r#""cell-secondary cell-mono", formatSessionId(path.session_id)"#,
         r#"appendCell(row, "Session", formatSessionId(session.session_id), "cell-mono");"#,
         r#"" / Session " + formatSessionId(session.session_id)"#,
         r#""Session " + formatSessionId(group.sessions[0].session_id)"#,
-        r#""Peer session: " + formatSessionId(sessionId)"#,
+        r#""Session " + formatSessionId(sessionId)"#,
         r#"appendMetric(elements.peerResultSummary, "Session", formatSessionId(result.session_id));"#,
     ] {
         assert!(
@@ -531,10 +533,11 @@ fn dashboard_auto_refresh_contract_is_bounded_and_includes_peer_status() {
                 "Carrier",
                 "Use",
                 "RTT",
-                "ACK rate",
-                "Loss",
+                "Transport rate",
+                "Transport loss",
                 "ACK share",
-                "In flight",
+                "Flight",
+                "Evidence",
                 "Flows",
             ][..],
         ),
@@ -546,10 +549,11 @@ fn dashboard_auto_refresh_contract_is_bounded_and_includes_peer_status() {
                 "Carrier",
                 "Use",
                 "RTT",
-                "ACK rate",
-                "Loss",
+                "Transport rate",
+                "Transport loss",
                 "ACK share",
-                "In flight",
+                "Flight",
+                "Evidence",
             ][..],
         ),
     ] {
@@ -572,13 +576,31 @@ fn dashboard_auto_refresh_contract_is_bounded_and_includes_peer_status() {
         .find("outbound-services-title")
         .expect("outbound section");
     assert!(peer < connections && connections < outbound);
+    assert!(DASHBOARD_JS.contains("identityDetail.join(\" · \")"));
     assert!(DASHBOARD_JS.contains("\"Usage direction: \" + directionLabel(path.usage_direction)"));
     assert!(DASHBOARD_JS.contains("\"Estimate direction: \" + directionLabel(path.direction)"));
     assert!(DASHBOARD_JS.contains("\"Delivery direction: \" + directionLabel(quality.direction)"));
+    assert_eq!(
+        DASHBOARD_JS
+            .matches("\"Sample direction: \" + directionLabel(path.direction)")
+            .count(),
+        2,
+        "both local and peer Evidence tooltips must expose sender direction"
+    );
+    assert_eq!(
+        DASHBOARD_HTML
+            .matches("Sender-direction confidence")
+            .count(),
+        4,
+        "both local and peer Evidence headers must describe directional samples"
+    );
     assert!(!local_row.contains("path.direction ? directionLabel(path.direction) : \"-\""));
     assert!(!peer_row.contains("path.direction ? directionLabel(path.direction) : \"-\""));
     assert!(DASHBOARD_JS.contains("titleCase(path.delivery_rate_source)"));
     assert!(DASHBOARD_JS.contains("titleCase(path.delivery_rate_scope)"));
+    assert!(DASHBOARD_JS.contains("formatOptionalFlag(path.native_delivery_observed)"));
+    assert!(DASHBOARD_JS.contains("formatOptionalFlag(path.product_delivery_observed)"));
+    assert!(DASHBOARD_JS.contains("formatOptionalFlag(path.ack_derived_data_observed)"));
     for verbose_metric_prefix in [
         r#""Pace " + formatOptionalMetric"#,
         r#""Queue " + formatOptionalMetric"#,
@@ -649,10 +671,12 @@ fn dashboard_path_sorting_is_numeric_stable_and_table_local() {
         .0;
     for accessor in [local_accessor, peer_accessor] {
         for raw_metric in [
-            "displayedPathRate(path, quality)",
+            "delivery_rate_bps",
             "loss_ppm",
             "sharePpm",
-            "bytes_in_flight",
+            "queue_bytes",
+            "confidence_ppm",
+            "data_sample_bytes",
         ] {
             assert!(
                 accessor.contains(raw_metric),
@@ -667,6 +691,8 @@ fn dashboard_path_sorting_is_numeric_stable_and_table_local() {
         }
     }
     assert!(local_accessor.contains("active_flows"));
+    assert!(local_accessor.contains("effectivePathMetricAgeMs(path)"));
+    assert!(peer_accessor.contains("effectivePeerMetricAgeMs(path, entry.result)"));
 
     for style in [
         ".table-sort-button {",

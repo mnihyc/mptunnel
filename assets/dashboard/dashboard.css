@@ -851,8 +851,8 @@ h3 {
   overflow-wrap: anywhere;
 }
 
-.records-table.records-table--paths-complete {
-  min-width: 1050px;
+.records-table--paths-complete {
+  min-width: 1640px;
 }
 
 .overview-connections {
@@ -1000,19 +1000,20 @@ tbody tr:hover td {
 }
 
 .records-table--peer {
-  min-width: 1050px;
+  min-width: 1140px;
   table-layout: fixed;
 }
 
-.records-table--peer .peer-col--state { width: 7%; }
-.records-table--peer .peer-col--path { width: 27%; }
-.records-table--peer .peer-col--carrier { width: 8%; }
-.records-table--peer .peer-col--use { width: 10%; }
-.records-table--peer .peer-col--latency { width: 9%; }
-.records-table--peer .peer-col--rate { width: 12%; }
-.records-table--peer .peer-col--loss { width: 8%; }
-.records-table--peer .peer-col--quality { width: 9%; }
-.records-table--peer .peer-col--flight { width: 10%; }
+.records-table--peer .peer-col--state { width: 6%; }
+.records-table--peer .peer-col--path { width: 19%; }
+.records-table--peer .peer-col--carrier { width: 6%; }
+.records-table--peer .peer-col--use { width: 9%; }
+.records-table--peer .peer-col--latency { width: 10%; }
+.records-table--peer .peer-col--rate { width: 11%; }
+.records-table--peer .peer-col--loss { width: 7%; }
+.records-table--peer .peer-col--quality { width: 10%; }
+.records-table--peer .peer-col--flight { width: 9%; }
+.records-table--peer .peer-col--evidence { width: 13%; }
 
 .peer-outbound-group__header {
   display: flex;
@@ -1611,7 +1612,6 @@ input:disabled {
   }
 
   .records-table,
-  .records-table.records-table--paths-complete,
   .records-table--peer {
     min-width: 0;
   }

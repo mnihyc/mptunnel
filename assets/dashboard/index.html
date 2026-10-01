@@ -337,8 +337,8 @@
       <section class="data-section data-section--wide" aria-labelledby="overview-paths-title">
         <div class="data-section__header data-section__header--actions">
           <div>
-            <h2 id="overview-paths-title">Paths</h2>
-            <p class="section-meta">~ stale · * estimated. Hover a value for details.</p>
+            <h2 id="overview-paths-title">Path observations</h2>
+            <p class="section-meta">RTT uses a timed MPP exchange when available, otherwise the carrier reading. ~ = stale; * = estimated.</p>
           </div>
           <span id="overview-paths-count" class="badge badge--neutral">0 paths</span>
         </div>
@@ -351,11 +351,12 @@
                 <th scope="col" title="Service name / service kind / MPP session (16-hex)">Service</th>
                 <th scope="col" title="Carrier / TCP member and pool size">Carrier</th>
                 <th scope="col" title="Path usage and its traffic direction / policy">Use</th>
-                <th scope="col" title="MPP peer RTT when measured; otherwise the available carrier measurement. Hover for source and age.">RTT</th>
-                <th scope="col" title="Transport bytes acknowledged per second; arrow shows traffic direction">ACK rate</th>
-                <th scope="col" title="Loss / ECN">Loss</th>
-                <th scope="col" title="Share of transport ACK rate among fresh observed paths">ACK share</th>
-                <th scope="col" title="Unacknowledged transport bytes; hover for queued data, MPP-owned data and limit">In flight</th>
+                <th scope="col" title="MPP peer RTT when measured, with sample age and separate carrier RTT; otherwise the available carrier reading">RTT</th>
+                <th scope="col" title="Delivery rate / native pacing when observed / independent metric direction / provenance / scope">Transport rate</th>
+                <th scope="col" title="Loss / ECN">Transport loss</th>
+                <th scope="col" title="Transport ACK-rate share / 64 KiB serialization only; not capacity or end-to-end completion time">ACK share</th>
+                <th scope="col" title="Queue / native carrier flight / MPP data flight / native limit">Flight</th>
+                <th scope="col" title="Sender-direction confidence / samples / bytes / effective age and freshness window / native, Product, ACK and app-limited flags">Evidence</th>
                 <th scope="col" title="Active flows / latency-sensitive flows">Flows</th>
               </tr>
             </thead>
@@ -404,6 +405,7 @@
                   <col class="peer-col--loss">
                   <col class="peer-col--quality">
                   <col class="peer-col--flight">
+                  <col class="peer-col--evidence">
                 </colgroup>
                 <thead>
                   <tr>
@@ -411,11 +413,12 @@
                     <th scope="col" title="Locally configured path / endpoint / peer Path ID / metric epoch / active observed hopping port">Path</th>
                     <th scope="col" title="Carrier">Carrier</th>
                     <th scope="col" title="Path usage and its traffic direction">Use</th>
-                    <th scope="col" title="RTT reported by the remote carrier. Hover for measurement scope.">RTT</th>
-                    <th scope="col" title="Remote transport bytes acknowledged per second; arrow shows traffic direction">ACK rate</th>
-                    <th scope="col" title="Loss / ECN">Loss</th>
-                    <th scope="col" title="Share of remote transport ACK rate among fresh observed paths">ACK share</th>
-                    <th scope="col" title="Unacknowledged transport bytes; hover for queued data and limit">In flight</th>
+                    <th scope="col" title="RTT reported by the remote carrier">RTT</th>
+                    <th scope="col" title="Peer-advisory delivery and pacing / independent metric direction / provenance / scope">Transport rate</th>
+                    <th scope="col" title="Loss / ECN">Transport loss</th>
+                    <th scope="col" title="Peer-observed transport ACK-rate share / 64 KiB serialization only; not capacity or end-to-end completion time">ACK share</th>
+                    <th scope="col" title="Queue / native carrier flight / native limit">Flight</th>
+                    <th scope="col" title="Sender-direction confidence / samples / bytes / wire age plus cached residence / freshness window / observation flags">Evidence</th>
                   </tr>
                 </thead>
                 <tbody data-peer-outbound-paths></tbody>
@@ -615,11 +618,12 @@
                 <th scope="col" title="Service name / service kind / MPP session (16-hex)">Service</th>
                 <th scope="col" title="Carrier / TCP member and pool size">Carrier</th>
                 <th scope="col" title="Path usage and its traffic direction / policy">Use</th>
-                <th scope="col" title="MPP peer RTT when measured; otherwise the available carrier measurement. Hover for source and age.">RTT</th>
-                <th scope="col" title="Transport bytes acknowledged per second; arrow shows traffic direction">ACK rate</th>
-                <th scope="col" title="Loss / ECN">Loss</th>
-                <th scope="col" title="Share of transport ACK rate among fresh observed paths">ACK share</th>
-                <th scope="col" title="Unacknowledged transport bytes; hover for queued data, MPP-owned data and limit">In flight</th>
+                <th scope="col" title="MPP peer RTT when measured, with sample age and separate carrier RTT; otherwise the available carrier reading">RTT</th>
+                <th scope="col" title="Delivery rate / native pacing when observed / independent metric direction / provenance / scope">Transport rate</th>
+                <th scope="col" title="Loss / ECN">Transport loss</th>
+                <th scope="col" title="Transport ACK-rate share / 64 KiB serialization only; not capacity or end-to-end completion time">ACK share</th>
+                <th scope="col" title="Queue / native carrier flight / MPP data flight / native limit">Flight</th>
+                <th scope="col" title="Sender-direction confidence / samples / bytes / effective age and freshness window / native, Product, ACK and app-limited flags">Evidence</th>
                 <th scope="col" title="Active flows / latency-sensitive flows">Flows</th>
               </tr>
             </thead>
@@ -720,6 +724,7 @@
                   <col class="peer-col--loss">
                   <col class="peer-col--quality">
                   <col class="peer-col--flight">
+                  <col class="peer-col--evidence">
                 </colgroup>
                 <thead>
                   <tr>
@@ -727,11 +732,12 @@
                     <th scope="col" title="Locally configured path / endpoint / peer Path ID / metric epoch / active observed hopping port">Path</th>
                     <th scope="col" title="Carrier">Carrier</th>
                     <th scope="col" title="Path usage and its traffic direction">Use</th>
-                    <th scope="col" title="RTT reported by the remote carrier. Hover for measurement scope.">RTT</th>
-                    <th scope="col" title="Remote transport bytes acknowledged per second; arrow shows traffic direction">ACK rate</th>
-                    <th scope="col" title="Loss / ECN">Loss</th>
-                    <th scope="col" title="Share of remote transport ACK rate among fresh observed paths">ACK share</th>
-                    <th scope="col" title="Unacknowledged transport bytes; hover for queued data and limit">In flight</th>
+                    <th scope="col" title="RTT reported by the remote carrier">RTT</th>
+                    <th scope="col" title="Peer-advisory delivery and pacing / independent metric direction / provenance / scope">Transport rate</th>
+                    <th scope="col" title="Loss / ECN">Transport loss</th>
+                    <th scope="col" title="Peer-observed transport ACK-rate share / 64 KiB serialization only; not capacity or end-to-end completion time">ACK share</th>
+                    <th scope="col" title="Queue / native carrier flight / native limit">Flight</th>
+                    <th scope="col" title="Sender-direction confidence / samples / bytes / wire age plus cached residence / freshness window / observation flags">Evidence</th>
                   </tr>
                 </thead>
                 <tbody id="peer-paths-body"></tbody>

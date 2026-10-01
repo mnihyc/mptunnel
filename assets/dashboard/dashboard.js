@@ -18,13 +18,14 @@
   // Match the responder's per-session admission interval, measured after completion.
   const PEER_REQUEST_MIN_INTERVAL_MS = 1000;
   const MIN_STALE_AFTER_MS = 6500;
+  const QUALITY_PAYLOAD_BYTES = 64 * 1024;
   const LOCAL_PATH_SORT_COLUMNS = [
     "state", "path", "service", "carrier", "use", "latency", "rate", "loss",
-    "quality", "flight", "flows"
+    "quality", "flight", "evidence", "flows"
   ];
   const PEER_PATH_SORT_COLUMNS = [
     "state", "path", "carrier", "use", "latency", "rate", "loss", "quality",
-    "flight"
+    "flight", "evidence"
   ];
   const NATURAL_SORT_COLLATOR = new Intl.Collator("en", {
     numeric: true,
@@ -722,6 +723,16 @@
     return formatted === "-" ? formatted : formatted + (approximate ? "*" : "");
   }
 
+  function formatOptionalFlag(value) {
+    if (!metricAvailable(value)) return "-";
+    return value ? "yes" : "no";
+  }
+
+  function formatOptionalBit(value) {
+    if (!metricAvailable(value)) return "-";
+    return value ? "1" : "0";
+  }
+
   function statusResidenceMs() {
     return state.lastReceivedAt > 0 ? Math.max(0, Date.now() - state.lastReceivedAt) : 0;
   }
@@ -875,6 +886,8 @@
         direction: sample ? sample.direction : path.direction,
         approximate: approximateRate || path.quality_approximate === true,
         stale: rateStale,
+        // Serialization only. RTT/2 is not one-way delay on asymmetric paths.
+        etaMs: rate > 0 ? QUALITY_PAYLOAD_BYTES * 8 / rate * 1000 : null,
         sharePpm: null, shareApproximate: approximateRate, peers: 0,
         coverageFresh: 0, coverageTotal: 0
       };
@@ -905,27 +918,23 @@
     return qualities;
   }
 
-  function displayedPathRate(path, quality) {
-    if (metricAvailable(quality.rate)) return quality.rate;
-    return path.delivery_rate_observed === true || path.delivery_rate_approximate === true
-      ? path.delivery_rate_bps : null;
-  }
-
   function nativeRateCell(path, quality, rateStale, pacingStale) {
     const cell = createElement("div");
     const arrow = quality.direction === "server_to_client" ? "↓ " : "↑ ";
-    const retainedEstimate = !metricAvailable(quality.rate);
     cell.append(createElement("span", "cell-primary",
-      arrow + formatDiagnosticMetric(displayedPathRate(path, quality), formatBitRate,
-        retainedEstimate ? rateStale : quality.stale, retainedEstimate || quality.approximate)));
+      arrow + formatDiagnosticMetric(quality.rate, formatBitRate, quality.stale, quality.approximate)));
+    cell.append(createElement("span", "cell-secondary", "E " + formatDiagnosticMetric(
+      path.delivery_rate_observed === true || path.delivery_rate_approximate === true
+        ? path.delivery_rate_bps
+        : null,
+      formatBitRate,
+      rateStale,
+      path.delivery_rate_approximate === true
+    )));
+    cell.append(createElement("span", "cell-secondary", "P " + formatDiagnosticMetric(
+      path.pacing_rate_bps, formatBitRate, pacingStale, path.pacing_rate_approximate === true)));
     cell.title = [
-      retainedEstimate ? "Retained rate estimate; no current ACK interval yet" : "Transport bytes acknowledged per second",
-      "Retained estimate: " + formatDiagnosticMetric(
-        path.delivery_rate_observed === true || path.delivery_rate_approximate === true
-          ? path.delivery_rate_bps : null,
-        formatBitRate, rateStale, path.delivery_rate_approximate === true),
-      "Pacing: " + formatDiagnosticMetric(
-        path.pacing_rate_bps, formatBitRate, pacingStale, path.pacing_rate_approximate === true),
+      "Transport ACK rate / E: retained estimate / P: pacing",
       "Delivery direction: " + directionLabel(quality.direction),
       "Estimate direction: " + directionLabel(path.direction),
       "Estimate source: " + (path.delivery_rate_source ? titleCase(path.delivery_rate_source) : "-"),
@@ -938,6 +947,12 @@
     return cell;
   }
 
+  function formatQualitySerialization(quality) {
+    return formatDiagnosticMetric(quality.etaMs, function (ms) {
+      return ms < 1000 ? formatRtt(ms) : formatDuration(ms);
+    }, quality.stale, quality.approximate);
+  }
+
   function nativeQualityCell(path, quality) {
     const cell = createElement("div");
     cell.append(createElement("span", "cell-primary",
@@ -947,17 +962,21 @@
         quality.stale,
         quality.shareApproximate || quality.approximate || path.quality_approximate === true
       )));
+    cell.append(createElement("span", "cell-secondary",
+      formatOptionalMetric(quality.delta === null ? null : quality.delta.toString(), formatBytes, quality.stale) +
+      " / " + formatOptionalMetric(quality.elapsedMs, formatDuration, quality.stale)));
+    const serialization = formatQualitySerialization(quality);
+    cell.append(createElement("span", "cell-secondary", serialization === "-" ? "-" : "64K / " + serialization));
     cell.title = [
-      "Share of observed transport ACK rate",
-      "Acknowledged: " + formatOptionalMetric(quality.delta === null ? null : quality.delta.toString(), formatBytes, quality.stale) +
-        " in " + formatOptionalMetric(quality.elapsedMs, formatDuration, quality.stale),
+      "Transport ACK-rate share / bytes and interval / 64 KiB serialization",
       "Share among fresh observed paths, measured as transport ACK rate",
       "Not path capacity, scheduler allocation, application share, or end-to-end completion time",
       "Fresh rate coverage: " + formatCount(quality.coverageFresh) + "/" + formatCount(quality.coverageTotal) + " paths",
       "Counter direction: " + directionLabel(quality.direction),
       "Fresh rates normalize over the fresh subset; stale or missing observations are excluded, not treated as zero",
       "A fresh zero-rate sample is observed zero; an empty or zero-rate denominator has undefined share",
-      "Not a prediction of completion time"
+      "A * on serialization marks an approximate fallback rate; ~ marks a stale input rate",
+      "Serialization excludes setup, propagation, queueing and application delivery"
     ].join("\n");
     return cell;
   }
@@ -985,8 +1004,8 @@
     ].join("\n");
   }
 
-  // Only an explicitly scoped peer exchange may populate the operator RTT.
-  // In particular, legacy srtt/native/peer-advisory values are not fallbacks.
+  // Only an explicitly scoped exchange supplies MPP peer timing. Native and
+  // reported readings remain separate even when used in the generic RTT column.
   function peerRoundTripEvidence(path, residenceMs) {
     const sample = asObject(path.peer_round_trip);
     const value = sample.rtt_ms;
@@ -1015,21 +1034,40 @@
     const reading = pathRoundTripReading(path, residenceMs, remote);
     cell.append(createElement("span", "cell-primary",
       formatOptionalMetric(reading ? reading.rttMs : null, formatRtt, snapshotStale)));
-    if (!reading) {
-      cell.title = "No RTT measurement yet";
-      return cell;
+    if (reading && reading.scope === "peer") {
+      cell.append(createElement("span", "cell-secondary",
+        "Last " + formatDuration(reading.ageMs) + " ago"));
     }
-    const details = reading.scope === "peer" ? [
+    const reportedRtt = remote ? path.srtt_us / 1000 : path.srtt_ms;
+    const source = String(path.latency_source || "unknown");
+    const hasReportedRtt = typeof reportedRtt === "number" && Number.isFinite(reportedRtt) && reportedRtt > 0;
+    const isPrior = ["configured_prior", "scheduler_default", "startup_prior"].includes(source);
+    const label = source === "native_carrier" ? carrierLabel(path.underlay) : isPrior ? "Prior" : "Model";
+    // Keep distinct measurements visible. A fallback already supplies the
+    // primary reading; repeating it below adds no information.
+    if (hasReportedRtt && ((reading && reading.scope === "peer") || (!reading && isPrior))) {
+      cell.append(createElement("span", "cell-secondary", label + " " +
+        formatOptionalMetric(reportedRtt, formatRtt, snapshotStale)));
+    }
+    const details = reading && reading.scope === "peer" ? [
       "MPP peer round trip (" + titleCase(reading.source) + ")",
       "Measured " + formatDuration(reading.ageMs) + " ago",
-      "Includes protocol processing and queues; not application target latency"
-    ] : reading.scope === "transport" ? [
+      "Includes protocol processing and queues; not application target latency",
+      "Peer sample age is independent of native traffic counters"
+    ] : reading && reading.scope === "transport" ? [
       "Native transport round trip",
       "TCP timing reaches the TCP peer, which may be an intermediate proxy"
-    ] : [
+    ] : reading ? [
       remote ? "RTT reported by the remote carrier" : "RTT from " + titleCase(reading.source),
       "May include transport or operation timing; not a separately timed MPP exchange"
-    ];
+    ] : ["No RTT measurement yet"];
+    details.push(
+      "Reported source: " + titleCase(source),
+      "Reported RTT variation: " + formatOptionalMetric(
+        remote ? (metricAvailable(path.rttvar_us) ? finiteNumber(path.rttvar_us) / 1000 : null) : path.jitter_ms,
+        formatRtt, snapshotStale),
+      "RTT variation is not packet jitter"
+    );
     if (snapshotStale) details.push("Stale snapshot");
     cell.title = details.join("\n");
     return cell;
@@ -1060,13 +1098,25 @@
         return reading ? reading.rttMs : null;
       }
       case "rate":
-        return displayedPathRate(path, quality);
+        return [quality.rate, path.delivery_rate_bps, path.pacing_rate_bps];
       case "loss":
         return [path.loss_ppm, path.ecn_ppm];
       case "quality":
-        return quality.sharePpm;
+        return [quality.sharePpm, quality.etaMs];
       case "flight":
-        return path.bytes_in_flight;
+        return [
+          path.queue_bytes,
+          path.bytes_in_flight,
+          path.data_level_bytes_in_flight,
+          path.inflight_limit_bytes
+        ];
+      case "evidence":
+        return [
+          path.confidence_ppm,
+          path.delivery_samples,
+          path.data_sample_bytes,
+          effectivePathMetricAgeMs(path)
+        ];
       case "flows":
         return [path.active_flows, path.active_latency_sensitive_flows];
       default:
@@ -1091,13 +1141,20 @@
         return reading ? reading.rttMs : null;
       }
       case "rate":
-        return displayedPathRate(path, quality);
+        return [quality.rate, path.delivery_rate_bps, path.pacing_rate_bps];
       case "loss":
         return [path.loss_ppm, path.ecn_ppm];
       case "quality":
-        return quality.sharePpm;
+        return [quality.sharePpm, quality.etaMs];
       case "flight":
-        return path.bytes_in_flight;
+        return [path.queue_bytes, path.bytes_in_flight, path.inflight_limit_bytes];
+      case "evidence":
+        return [
+          path.confidence_ppm,
+          path.data_sample_count,
+          path.data_sample_bytes,
+          effectivePeerMetricAgeMs(path, entry.result)
+        ];
       default:
         return null;
     }
@@ -2112,6 +2169,22 @@
     const identity = createElement("div");
     identity.append(createElement("span", "cell-primary", formatIdentifier(path.path)));
     identity.append(createElement("span", "cell-secondary", path.endpoint || "-"));
+    const identityDetail = [
+      formatIdentifier(path.path_id) + " / " + formatIdentifier(path.path_instance_id)
+    ];
+    if (path.port_hopping) {
+      const activePort = formatOptionalMetric(
+        path.active_port,
+        function (port) { return String(port); },
+        statusResidenceMs() >= staleAfterMs()
+      );
+      identityDetail.push(activePort === "-" ? "-" : ":" + activePort);
+    }
+    identity.append(createElement(
+      "span",
+      "cell-secondary cell-mono",
+      identityDetail.join(" · ")
+    ));
     identity.title = [
       "Configured endpoint: " + (path.endpoint || "-"),
       path.port_hopping
@@ -2128,18 +2201,35 @@
 
     const service = createElement("div");
     service.append(createElement("span", "cell-primary", serviceLabel(path)));
-    service.title = titleCase(path.service) + " / Session " + formatSessionId(path.session_id);
+    service.append(createElement("span", "cell-secondary", titleCase(path.service)));
+    service.append(createElement("span", "cell-secondary cell-mono", formatSessionId(path.session_id)));
     appendCell(row, "Service", service);
 
     const carrier = createElement("div");
-    carrier.append(createElement("span", "cell-primary", carrierLabel(path.underlay) +
-      (path.underlay === "tcp" && path.max_tcp_carriers > 1
-        ? " " + formatIdentifier(path.tcp_carrier_ordinal) + "/" + formatIdentifier(path.max_tcp_carriers) : "")));
+    carrier.append(createElement("span", "cell-primary", carrierLabel(path.underlay)));
+    if (path.underlay === "tcp") {
+      carrier.append(createElement(
+        "span",
+        "cell-secondary",
+        formatIdentifier(path.tcp_carrier_ordinal) + " / " +
+          formatIdentifier(path.max_tcp_carriers)
+      ));
+    } else {
+      carrier.append(createElement("span", "cell-secondary", "--"));
+    }
     appendCell(row, "Carrier", carrier);
 
     const usage = createElement("div");
     if (path.usage) usage.append(stateIndicator(path.usage));
     else usage.append(createElement("span", "cell-primary", "-"));
+    usage.append(createElement(
+      "span",
+      "cell-secondary",
+      [
+        path.usage_direction ? directionLabel(path.usage_direction) : "",
+        pathPolicyLabel(path.policy)
+      ].filter(Boolean).join(" / ")
+    ));
     usage.title = [
       "Usage direction: " + directionLabel(path.usage_direction),
       "Policy: " + pathPolicyLabel(path.policy)
@@ -2150,32 +2240,59 @@
       path, snapshotStale, statusResidenceMs(), false
     ));
 
-    appendCell(row, "ACK rate", nativeRateCell(path, qualityValueObject, rateStale, pacingStale));
+    appendCell(row, "Transport rate", nativeRateCell(path, qualityValueObject, rateStale, pacingStale));
 
     const loss = createElement("div");
     loss.append(createElement("span", "cell-primary", formatDiagnosticMetric(
       path.loss_ppm, formatPpm, lossStale, path.loss_approximate === true
     )));
-    loss.title = lossCellTitle(path, lossStale, ecnStale) + "\nECN: " +
-      formatOptionalMetric(path.ecn_ppm, formatPpm, ecnStale);
-    appendCell(row, "Loss", loss);
+    loss.append(createElement("span", "cell-secondary", formatOptionalMetric(path.ecn_ppm, formatPpm, ecnStale)));
+    loss.title = lossCellTitle(path, lossStale, ecnStale);
+    appendCell(row, "Transport loss", loss);
 
     appendCell(row, "ACK share", nativeQualityCell(path, qualityValueObject));
 
     const flight = createElement("div");
-    flight.append(createElement("span", "cell-primary", formatOptionalMetric(path.bytes_in_flight, formatBytes, snapshotStale)));
-    flight.title = [
-      "Unacknowledged transport bytes",
-      "Local queue: " + formatOptionalMetric(path.queue_bytes, formatBytes, snapshotStale),
-      "MPP unacknowledged data: " + formatOptionalMetric(path.data_level_bytes_in_flight, formatBytes, snapshotStale),
-      "Transport limit: " + formatOptionalMetric(path.inflight_limit_bytes, formatBytes, snapshotStale),
-      "TCP flight excludes bytes already acknowledged by an intermediate proxy"
+    flight.append(createElement("span", "cell-primary", formatOptionalMetric(path.queue_bytes, formatBytes, snapshotStale)));
+    flight.append(createElement(
+      "span",
+      "cell-secondary",
+      formatOptionalMetric(path.bytes_in_flight, formatBytes, snapshotStale) +
+        " / " + formatOptionalMetric(path.data_level_bytes_in_flight, formatBytes, snapshotStale)
+    ));
+    flight.append(createElement("span", "cell-secondary", formatOptionalMetric(path.inflight_limit_bytes, formatBytes, snapshotStale)));
+    flight.title = "Local queue / native transport flight / MPP unacknowledged data / native limit. Native TCP flight excludes bytes already ACKed into an intermediate proxy; this is not proxy queue occupancy.";
+    appendCell(row, "Flight", flight);
+
+    const evidence = createElement("div");
+    evidence.append(createElement("span", "cell-primary", formatOptionalMetric(path.confidence_ppm, formatPpm, rateStale)));
+    evidence.append(createElement(
+      "span",
+      "cell-secondary",
+      formatOptionalMetric(path.delivery_samples, formatCount, rateStale) +
+        " / " + formatOptionalMetric(path.data_sample_bytes, formatBytes, rateStale)
+    ));
+    evidence.append(createElement(
+      "span",
+      "cell-secondary",
+      formatOptionalMetric(effectiveAgeMs, formatDuration, false) +
+        " / " + formatOptionalBit(path.app_limited)
+    ));
+    evidence.title = [
+      "Sender-direction confidence / delivery samples and bytes / effective age and app-limited",
+      "Sample direction: " + directionLabel(path.direction),
+      "Freshness window: " + formatOptionalMetric(path.freshness_horizon_ms, formatDuration, false),
+      "Metric age scope: " + (path.metric_age_scope ? titleCase(path.metric_age_scope) : "-"),
+      "Native delivery observed: " + formatOptionalFlag(path.native_delivery_observed),
+      "Product delivery observed: " + formatOptionalFlag(path.product_delivery_observed),
+      "ACK-derived data observed: " + formatOptionalFlag(path.ack_derived_data_observed),
+      "App-limited: " + formatOptionalFlag(path.app_limited)
     ].join("\n");
-    appendCell(row, "In flight", flight);
+    appendCell(row, "Evidence", evidence);
 
     const flows = createElement("div");
     flows.append(createElement("span", "cell-primary", formatCount(path.active_flows)));
-    flows.title = formatCount(path.active_latency_sensitive_flows) + " latency-sensitive flows";
+    flows.append(createElement("span", "cell-secondary", formatCount(path.active_latency_sensitive_flows)));
     appendCell(row, "Flows", flows);
     return row;
   }
@@ -2435,6 +2552,23 @@
     const identity = createElement("div");
     identity.append(createElement("span", "cell-primary", formatIdentifier(path.path)));
     identity.append(createElement("span", "cell-secondary", path.endpoint || "-"));
+    const identityDetail = [
+      formatIdentifier(path.path_id) + " / " + formatIdentifier(path.metric_epoch)
+    ];
+    if (sessionId) identityDetail.push("Session " + formatSessionId(sessionId));
+    if (path.port_hopping) {
+      const activePort = formatOptionalMetric(
+        path.active_port,
+        function (port) { return String(port); },
+        portStale
+      );
+      identityDetail.push(activePort === "-" ? "-" : ":" + activePort);
+    }
+    identity.append(createElement(
+      "span",
+      "cell-secondary cell-mono",
+      identityDetail.join(" · ")
+    ));
     identity.title = [
       "Local path mapping: " + (path.path || "-"),
       "Configured endpoint: " + (path.endpoint || "-"),
@@ -2454,6 +2588,7 @@
 
     const useDirection = createElement("div");
     useDirection.append(stateIndicator(path.usage));
+    useDirection.append(createElement("span", "cell-secondary", directionLabel(path.usage_direction)));
     useDirection.title = "Usage direction: " + directionLabel(path.usage_direction);
     appendCell(row, "Use", useDirection);
 
@@ -2461,26 +2596,54 @@
       path, snapshotStale, peerResultResidenceMs(result), true
     ));
 
-    appendCell(row, "ACK rate", nativeRateCell(path, qualityValueObject, rateStale, rateStale));
+    appendCell(row, "Transport rate", nativeRateCell(path, qualityValueObject, rateStale, rateStale));
 
     const loss = createElement("div");
     loss.append(createElement("span", "cell-primary", formatDiagnosticMetric(
       path.loss_ppm, formatPpm, lossStale, path.loss_approximate === true
     )));
-    loss.title = lossCellTitle(path, lossStale, ecnStale) + "\nECN: " +
-      formatOptionalMetric(path.ecn_ppm, formatPpm, ecnStale);
-    appendCell(row, "Loss", loss);
+    loss.append(createElement("span", "cell-secondary", formatOptionalMetric(path.ecn_ppm, formatPpm, ecnStale)));
+    loss.title = lossCellTitle(path, lossStale, ecnStale);
+    appendCell(row, "Transport loss", loss);
 
     appendCell(row, "ACK share", nativeQualityCell(path, qualityValueObject));
 
     const flight = createElement("div");
-    flight.append(createElement("span", "cell-primary", formatOptionalMetric(path.bytes_in_flight, formatBytes, snapshotStale)));
-    flight.title = [
-      "Unacknowledged transport bytes",
-      "Remote queue: " + formatOptionalMetric(path.queue_bytes, formatBytes, snapshotStale),
-      "Transport limit: " + formatOptionalMetric(path.inflight_limit_bytes, formatBytes, snapshotStale)
+    flight.append(createElement("span", "cell-primary", formatOptionalMetric(path.queue_bytes, formatBytes, snapshotStale)));
+    flight.append(createElement(
+      "span",
+      "cell-secondary",
+      formatOptionalMetric(path.bytes_in_flight, formatBytes, snapshotStale) +
+        " / " + formatOptionalMetric(path.inflight_limit_bytes, formatBytes, snapshotStale)
+    ));
+    flight.title = "Queue / native carrier flight / native limit";
+    appendCell(row, "Flight", flight);
+
+    const samples = createElement("div");
+    samples.append(createElement("span", "cell-primary", formatOptionalMetric(path.confidence_ppm, formatPpm, rateStale)));
+    samples.append(createElement(
+      "span",
+      "cell-secondary",
+      formatOptionalMetric(path.data_sample_count, formatCount, rateStale) +
+        " / " + formatOptionalMetric(path.data_sample_bytes, formatBytes, rateStale)
+    ));
+    samples.append(createElement(
+      "span",
+      "cell-secondary",
+      formatOptionalMetric(effectiveAgeMs, formatDuration, false) +
+        " / " + formatOptionalBit(path.app_limited)
+    ));
+    samples.title = [
+      "Sender-direction confidence / samples and bytes / effective age and app-limited",
+      "Sample direction: " + directionLabel(path.direction),
+      "Freshness window: " + formatOptionalMetric(path.freshness_horizon_ms, formatDuration, false),
+      "Metric age scope: " + (path.metric_age_scope ? titleCase(path.metric_age_scope) : "-"),
+      "ACK-derived data observed: " + formatOptionalFlag(path.ack_derived_data_observed),
+      "Loss observed: " + formatOptionalFlag(path.loss_observed),
+      "ECN observed: " + formatOptionalFlag(path.ecn_observed),
+      "App-limited: " + formatOptionalFlag(path.app_limited)
     ].join("\n");
-    appendCell(row, "In flight", flight);
+    appendCell(row, "Evidence", samples);
     body.append(row);
   }
 

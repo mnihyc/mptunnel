@@ -151,6 +151,14 @@ fn client_udp_endpoint_error_has_health_authority(source: &RuntimeError) -> bool
     )
 }
 
+// A datagram's acquisition budget can end while waiting for a healthy owner
+// or during setup. Only the caller deadline produces PathOpenTimedOut here;
+// native QUIC timeouts retain their typed Connection error and authority.
+fn client_udp_datagram_acquisition_error_has_health_authority(source: &RuntimeError) -> bool {
+    !matches!(source, RuntimeError::PathOpenTimedOut)
+        && client_udp_endpoint_error_has_health_authority(source)
+}
+
 fn client_udp_native_close_authorizes_retry(
     connection_closed: bool,
     source: &RuntimeError,
@@ -676,6 +684,9 @@ impl ClientUdpPathSessionHandle {
         open_deadline: tokio::time::Instant,
     ) -> Result<ClientUdpDatagramStream, RuntimeError> {
         for attempt in 0..MAX_CLIENT_UDP_EXACT_OPEN_ATTEMPTS {
+            if tokio::time::Instant::now() >= open_deadline {
+                return Err(RuntimeError::PathOpenTimedOut);
+            }
             let expected_path_instance_id = self
                 .runtime
                 .state
@@ -688,7 +699,7 @@ impl ClientUdpPathSessionHandle {
                 {
                     Ok(connection) => connection,
                     Err(source) => {
-                        if client_udp_endpoint_error_has_health_authority(&source) {
+                        if client_udp_datagram_acquisition_error_has_health_authority(&source) {
                             self.runtime
                                 .state
                                 .mark_udp_path_establishment_failure_if_current(

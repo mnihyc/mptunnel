@@ -1598,7 +1598,7 @@ async fn handle_disconnected_client_tcp_command(
                     }
                 }
                 Err(err) => {
-                    if client_tcp_establishment_error_has_health_authority(&err) {
+                    if client_tcp_datagram_acquisition_error_has_health_authority(&err) {
                         runtime
                             .state
                             .mark_tcp_path_establishment_failure_for_endpoint_generation(
@@ -1677,6 +1677,18 @@ fn retire_failed_client_tcp_connection(
     // Readiness loss becomes externally visible only after exact health
     // invalidation and physical-instance removal.
     carrier_readiness.clear();
+}
+
+// Only datagram acquisition borrows its complete setup budget from the caller.
+// The TCP resolver/address-race timers below share that same caller-derived budget.
+// Preserve native I/O timeout errors: their provenance differs from these timers.
+fn client_tcp_datagram_acquisition_error_has_health_authority(error: &RuntimeError) -> bool {
+    !matches!(
+        error,
+        RuntimeError::PathOpenTimedOut
+            | RuntimeError::Tcp(crate::transport::tcp::TcpTransportError::ResolutionTimedOut(_))
+            | RuntimeError::Tcp(crate::transport::tcp::TcpTransportError::ConnectTimedOut(_))
+    ) && client_tcp_establishment_error_has_health_authority(error)
 }
 
 fn client_tcp_establishment_error_has_health_authority(error: &RuntimeError) -> bool {
@@ -2401,3 +2413,7 @@ mod tests {
 #[cfg(test)]
 #[path = "tests_probe_timeout.rs"]
 mod probe_timeout_tests;
+
+#[cfg(test)]
+#[path = "tests_datagram_authority.rs"]
+mod tests_datagram_authority;

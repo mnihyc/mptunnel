@@ -4760,6 +4760,13 @@ adding a preferred head can therefore change cross-family placement.
 This merge does not grant authority to an independent Product pacer or
 change the native-controller requirement in Section 10.3.
 
+Expiry of a datagram caller's acquisition deadline is operation-local,
+including time spent waiting for an existing carrier owner. It MUST NOT
+supply endpoint-health or carrier-failure evidence. Independently observed
+native establishment errors and exact-instance terminal carrier failures
+retain their authority; cancelling pending acquisition retires only its
+owned, uncommitted work.
+
 Before request feedback, one datagram identity has at most two product
 attempts.
 

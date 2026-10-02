@@ -2324,3 +2324,282 @@ fn native_observation_errors_preserve_recovery_and_exact_failure_scope() {
         assert!(!reliable_path_error_is_migratable(&error));
     }
 }
+
+#[test]
+fn datagram_acquisition_budget_does_not_override_native_failure_authority() {
+    assert!(!client_udp_datagram_acquisition_error_has_health_authority(
+        &RuntimeError::PathOpenTimedOut,
+    ));
+    // Probe/reliable callers keep their separately scoped establishment policy.
+    assert!(client_udp_endpoint_error_has_health_authority(
+        &RuntimeError::PathOpenTimedOut,
+    ));
+    for native in [
+        RuntimeError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "native socket creation rejected",
+        )),
+        RuntimeError::QuicCarrier(QuicCarrierError::Connection(
+            quinn::ConnectionError::TimedOut,
+        )),
+        RuntimeError::QuicCarrier(QuicCarrierError::NativeDriverStopped),
+        RuntimeError::ReliablePathSessionClosed,
+    ] {
+        assert!(
+            client_udp_datagram_acquisition_error_has_health_authority(&native),
+            "native establishment failure lost authority: {native}",
+        );
+    }
+    assert!(!client_udp_datagram_acquisition_error_has_health_authority(
+        &RuntimeError::RemoteClosed(CloseReason::PolicyRejected),
+    ));
+}
+
+async fn finish_test_datagram_open(
+    fixture: &ClientOpenRaceFixture,
+    accepted: &AcceptedTestCarrier,
+    opened: tokio::task::JoinHandle<Result<ClientUdpDatagramStream, RuntimeError>>,
+) -> ClientUdpDatagramStream {
+    let request = tokio::spawn(accept_test_datagram_request(
+        accepted.connection.clone(),
+        fixture.server_context.codec_limits,
+    ));
+    let stream = tokio::time::timeout(Duration::from_secs(5), opened)
+        .await
+        .expect("client datagram open timeout")
+        .expect("client datagram open join")
+        .expect("client datagram open");
+    tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .expect("server datagram request timeout")
+        .expect("server datagram request join")
+        .expect("server datagram request");
+    stream
+}
+
+#[tokio::test]
+async fn datagram_acquisition_budget_waiting_for_owner_preserves_healthy_carrier() {
+    let fixture = ClientOpenRaceFixture::new().await;
+    let accepted = fixture.establish_current().await;
+    let current = current_client_carrier(&fixture.session)
+        .await
+        .expect("healthy authenticated owner");
+    let before = {
+        let health = fixture.context.health().lock().expect("initial health");
+        (
+            health.udp[0].eligibility_fingerprint(),
+            health.udp[0].consecutive_failures,
+        )
+    };
+    let generation = fixture.session.runtime.reconciliation.generation();
+    // Contention on acquisition is independent of the live native connection.
+    let owner = fixture.session.owner.connection.lock().await;
+    tokio::time::pause();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1);
+    let mut pending = Box::pin(fixture.session.open_datagram_stream(deadline));
+    assert!(
+        std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(pending.as_mut().poll(cx).is_pending())
+        })
+        .await,
+        "the caller must reach the actual owner wait before its budget expires",
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(matches!(pending.await, Err(RuntimeError::PathOpenTimedOut)));
+    tokio::time::resume();
+    drop(owner);
+    let after = {
+        let health = fixture.context.health().lock().expect("post-expiry health");
+        (
+            health.udp[0].eligibility_fingerprint(),
+            health.udp[0].consecutive_failures,
+        )
+    };
+    assert_eq!(after, before, "caller expiry has no health authority");
+    assert_eq!(
+        fixture.session.runtime.reconciliation.generation(),
+        generation
+    );
+    assert_eq!(
+        current_client_carrier(&fixture.session)
+            .await
+            .unwrap()
+            .path_instance_id,
+        current.path_instance_id,
+    );
+    let opened = spawn_test_datagram_open(&fixture.session);
+    let stream = finish_test_datagram_open(&fixture, &accepted, opened).await;
+    assert_eq!(stream.path_instance_id, current.path_instance_id);
+    assert_eq!(
+        fixture.context.authenticated_carriers.snapshot().live_count,
+        1
+    );
+}
+
+#[tokio::test]
+async fn datagram_cold_acquisition_budget_cancels_only_candidate_and_allows_fresh_open() {
+    let (provider, mut started, _release) = BlockingResolutionProvider::new(1);
+    let fixture = ClientOpenRaceFixture::new_with_provider(provider.clone()).await;
+    let generation = fixture.session.runtime.reconciliation.generation();
+    tokio::time::pause();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1);
+    let mut pending = Box::pin(fixture.session.open_datagram_stream(deadline));
+    assert!(
+        std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(pending.as_mut().poll(cx).is_pending())
+        })
+        .await,
+    );
+    assert_eq!(started.try_recv().expect("owned resolution entered"), 1);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(matches!(pending.await, Err(RuntimeError::PathOpenTimedOut)));
+    assert!(provider.blocked_resolution_dropped_at(1) >= deadline);
+    tokio::time::resume();
+    assert!(current_client_carrier(&fixture.session).await.is_none());
+    assert_eq!(
+        provider.socket_create_calls.load(AtomicOrdering::Acquire),
+        0
+    );
+    assert_eq!(
+        fixture.context.authenticated_carriers.snapshot().live_count,
+        0
+    );
+    {
+        let health = fixture.context.health().lock().expect("cold expiry health");
+        assert_eq!(health.udp[0].consecutive_failures, 0);
+        assert_eq!(health.udp[0].path_instance_id(), None);
+    }
+    assert_eq!(
+        fixture.session.runtime.reconciliation.generation(),
+        generation.wrapping_add(1),
+        "candidate destruction preserves its one reconciliation wake",
+    );
+    assert!(fixture.session.reconciliation_deadline().is_some());
+    // Fresh demand does not have to wait for the cancelled candidate's
+    // maintenance retry deadline, and the released owner mutex is reusable.
+    let accepted = fixture.spawn_server_accept();
+    let opened = spawn_test_datagram_open(&fixture.session);
+    let accepted = tokio::time::timeout(Duration::from_secs(5), accepted)
+        .await
+        .expect("fresh carrier handshake timeout")
+        .expect("fresh carrier handshake join")
+        .expect("fresh carrier handshake");
+    let stream = finish_test_datagram_open(&fixture, &accepted, opened).await;
+    assert_eq!(provider.calls(), 2);
+    assert_eq!(
+        provider.socket_create_calls.load(AtomicOrdering::Acquire),
+        1
+    );
+    assert_eq!(
+        current_client_carrier(&fixture.session)
+            .await
+            .unwrap()
+            .path_instance_id,
+        stream.path_instance_id,
+    );
+    assert_eq!(
+        fixture.context.authenticated_carriers.snapshot().live_count,
+        1
+    );
+}
+
+#[tokio::test]
+async fn expired_datagram_acquisition_does_not_start_native_work() {
+    let (provider, mut started, _release) = BlockingResolutionProvider::new(1);
+    let fixture = ClientOpenRaceFixture::new_with_provider(provider.clone()).await;
+    let generation = fixture.session.runtime.reconciliation.generation();
+    let result = fixture
+        .session
+        .open_datagram_stream(tokio::time::Instant::now())
+        .await;
+    assert!(matches!(result, Err(RuntimeError::PathOpenTimedOut)));
+    assert_eq!(provider.calls(), 0);
+    assert_eq!(
+        provider.socket_create_calls.load(AtomicOrdering::Acquire),
+        0
+    );
+    assert!(started.try_recv().is_err());
+    assert!(current_client_carrier(&fixture.session).await.is_none());
+    assert_eq!(
+        fixture.session.runtime.reconciliation.generation(),
+        generation
+    );
+    assert_eq!(
+        fixture
+            .context
+            .health()
+            .lock()
+            .expect("expired entry health")
+            .udp[0]
+            .consecutive_failures,
+        0,
+    );
+}
+
+#[derive(Default)]
+struct FailFirstDatagramSocketProvider {
+    socket_calls: AtomicUsize,
+}
+
+impl CarrierNetworkProvider for FailFirstDatagramSocketProvider {
+    fn resolve<'a>(&'a self, request: CarrierResolutionRequest<'a>) -> CarrierResolutionFuture<'a> {
+        Box::pin(async move { SystemCarrierNetworkProvider.resolve(request).await })
+    }
+
+    fn create_socket(&self, request: CarrierSocketRequest<'_>) -> std::io::Result<CarrierSocket> {
+        if self.socket_calls.fetch_add(1, AtomicOrdering::AcqRel) == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "deterministic native socket creation failure",
+            ));
+        }
+        CarrierSocket::system(request)
+    }
+}
+
+#[tokio::test]
+async fn datagram_native_setup_error_keeps_failure_authority_and_fresh_open_can_recover() {
+    let provider = Arc::new(FailFirstDatagramSocketProvider::default());
+    let fixture = ClientOpenRaceFixture::new_with_provider(provider.clone()).await;
+    let result = fixture
+        .session
+        .open_datagram_stream(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await;
+    assert!(matches!(
+        result,
+        Err(RuntimeError::Io(ref error))
+            if error.kind() == std::io::ErrorKind::PermissionDenied
+    ));
+    assert!(current_client_carrier(&fixture.session).await.is_none());
+    assert_eq!(
+        fixture
+            .context
+            .health()
+            .lock()
+            .expect("native setup failure health")
+            .udp[0]
+            .consecutive_failures,
+        1,
+        "a native establishment error retains endpoint-health authority",
+    );
+    let accepted = fixture.spawn_server_accept();
+    let opened = spawn_test_datagram_open(&fixture.session);
+    let accepted = tokio::time::timeout(Duration::from_secs(5), accepted)
+        .await
+        .expect("native recovery handshake timeout")
+        .expect("native recovery handshake join")
+        .expect("native recovery handshake");
+    let stream = finish_test_datagram_open(&fixture, &accepted, opened).await;
+    assert_eq!(provider.socket_calls.load(AtomicOrdering::Acquire), 2);
+    assert_eq!(
+        current_client_carrier(&fixture.session)
+            .await
+            .unwrap()
+            .path_instance_id,
+        stream.path_instance_id,
+    );
+    assert_eq!(
+        fixture.context.authenticated_carriers.snapshot().live_count,
+        1
+    );
+}

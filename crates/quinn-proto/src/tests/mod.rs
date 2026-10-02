@@ -2681,6 +2681,80 @@ fn datagram_recv_buffer_overflow() {
 }
 
 #[test]
+fn datagram_send_buffer_space_includes_queued_entry_metadata() {
+    let _guard = subscribe();
+    for empty_entries in [false, true] {
+        let older = if empty_entries {
+            vec![Bytes::new(), Bytes::new()]
+        } else {
+            vec![
+                Bytes::from_static(b"older-a"),
+                Bytes::from_static(b"older-b"),
+            ]
+        };
+        let remaining_payload = 17;
+        let queue_budget = older.iter().map(Bytes::len).sum::<usize>()
+            + (older.len() + 1) * size_of::<Datagram>()
+            + remaining_payload;
+        let mut pair = Pair::default();
+        let mut client_config = client_config();
+        let mut transport_config = TransportConfig::default();
+        transport_config.datagram_send_buffer_size(queue_budget);
+        client_config.transport_config(transport_config.into());
+        let (client_ch, server_ch) = pair.connect_with(client_config);
+        for datagram in &older {
+            pair.client_datagrams(client_ch)
+                .send(datagram.clone(), false)
+                .unwrap();
+        }
+        // No driver or other producer runs between this observation and admission.
+        let available = pair.client_datagrams(client_ch).send_buffer_space();
+        assert!(available > 0);
+        assert!(available + 1 <= pair.client_datagrams(client_ch).max_size().unwrap());
+        assert_matches!(
+            pair.client_datagrams(client_ch)
+                .send(Bytes::from(vec![0xcc; available + 1]), false),
+            Err(SendDatagramError::Blocked(_))
+        );
+        let newest = Bytes::from(vec![0xdd; available]);
+        pair.client_datagrams(client_ch)
+            .send(newest.clone(), false)
+            .expect("reported payload capacity must admit without evicting old entries");
+        assert_eq!(available, remaining_payload);
+        assert_eq!(pair.client_datagrams(client_ch).send_buffer_space(), 0);
+        assert_matches!(
+            pair.client_datagrams(client_ch).send(Bytes::new(), false),
+            Err(SendDatagramError::Blocked(_))
+        );
+        pair.drive();
+        for expected in older.into_iter().chain(std::iter::once(newest)) {
+            assert_eq!(pair.server_datagrams(server_ch).recv(), Some(expected));
+        }
+        assert_eq!(pair.server_datagrams(server_ch).recv(), None);
+    }
+}
+
+#[test]
+fn datagram_send_buffer_space_saturates_below_entry_metadata() {
+    let _guard = subscribe();
+    for queue_budget in [0, size_of::<Datagram>() - 1, size_of::<Datagram>()] {
+        let mut pair = Pair::default();
+        let mut client_config = client_config();
+        let mut transport_config = TransportConfig::default();
+        transport_config.datagram_send_buffer_size(queue_budget);
+        client_config.transport_config(transport_config.into());
+        let (client_ch, _) = pair.connect_with(client_config);
+        assert_eq!(pair.client_datagrams(client_ch).send_buffer_space(), 0);
+        let result = pair.client_datagrams(client_ch).send(Bytes::new(), false);
+        if queue_budget < size_of::<Datagram>() {
+            assert_matches!(result, Err(SendDatagramError::TooLarge));
+        } else {
+            result.expect("one empty datagram fits its exact entry metadata budget");
+        }
+    }
+}
+
+#[test]
 fn datagram_drop_pruning_preserves_accounting() {
     let _guard = subscribe();
     let mut pair = Pair::default();

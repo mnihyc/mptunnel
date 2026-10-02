@@ -627,8 +627,9 @@ impl Connection {
 
     /// Bytes available in the outgoing datagram buffer
     ///
-    /// When greater than zero, calling [`send_datagram()`](Self::send_datagram) with a datagram of
-    /// at most this size is guaranteed not to cause older datagrams to be dropped.
+    /// When greater than zero, a datagram of at most this size fits without dropping older
+    /// datagrams, provided no other sender consumes buffer space before the send. This is a
+    /// snapshot, not a reservation. The peer and path maximum still apply.
     pub fn datagram_send_buffer_space(&self) -> usize {
         self.0
             .state

@@ -4748,6 +4748,18 @@ events, ordinary service, latency and the additional traffic/resource cost.
 
 ### 15.3 Datagram retry
 
+Datagram payload eligibility is independent of its traffic class: a `no_udp`
+path MUST NOT be a candidate for a datagram classified as `Latency`.
+Candidate policy and ordering inputs are frozen before the mixed-carrier
+merge. Within each carrier family, regular paths precede backups and the
+existing family-local viability order is retained within each tier. The
+mixed attempt order repeatedly selects between the two family heads by
+backup tier, then estimated completion time, then the stable configured
+path tie break. A later family member cannot bypass its preferred head;
+adding a preferred head can therefore change cross-family placement.
+This merge does not grant authority to an independent Product pacer or
+change the native-controller requirement in Section 10.3.
+
 Before request feedback, one datagram identity has at most two product
 attempts.
 

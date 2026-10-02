@@ -75,6 +75,8 @@ struct DatagramUnderlayCandidate {
     key: RelayPathKey,
     eta_ms: f64,
     underlay_rank: usize,
+    backup: bool,
+    stable_order: (u16, usize, usize, UnderlayProtocol),
 }
 
 pub(in crate::runtime) enum DatagramClientCarrierFrame {
@@ -480,7 +482,7 @@ impl DatagramClientAssociation {
             candidate.underlay_rank = rank;
             true
         });
-        sort_datagram_underlay_candidates(&self.context, &mut candidates);
+        sort_datagram_underlay_candidates(&mut candidates);
         candidates
     }
 
@@ -1066,12 +1068,10 @@ fn datagram_underlay_candidates(
         };
         if let Some(eta_ms) = context.reliable_relay_path_eta_ms(key, traffic_class, payload_bytes)
             && eta_ms <= freshness_budget_ms
+            && let Some(candidate) =
+                datagram_underlay_candidate(context, key, eta_ms, underlay_rank)
         {
-            candidates.push(DatagramUnderlayCandidate {
-                key,
-                eta_ms,
-                underlay_rank,
-            });
+            candidates.push(candidate);
         }
     }
 
@@ -1080,42 +1080,86 @@ fn datagram_underlay_candidates(
         .into_iter()
         .enumerate()
     {
-        candidates.push(DatagramUnderlayCandidate {
-            key: RelayPathKey {
-                underlay: UnderlayProtocol::Udp,
-                index: candidate.path_index,
-            },
-            eta_ms: candidate.eta_ms,
-            underlay_rank,
-        });
+        let key = RelayPathKey {
+            underlay: UnderlayProtocol::Udp,
+            index: candidate.path_index,
+        };
+        if let Some(candidate) =
+            datagram_underlay_candidate(context, key, candidate.eta_ms, underlay_rank)
+        {
+            candidates.push(candidate);
+        }
     }
 
-    sort_datagram_underlay_candidates(context, &mut candidates);
+    sort_datagram_underlay_candidates(&mut candidates);
     candidates
 }
 
-fn sort_datagram_underlay_candidates(
+fn datagram_underlay_candidate(
     context: &ClientPathContext,
-    candidates: &mut [DatagramUnderlayCandidate],
-) {
-    candidates.sort_by(|left, right| {
-        let left_backup = context
-            .reliable_path_snapshot(left.key)
-            .is_some_and(path_is_backup);
-        let right_backup = context
-            .reliable_path_snapshot(right.key)
-            .is_some_and(path_is_backup);
-        left_backup
-            .cmp(&right_backup)
-            .then_with(|| {
-                if left.key.underlay == right.key.underlay {
-                    left.underlay_rank.cmp(&right.underlay_rank)
-                } else {
-                    left.eta_ms.total_cmp(&right.eta_ms)
-                }
-            })
-            .then_with(|| context.relay_path_key_order(left.key, right.key))
+    key: RelayPathKey,
+    eta_ms: f64,
+    underlay_rank: usize,
+) -> Option<DatagramUnderlayCandidate> {
+    let snapshot = context.reliable_path_snapshot(key)?;
+    // UDP payload capability is independent of the routed service class. In
+    // particular, DNS classified as Latency must not nominate a no_udp TCP path.
+    if snapshot.policy.no_udp {
+        return None;
+    }
+    Some(DatagramUnderlayCandidate {
+        key,
+        eta_ms,
+        underlay_rank,
+        backup: path_is_backup(snapshot),
+        stable_order: (
+            context.relay_path_member_ordinal(key),
+            context.relay_path_config_ordinal(key),
+            key.index,
+            key.underlay,
+        ),
+    })
+}
+
+fn sort_datagram_underlay_candidates(candidates: &mut [DatagramUnderlayCandidate]) {
+    let mut families = candidates.to_vec();
+    families.sort_by(|left, right| {
+        left.key
+            .underlay
+            .cmp(&right.key.underlay)
+            .then_with(|| left.backup.cmp(&right.backup))
+            .then_with(|| left.underlay_rank.cmp(&right.underlay_rank))
+            .then_with(|| left.stable_order.cmp(&right.stable_order))
     });
+    let (tcp, udp) = families.split_at(
+        families.partition_point(|candidate| candidate.key.underlay == UnderlayProtocol::Tcp),
+    );
+
+    // Local rank includes readiness, suppression and hysteresis, not just ETA.
+    // Preserve it within each policy tier and compare only the two heads.
+    // Mixing local-rank and cross-family ETA comparisons in one sort permits
+    // cycles. The merge instead produces one deterministic attempt order from
+    // frozen values, without reading mutable health inside a comparator.
+    let mut tcp = tcp.iter().copied().peekable();
+    let mut udp = udp.iter().copied().peekable();
+    for candidate in candidates {
+        let take_tcp = match (tcp.peek(), udp.peek()) {
+            (Some(left), Some(right)) => left
+                .backup
+                .cmp(&right.backup)
+                .then_with(|| left.eta_ms.total_cmp(&right.eta_ms))
+                .then_with(|| left.stable_order.cmp(&right.stable_order))
+                .is_le(),
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => unreachable!("one family entry remains per candidate"),
+        };
+        *candidate = if take_tcp {
+            tcp.next().expect("selected TCP family head")
+        } else {
+            udp.next().expect("selected QUIC family head")
+        };
+    }
 }
 
 fn datagram_path_send_error_into_runtime(
@@ -1171,6 +1215,194 @@ mod tests {
     use super::*;
     use crate::config::{ClientSecurityConfig, SharedSecret};
     use crate::performance::ResourceLimits;
+
+    fn candidate_context(paths: Vec<crate::transport::PathSpec>) -> ClientPathContext {
+        let security = ClientSecurityConfig::for_test(
+            SharedSecret::new(b"0123456789abcdef0123456789abcdef".to_vec())
+                .expect("candidate test secret"),
+        );
+        ClientPathContext::new(paths, security, ResourceLimits::default())
+            .expect("candidate test context")
+    }
+
+    fn mixed_capability_context(no_tcp_udp: bool, no_quic_udp: bool) -> ClientPathContext {
+        let mut tcp: crate::transport::PathSpec =
+            "tcp://127.0.0.1:16192?max-tcp-carriers=1&initial-srtt-s=0.02&initial-rate-mbps=100"
+                .parse()
+                .expect("TCP candidate");
+        let mut quic: crate::transport::PathSpec =
+            "quic://127.0.0.1:16193?initial-srtt-s=0.02&initial-rate-mbps=100"
+                .parse()
+                .expect("QUIC candidate");
+        tcp.metadata.policy.no_udp = no_tcp_udp;
+        quic.metadata.policy.no_udp = no_quic_udp;
+        candidate_context(vec![tcp, quic])
+    }
+
+    fn frozen_candidate(
+        underlay: UnderlayProtocol,
+        index: usize,
+        underlay_rank: usize,
+        eta_ms: f64,
+        backup: bool,
+    ) -> DatagramUnderlayCandidate {
+        DatagramUnderlayCandidate {
+            key: RelayPathKey { underlay, index },
+            eta_ms,
+            underlay_rank,
+            backup,
+            stable_order: (0, index, index, underlay),
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_merge_preserves_suppression_order_that_makes_pairwise_sort_cyclic() {
+        let paths = [
+            "quic://127.0.0.1:16194?initial-srtt-s=0.02&initial-rate-mbps=100",
+            "quic://127.0.0.1:16195?initial-srtt-s=0.06&initial-rate-mbps=100",
+            "tcp://127.0.0.1:16196?max-tcp-carriers=1&initial-srtt-s=0.04&initial-rate-mbps=100",
+        ]
+        .into_iter()
+        .map(|path| path.parse().expect("mixed cycle path"))
+        .collect();
+        let context = candidate_context(paths);
+        let mut udp = UdpDatagramClientAssociation::new(context.clone());
+        // A real carrier-failure suppression prefers the slower survivor; the
+        // fast path remains a last resort once the survivor has been tried.
+        udp.suppress_path_after_carrier_failure(0, Duration::from_secs(1), 30_000);
+        let mut association = DatagramClientAssociation::new(context)
+            .await
+            .expect("mixed cycle association");
+        association.udp = Some(Box::new(udp));
+        let candidates =
+            association.ranked_underlay_candidates(64, 30_000, TrafficClass::RealtimeDatagram);
+        assert_eq!(candidates.len(), 3);
+        let find = |underlay, index| {
+            candidates
+                .iter()
+                .find(|candidate| {
+                    candidate.key.underlay == underlay && candidate.key.index == index
+                })
+                .expect("cycle candidate")
+        };
+        let fast = find(UnderlayProtocol::Udp, 0);
+        let survivor = find(UnderlayProtocol::Udp, 1);
+        let tcp = find(UnderlayProtocol::Tcp, 0);
+        // The old comparator yields survivor < fast < TCP < survivor.
+        assert!(survivor.underlay_rank < fast.underlay_rank);
+        assert!(fast.eta_ms < tcp.eta_ms);
+        assert!(tcp.eta_ms < survivor.eta_ms);
+        assert_eq!(candidates, vec![*tcp, *survivor, *fast]);
+    }
+
+    #[test]
+    fn mixed_merge_is_independent_of_input_permutation_and_keeps_family_order() {
+        let original = [
+            frozen_candidate(UnderlayProtocol::Udp, 0, 0, 30.0, false),
+            frozen_candidate(UnderlayProtocol::Udp, 1, 1, 10.0, false),
+            frozen_candidate(UnderlayProtocol::Tcp, 2, 0, 20.0, false),
+        ];
+        let expected = [original[2], original[0], original[1]];
+        for indices in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let mut candidates = indices.map(|index| original[index]);
+            sort_datagram_underlay_candidates(&mut candidates);
+            assert_eq!(candidates, expected);
+            sort_datagram_underlay_candidates(&mut candidates);
+            assert_eq!(candidates, expected, "merging is idempotent");
+        }
+    }
+
+    #[test]
+    fn mixed_merge_applies_backup_tier_before_family_rank_and_head_eta() {
+        let tcp_backup = frozen_candidate(UnderlayProtocol::Tcp, 0, 0, 1.0, true);
+        let tcp_regular = frozen_candidate(UnderlayProtocol::Tcp, 1, 1, 40.0, false);
+        let udp_backup = frozen_candidate(UnderlayProtocol::Udp, 2, 0, 2.0, true);
+        let udp_regular = frozen_candidate(UnderlayProtocol::Udp, 3, 1, 30.0, false);
+        let mut candidates = [tcp_backup, tcp_regular, udp_backup, udp_regular];
+        sort_datagram_underlay_candidates(&mut candidates);
+        assert_eq!(
+            candidates,
+            [udp_regular, tcp_regular, tcp_backup, udp_backup]
+        );
+    }
+
+    #[test]
+    fn mixed_merge_uses_frozen_stable_ties_and_handles_one_family_or_no_paths() {
+        let tcp = frozen_candidate(UnderlayProtocol::Tcp, 1, 0, 10.0, false);
+        let udp = frozen_candidate(UnderlayProtocol::Udp, 0, 0, 10.0, false);
+        for mut candidates in [[tcp, udp], [udp, tcp]] {
+            sort_datagram_underlay_candidates(&mut candidates);
+            assert_eq!(candidates, [udp, tcp]);
+        }
+        let later = frozen_candidate(UnderlayProtocol::Udp, 2, 1, 1.0, false);
+        let mut only_udp = [later, udp];
+        sort_datagram_underlay_candidates(&mut only_udp);
+        assert_eq!(only_udp, [udp, later]);
+        sort_datagram_underlay_candidates(&mut []);
+    }
+
+    #[tokio::test]
+    async fn mixed_merge_does_not_reread_policy_after_candidate_capture() {
+        let context = mixed_capability_context(false, false);
+        let mut candidates =
+            datagram_underlay_candidates(&context, 64, 30_000, TrafficClass::Latency);
+        let captured = candidates.clone();
+        context.health().lock().expect("candidate health").udp[0].install_udp_peer_usage(
+            crate::model::path::next_carrier_path_instance_id(),
+            1,
+            0,
+            crate::protocol::PathUsage::Backup,
+        );
+        assert!(path_is_backup(
+            context.udp_path_snapshot(0).expect("QUIC snapshot")
+        ));
+        candidates.reverse();
+        sort_datagram_underlay_candidates(&mut candidates);
+        assert_eq!(candidates, captured);
+        let refreshed = datagram_underlay_candidates(&context, 64, 30_000, TrafficClass::Latency);
+        assert!(refreshed.iter().any(|candidate| {
+            candidate.key.underlay == UnderlayProtocol::Udp && candidate.backup
+        }));
+    }
+
+    #[tokio::test]
+    async fn datagram_capability_is_independent_of_service_class_and_carrier_family() {
+        for (no_tcp_udp, no_quic_udp) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let context = mixed_capability_context(no_tcp_udp, no_quic_udp);
+            for traffic_class in [TrafficClass::Latency, TrafficClass::RealtimeDatagram] {
+                let candidates = datagram_underlay_candidates(&context, 64, 30_000, traffic_class);
+                assert_eq!(
+                    candidates
+                        .iter()
+                        .any(|candidate| candidate.key.underlay == UnderlayProtocol::Tcp),
+                    !no_tcp_udp,
+                    "TCP payload capability with {traffic_class:?}",
+                );
+                assert_eq!(
+                    candidates
+                        .iter()
+                        .any(|candidate| candidate.key.underlay == UnderlayProtocol::Udp),
+                    !no_quic_udp,
+                    "QUIC payload capability with {traffic_class:?}",
+                );
+            }
+            assert!(
+                context
+                    .ordered_tcp_path_indices(TrafficClass::Latency, 64)
+                    .contains(&0),
+                "no_udp does not disable latency-sensitive TCP streams",
+            );
+        }
+    }
 
     #[tokio::test]
     async fn product_completion_is_authoritative_before_transport_close() {

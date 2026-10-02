@@ -916,6 +916,10 @@ impl DatagramClientAssociation {
                 return Ok(DatagramClientReceive::Duplicate(receipt));
             }
             Ok(DatagramAdmission::Fresh) => {}
+            Ok(DatagramAdmission::Retired) => {
+                // The replay floor is not proof that this response was admitted.
+                return Ok(DatagramClientReceive::Control);
+            }
             Err(()) => {
                 return Err(RuntimeError::Protocol(
                     "response datagram ID reused with a different payload",
@@ -1444,5 +1448,67 @@ mod tests {
         assert!(retirement.association.product_flows.is_empty());
         assert!(retirement.association.pending.is_empty());
         assert_eq!(retirement.association.pending_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn retired_response_has_no_receipt_but_retained_duplicate_does() {
+        let security = ClientSecurityConfig::for_test(
+            SharedSecret::new(b"0123456789abcdef0123456789abcdef".to_vec())
+                .expect("association test secret"),
+        );
+        let context = ClientPathContext::new(
+            vec!["quic://127.0.0.1:16191".parse().expect("test path")],
+            security,
+            ResourceLimits::default(),
+        )
+        .expect("association test context");
+        let width = context.mux_limits.max_ack_ranges as u64;
+        let telemetry = context.telemetry.clone();
+        let mut association = DatagramClientAssociation::new(context)
+            .await
+            .expect("association");
+        let (flow_id, _, _) = association
+            .allocate_product_datagram(TargetAddr::Ip("203.0.113.19:443".parse().expect("target")))
+            .expect("logical datagram flow");
+        let path = RelayPathKey {
+            underlay: UnderlayProtocol::Udp,
+            index: 0,
+        };
+        let received = |id, payload| ReceivedDatagram {
+            flow_id,
+            datagram_id: DatagramId(id),
+            expires_at: tokio::time::Instant::now() + Duration::from_secs(1),
+            payload: Bytes::from_static(payload),
+        };
+        assert!(matches!(
+            association
+                .admit_received_datagram(received(width, b"newest"), path)
+                .unwrap(),
+            DatagramClientReceive::Deliver { .. },
+        ));
+        assert!(
+            matches!(
+                association
+                    .admit_received_datagram(received(0, b"first late arrival"), path)
+                    .unwrap(),
+                DatagramClientReceive::Control,
+            ),
+            "retired responses must not create the receipt that the edge acknowledges"
+        );
+        assert!(matches!(
+            association
+                .admit_received_datagram(received(width, b"newest"), path)
+                .unwrap(),
+            DatagramClientReceive::Duplicate(_),
+        ));
+        assert!(matches!(
+            association
+                .admit_received_datagram(received(width + 1, b"next"), path)
+                .unwrap(),
+            DatagramClientReceive::Deliver { .. },
+        ));
+        let snapshot = telemetry.snapshot();
+        assert_eq!(snapshot.datagram.io.from_peer_packets, 2);
+        assert_eq!(snapshot.datagram.io.from_peer_bytes, 10);
     }
 }

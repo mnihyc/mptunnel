@@ -142,6 +142,7 @@ pub(super) async fn handle_server_udp_datagram_stream(
                                         ),
                                     );
                                 }
+                                ServerDatagramSendOutcome::Retired => {}
                                 ServerDatagramSendOutcome::Full => {
                                     crate::observability::process_event!(
                                         Warn,

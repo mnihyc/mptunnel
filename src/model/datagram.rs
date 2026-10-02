@@ -25,7 +25,10 @@ impl DatagramPayloadIdentity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DatagramAdmission {
     Fresh,
+    /// The exact retained payload identity proves an earlier admission.
     Duplicate,
+    /// Below the replay floor: drop, but do not assert an earlier admission.
+    Retired,
 }
 
 #[derive(Debug)]
@@ -63,7 +66,7 @@ impl DatagramReceiveWindow {
     ) -> Result<DatagramAdmission, ()> {
         let lower_bound = self.lower_bound();
         if self.largest.is_some() && datagram_id < lower_bound {
-            return Ok(DatagramAdmission::Duplicate);
+            return Ok(DatagramAdmission::Retired);
         }
         if let Some(retained) = self.retained.get(&datagram_id) {
             return if *retained == payload {

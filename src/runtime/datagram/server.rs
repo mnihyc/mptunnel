@@ -701,6 +701,10 @@ async fn admit_server_datagram_request(
             return Ok((ServerDatagramSendOutcome::Accepted, false));
         }
         Ok(DatagramAdmission::Fresh) => {}
+        Ok(DatagramAdmission::Retired) => {
+            // An unseen late ID and an evicted admitted ID are indistinguishable.
+            return Ok((ServerDatagramSendOutcome::Retired, false));
+        }
         Err(()) => {
             return Err(RuntimeError::Protocol(
                 "datagram ID reused with a different payload",

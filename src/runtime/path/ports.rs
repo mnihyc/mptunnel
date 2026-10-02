@@ -222,6 +222,8 @@ pub(in crate::runtime) enum ServerDatagramWorkerMessage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) enum ServerDatagramSendOutcome {
     Accepted,
+    /// Replay state cannot prove admission; discard without positive feedback.
+    Retired,
     Full,
     Closed,
 }

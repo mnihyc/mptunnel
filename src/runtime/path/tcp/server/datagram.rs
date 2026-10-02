@@ -112,6 +112,7 @@ impl ServerTcpDatagramState {
                     received: vec![received],
                 })
             }
+            ServerDatagramSendOutcome::Retired => ServerTcpDatagramEffect::None,
             ServerDatagramSendOutcome::Full => {
                 crate::observability::process_event!(
                     Warn,

@@ -1502,3 +1502,60 @@ async fn datagram_close_queue_full_is_realtime_backpressure() {
         "blocked datagram close must not wait or enqueue behind a full realtime queue"
     );
 }
+
+#[tokio::test]
+async fn retired_request_is_not_admitted_or_forwarded_and_flow_remains_live() {
+    let target = UdpSocket::bind("127.0.0.1:0").await.expect("UDP target");
+    let telemetry = RuntimeTelemetry::new(8);
+    let datagrams = test_server_datagram_port(telemetry.clone());
+    let (commands, _receivers) = reliable_path_command_channels(8);
+    let session_id = SessionId(851);
+    let flow = datagrams
+        .open(ServerDatagramOpenRequest {
+            principal_permit: crate::product::PrincipalPermit::for_test("test-peer"),
+            session_id,
+            flow_id: DatagramFlowId(852),
+            target: TargetAddr::Ip(target.local_addr().expect("target address")),
+            commands,
+            ingress: test_ingress(session_id),
+        })
+        .await
+        .expect("open datagram flow");
+    let width = MuxLimits::default().max_ack_ranges as u64;
+    let request = |id, payload| ServerDatagramRequest {
+        datagram_id: DatagramId(id),
+        ttl_ms: 1_000,
+        payload: Bytes::from_static(payload),
+    };
+    assert_eq!(
+        flow.send(request(width, b"newest")).await.unwrap(),
+        ServerDatagramSendOutcome::Accepted
+    );
+    let mut payload = [0_u8; 64];
+    let (len, _) = tokio::time::timeout(Duration::from_secs(1), target.recv_from(&mut payload))
+        .await
+        .expect("newest target handoff timeout")
+        .expect("newest target handoff");
+    assert_eq!(&payload[..len], b"newest");
+    assert_ne!(
+        flow.send(request(0, b"first late arrival")).await.unwrap(),
+        ServerDatagramSendOutcome::Accepted,
+        "an unseen retired ID must not authorize admission feedback",
+    );
+    assert_eq!(
+        flow.send(request(width, b"newest")).await.unwrap(),
+        ServerDatagramSendOutcome::Accepted
+    );
+    assert_eq!(
+        flow.send(request(width + 1, b"next")).await.unwrap(),
+        ServerDatagramSendOutcome::Accepted
+    );
+    let (len, _) = tokio::time::timeout(Duration::from_secs(1), target.recv_from(&mut payload))
+        .await
+        .expect("later target handoff timeout")
+        .expect("later target handoff");
+    assert_eq!(&payload[..len], b"next");
+    let snapshot = telemetry.snapshot();
+    assert_eq!(snapshot.datagram.io.from_peer_packets, 2);
+    assert_eq!(snapshot.datagram.io.from_peer_bytes, 10);
+}

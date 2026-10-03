@@ -485,14 +485,17 @@ impl ClientTcpPathSessionHandle {
                 return Err(RuntimeError::ReliablePathSessionClosed);
             }
 
-            // The close uses the same FIFO control queue as the open. If this
-            // future is cancelled after admission, the actor still retires the
-            // exact attachment after processing its open command.
-            let mut cancellation =
-                ClientTcpDatagramOpenCancellation::new(commands.clone(), attachment_id);
+            // Cancellation owns the response receiver. It closes that receiver
+            // synchronously before sending the exact attachment retirement,
+            // so retirement may overtake an Open still in the bounded queue.
+            let mut cancellation = ClientTcpDatagramOpenCancellation::new(
+                commands.clone(),
+                attachment_id,
+                response_rx,
+            );
             let response = tokio::select! {
                 biased;
-                response = response_rx => response,
+                response = cancellation.response() => response,
                 _ = tokio::time::sleep_until(open_deadline) => {
                     return Err(RuntimeError::PathOpenTimedOut);
                 }

@@ -6,7 +6,9 @@
 use crate::model::path::CarrierPathInstanceId;
 use crate::protocol::{DatagramFlowId, Frame, TargetAddr};
 use crate::runtime::error::RuntimeError;
-use crate::runtime::path::commands::{ReliablePathCommand, ReliablePathCommandSender};
+use crate::runtime::path::commands::{
+    ClientTcpOpenedDatagramAttachment, ReliablePathCommand, ReliablePathCommandSender,
+};
 use crate::runtime::recent_ids::RecentIdCache;
 use crate::scheduler::PathSnapshot;
 use std::collections::HashMap;
@@ -34,18 +36,31 @@ pub(in crate::runtime::path::tcp) struct ClientTcpDatagramOpenCancellation {
     commands: ReliablePathCommandSender,
     attachment_id: u64,
     armed: bool,
+    response: Option<oneshot::Receiver<Result<ClientTcpOpenedDatagramAttachment, RuntimeError>>>,
 }
 
 impl ClientTcpDatagramOpenCancellation {
     pub(in crate::runtime::path::tcp) fn new(
         commands: ReliablePathCommandSender,
         attachment_id: u64,
+        response: oneshot::Receiver<Result<ClientTcpOpenedDatagramAttachment, RuntimeError>>,
     ) -> Self {
         Self {
             commands,
             attachment_id,
             armed: true,
+            response: Some(response),
         }
+    }
+
+    pub(in crate::runtime::path::tcp) async fn response(
+        &mut self,
+    ) -> Result<Result<ClientTcpOpenedDatagramAttachment, RuntimeError>, oneshot::error::RecvError>
+    {
+        self.response
+            .as_mut()
+            .expect("owned datagram open response")
+            .await
     }
 
     pub(in crate::runtime::path::tcp) fn disarm(&mut self) {
@@ -58,18 +73,12 @@ impl Drop for ClientTcpDatagramOpenCancellation {
         if !self.armed {
             return;
         }
-        let commands = self.commands.clone();
-        let attachment_id = self.attachment_id;
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let _ = commands
-                    .send_control(ReliablePathCommand::CloseDatagramAttachment {
-                        attachment_id,
-                        response: None,
-                    })
-                    .await;
-            });
-        }
+        // Close response custody BEFORE publishing an overtaking retirement.
+        // A queued Open then fails the actor's response.is_closed check; an
+        // already accepted Open is removed by this exact attachment retirement.
+        // Never create a task that parks behind the bounded control queue.
+        drop(self.response.take());
+        let _ = self.commands.retire_datagram_attachment(self.attachment_id);
     }
 }
 

@@ -1,48 +1,109 @@
 use super::{ClientTcpDatagramOpenCancellation, ClientTcpDatagramState};
 use crate::protocol::{DatagramFlowId, DatagramId, Frame, TargetAddr};
-use crate::runtime::path::commands::{
-    ReliablePathCommand, recv_reliable_path_command, reliable_path_command_channels,
-};
+use crate::runtime::path::commands::{ReliablePathCommand, reliable_path_command_channels};
 use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
 
-#[tokio::test]
-async fn cancelled_attachment_open_queues_close_after_open() {
-    let (commands, mut receivers) = reliable_path_command_channels(4);
+#[test]
+fn cancelled_attachment_open_closes_custody_before_overtaking_full_control_queue() {
+    use crate::runtime::path::commands::try_recv_reliable_path_command;
+    // No runtime exists: cleanup must be synchronous, without spawning a
+    // detached task or requiring one more bounded control-queue slot.
+    let (commands, mut receivers) = reliable_path_command_channels(1);
     let (frames, _frame_rx) = mpsc::channel(1);
     let (failure, _failure_rx) = oneshot::channel();
-    let (response, _response_rx) = oneshot::channel();
-    let attachment_id = 41;
-    commands
-        .send_control(ReliablePathCommand::OpenDatagramAttachment {
-            attachment_id,
-            frames,
-            failure,
-            open_deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(1),
-            response,
-        })
-        .await
-        .expect("queue attachment open");
-
+    let (response, response_rx) = oneshot::channel();
+    let command = ReliablePathCommand::OpenDatagramAttachment {
+        attachment_id: 41,
+        frames,
+        failure,
+        open_deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+        response,
+    };
+    let mut enqueue = Box::pin(commands.send_control(command));
+    let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+    assert!(std::future::Future::poll(enqueue.as_mut(), &mut cx).is_ready());
+    drop(enqueue);
+    let mut full =
+        Box::pin(commands.send_control(ReliablePathCommand::SendFrame(Frame::Ping { nonce: 1 })));
+    assert!(
+        std::future::Future::poll(full.as_mut(), &mut cx).is_pending(),
+        "control queue really full"
+    );
+    drop(full);
     drop(ClientTcpDatagramOpenCancellation::new(
         commands,
-        attachment_id,
-    ));
-
-    assert!(matches!(
-        recv_reliable_path_command(&mut receivers).await,
-        Some(ReliablePathCommand::OpenDatagramAttachment {
-            attachment_id: 41,
-            ..
-        })
+        41,
+        response_rx,
     ));
     assert!(matches!(
-        recv_reliable_path_command(&mut receivers).await,
+        try_recv_reliable_path_command(&mut receivers),
         Some(ReliablePathCommand::CloseDatagramAttachment {
             attachment_id: 41,
-            response: None,
+            response: None
         })
     ));
+    let Some(ReliablePathCommand::OpenDatagramAttachment { response, .. }) =
+        try_recv_reliable_path_command(&mut receivers)
+    else {
+        panic!("original queued open");
+    };
+    assert!(
+        response.is_closed(),
+        "actor cannot admit an Open after its retirement overtook it"
+    );
+    assert!(try_recv_reliable_path_command(&mut receivers).is_none());
+}
+
+#[tokio::test]
+async fn completed_but_unclaimed_open_is_retired_exactly_once_and_success_disarms() {
+    use crate::model::path::CarrierPathInstanceId;
+    use crate::runtime::path::commands::{
+        ClientTcpOpenedDatagramAttachment, try_recv_reliable_path_command,
+    };
+    let (commands, mut receivers) = reliable_path_command_channels(1);
+    let (response, response_rx) = oneshot::channel();
+    let owner = ClientTcpDatagramOpenCancellation::new(commands.clone(), 42, response_rx);
+    response
+        .send(Ok(ClientTcpOpenedDatagramAttachment {
+            path_instance_id: CarrierPathInstanceId::from_raw(42),
+            path_snapshot: crate::scheduler::PathSnapshot::new(
+                crate::protocol::PathId(0),
+                crate::protocol::UnderlayProtocol::Tcp,
+                10.0,
+                1_000_000.0,
+            ),
+        }))
+        .unwrap();
+    drop(owner);
+    assert!(matches!(
+        try_recv_reliable_path_command(&mut receivers),
+        Some(ReliablePathCommand::CloseDatagramAttachment {
+            attachment_id: 42,
+            response: None
+        })
+    ));
+    assert!(try_recv_reliable_path_command(&mut receivers).is_none());
+    let (response, response_rx) = oneshot::channel();
+    let mut owner = ClientTcpDatagramOpenCancellation::new(commands, 43, response_rx);
+    response
+        .send(Ok(ClientTcpOpenedDatagramAttachment {
+            path_instance_id: CarrierPathInstanceId::from_raw(43),
+            path_snapshot: crate::scheduler::PathSnapshot::new(
+                crate::protocol::PathId(0),
+                crate::protocol::UnderlayProtocol::Tcp,
+                10.0,
+                1_000_000.0,
+            ),
+        }))
+        .unwrap();
+    assert_eq!(
+        owner.response().await.unwrap().unwrap().path_instance_id,
+        CarrierPathInstanceId::from_raw(43)
+    );
+    owner.disarm();
+    drop(owner);
+    assert!(try_recv_reliable_path_command(&mut receivers).is_none());
 }
 
 #[tokio::test]

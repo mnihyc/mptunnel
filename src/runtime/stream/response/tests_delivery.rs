@@ -2405,6 +2405,20 @@ fn lower_debt_projection_matches_ordered_reference_for_owner_and_targets() {
         TrafficClass::Throughput,
     );
 
+    // More targets exercise target diversity while preserving the
+    // existing strict-offset, ACK-tie and replaced-incarnation fixture.
+    let mut extra_receivers = Vec::new();
+    for id in 100..105 {
+        let (commands, receivers) = reliable_path_command_channels(8);
+        binding.attach(
+            UnderlayProtocol::Tcp,
+            PathId(id),
+            commands,
+            TrafficClass::Throughput,
+        );
+        extra_receivers.push(receivers);
+    }
+
     let targets = binding.sender_path_targets(TrafficClass::Throughput, 4096);
     let target_id = |key| {
         targets
@@ -2561,11 +2575,11 @@ fn lower_debt_projection_matches_ordered_reference_for_owner_and_targets() {
     assert_eq!((reference[3].key, reference[3].bytes), (third, 8));
 }
 
-/// Offline release-musl fixture for the whole debt query plus its exact
+/// Offline release fixture for the whole debt query plus its exact
 /// per-target consumption. Run alone with `--ignored --test-threads=1`; input
 /// construction and the matching target snapshots are outside both timers.
 #[test]
-#[ignore = "manual counterbalanced release-musl response-debt cost fixture"]
+#[ignore = "manual counterbalanced release response-debt cost fixture"]
 fn response_debt_projection_release_cost_fixture() {
     use std::hint::black_box;
     use std::time::Instant;
@@ -2573,6 +2587,7 @@ fn response_debt_projection_release_cost_fixture() {
     fn fixture_binding(
         target_count: usize,
         range_count: usize,
+        owner_case: &str,
     ) -> (
         std::sync::Arc<ResponseStreamBinding>,
         Vec<super::super::ResponseSenderPathTarget>,
@@ -2604,9 +2619,20 @@ fn response_debt_projection_release_cost_fixture() {
             let mut flights = binding.flights.lock().expect("fixture flights");
             let mut ack_ordering = binding.ack_ordering.lock().expect("fixture ACK ordering");
             for index in 0..range_count {
-                let target = &targets[(index.wrapping_mul(7)) % target_count];
+                let target_index = match owner_case {
+                    "one_owner" => 0,
+                    "all_current" | "retired_owners" => (index.wrapping_mul(7)) % target_count,
+                    _ => unreachable!("declared owner case"),
+                };
+                let target = &targets[target_index];
                 let key = target.observation.key;
-                let incarnation = target.observation.incarnation;
+                let incarnation = if owner_case == "retired_owners" {
+                    // Every row names a distinct owner absent from targets;
+                    // More ranges than targets retain distinct retired owners.
+                    1000 + index as u64
+                } else {
+                    target.observation.incarnation
+                };
                 let start = (index as u64) * RANGE_BYTES;
                 let bytes = RANGE_BYTES;
                 if index % 2 == 0 {
@@ -2674,134 +2700,148 @@ fn response_debt_projection_release_cost_fixture() {
             })
     }
 
+    // Output labels retain "baseline" for the historical materialized reference,
+    // not the current production baseline. "fold" measures the implementation
+    // compiled into this executable; comparing production revisions requires
+    // separately identified executables and counterbalanced whole-fixture runs.
     // Each case is run baseline/candidate, candidate/baseline, baseline/
     // candidate. Repeat counts bound total work while giving small cases enough
     // observations to rise above timer granularity.
     let sizes = [0usize, 1, 32, 1024];
-    let target_counts = [1usize, 4, 32];
+    let target_counts = [1usize, 2, 4, 5, 8, 32];
+    let owner_cases = ["all_current", "one_owner", "retired_owners"];
     let round_orders = [
         "baseline_then_fold",
         "fold_then_baseline",
         "baseline_then_fold",
     ];
     let mut fixture_cases = 0usize;
-    for range_count in sizes {
-        let repeats = match range_count {
-            0 => 8192,
-            1 => 4096,
-            32 => 256,
-            _ => 16,
-        };
-        for target_count in target_counts {
-            let (binding, targets, end_offset) = fixture_binding(target_count, range_count);
-            for (consume_case, consumed_targets) in
-                [("one_target", 1), ("all_targets", target_count)]
-            {
-                fixture_cases += 1;
-                let mut round_baseline_ns = [0u128; 3];
-                let mut round_candidate_ns = [0u128; 3];
-                let mut expected_checksum = None;
-                let mut baseline_returned_capacity = None;
-                let mut candidate_summary_capacity = None;
-                for round in 0..3 {
-                    let baseline_first = round != 1;
-                    for _ in 0..repeats {
-                        let run_baseline = || {
-                            let owned_targets = targets.clone();
-                            let started = Instant::now();
-                            let debts = binding.lower_flights_before_offset(end_offset);
-                            let owner = response_oldest_lower_flight_owner(&debts);
-                            let checksum =
-                                consume_reference(&debts, &owned_targets, consumed_targets);
-                            let returned_capacity = debts.capacity();
-                            black_box((owner, checksum, returned_capacity));
-                            drop(debts);
-                            drop(owned_targets);
-                            let elapsed = started.elapsed().as_nanos();
-                            (elapsed, owner, checksum, returned_capacity)
-                        };
-                        let mut run_candidate = || {
-                            // Both arms receive the same already-constructed
-                            // target snapshot. The production caller has
-                            // already built it before beginning this query.
-                            let owned_targets = targets.clone();
-                            let started = Instant::now();
-                            let projection =
-                                binding.project_lower_debt_before_offset(end_offset, owned_targets);
-                            let owner = projection.oldest_owner();
-                            let checksum = consume_projection(&projection, consumed_targets);
-                            let summary_len = if projection.has_materialized_target_debts() {
-                                target_count
-                            } else {
-                                0
+    for owner_case in owner_cases {
+        for range_count in sizes {
+            let repeats = match range_count {
+                0 => 8192,
+                1 => 4096,
+                32 => 256,
+                _ => 16,
+            };
+            for target_count in target_counts {
+                let (binding, targets, end_offset) =
+                    fixture_binding(target_count, range_count, owner_case);
+                for (consume_case, consumed_targets) in
+                    [("one_target", 1), ("all_targets", target_count)]
+                {
+                    fixture_cases += 1;
+                    let mut round_baseline_ns = [0u128; 3];
+                    let mut round_candidate_ns = [0u128; 3];
+                    let mut expected_checksum = None;
+                    let mut baseline_returned_capacity = None;
+                    let mut candidate_summary_capacity = None;
+                    for round in 0..3 {
+                        let baseline_first = round != 1;
+                        for _ in 0..repeats {
+                            let run_baseline = || {
+                                let owned_targets = targets.clone();
+                                let started = Instant::now();
+                                let debts = binding.lower_flights_before_offset(end_offset);
+                                let owner = response_oldest_lower_flight_owner(&debts);
+                                let checksum =
+                                    consume_reference(&debts, &owned_targets, consumed_targets);
+                                let returned_capacity = debts.capacity();
+                                black_box((owner, checksum, returned_capacity));
+                                drop(debts);
+                                drop(owned_targets);
+                                let elapsed = started.elapsed().as_nanos();
+                                (elapsed, owner, checksum, returned_capacity)
                             };
-                            black_box((owner, checksum, projection.targets().len()));
-                            drop(projection);
-                            let elapsed = started.elapsed().as_nanos();
-                            candidate_summary_capacity.get_or_insert(summary_len);
-                            (elapsed, owner, checksum, summary_len)
-                        };
+                            let mut run_candidate = || {
+                                // Both arms receive the same already-constructed
+                                // target snapshot. The production caller has
+                                // already built it before beginning this query.
+                                let owned_targets = targets.clone();
+                                let started = Instant::now();
+                                let projection = binding
+                                    .project_lower_debt_before_offset(end_offset, owned_targets);
+                                let owner = projection.oldest_owner();
+                                let checksum = consume_projection(&projection, consumed_targets);
+                                let summary_len = if projection.has_materialized_target_debts() {
+                                    target_count
+                                } else {
+                                    0
+                                };
+                                black_box((owner, checksum, projection.targets().len()));
+                                drop(projection);
+                                let elapsed = started.elapsed().as_nanos();
+                                candidate_summary_capacity.get_or_insert(summary_len);
+                                (elapsed, owner, checksum, summary_len)
+                            };
 
-                        let (first_run, second_run) = if baseline_first {
-                            (run_baseline(), run_candidate())
-                        } else {
-                            (run_candidate(), run_baseline())
-                        };
-                        let (
-                            (first_elapsed, first_owner, first_checksum, first_capacity),
-                            (second_elapsed, second_owner, second_checksum, second_capacity),
-                        ) = (first_run, second_run);
-                        assert_eq!(first_owner, second_owner);
-                        assert_eq!(first_checksum, second_checksum);
-                        if let Some(expected) = expected_checksum {
-                            assert_eq!(first_checksum, expected);
-                        } else {
-                            expected_checksum = Some(first_checksum);
-                        }
-                        if baseline_first {
-                            round_baseline_ns[round] += first_elapsed;
-                            round_candidate_ns[round] += second_elapsed;
-                            baseline_returned_capacity.get_or_insert(first_capacity);
-                            candidate_summary_capacity.get_or_insert(second_capacity);
-                            black_box((first_capacity, second_capacity));
-                        } else {
-                            round_candidate_ns[round] += first_elapsed;
-                            round_baseline_ns[round] += second_elapsed;
-                            candidate_summary_capacity.get_or_insert(first_capacity);
-                            baseline_returned_capacity.get_or_insert(second_capacity);
-                            black_box((second_capacity, first_capacity));
+                            let (first_run, second_run) = if baseline_first {
+                                (run_baseline(), run_candidate())
+                            } else {
+                                (run_candidate(), run_baseline())
+                            };
+                            let (
+                                (first_elapsed, first_owner, first_checksum, first_capacity),
+                                (second_elapsed, second_owner, second_checksum, second_capacity),
+                            ) = (first_run, second_run);
+                            assert_eq!(first_owner, second_owner);
+                            assert_eq!(first_checksum, second_checksum);
+                            if let Some(expected) = expected_checksum {
+                                assert_eq!(first_checksum, expected);
+                            } else {
+                                expected_checksum = Some(first_checksum);
+                            }
+                            if baseline_first {
+                                round_baseline_ns[round] += first_elapsed;
+                                round_candidate_ns[round] += second_elapsed;
+                                baseline_returned_capacity.get_or_insert(first_capacity);
+                                candidate_summary_capacity.get_or_insert(second_capacity);
+                                black_box((first_capacity, second_capacity));
+                            } else {
+                                round_candidate_ns[round] += first_elapsed;
+                                round_baseline_ns[round] += second_elapsed;
+                                candidate_summary_capacity.get_or_insert(first_capacity);
+                                baseline_returned_capacity.get_or_insert(second_capacity);
+                                black_box((second_capacity, first_capacity));
+                            }
                         }
                     }
-                }
 
-                let baseline_total_ns: u128 = round_baseline_ns.iter().sum();
-                let candidate_total_ns: u128 = round_candidate_ns.iter().sum();
-                let total_calls = repeats as u128 * 3;
-                for round in 0..3 {
-                    let baseline_ns_per_query = round_baseline_ns[round] as f64 / repeats as f64;
-                    let candidate_ns_per_query = round_candidate_ns[round] as f64 / repeats as f64;
+                    let baseline_total_ns: u128 = round_baseline_ns.iter().sum();
+                    let candidate_total_ns: u128 = round_candidate_ns.iter().sum();
+                    let total_calls = repeats as u128 * 3;
+                    for round in 0..3 {
+                        let baseline_ns_per_query =
+                            round_baseline_ns[round] as f64 / repeats as f64;
+                        let candidate_ns_per_query =
+                            round_candidate_ns[round] as f64 / repeats as f64;
+                        eprintln!(
+                            "debt-fold fixture round: N={range_count} K={target_count} owners={owner_case} case={consume_case} consume={consumed_targets} round={} order={} repeats={repeats} baseline_total_ns={} fold_total_ns={} baseline_ns_per_query={baseline_ns_per_query:.1} fold_ns_per_query={candidate_ns_per_query:.1} fold_over_baseline={:.3}",
+                            round + 1,
+                            round_orders[round],
+                            round_baseline_ns[round],
+                            round_candidate_ns[round],
+                            round_candidate_ns[round] as f64
+                                / round_baseline_ns[round].max(1) as f64,
+                        );
+                    }
                     eprintln!(
-                        "debt-fold fixture round: N={range_count} K={target_count} case={consume_case} consume={consumed_targets} round={} order={} repeats={repeats} baseline_total_ns={} fold_total_ns={} baseline_ns_per_query={baseline_ns_per_query:.1} fold_ns_per_query={candidate_ns_per_query:.1} fold_over_baseline={:.3}",
-                        round + 1,
-                        round_orders[round],
-                        round_baseline_ns[round],
-                        round_candidate_ns[round],
-                        round_candidate_ns[round] as f64 / round_baseline_ns[round].max(1) as f64,
+                        "debt-fold fixture pooled: N={range_count} K={target_count} owners={owner_case} case={consume_case} consume={consumed_targets} rounds=3 repeats_per_round={repeats} baseline_ns_per_query={:.1} fold_ns_per_query={:.1} fold_over_baseline={:.3} reference_map_entries={range_count} baseline_returned_vec_capacity={} fold_summary_len={} checksum={}",
+                        baseline_total_ns as f64 / total_calls as f64,
+                        candidate_total_ns as f64 / total_calls as f64,
+                        candidate_total_ns as f64 / baseline_total_ns.max(1) as f64,
+                        baseline_returned_capacity.unwrap_or(0),
+                        candidate_summary_capacity.unwrap_or(0),
+                        expected_checksum.unwrap_or_default(),
                     );
                 }
-                eprintln!(
-                    "debt-fold fixture pooled: N={range_count} K={target_count} case={consume_case} consume={consumed_targets} rounds=3 repeats_per_round={repeats} baseline_ns_per_query={:.1} fold_ns_per_query={:.1} fold_over_baseline={:.3} reference_map_entries={range_count} baseline_returned_vec_capacity={} fold_summary_len={} checksum={}",
-                    baseline_total_ns as f64 / total_calls as f64,
-                    candidate_total_ns as f64 / total_calls as f64,
-                    candidate_total_ns as f64 / baseline_total_ns.max(1) as f64,
-                    baseline_returned_capacity.unwrap_or(0),
-                    candidate_summary_capacity.unwrap_or(0),
-                    expected_checksum.unwrap_or_default(),
-                );
             }
         }
     }
-    assert_eq!(fixture_cases, 24);
+    assert_eq!(
+        fixture_cases,
+        sizes.len() * target_counts.len() * owner_cases.len() * 2
+    );
 }
 
 #[test]

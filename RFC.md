@@ -4760,6 +4760,12 @@ adding a preferred head can therefore change cross-family placement.
 This merge does not grant authority to an independent Product pacer or
 change the native-controller requirement in Section 10.3.
 
+Startup and measured-model preferences rank the acquisition inventory; they
+MUST NOT erase an otherwise policy-, payload-, and TTL-eligible configured
+alternative. Regular paths precede backups among the currently viable,
+unattempted choices. Enumerating a cold alternative neither opens it nor
+grants another payload attempt, and final native admission remains required.
+
 Expiry of a datagram caller's acquisition deadline is operation-local,
 including time spent waiting for an existing carrier owner. It MUST NOT
 supply endpoint-health or carrier-failure evidence. Independently observed

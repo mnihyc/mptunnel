@@ -33,6 +33,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(in crate::runtime) struct UdpPathCandidate {
     pub(in crate::runtime) path_index: usize,
     pub(in crate::runtime) eta_ms: f64,
+    /// Frozen startup/model preference, applied within the current usage tier.
+    /// False still permits acquisition after preferred candidates are exhausted.
+    pub(in crate::runtime) preferred: bool,
 }
 
 /// One layer-3 tunnel attachment on an exact authenticated carrier lifetime.

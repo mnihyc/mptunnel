@@ -1299,6 +1299,41 @@ mod tests {
         assert_eq!(candidates, vec![*tcp, *survivor, *fast]);
     }
 
+    #[tokio::test]
+    async fn mixed_merge_exposes_cold_regular_before_evidenced_backup() {
+        let mut backup: crate::transport::PathSpec =
+            "quic://127.0.0.1:16230?initial-srtt-s=0.01&initial-rate-mbps=100"
+                .parse()
+                .expect("evidenced backup");
+        backup.metadata.policy.backup = true;
+        let cold = "quic://127.0.0.1:16231".parse().expect("cold regular");
+        let tcp =
+            "tcp://127.0.0.1:16232?max-tcp-carriers=1&initial-srtt-s=0.02&initial-rate-mbps=100"
+                .parse()
+                .expect("regular TCP");
+        let context = candidate_context(vec![backup, cold, tcp]);
+        let mut association = DatagramClientAssociation::new(context)
+            .await
+            .expect("association");
+        let candidates =
+            association.ranked_underlay_candidates(64, 30_000, TrafficClass::RealtimeDatagram);
+        assert_eq!(candidates.len(), 3);
+        assert!(!candidates[0].backup && !candidates[1].backup);
+        assert!(candidates[2].backup);
+        assert_eq!(
+            candidates[2].key,
+            RelayPathKey {
+                underlay: UnderlayProtocol::Udp,
+                index: 0
+            }
+        );
+        assert!(candidates[..2].iter().any(|candidate| candidate.key
+            == RelayPathKey {
+                underlay: UnderlayProtocol::Udp,
+                index: 1,
+            }));
+    }
+
     #[test]
     fn mixed_merge_is_independent_of_input_permutation_and_keeps_family_order() {
         let original = [

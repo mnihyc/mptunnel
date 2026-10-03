@@ -325,14 +325,245 @@ fn realtime_udp_prefers_measured_model_before_unmeasured_startup_paths() {
 
     assert_eq!(
         udp_candidate_indices(&context, 512, DEFAULT_SOCKS5_UDP_TTL_MS),
-        vec![0]
+        vec![0, 1]
     );
 
     context.mark_udp_path_probe_success(0, Duration::from_millis(20));
 
     assert_eq!(
         udp_candidate_indices(&context, 512, DEFAULT_SOCKS5_UDP_TTL_MS),
-        vec![0]
+        vec![0, 1]
+    );
+}
+
+#[test]
+fn cold_udp_acquisition_inventory_preserves_startup_order_and_unattempted_peer() {
+    let context = ClientPathContext::new(
+        vec![
+            "quic://127.0.0.1:16210".parse().expect("first cold path"),
+            "quic://127.0.0.1:16211".parse().expect("second cold path"),
+        ],
+        security(),
+        ResourceLimits::default(),
+    )
+    .expect("context");
+    // A probe RTT alone did not end configured endpoint startup ordering.
+    context.mark_udp_path_probe_success(1, Duration::from_millis(1));
+    let candidates = context.ordered_udp_path_candidates_for_ttl(512, 30_000);
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|path| path.path_index)
+            .collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+    let mut association = UdpDatagramClientAssociation::new(context);
+    assert_eq!(
+        association.select_path_candidate(&candidates, &HashSet::new(), 512, 30_000),
+        Some(0)
+    );
+    assert_eq!(
+        association.select_path_candidate(&candidates, &HashSet::from([0]), 512, 30_000),
+        Some(1)
+    );
+    assert_eq!(
+        association.select_path_candidate(&candidates, &HashSet::from([0, 1]), 512, 30_000),
+        None
+    );
+    assert_eq!(
+        association
+            .ranked_path_candidates(512, 30_000)
+            .iter()
+            .map(|path| path.path_index)
+            .collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+}
+
+#[test]
+fn cold_udp_acquisition_inventory_keeps_backup_when_regular_cannot_fit_ttl() {
+    let regular = "quic://127.0.0.1:16217".parse().expect("cold regular");
+    let mut backup: PathSpec = "quic://127.0.0.1:16218".parse().expect("cold backup");
+    backup.metadata.policy.backup = true;
+    let context =
+        ClientPathContext::new(vec![regular, backup], security(), ResourceLimits::default())
+            .expect("context");
+    // Native RTT evidence leaves configuration endpoint-only and supplies the
+    // scheduler's transport timing. Product/probe elapsed time is diagnostic
+    // and must not be relabeled as native RTT just to make this test pass.
+    // The old configured helper removed backups before testing regular TTL.
+    {
+        let mut health = context.health().lock().expect("native timing fixture");
+        health.udp[0].carrier_srtt_ms = Some(120_000.0);
+        health.udp[0].carrier_rttvar_ms = Some(0.0);
+        health.udp[1].carrier_srtt_ms = Some(1.0);
+        health.udp[1].carrier_rttvar_ms = Some(0.0);
+    }
+    let candidates = context.ordered_udp_path_candidates_for_ttl(512, 1_000);
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|path| path.path_index)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    let association = UdpDatagramClientAssociation::new(context);
+    assert_eq!(
+        association.select_path_candidate(&candidates, &HashSet::new(), 512, 1_000),
+        Some(1)
+    );
+}
+
+#[test]
+fn udp_acquisition_inventory_preserves_each_model_preference_without_erasing_cold_peer() {
+    for evidence in ["hint", "feedback", "probe_model"] {
+        let cold = "quic://127.0.0.1:16212"
+            .parse::<PathSpec>()
+            .expect("cold peer");
+        let mut preferred = "quic://127.0.0.1:16213"
+            .parse::<PathSpec>()
+            .expect("preferred path");
+        if evidence == "hint" {
+            preferred.metadata.initial_srtt_ms = Some(4_000);
+        }
+        let mut paths = vec![cold, preferred];
+        if evidence == "probe_model" {
+            // A non-endpoint-only configured entry selects the existing model
+            // ranking branch, but is itself forbidden to carry datagrams.
+            let mut control = "quic://127.0.0.1:16214"
+                .parse::<PathSpec>()
+                .expect("control path");
+            control.metadata.policy.probe_only = true;
+            paths.push(control);
+        }
+        let context =
+            ClientPathContext::new(paths, security(), ResourceLimits::default()).expect("context");
+        if evidence == "feedback" {
+            context.mark_udp_path_feedback(
+                1,
+                UdpDatagramPathObservation {
+                    rtt: Duration::from_secs(4),
+                    jitter: Duration::ZERO,
+                    loss_rate: Some(0.0),
+                    rate_sample: PathRateSample::new(1024 * 1024, Duration::from_millis(10)),
+                    rate_sample_expires_at: None,
+                },
+            );
+        } else if evidence == "probe_model" {
+            context.mark_udp_path_probe_success(1, Duration::from_secs(4));
+        }
+        let candidates = context.ordered_udp_path_candidates_for_ttl(512, 30_000);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|path| path.path_index)
+                .collect::<Vec<_>>(),
+            vec![1, 0],
+            "{evidence}"
+        );
+        let mut association = UdpDatagramClientAssociation::new(context);
+        assert_eq!(
+            association.select_path_candidate(&candidates, &HashSet::new(), 512, 30_000),
+            Some(1),
+            "{evidence}"
+        );
+        assert_eq!(
+            association.select_path_candidate(&candidates, &HashSet::from([1]), 512, 30_000),
+            Some(0),
+            "{evidence}"
+        );
+        assert_eq!(
+            association
+                .ranked_path_candidates(512, 30_000)
+                .iter()
+                .map(|path| path.path_index)
+                .collect::<Vec<_>>(),
+            vec![1, 0],
+            "{evidence}"
+        );
+    }
+}
+
+#[test]
+fn udp_acquisition_inventory_keeps_cold_regular_before_evidenced_backup() {
+    let mut backup = "quic://127.0.0.1:16215?initial-srtt-s=0.01&initial-rate-mbps=100"
+        .parse::<PathSpec>()
+        .expect("evidenced backup");
+    backup.metadata.policy.backup = true;
+    let cold = "quic://127.0.0.1:16216".parse().expect("cold regular");
+    let context = ClientPathContext::new(vec![backup, cold], security(), ResourceLimits::default())
+        .expect("context");
+    let candidates = context.ordered_udp_path_candidates_for_ttl(512, 30_000);
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|path| path.path_index)
+            .collect::<Vec<_>>(),
+        vec![1, 0]
+    );
+    let mut association = UdpDatagramClientAssociation::new(context);
+    association.last_successful_path = Some(0);
+    assert_eq!(
+        association.select_path_candidate(&candidates, &HashSet::new(), 512, 30_000),
+        Some(1)
+    );
+    assert_eq!(
+        association.select_path_candidate(&candidates, &HashSet::from([1]), 512, 30_000),
+        Some(0)
+    );
+    assert_eq!(
+        association
+            .ranked_path_candidates(512, 30_000)
+            .iter()
+            .map(|path| path.path_index)
+            .collect::<Vec<_>>(),
+        vec![1, 0]
+    );
+}
+
+#[test]
+fn udp_acquisition_inventory_retains_policy_payload_and_ttl_fences() {
+    let mut paths = (0..8)
+        .map(|index| {
+            format!("quic://127.0.0.1:{}", 16220 + index)
+                .parse::<PathSpec>()
+                .expect("candidate path")
+        })
+        .collect::<Vec<_>>();
+    paths[1].metadata.policy.no_udp = true;
+    paths[2].metadata.policy.probe_only = true;
+    paths[5].metadata.max_datagram_payload_bytes = Some(512);
+    paths[6].metadata.initial_srtt_ms = Some(120_000);
+    paths[7].metadata.policy.backup = true;
+    let context =
+        ClientPathContext::new(paths, security(), ResourceLimits::default()).expect("context");
+    {
+        let mut health = context.health().lock().expect("health");
+        health.udp[3].state = SchedulerPathState::Failed;
+        health.udp[4].state = SchedulerPathState::Draining;
+    }
+    let candidates = context.ordered_udp_path_candidates_for_ttl(1024, 30_000);
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|path| path.path_index)
+            .collect::<Vec<_>>(),
+        vec![0, 5, 7]
+    );
+    let mut association = UdpDatagramClientAssociation::new(context.clone());
+    // Native/model payload capability remains an acquisition viability check.
+    assert_eq!(
+        association
+            .ranked_path_candidates(1024, 30_000)
+            .iter()
+            .map(|path| path.path_index)
+            .collect::<Vec<_>>(),
+        vec![0, 7]
+    );
+    assert!(
+        context
+            .ordered_udp_path_candidates_for_ttl(1024, 0)
+            .is_empty()
     );
 }
 
@@ -355,10 +586,12 @@ fn udp_association_suppression_prefers_survivor_without_dead_ending() {
         UdpPathCandidate {
             path_index: 0,
             eta_ms: 5.0,
+            preferred: true,
         },
         UdpPathCandidate {
             path_index: 1,
             eta_ms: 20.0,
+            preferred: true,
         },
     ];
 
@@ -399,10 +632,12 @@ fn udp_association_keeps_successful_path_within_hysteresis_until_suppressed() {
         UdpPathCandidate {
             path_index: 1,
             eta_ms: 20.0,
+            preferred: true,
         },
         UdpPathCandidate {
             path_index: 0,
             eta_ms: 20.0,
+            preferred: true,
         },
     ];
 

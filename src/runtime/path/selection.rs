@@ -1070,33 +1070,10 @@ impl ClientPathContext {
                 .udp,
             now,
         );
-        if self.udp_paths.iter().all(path_is_endpoint_only)
+        let evidence_free_startup = self.udp_paths.iter().all(path_is_endpoint_only)
             && !observations
                 .iter()
-                .any(udp_observation_has_datagram_feedback)
-        {
-            let freshness_budget_ms = f64::from(ttl_ms);
-            return configured_order_path_indices(
-                &self.udp_paths,
-                &observations,
-                TrafficClass::RealtimeDatagram,
-                payload_bytes,
-            )
-            .into_iter()
-            .find_map(|path_index| {
-                let path = self.udp_paths.get(path_index)?;
-                let observation = observations.get(path_index).copied()?;
-                let eta_ms = scheduler::score_path(
-                    path_snapshot(path, path_index, observation),
-                    TrafficClass::RealtimeDatagram,
-                    payload_bytes,
-                )?
-                .eta_ms;
-                (eta_ms <= freshness_budget_ms).then_some(UdpPathCandidate { path_index, eta_ms })
-            })
-            .into_iter()
-            .collect();
-        }
+                .any(udp_observation_has_datagram_feedback);
         let mut candidates = ordered_path_scores_for_ttl(
             &self.udp_paths,
             &observations,
@@ -1105,15 +1082,40 @@ impl ClientPathContext {
             ttl_ms,
         )
         .into_iter()
-        .map(|(path_index, eta_ms)| UdpPathCandidate { path_index, eta_ms })
+        .map(|(path_index, eta_ms)| UdpPathCandidate {
+            path_index,
+            eta_ms,
+            preferred: true,
+        })
         .collect::<Vec<_>>();
-        if candidates
-            .iter()
-            .any(|candidate| self.udp_path_candidate_has_realtime_model(*candidate, &observations))
-        {
-            candidates.retain(|candidate| {
+        let is_backup = |candidate: &UdpPathCandidate| {
+            scheduler::path_is_backup(path_snapshot(
+                &self.udp_paths[candidate.path_index],
+                candidate.path_index,
+                observations
+                    .get(candidate.path_index)
+                    .copied()
+                    .unwrap_or_default(),
+            ))
+        };
+        // This is the acquisition inventory, not just the preferred head.
+        // Missing measurements cannot remove a configured fallback. Keep the
+        // original startup/model preference within the regular/backup tiers;
+        // association ranking still owns readiness, suppression and hysteresis.
+        if evidence_free_startup {
+            candidates.sort_by_key(|candidate| (is_backup(candidate), candidate.path_index));
+            for (rank, candidate) in candidates.iter_mut().enumerate() {
+                candidate.preferred = rank == 0;
+            }
+        } else {
+            let has_model = candidates.iter().any(|candidate| {
                 self.udp_path_candidate_has_realtime_model(*candidate, &observations)
             });
+            for candidate in &mut candidates {
+                candidate.preferred = !has_model
+                    || self.udp_path_candidate_has_realtime_model(*candidate, &observations);
+            }
+            candidates.sort_by_key(|candidate| (is_backup(candidate), !candidate.preferred));
         }
         candidates
     }

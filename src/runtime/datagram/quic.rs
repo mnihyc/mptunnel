@@ -17,7 +17,7 @@ use crate::runtime::path::model::{
 };
 use crate::runtime::path::quic::client::{ClientUdpErrorDisposition, client_udp_error_disposition};
 use crate::runtime::path::{ClientPathContext, RelayPathLoadLease, UdpPathCandidate};
-use crate::scheduler::{PathSnapshot, path_within_adaptive_lead_hysteresis};
+use crate::scheduler::{PathSnapshot, path_is_backup, path_within_adaptive_lead_hysteresis};
 use crate::transport::RateHint;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -39,6 +39,7 @@ struct UdpAssociationCandidateScore {
     opens_new_session: bool,
     rank: usize,
     snapshot: PathSnapshot,
+    preferred: bool,
 }
 
 fn udp_association_candidate_order(
@@ -329,9 +330,23 @@ impl UdpDatagramClientAssociation {
                     opens_new_session: !has_open_session,
                     rank,
                     snapshot,
+                    preferred: candidate.preferred,
                 })
             })
             .collect::<Vec<_>>();
+        // Apply preference only to this unattempted, viable choice. The
+        // ranking loop retains the complete acquisition inventory, so a cold
+        // path becomes available after the preferred choices are exhausted.
+        // Regular usage precedes startup/model, readiness and evidence hints.
+        if viable
+            .iter()
+            .any(|candidate| !path_is_backup(candidate.snapshot))
+        {
+            viable.retain(|candidate| !path_is_backup(candidate.snapshot));
+        }
+        if viable.iter().any(|candidate| candidate.preferred) {
+            viable.retain(|candidate| candidate.preferred);
+        }
         let evidenced_paths = viable
             .iter()
             .filter_map(|candidate| {

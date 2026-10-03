@@ -4698,6 +4698,109 @@ async fn tcp_datagram_carrier_setup_uses_remaining_ttl_for_same_family_fallback(
     target.await.expect("target join");
 }
 
+async fn assert_one_datagram_reaches_cold_quic_alternative(hinted_first: bool) {
+    tokio::time::timeout(FULL_STACK_RESPONSE_TIMEOUT, async {
+        let (target_addr, target) = spawn_udp_echo_target().await;
+        // Retain and drain A's socket so the first acquisition stalls instead
+        // of receiving a port-unreachable error; the witness proves it ran.
+        let blackhole_socket = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("blackhole bind");
+        let mut blackhole_path: PathSpec = format!(
+            "quic://{}",
+            blackhole_socket.local_addr().expect("blackhole address")
+        )
+        .parse()
+        .expect("blackhole path");
+        if hinted_first {
+            blackhole_path.metadata.initial_srtt_ms = Some(10);
+            blackhole_path.metadata.initial_rate = RateHint::BitsPerSecond(100_000_000);
+        }
+        let (first_packet, packet_seen) = tokio::sync::oneshot::channel();
+        let blackhole = tokio::spawn(async move {
+            let mut first_packet = Some(first_packet);
+            let mut packet = [0u8; 65_536];
+            loop {
+                blackhole_socket
+                    .recv_from(&mut packet)
+                    .await
+                    .expect("blackhole receive");
+                if let Some(witness) = first_packet.take() {
+                    let _ = witness.send(());
+                }
+            }
+        });
+        let (working_path, server) = spawn_udp_server_path(OutboundConfig::Direct).await;
+        // B has no hint, probe, authenticated connection, or prior request.
+        let context = ClientPathContext::new(
+            vec![blackhole_path, working_path],
+            security(),
+            ResourceLimits::default(),
+        )
+        .expect("context");
+        let mut association = DatagramClientAssociation::new(context.clone())
+            .await
+            .expect("association");
+        // Cover the existing cold acquisition budgets plus the established
+        // one-second local exchange allowance; this is a fixture deadline.
+        let ttl_ms = u32::try_from(
+            (crate::runtime::datagram::UDP_PATH_HANDSHAKE_TIMEOUT * 2 + Duration::from_secs(1))
+                .as_millis(),
+        )
+        .expect("test TTL fits the datagram field");
+        let started_at = Instant::now();
+        association
+            .send_to_fresh_datagram_with_route_hint(
+                TargetAddr::Ip(target_addr),
+                Bytes::from_static(b"ping"),
+                ttl_ms,
+                None,
+            )
+            .await
+            .expect("one request reaches the cold alternative");
+        assert_eq!(context.datagram_candidate_attempts_for_test(), 2);
+        packet_seen
+            .await
+            .expect("the first configured path was attempted");
+        let (response_target, response) = receive_association_datagram(&mut association).await;
+        assert_eq!(response_target, TargetAddr::Ip(target_addr));
+        assert_eq!(response, Bytes::from_static(b"pong"));
+        assert!(
+            started_at.elapsed() < Duration::from_millis(u64::from(ttl_ms)),
+            "fallback must finish within the original absolute TTL"
+        );
+        assert!(
+            context.health().lock().expect("health").udp[1]
+                .path_instance_id()
+                .is_some(),
+            "B acquired an authenticated carrier"
+        );
+        assert_eq!(
+            context.telemetry_snapshot().datagram.io.to_peer_packets,
+            1,
+            "fallback is the same Product datagram, not another application request"
+        );
+        association.close().await.expect("association close");
+        blackhole.abort();
+        let _ = blackhole.await;
+        server.abort();
+        let _ = server.await;
+        target.await.expect("target join");
+    })
+    .await
+    .expect("bounded cold alternative fixture");
+}
+
+#[tokio::test]
+async fn one_datagram_reaches_cold_quic_peer_after_endpoint_only_acquisition_timeout() {
+    assert_one_datagram_reaches_cold_quic_alternative(false).await;
+}
+
+#[tokio::test]
+async fn one_datagram_reaches_cold_quic_peer_after_hinted_acquisition_timeout() {
+    assert_one_datagram_reaches_cold_quic_alternative(true).await;
+}
+
 #[tokio::test]
 async fn socks5_udp_associate_does_not_block_fast_datagram_behind_slow_response() {
     tokio::time::timeout(FULL_STACK_RESPONSE_TIMEOUT, async {

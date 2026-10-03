@@ -2353,3 +2353,534 @@ fn response_peer_timing_is_shared_across_outputs_and_independent_of_native_metri
     assert_eq!(expired.peer_timing().srtt_ms(), 333.0);
     assert_eq!(timing.last().unwrap().observed_at, now);
 }
+
+// R3 diagnostic fixtures: use real owner/queue/snapshot transitions and the
+// unchanged completion projection/scorer. These are not transport benchmarks.
+
+fn r3_binding_on_exact_carrier(
+    key: CarrierPathKey,
+    instance: CarrierPathInstanceId,
+    commands: ReliablePathCommandSender,
+    lane: TrafficClass,
+    prior: RateHint,
+) -> std::sync::Arc<ResponseStreamBinding> {
+    use crate::runtime::stream::response::ServerSessionTracker;
+    let tracker = std::sync::Arc::new(ServerSessionTracker::default());
+    let session_id = SessionId(731);
+    tracker
+        .attach_authenticated_session(
+            session_id,
+            &crate::product::PrincipalPermit::for_test("r3-producer-peer"),
+        )
+        .expect("authenticated test carrier");
+    let binding = ResponseStreamBinding::new_with_limits_tracker_path_instance_and_return_plan(
+        session_id,
+        key.underlay,
+        key.path_id,
+        commands,
+        lane,
+        MuxLimits::default(),
+        tracker.clone(),
+        instance,
+        ConfiguredMemberSlot(key.path_id.0),
+        PathPolicy::default(),
+        prior,
+        crate::protocol::StreamReturnPlan {
+            trigger_bytes: 0,
+            candidate_total: 1,
+            candidate_tier: PathUsage::Available,
+            phase: crate::protocol::StreamAttachmentPhase::Startup,
+            candidate_ordinal: 0,
+        },
+    )
+    .expect("exact response output");
+    tracker.detach_session(session_id);
+    binding
+}
+
+fn r3_frame(stream: u64, offset: u64, bytes: usize) -> crate::protocol::Frame {
+    crate::protocol::Frame::StreamData {
+        stream_id: crate::protocol::StreamId(stream),
+        offset,
+        payload: bytes::Bytes::from(vec![0x73; bytes]),
+    }
+}
+
+fn r3_capture(
+    phase: &str,
+    source_stream: u64,
+    binding: &ResponseStreamBinding,
+    commands: &ReliablePathCommandSender,
+    decision_at: Instant,
+) -> crate::scheduler::PathSnapshot {
+    // Same real producers as sender_path_targets, with an explicit time so
+    // test logging or a descheduled test thread cannot expire the sample.
+    let target = {
+        let outputs = binding.outputs.lock().expect("fixture output lock");
+        assert_eq!(outputs.entries.len(), 1);
+        let ingress = *binding
+            .request_feedback_ingress
+            .lock()
+            .expect("fixture ingress lock");
+        let entry = &outputs.entries[0];
+        let snapshot = server_bulk_output_snapshot_at(
+            entry,
+            outputs.data_level_queue_bytes,
+            TrafficClass::Throughput,
+            MuxLimits::default(),
+            decision_at,
+        );
+        super::server_sender_path_target_at(
+            entry,
+            snapshot,
+            TrafficClass::Throughput,
+            MuxLimits::default(),
+            ingress,
+            decision_at,
+        )
+    };
+    let raw = target.observation.snapshot;
+    let projected = crate::runtime::sender::r3_completion_snapshot_for_test(&target);
+    let score = crate::scheduler::score_path(projected, TrafficClass::Throughput, 65_536)
+        .expect("fixture output is rankable");
+    let presence = crate::runtime::stream::response::test_support::with_output_entry_for_key(
+        binding,
+        target.observation.key,
+        |entry| {
+            let metrics = entry.local_path_metrics;
+            serde_json::json!({
+                "local_metrics_present": metrics.is_some(),
+                "native_queue_observed": metrics.map(|m| m.metrics.queue_observed),
+                "native_flight_observed": metrics.map(|m| m.metrics.bytes_in_flight_observed),
+                "native_rate_observed": metrics.map(|m| m.metrics.rate_observed),
+                "raw_product_epoch": format!("{:?}", entry.product_rate_epoch),
+            })
+        },
+    );
+    println!(
+        "R3_PRODUCER {}",
+        serde_json::json!({
+            "phase": phase,
+            "session_id": binding.session_id().0,
+            "stream_id": source_stream,
+            "underlay": format!("{:?}", target.observation.key.underlay),
+            "path_id": target.observation.key.path_id.0,
+            "carrier_instance": target.observation.path_instance_id.as_u64(),
+            "output_incarnation": target.observation.incarnation,
+            "direction": "ServerToClient",
+            "native_stamp": format!("{:?}", target.native_authority_stamp),
+            "raw_source_queue_bytes": raw.data_level_queue_bytes,
+            "projected_source_queue_bytes": projected.data_level_queue_bytes,
+            "command_pending_bytes": commands.pending_bytes(),
+            "writer_pending_bytes": target.observation.writer_pending_bytes,
+            "native_queue_floor_bytes": target.observation.native_queue_bytes,
+            "native_drain_observed": target.observation.native_drain_observed,
+            "rank_queue_bytes": projected.queue_bytes,
+            "native_flight_bytes": projected.bytes_in_flight,
+            "original_product_flight_bytes": projected.data_level_bytes_in_flight,
+            "active_flows": projected.active_flows,
+            "active_latency_flows": projected.active_latency_sensitive_flows,
+            "legacy_rate_bps": projected.delivery_rate_bps,
+            "legacy_rate_scope": format!("{:?}", projected.rate_scope),
+            "diagnostic_carrier_rate_bps": projected.carrier_delivery_rate_bps,
+            "qualified_product_rate_bps": projected.product_progress_rate_bps,
+            "typed_service_sidecar": format!("{:?}", projected.scheduling_service_rate()),
+            "peer_srtt_ms": projected.peer_timing().srtt_ms(),
+            "native_srtt_ms": projected.transport_timing().srtt_ms(),
+            "payload_bytes": 65_536,
+            "legacy_payload_service_ms": crate::scheduler::payload_tx_ms(projected, 65_536),
+            "legacy_full_eta_ms": score.eta_ms,
+            "product_assignment_qualified": target.observation.product_assignment_qualified,
+            "presence": presence,
+        })
+    );
+    projected
+}
+
+#[test]
+fn r3_producer_two_bulk_tcp_owners_share_queue_and_rate_divisor() {
+    let key = CarrierPathKey {
+        underlay: UnderlayProtocol::Tcp,
+        path_id: PathId(731),
+    };
+    let instance = next_server_carrier_path_instance_id();
+    let (commands, mut receivers) = reliable_path_command_channels(8);
+    let make = |lane| {
+        r3_binding_on_exact_carrier(
+            key,
+            instance,
+            commands.clone(),
+            lane,
+            RateHint::BitsPerSecond(80_000_000),
+        )
+    };
+    let first = make(TrafficClass::Throughput);
+    let second = make(TrafficClass::Throughput);
+    let latency = make(TrafficClass::Latency);
+    // Both sources see one physical carrier sample; no private per-flow copy
+    // of native flight is fabricated from the Original ledger.
+    let mut metrics = path_metrics(
+        key,
+        ServerPathMetricsSource::LocalSender,
+        10_000,
+        600_000_000,
+        700_000_000,
+    );
+    metrics.metrics.bytes_in_flight = 65_536;
+    let decision_at = metrics.recorded_at;
+    for binding in [&first, &second] {
+        binding.install_stored_path_metrics_for_instance(key, instance, metrics);
+        binding.set_sender_queue_bytes(2_048);
+    }
+    let idle = r3_capture("tcp-idle-prospective", 731, &first, &commands, decision_at);
+    assert_eq!(
+        (idle.active_flows, idle.active_latency_sensitive_flows),
+        (1, 0)
+    );
+    first.record_original_flight(key, &r3_frame(731, 0, 65_536));
+    commands
+        .try_enqueue_stream_ordered_frame(r3_frame(731, 32_768, 32_768), TrafficClass::Throughput)
+        .expect("first accepted command");
+    let one = r3_capture("tcp-one-bulk", 731, &first, &commands, decision_at);
+    second.record_original_flight(key, &r3_frame(732, 0, 65_536));
+    commands
+        .try_enqueue_stream_ordered_frame(r3_frame(732, 32_768, 32_768), TrafficClass::Throughput)
+        .expect("second accepted command");
+    let two = r3_capture("tcp-two-bulk", 731, &first, &commands, decision_at);
+    let sibling = r3_capture("tcp-second-source", 732, &second, &commands, decision_at);
+    assert_eq!(commands.active_flow_counts(), (2, 0));
+    assert_eq!(two.active_flows, 2);
+    assert_eq!(two.queue_bytes, 65_536);
+    assert_eq!(two.bytes_in_flight, 65_536);
+    assert_eq!(two.data_level_bytes_in_flight, 65_536);
+    assert_eq!(
+        two.data_level_queue_bytes, 0,
+        "real completion projection clears common source queue"
+    );
+    assert_eq!(two.queue_bytes, sibling.queue_bytes);
+    assert_eq!(two.bytes_in_flight, sibling.bytes_in_flight);
+    assert_eq!(two.rate_scope, PathRateScope::PathCapacity);
+    assert_eq!(two.delivery_rate_bps, 80_000_000.0);
+    assert_eq!(two.carrier_delivery_rate_bps, Some(600_000_000.0));
+    assert_eq!(two.product_progress_rate_bps, None);
+    assert_eq!(
+        crate::scheduler::payload_tx_ms(two, 65_536),
+        2.0 * crate::scheduler::payload_tx_ms(one, 65_536)
+    );
+
+    latency.record_original_flight(key, &r3_frame(733, 0, 64));
+    let interactive = r3_capture(
+        "tcp-two-bulk-plus-latency",
+        731,
+        &first,
+        &commands,
+        decision_at,
+    );
+    assert_eq!(
+        (
+            interactive.active_flows,
+            interactive.active_latency_sensitive_flows
+        ),
+        (3, 1)
+    );
+    assert_eq!(
+        crate::scheduler::payload_tx_ms(interactive, 65_536),
+        crate::scheduler::payload_tx_ms(two, 65_536)
+    );
+    let (other_commands, _other_receivers) = reliable_path_command_channels(8);
+    let other_key = CarrierPathKey {
+        path_id: PathId(732),
+        ..key
+    };
+    let unrelated = r3_binding_on_exact_carrier(
+        other_key,
+        next_server_carrier_path_instance_id(),
+        other_commands.clone(),
+        TrafficClass::Throughput,
+        RateHint::BitsPerSecond(80_000_000),
+    );
+    unrelated.record_original_flight(other_key, &r3_frame(734, 0, 65_536));
+    let extra_carrier = r3_capture(
+        "tcp-independent-carrier-negative-control",
+        731,
+        &first,
+        &commands,
+        decision_at,
+    );
+    assert_eq!(
+        extra_carrier.active_flows, 3,
+        "carrier count does not become writer owner count"
+    );
+    assert_eq!(other_commands.active_flow_counts(), (1, 0));
+
+    // Writer charge and Product ownership terminate at different real APIs.
+    for _ in 0..2 {
+        let command = try_recv_reliable_path_command(&mut receivers).expect("queued command");
+        receivers.release_pending_command_bytes(reliable_path_command_pending_bytes(&command));
+    }
+    assert_eq!(commands.pending_bytes(), 0);
+    assert_eq!(commands.active_flow_counts(), (3, 1));
+    second.release_normalized_acked_ranges(&[crate::protocol::OffsetRange {
+        start: 0,
+        end: 65_536,
+    }]);
+    let released = r3_capture(
+        "tcp-second-product-release",
+        731,
+        &first,
+        &commands,
+        decision_at,
+    );
+    assert_eq!(
+        (
+            released.active_flows,
+            released.active_latency_sensitive_flows
+        ),
+        (2, 1)
+    );
+    assert_eq!(released.data_level_bytes_in_flight, 65_536);
+    assert_eq!(
+        crate::scheduler::payload_tx_ms(released, 65_536),
+        crate::scheduler::payload_tx_ms(one, 65_536)
+    );
+}
+
+#[test]
+fn r3_producer_two_native_quic_stream_writers_keep_independent_load_on_one_carrier() {
+    let key = CarrierPathKey {
+        underlay: UnderlayProtocol::Udp,
+        path_id: PathId(741),
+    };
+    let instance = next_server_carrier_path_instance_id();
+    let scope = CarrierRateAuthorityScope::new(instance, PathMetricDirection::ServerToClient);
+    let authority = NativeCarrierRateAuthorityHandle::from_observation_for_test(
+        scope,
+        25_000_000,
+        1,
+        7,
+        Some(80_000_000),
+    )
+    .expect("exact native carrier authority");
+    let shape = authority
+        .refresh_scheduling_shape_for_test(
+            scope,
+            1,
+            7,
+            Some(80_000_000),
+            Duration::from_millis(80),
+            Duration::from_millis(8),
+            1_048_576,
+            65_536,
+            1_400,
+            Some(100_000_000),
+            false,
+        )
+        .expect("coherent carrier shape");
+    let (first_commands, _first_receivers) = reliable_path_command_channels(8);
+    let (second_commands, _second_receivers) = reliable_path_command_channels(8);
+    let first_commands = first_commands.with_native_rate_authority(authority.clone());
+    let second_commands = second_commands.with_native_rate_authority(authority.clone());
+    let first = r3_binding_on_exact_carrier(
+        key,
+        instance,
+        first_commands.clone(),
+        TrafficClass::Throughput,
+        RateHint::BitsPerSecond(25_000_000),
+    );
+    let second = r3_binding_on_exact_carrier(
+        key,
+        instance,
+        second_commands.clone(),
+        TrafficClass::Throughput,
+        RateHint::BitsPerSecond(25_000_000),
+    );
+    let decision_at = Instant::now();
+    for binding in [&first, &second] {
+        assert!(binding.install_native_scheduling_shape_for_instance(key, instance, shape));
+        with_output_entry_for_key_mut(binding, key, |entry| {
+            let floor = reliable_path_startup_sample_limit_bytes(MuxLimits::default());
+            entry.product_rate_epoch = ResponseProductRateEpoch::new(
+                900_000_000.0,
+                1,
+                floor,
+                decision_at,
+                Duration::from_secs(60),
+            );
+            entry.original_data_acked_bytes = floor;
+        });
+    }
+    for (binding, commands, stream) in [
+        (&first, &first_commands, 741),
+        (&second, &second_commands, 742),
+    ] {
+        binding.record_original_flight(key, &r3_frame(stream, 0, 65_536));
+        commands
+            .try_enqueue_stream_ordered_frame(
+                r3_frame(stream, 32_768, 32_768),
+                TrafficClass::Throughput,
+            )
+            .expect("independent native stream command");
+    }
+    let a = r3_capture(
+        "quic-two-streams-first",
+        741,
+        &first,
+        &first_commands,
+        decision_at,
+    );
+    let b = r3_capture(
+        "quic-two-streams-second",
+        742,
+        &second,
+        &second_commands,
+        decision_at,
+    );
+    assert_eq!(first_commands.active_flow_counts(), (1, 0));
+    assert_eq!(second_commands.active_flow_counts(), (1, 0));
+    assert_eq!(a.active_flows, 1);
+    assert_eq!(b.active_flows, 1);
+    assert_eq!(a.scheduling_service_rate(), b.scheduling_service_rate());
+    assert_eq!(a.bytes_in_flight, 65_536);
+    assert_eq!(b.bytes_in_flight, a.bytes_in_flight);
+    assert_eq!(a.queue_bytes, 32_768);
+    assert_eq!(a.data_level_bytes_in_flight, 65_536);
+    assert_eq!(a.delivery_rate_bps, 80_000_000.0);
+    assert_eq!(a.rate_scope, PathRateScope::PathCapacity);
+    assert_eq!(
+        a.product_progress_rate_bps, None,
+        "Product sample does not replace exact Native authority"
+    );
+    assert!((crate::scheduler::payload_tx_ms(a, 65_536) - 6.5536).abs() < 1e-12);
+    second.record_original_flight(key, &r3_frame(742, 65_536, 32_768));
+    second_commands
+        .try_enqueue_stream_ordered_frame(r3_frame(742, 65_536, 32_768), TrafficClass::Throughput)
+        .expect("second stream extra command");
+    let unchanged = r3_capture(
+        "quic-sibling-only-queue-growth",
+        741,
+        &first,
+        &first_commands,
+        decision_at,
+    );
+    let grown = r3_capture(
+        "quic-sibling-grown",
+        742,
+        &second,
+        &second_commands,
+        decision_at,
+    );
+    assert_eq!(unchanged.queue_bytes, a.queue_bytes);
+    assert_eq!(unchanged.active_flows, 1);
+    assert_eq!(grown.queue_bytes, 65_536);
+    assert_eq!(grown.data_level_bytes_in_flight, 98_304);
+    assert_eq!(
+        grown.bytes_in_flight, unchanged.bytes_in_flight,
+        "this controlled native publication is common carrier evidence, not current source debt"
+    );
+}
+
+#[test]
+fn r3_producer_tcp_product_rate_and_native_presence_keep_separate_provenance() {
+    let key = CarrierPathKey {
+        underlay: UnderlayProtocol::Tcp,
+        path_id: PathId(751),
+    };
+    let instance = next_server_carrier_path_instance_id();
+    let (commands, _receivers) = reliable_path_command_channels(8);
+    let binding = r3_binding_on_exact_carrier(
+        key,
+        instance,
+        commands.clone(),
+        TrafficClass::Throughput,
+        RateHint::BitsPerSecond(20_000_000),
+    );
+    let mut metrics = path_metrics(
+        key,
+        ServerPathMetricsSource::LocalSender,
+        10_000,
+        600_000_000,
+        700_000_000,
+    );
+    metrics.metrics.bytes_in_flight = 0;
+    metrics.metrics.queue_bytes = 0;
+    let decision_at = metrics.recorded_at;
+    crate::runtime::stream::response::test_support::with_output_entry_for_key(
+        &binding,
+        key,
+        |entry| assert!(entry.local_path_metrics.is_none()),
+    );
+    let absent = r3_capture(
+        "tcp-native-observation-absent",
+        751,
+        &binding,
+        &commands,
+        decision_at,
+    );
+    binding.install_stored_path_metrics_for_instance(key, instance, metrics);
+    crate::runtime::stream::response::test_support::with_output_entry_for_key(
+        &binding,
+        key,
+        |entry| {
+            let observed = entry.local_path_metrics.expect("present native metrics");
+            assert!(observed.metrics.queue_observed);
+            assert!(observed.metrics.bytes_in_flight_observed);
+            assert_eq!(
+                (
+                    observed.metrics.queue_bytes,
+                    observed.metrics.bytes_in_flight
+                ),
+                (0, 0)
+            );
+        },
+    );
+    let zero = r3_capture(
+        "tcp-native-observed-zero",
+        751,
+        &binding,
+        &commands,
+        decision_at,
+    );
+    assert_eq!(absent.queue_bytes, zero.queue_bytes);
+    assert_eq!(absent.bytes_in_flight, zero.bytes_in_flight);
+    assert_eq!(absent.peer_timing(), zero.peer_timing());
+    assert_ne!(
+        absent.transport_timing().srtt_ms(),
+        zero.transport_timing().srtt_ms()
+    );
+    assert_eq!(zero.delivery_rate_bps, 20_000_000.0);
+    assert_eq!(zero.carrier_delivery_rate_bps, Some(600_000_000.0));
+    with_output_entry_for_key_mut(&binding, key, |entry| {
+        let floor = reliable_path_startup_sample_limit_bytes(MuxLimits::default());
+        entry.product_rate_epoch = ResponseProductRateEpoch::new(
+            80_000_000.0,
+            1,
+            floor,
+            decision_at,
+            Duration::from_secs(60),
+        );
+        entry.original_data_acked_bytes = floor;
+    });
+    let product = r3_capture(
+        "tcp-qualified-product-above-startup",
+        751,
+        &binding,
+        &commands,
+        decision_at,
+    );
+    assert_eq!(product.rate_scope, PathRateScope::PerFlowGoodput);
+    assert_eq!(product.delivery_rate_bps, 80_000_000.0);
+    assert_eq!(product.product_progress_rate_bps, Some(80_000_000.0));
+    assert_eq!(product.carrier_delivery_rate_bps, Some(600_000_000.0));
+    assert_eq!(
+        product
+            .scheduling_service_rate()
+            .and_then(|r| r.finite_rate_bps()),
+        Some(20_000_000)
+    );
+    assert!((crate::scheduler::payload_tx_ms(product, 65_536) - 6.5536).abs() < 1e-12);
+    assert_eq!(
+        product.peer_timing(),
+        zero.peer_timing(),
+        "near-leg telemetry does not train peer timing"
+    );
+}

@@ -43,3 +43,6 @@ pub(super) use request::*;
 pub(super) use response::*;
 #[cfg(test)]
 pub(super) use work::*;
+
+#[cfg(test)]
+pub(in crate::runtime) use response::r3_completion_snapshot_for_test;

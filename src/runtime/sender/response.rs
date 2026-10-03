@@ -47,3 +47,12 @@ pub(in crate::runtime) use prepared::{
     ResponseProductState, claim_prepared_response_data, publish_prepared_response_work,
 };
 pub(in crate::runtime) use service::ServerResponseSenderService;
+
+// Diagnostic test bridge: preserve the real final response projection without
+// exposing private scheduling internals in non-test builds.
+#[cfg(test)]
+pub(in crate::runtime) fn r3_completion_snapshot_for_test(
+    target: &crate::runtime::stream::response::ResponseSenderPathTarget,
+) -> crate::scheduler::PathSnapshot {
+    scheduling::response_completion_snapshot(target)
+}

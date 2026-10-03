@@ -18,6 +18,7 @@ mod peer_status;
 mod product_lifecycle;
 mod product_policy;
 mod readiness;
+mod ready_queue;
 mod recent_ids;
 mod relay;
 mod sender;

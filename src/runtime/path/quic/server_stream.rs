@@ -446,6 +446,10 @@ async fn run_server_udp_reliable_stream_loop(
                 &mut path_proofs, Some(deadline), None,
             ).await;
         }
+        // The priority shortcut and deferred-input retry can both finish
+        // synchronously. Yield at the actor boundary, before taking another
+        // command and outside any already-owned native writer transaction.
+        tokio::task::coop::consume_budget().await;
         let command_may_recv = !reliable_path_receivers_closed(&commands_rx);
         // A deferred exact requalification probe can itself be waiting for a
         // priority-queue slot for its ACK.  Drain that queue before retrying

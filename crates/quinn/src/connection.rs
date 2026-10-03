@@ -6,29 +6,30 @@ use std::{
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     },
-    task::{ready, Context, Poll, Waker},
+    task::{Context, Poll, Waker, ready},
 };
 
 use bytes::Bytes;
 use pin_project_lite::pin_project;
 use rustc_hash::FxHashMap;
 use thiserror::Error;
-use tokio::sync::{futures::Notified, mpsc, oneshot, Notify};
-use tracing::{debug_span, Instrument, Span};
+use tokio::sync::{Notify, futures::Notified, mpsc, oneshot};
+use tracing::{Instrument, Span, debug_span};
 
 use crate::{
+    ConnectionEvent, Duration, Instant, VarInt,
     mutex::Mutex,
     recv_stream::RecvStream,
     runtime::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPoller},
     send_stream::SendStream,
-    udp_transmit, ConnectionEvent, Duration, Instant, VarInt,
+    udp_transmit,
 };
 use proto::{
-    congestion::Controller, ActivePathSnapshot, ClosedStream, ConnectionError, ConnectionHandle,
-    ConnectionStats, Dir, EndpointEvent, Side, StreamEvent, StreamId,
+    ActivePathSnapshot, ClosedStream, ConnectionError, ConnectionHandle, ConnectionStats, Dir,
+    EndpointEvent, Side, StreamEvent, StreamId, congestion::Controller,
 };
 
 #[cfg(all(
@@ -267,6 +268,8 @@ impl Future for ConnectionDriver {
         this.sources.receive(cx);
         // One budget for the entire driver turn, including inline source refills.
         let mut transmits = 0;
+        // Reuse the existing driver's work quantum; do not reset on inline producer refills.
+        let mut datagram_expiry_remaining = MAX_TRANSMIT_DATAGRAMS;
         loop {
             let mut conn = this.conn.state.lock("poll");
             let span = debug_span!("drive", id = conn.handle.0);
@@ -322,7 +325,7 @@ impl Future for ConnectionDriver {
                     }
                 }
             };
-            keep_going |= conn.drive_timer(cx);
+            keep_going |= conn.drive_timer(cx, &mut datagram_expiry_remaining);
             conn.forward_endpoint_events();
             conn.forward_app_events(&this.conn.shared);
 
@@ -575,7 +578,11 @@ impl Connection {
             return Err(SendDatagramError::ConnectionLost(x.clone()));
         }
         use proto::SendDatagramError::*;
-        match conn.inner.datagrams().send(data, true) {
+        let result = conn.inner.datagrams().send(data, true);
+        if conn.refresh_datagram_capacity() {
+            self.0.shared.datagrams_unblocked.notify_waiters();
+        }
+        match result {
             Ok(()) => {
                 conn.wake();
                 Ok(())
@@ -599,21 +606,97 @@ impl Connection {
     /// [`send_datagram`](Self::send_datagram) API can still discard an admitted batch.
     /// Other native loss and path-MTU rules remain unchanged. Callers must bound batch size.
     pub fn try_send_datagram_batch(&self, data: Vec<Bytes>) -> Result<(), SendDatagramBatchError> {
+        self.try_send_datagram_batch_inner(data, None)
+    }
+
+    /// Admit one atomic batch with an optional local-custody lifetime boundary.
+    ///
+    /// `expires_at` must use the connection runtime's monotonic clock. Expiry discards only
+    /// entries not yet packetized; an encoded packet can still be sent or received later.
+    /// Expiry is a local drop, never a positive delivery signal or connection error.
+    pub fn try_send_datagram_batch_until(
+        &self,
+        data: Vec<Bytes>,
+        expires_at: Instant,
+    ) -> Result<(), SendDatagramBatchError> {
+        self.try_send_datagram_batch_inner(data, Some(expires_at))
+    }
+
+    /// Coherent native-capability snapshot for sizing before atomic admission.
+    /// The returned cursor owns no live application handle; waiting or refreshing
+    /// a closed lifetime returns its terminal reason.
+    pub fn datagram_capacity_cursor(&self) -> DatagramCapacityCursor {
+        let mut conn = self.0.state.lock("datagram_capacity_cursor");
+        DatagramCapacityCursor {
+            connection: Arc::downgrade(&self.0.0),
+            snapshot: conn.observe_datagram_capacity(&self.0.shared),
+        }
+    }
+
+    /// Atomically admit a timed batch, or capture its exact same-lock refusal.
+    /// A failed call cannot create capacity progress. Existing batch ownership,
+    /// expiry, no-eviction and zero-admission error semantics are unchanged.
+    pub fn try_send_datagram_batch_until_observed(
+        &self,
+        data: Vec<Bytes>,
+        expires_at: Instant,
+    ) -> Result<(), ObservedSendDatagramBatchError> {
+        let mut conn = self.0.state.lock("try_send_datagram_batch_until_observed");
+        Self::try_send_datagram_batch_locked(&mut conn, data, Some(expires_at)).map_err(
+            |(error, charge)| ObservedSendDatagramBatchError {
+                error,
+                charge,
+                capacity: DatagramCapacityCursor {
+                    connection: Arc::downgrade(&self.0.0),
+                    snapshot: conn.observe_datagram_capacity(&self.0.shared),
+                },
+            },
+        )
+    }
+
+    fn try_send_datagram_batch_inner(
+        &self,
+        data: Vec<Bytes>,
+        expires_at: Option<Instant>,
+    ) -> Result<(), SendDatagramBatchError> {
         let conn = &mut *self.0.state.lock("try_send_datagram_batch");
+        Self::try_send_datagram_batch_locked(conn, data, expires_at)
+            .map_err(|(error, _charge)| error)
+    }
+
+    fn try_send_datagram_batch_locked(
+        conn: &mut State,
+        data: Vec<Bytes>,
+        expires_at: Option<Instant>,
+    ) -> Result<(), (SendDatagramBatchError, Option<proto::DatagramBatchCharge>)> {
         if let Some(ref error) = conn.error {
-            return Err(SendDatagramBatchError::ConnectionLost(error.clone()));
+            return Err((SendDatagramBatchError::ConnectionLost(error.clone()), None));
         }
         use proto::SendDatagramBatchError as ProtoError;
-        conn.inner
-            .datagrams()
-            .try_send_batch(data)
-            .map_err(|error| match error {
+        let result = match expires_at {
+            Some(deadline) => {
+                let now = conn.runtime.now();
+                conn.inner
+                    .datagrams()
+                    .try_send_batch_until_with_charge(data, deadline, now)
+            }
+            None => conn
+                .inner
+                .datagrams()
+                .try_send_batch(data)
+                .map_err(|error| (error, None)),
+        };
+        result.map_err(|(error, charge)| {
+            let error = match error {
+                ProtoError::Expired => SendDatagramBatchError::Expired,
                 ProtoError::UnsupportedByPeer => SendDatagramBatchError::UnsupportedByPeer,
                 ProtoError::Disabled => SendDatagramBatchError::Disabled,
                 ProtoError::TooLarge => SendDatagramBatchError::TooLarge,
                 ProtoError::BufferTooSmall => SendDatagramBatchError::BufferTooSmall,
                 ProtoError::Blocked => SendDatagramBatchError::Blocked,
-            })?;
+            };
+            (error, charge)
+        })?;
         conn.wake();
         Ok(())
     }
@@ -837,11 +920,11 @@ impl Connection {
     ///
     /// This primarily exists for testing purposes.
     pub fn force_key_update(&self) {
-        self.0
-            .state
-            .lock("force_key_update")
-            .inner
-            .force_key_update()
+        let mut conn = self.0.state.lock("force_key_update");
+        conn.inner.force_key_update();
+        if conn.refresh_datagram_capacity() {
+            self.0.shared.datagrams_unblocked.notify_waiters();
+        }
     }
 
     /// Derive keying material from this connection's TLS session secrets.
@@ -1192,6 +1275,7 @@ impl ConnectionRef {
                 runtime,
                 send_buffer: Vec::new(),
                 buffered_transmit: None,
+                datagram_capacity_published: None,
             }),
             shared: Shared::default(),
             transmit_sources,
@@ -1284,9 +1368,35 @@ pub(crate) struct State {
     send_buffer: Vec<u8>,
     /// We buffer a transmit when the underlying I/O would block
     buffered_transmit: Option<proto::Transmit>,
+    datagram_capacity_published: Option<proto::DatagramCapacitySnapshot>,
 }
 
 impl State {
+    fn observe_datagram_capacity(&mut self, shared: &Shared) -> proto::DatagramCapacitySnapshot {
+        let current = self.inner.datagrams().observe_capacity();
+        let changed = self
+            .datagram_capacity_published
+            .as_ref()
+            .is_some_and(|old| old != &current);
+        self.datagram_capacity_published = Some(current.clone());
+        if changed {
+            shared.datagrams_unblocked.notify_waiters();
+        }
+        current
+    }
+
+    fn refresh_datagram_capacity(&mut self) -> bool {
+        let Some(old) = &self.datagram_capacity_published else {
+            return false;
+        };
+        let mut datagrams = self.inner.datagrams();
+        if datagrams.capacity_matches(old) {
+            return false;
+        }
+        self.datagram_capacity_published = Some(datagrams.observe_capacity());
+        true
+    }
+
     fn drive_transmit(
         &mut self,
         cx: &mut Context,
@@ -1294,8 +1404,6 @@ impl State {
         interrupt_for_sources: bool,
         transmits: &mut usize,
     ) -> io::Result<(bool, bool)> {
-        let now = self.runtime.now();
-
         let max_datagrams = self
             .socket
             .max_transmit_segments()
@@ -1308,10 +1416,11 @@ impl State {
                 None => {
                     self.send_buffer.clear();
                     self.send_buffer.reserve(self.inner.current_mtu() as usize);
-                    match self
-                        .inner
-                        .poll_transmit(now, max_datagrams, &mut self.send_buffer)
-                    {
+                    match self.inner.poll_transmit(
+                        self.runtime.now(),
+                        max_datagrams,
+                        &mut self.send_buffer,
+                    ) {
                         Some(t) => {
                             *transmits += match t.segment_size {
                                 None => 1,
@@ -1410,6 +1519,7 @@ impl State {
 
     fn forward_app_events(&mut self, shared: &Shared) -> bool {
         let mut packetization_changed = false;
+        let mut datagrams_unblocked = false;
         while let Some(event) = self.inner.poll() {
             use proto::Event::*;
             match event {
@@ -1460,6 +1570,7 @@ impl State {
                     shared.datagram_received.notify_waiters();
                 }
                 DatagramsUnblocked => {
+                    datagrams_unblocked = true;
                     shared.datagrams_unblocked.notify_waiters();
                 }
                 Stream(StreamEvent::Readable { id }) => wake_stream(id, &mut self.blocked_readers),
@@ -1478,10 +1589,14 @@ impl State {
                 }
             }
         }
+        let capacity_changed = self.refresh_datagram_capacity();
+        if capacity_changed && !datagrams_unblocked {
+            shared.datagrams_unblocked.notify_waiters();
+        }
         packetization_changed
     }
 
-    fn drive_timer(&mut self, cx: &mut Context<'_>) -> bool {
+    fn drive_timer(&mut self, cx: &mut Context<'_>, datagram_expiry_remaining: &mut usize) -> bool {
         let Some(deadline) = self.inner.poll_timeout() else {
             self.timer_deadline = None;
             return false;
@@ -1492,7 +1607,8 @@ impl State {
         // deadlines.
         let now = self.runtime.now();
         if now >= deadline {
-            self.inner.handle_timeout(now);
+            self.inner
+                .handle_timeout_with_datagram_budget(now, datagram_expiry_remaining);
             self.timer_deadline = None;
             return true;
         }
@@ -1519,7 +1635,8 @@ impl State {
         }
 
         // The deadline elapsed in the window between the clock check and poll.
-        self.inner.handle_timeout(self.runtime.now());
+        self.inner
+            .handle_timeout_with_datagram_budget(self.runtime.now(), datagram_expiry_remaining);
         self.timer_deadline = None;
         true
     }
@@ -1639,6 +1756,9 @@ pub enum SendDatagramError {
 /// A batch was refused without admitting any of its datagrams.
 #[derive(Debug, Error, Clone, Eq, PartialEq)]
 pub enum SendDatagramBatchError {
+    /// The absolute native deadline elapsed before any batch entry was admitted.
+    #[error("datagram batch expired")]
+    Expired,
     /// The peer does not support receiving datagram frames.
     #[error("datagrams not supported by peer")]
     UnsupportedByPeer,
@@ -1671,3 +1791,182 @@ const MAX_TRANSMIT_DATAGRAMS: usize = 20;
 /// memory allocations when calling `poll_transmit()`. Benchmarks have shown
 /// that numbers around 10 are a good compromise.
 const MAX_TRANSMIT_SEGMENTS: usize = 10;
+
+#[cfg(all(
+    test,
+    feature = "runtime-tokio",
+    any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+))]
+#[path = "tests_quinn_expiry_hooks.rs"]
+mod tests_quinn_expiry_hooks;
+
+/// Native-capacity observation captured on one exact connection lifetime.
+///
+/// This does not reserve bytes or keep an application connection handle alive.
+/// A change permits rechecking admission; another sender may already have used
+/// the released space. Failed admission and Product refunds never advance it.
+#[derive(Clone, Debug)]
+pub struct DatagramCapacityCursor {
+    connection: std::sync::Weak<ConnectionInner>,
+    snapshot: proto::DatagramCapacitySnapshot,
+}
+
+/// Opaque identity of one native connection allocation. Holding the weak
+/// token prevents address reuse; it neither retains a connection nor conveys
+/// capacity, revision ordering, or send authority.
+#[derive(Clone, Debug)]
+pub struct DatagramCapacityIdentity {
+    connection: std::sync::Weak<ConnectionInner>,
+}
+
+impl PartialEq for DatagramCapacityIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.connection.ptr_eq(&other.connection)
+    }
+}
+impl Eq for DatagramCapacityIdentity {}
+impl std::hash::Hash for DatagramCapacityIdentity {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self.connection.as_ptr(), state);
+    }
+}
+
+impl PartialEq for DatagramCapacityCursor {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_connection(other) && self.snapshot == other.snapshot
+    }
+}
+
+impl Eq for DatagramCapacityCursor {}
+
+impl DatagramCapacityCursor {
+    /// Return the weak identity of this exact native connection allocation.
+    /// This token neither retains the connection nor grants send capacity.
+    pub fn identity(&self) -> DatagramCapacityIdentity {
+        DatagramCapacityIdentity {
+            connection: self.connection.clone(),
+        }
+    }
+
+    /// Test exact allocation lifetime, never a reusable numeric address.
+    pub fn same_connection(&self, other: &Self) -> bool {
+        self.connection.ptr_eq(&other.connection)
+    }
+
+    /// Test admission capability on the same connection, ignoring releases.
+    pub fn same_capability(&self, other: &Self) -> bool {
+        self.same_connection(other) && self.snapshot.same_capability(&other.snapshot)
+    }
+
+    /// Payload maximum from this cursor's coherent native capability sample.
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        self.snapshot.max_datagram_size()
+    }
+
+    /// Refresh under the exact owner lock after applying refusal receipts.
+    /// Unequal cached observations alone do not establish which is newer.
+    pub fn current(&self) -> Result<Self, DatagramCapacityChangeError> {
+        let owner = self
+            .connection
+            .upgrade()
+            .ok_or(DatagramCapacityChangeError::ConnectionGone)?;
+        let mut state = owner.state.lock("datagram_capacity_current");
+        if let Some(error) = &state.error {
+            return Err(DatagramCapacityChangeError::ConnectionLost(error.clone()));
+        }
+        Ok(Self {
+            connection: self.connection.clone(),
+            snapshot: state.inner.datagrams().observe_capacity(),
+        })
+    }
+
+    /// Wait for actual custody release, changed capability, or termination.
+    /// Returns a fresh exact-owner cursor. No sender or polling task is spawned.
+    pub fn changed(
+        &self,
+    ) -> impl Future<Output = Result<Self, DatagramCapacityChangeError>> + Send + 'static {
+        self.wait_for_change(false)
+    }
+
+    /// Wait for changed admission capability or termination, ignoring releases.
+    /// This is appropriate for a batch that cannot fit even in an empty queue.
+    pub fn capability_changed(
+        &self,
+    ) -> impl Future<Output = Result<Self, DatagramCapacityChangeError>> + Send + 'static {
+        self.wait_for_change(true)
+    }
+
+    fn wait_for_change(
+        &self,
+        capability_only: bool,
+    ) -> impl Future<Output = Result<Self, DatagramCapacityChangeError>> + Send + 'static {
+        let observed = self.clone();
+        async move {
+            let owner = observed
+                .connection
+                .upgrade()
+                .ok_or(DatagramCapacityChangeError::ConnectionGone)?;
+            loop {
+                // Enable first; publishers and the subsequent recheck share the
+                // native mutex. Earlier changes remain durable in the cursor.
+                let mut changed = std::pin::pin!(owner.shared.datagrams_unblocked.notified());
+                changed.as_mut().enable();
+                {
+                    let mut state = owner.state.lock("datagram_capacity_changed");
+                    if let Some(error) = &state.error {
+                        return Err(DatagramCapacityChangeError::ConnectionLost(error.clone()));
+                    }
+                    let mut datagrams = state.inner.datagrams();
+                    let unchanged = if capability_only {
+                        datagrams.capacity_capability_matches(&observed.snapshot)
+                    } else {
+                        datagrams.capacity_matches(&observed.snapshot)
+                    };
+                    if !unchanged {
+                        return Ok(Self {
+                            connection: observed.connection.clone(),
+                            snapshot: datagrams.observe_capacity(),
+                        });
+                    }
+                }
+                changed.await;
+            }
+        }
+    }
+}
+
+/// A failed native batch together with its same-lock capacity observation.
+/// Every failure admitted zero entries. Only actual changed native evidence or
+/// an independently eligible replacement can justify retrying a refusal.
+#[derive(Clone, Debug, Error)]
+#[error("{error}")]
+pub struct ObservedSendDatagramBatchError {
+    /// Existing native admission error, with unchanged meaning.
+    pub error: SendDatagramBatchError,
+    /// Exact native observation at this refusal, before releasing its lock.
+    pub capacity: DatagramCapacityCursor,
+    /// Queue charge produced by this exact atomic preflight, only for `Blocked`
+    /// or `BufferTooSmall`. Other errors carry `None`. An overflow charge has
+    /// `bytes() == None`; it is not a saturated or partial byte requirement.
+    /// This quantity is neither an admission permit nor a capacity reservation.
+    pub charge: Option<proto::DatagramBatchCharge>,
+}
+
+/// The exact connection can no longer produce usable capacity observations.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum DatagramCapacityChangeError {
+    /// No owner remains for this connection lifetime.
+    #[error("native datagram connection no longer exists")]
+    ConnectionGone,
+    /// This native connection terminated; no capacity promise is made.
+    #[error("native datagram connection lost: {0}")]
+    ConnectionLost(ConnectionError),
+}
+
+#[cfg(all(
+    test,
+    feature = "runtime-tokio",
+    any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+))]
+#[path = "tests_datagram_capacity_capability_hook.rs"]
+mod tests_datagram_capacity_capability_hook;

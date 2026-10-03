@@ -13,7 +13,9 @@ use crate::model::capacity::{
     PATH_OPEN_SCORE_BYTES, relay_lane_startup_chunk_bytes, reliable_bulk_product_windows,
 };
 use crate::model::carrier_rate_authority::CarrierRateAuthorityStamp;
-use crate::model::path::{RelayPathInstance, RelayPathKey, RelayPathProofEpoch};
+use crate::model::path::{
+    CarrierPathInstanceId, RelayPathInstance, RelayPathKey, RelayPathProofEpoch,
+};
 use crate::protocol::{PathId, PathMetricDirection, PathMetrics, UnderlayProtocol};
 use crate::runtime::path::health::{ClientPathHealthRecord, RelayPathLoadOwner};
 use crate::runtime::path::model::{
@@ -983,18 +985,28 @@ impl ClientPathContext {
         &self,
         instance: RelayPathInstance,
     ) -> Option<PathSnapshot> {
-        let path = match instance.key.underlay {
-            UnderlayProtocol::Tcp => self.tcp_path_spec(instance.key.index),
-            UnderlayProtocol::Udp => self.udp_paths.get(instance.key.index),
+        self.path_snapshot_for_carrier(instance.key, instance.path_instance_id)
+    }
+
+    /// Timing belongs to the exact carrier, independently of a reliable-stream
+    /// attachment. DATAGRAM owners must not fabricate a stream attachment ID.
+    pub(in crate::runtime) fn path_snapshot_for_carrier(
+        &self,
+        key: RelayPathKey,
+        instance: CarrierPathInstanceId,
+    ) -> Option<PathSnapshot> {
+        let path = match key.underlay {
+            UnderlayProtocol::Tcp => self.tcp_path_spec(key.index),
+            UnderlayProtocol::Udp => self.udp_paths.get(key.index),
         }?;
         let observation = self
             .state
             .health()
             .lock()
             .expect("client path health lock")
-            .path_record(instance.key)?
-            .observation_for_instance_at(instance.path_instance_id, Instant::now())?;
-        Some(path_snapshot(path, instance.key.index, observation))
+            .path_record(key)?
+            .observation_for_instance_at(instance, Instant::now())?;
+        Some(path_snapshot(path, key.index, observation))
     }
 
     pub(in crate::runtime) fn reliable_path_rtt_is_observed(&self, key: RelayPathKey) -> bool {

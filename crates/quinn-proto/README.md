@@ -44,6 +44,23 @@ the queue and still push. Admission and capacity checks here use checked
 arithmetic for both the new payload and its metadata. The peer-advertised
 maximum remains payload-only. Separate public-API tests cover both modes.
 
+Native datagram batches have atomic, non-evicting admission, with optional
+absolute send deadlines. Refusal admits none of the new batch. Deadline expiry
+releases remaining unpacketized entries, including remaining fragments after
+partial packetization; it cannot retract an encoded or transmitted packet.
+Native congestion control and pacing retain their authority. No application
+receipt, response policy or remote clock guarantee follows from native
+admission or expiry.
+
+The deadline and capacity extensions also affect untimed queue entries. In the
+validated x86-64 layout, entry metadata is 56 bytes for plain entries and 80
+bytes for timed entries, compared with the earlier 32-byte representation.
+The send budget charges this metadata as well as payload, so the same byte
+limit can hold less payload. Queue bookkeeping, expiry and capacity observation
+also have processing costs; the extensions are not a zero-cost compatibility
+layer. Optional deadline/capacity support does not itself activate MPTUNNEL's
+application retry or response-owner behavior.
+
 The production congestion controller is BBR3, maintained from Quinn PR #2481
 head `e19f9e25` and completed with the draft-06 lifecycle and recovery-scoped
 spurious-loss undo proven in standalone candidate

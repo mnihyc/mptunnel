@@ -78,6 +78,37 @@ fn quic_stream_priority(lane: TrafficClass) -> i32 {
 }
 
 impl UdpPathSendStream {
+    pub(super) fn datagram_response_source(
+        &self,
+        limits: CodecLimits,
+    ) -> Result<quic_transport::DatagramResponseSource, RuntimeError> {
+        Ok(self.stream.datagram_response_source(limits)?)
+    }
+
+    pub(super) fn datagram_flow_view(&self) -> quic_transport::DatagramFlowView {
+        self.stream.datagram_flow_view()
+    }
+
+    pub(super) fn retire_datagram_flow(
+        &mut self,
+        flow_id: DatagramFlowId,
+    ) -> Result<(), RuntimeError> {
+        self.stream.retire_datagram_flow(flow_id)?;
+        Ok(())
+    }
+
+    pub(super) fn datagram_flow_is_terminal(&self, flow_id: DatagramFlowId) -> bool {
+        self.stream.datagram_flow_is_terminal(flow_id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_transport_for_test(stream: quic_transport::SendStream) -> Self {
+        Self {
+            stream,
+            native_commitment: None,
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn native_progress_observer_for_test(
         &self,
@@ -446,24 +477,57 @@ pub(in crate::runtime) async fn udp_path_write_frame(
     udp_path_write_frames(send, std::slice::from_ref(frame), codec_limits).await
 }
 
-pub(super) async fn udp_path_write_datagram_refusal(
+pub(in crate::runtime) async fn udp_path_try_write_datagram_frame(
+    send: &mut UdpPathSendStream,
+    frame: &Frame,
+    codec_limits: CodecLimits,
+    expires_at: tokio::time::Instant,
+) -> Result<quic_transport::NativeDatagramAdmission, RuntimeError> {
+    Ok(
+        quic_transport::try_write_datagram_frame(&mut send.stream, frame, codec_limits, expires_at)
+            .await?,
+    )
+}
+
+pub(in crate::runtime) async fn udp_path_try_write_datagram_frame_observed(
+    send: &mut UdpPathSendStream,
+    frame: &Frame,
+    codec_limits: CodecLimits,
+    expires_at: tokio::time::Instant,
+) -> Result<quic_transport::ObservedNativeDatagramAdmission, RuntimeError> {
+    Ok(quic_transport::try_write_datagram_frame_observed(
+        &mut send.stream,
+        frame,
+        codec_limits,
+        expires_at,
+    )
+    .await?)
+}
+
+pub(super) fn udp_path_prepare_datagram_refusal(
     send: &mut UdpPathSendStream,
     flow_id: DatagramFlowId,
     evicted: Option<DatagramFlowId>,
     max_refusals: usize,
-    codec_limits: CodecLimits,
-) -> Result<(), RuntimeError> {
-    quic_transport::write_datagram_refusal(
+) -> Result<quic_transport::PreparedDatagramRefusal, RuntimeError> {
+    Ok(quic_transport::prepare_datagram_refusal(
         &mut send.stream,
         flow_id,
         evicted,
         max_refusals,
-        codec_limits,
-    )
-    .await?;
+    )?)
+}
+
+pub(super) async fn udp_path_write_prepared_datagram_refusal(
+    send: &mut UdpPathSendStream,
+    prepared: quic_transport::PreparedDatagramRefusal,
+    limits: CodecLimits,
+) -> Result<(), RuntimeError> {
+    quic_transport::write_prepared_datagram_refusal(&mut send.stream, prepared, limits).await?;
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn udp_path_retain_datagram_denial(
     send: &mut UdpPathSendStream,
     flow_id: DatagramFlowId,
@@ -791,6 +855,42 @@ pub(super) fn spawn_quic_path_reader(
         }
     });
     frames_rx
+}
+
+/// DATA decoder lifetime and custody survive mailbox/owner deferral. Reliable
+/// readers keep their existing API; datagram owners use this metadata variant.
+pub(super) fn spawn_quic_path_reader_with_received(
+    mut recv: UdpPathRecvStream,
+    codec_limits: CodecLimits,
+    queue_size: usize,
+) -> crate::runtime::path::received::PathFrameReceiver<RuntimeError> {
+    use crate::runtime::path::received::{InputInbox, PathFrameReceiver, ReceivedPathFrame};
+    let inbox = InputInbox::new(queue_size, codec_limits.max_payload_bytes);
+    let (frames_tx, frames_rx) = mpsc::channel(queue_size);
+    tokio::spawn(async move {
+        loop {
+            let received = tokio::select! {
+                _ = frames_tx.closed() => return,
+                received = quic_transport::read_frame_with_deadline(&mut recv.stream, codec_limits) => received.map_err(RuntimeError::from),
+            };
+            let frame = match received {
+                Ok(frame) => match inbox.admit(ReceivedPathFrame::from_quic(frame)) {
+                    Some(frame) => Ok(frame),
+                    None => continue, // Full/expired DATA cannot hide later control.
+                },
+                Err(err) if udp_path_input_finished(&err) => Err(err),
+                Err(err) if udp_path_frame_finished(&err) => {
+                    Err(RuntimeError::ReliablePathSessionClosed)
+                }
+                Err(err) => Err(err),
+            };
+            let done = frame.is_err();
+            if frames_tx.send(frame).await.is_err() || done {
+                return;
+            }
+        }
+    });
+    PathFrameReceiver::new(frames_rx)
 }
 
 #[cfg(test)]

@@ -37,6 +37,7 @@ use crate::runtime::path::model::{
     directional_startup_service_rate, path_startup_metrics, path_startup_snapshot,
 };
 use crate::runtime::path::queue::ReliablePathDrainObserver;
+use crate::runtime::path::received::ReceivedPathFrame;
 use crate::runtime::path::state::ClientTcpCarrierPublication;
 use crate::runtime::recent_ids::RecentIdCache;
 use std::future::Future;
@@ -665,12 +666,12 @@ async fn run_client_tcp_path_session_active(
                     }
                 }
             }
-            frame = connection.carrier.frames.recv() => {
+            frame = connection.carrier.frames.recv_received() => {
                 commands.withdraw_writer_ready();
                 match frame {
                     Some(Ok(frame)) => {
                         let result = match frame {
-                            Frame::PathClose { .. } if draining => Err(RuntimeError::Protocol(
+                            ReceivedPathFrame::Frame(Frame::PathClose { .. }) if draining => Err(RuntimeError::Protocol(
                                 "TCP path close preceded local drain settlement",
                             )),
                             frame if draining => match tokio::time::timeout_at(
@@ -1198,7 +1199,7 @@ async fn drain_client_tcp_path(
 
     if let Some(frame) = deferred_frame
         && match apply_client_tcp_drain_frame(
-            frame,
+            ReceivedPathFrame::Frame(frame),
             connection,
             streams,
             closed_streams,
@@ -1214,7 +1215,7 @@ async fn drain_client_tcp_path(
         return Ok(());
     }
     loop {
-        let frame = connection.carrier.frames.recv().await;
+        let frame = connection.carrier.frames.recv_received().await;
         match frame {
             Some(Ok(frame)) => {
                 match apply_client_tcp_drain_frame(
@@ -1243,7 +1244,7 @@ enum ClientTcpDrainFrameDisposition {
 }
 
 async fn apply_client_tcp_drain_frame(
-    frame: Frame,
+    frame: ReceivedPathFrame,
     connection: &mut ClientTcpPathConnection,
     streams: &mut ClientTcpPathStreams,
     closed_streams: &mut RecentIdCache<StreamId>,
@@ -1251,21 +1252,23 @@ async fn apply_client_tcp_drain_frame(
     runtime: &ClientTcpPathSessionRuntime,
 ) -> Result<ClientTcpDrainFrameDisposition, RuntimeError> {
     match frame {
-        Frame::PathClose {
+        ReceivedPathFrame::Frame(Frame::PathClose {
             path_id: close_path_id,
             reason: CloseReason::Normal,
-        } if close_path_id == connection.carrier.path_id => {
+        }) if close_path_id == connection.carrier.path_id => {
             ensure_client_tcp_drain_control_is_idle(connection)?;
             Ok(ClientTcpDrainFrameDisposition::Complete)
         }
-        Frame::PathClose {
+        ReceivedPathFrame::Frame(Frame::PathClose {
             path_id: close_path_id,
             ..
-        } if close_path_id != connection.carrier.path_id => Err(RuntimeError::Protocol(
+        }) if close_path_id != connection.carrier.path_id => Err(RuntimeError::Protocol(
             "TCP path close acknowledgment path mismatch",
         )),
-        Frame::PathClose { reason, .. } => Err(RuntimeError::RemotePathClosed(reason)),
-        Frame::PathDrain { .. } => Err(RuntimeError::Protocol(
+        ReceivedPathFrame::Frame(Frame::PathClose { reason, .. }) => {
+            Err(RuntimeError::RemotePathClosed(reason))
+        }
+        ReceivedPathFrame::Frame(Frame::PathDrain { .. }) => Err(RuntimeError::Protocol(
             "TCP client received peer path drain request",
         )),
         frame => {
@@ -1336,6 +1339,7 @@ fn reject_client_tcp_command_for_path_drain(command: ReliablePathCommand) {
         ReliablePathCommand::CancelTcpOpen { .. }
         | ReliablePathCommand::PreparedOriginal(_)
         | ReliablePathCommand::SendFrame(_)
+        | ReliablePathCommand::SendServerDatagram { .. }
         | ReliablePathCommand::ResetAndCloseStream { .. }
         | ReliablePathCommand::CloseStream(_) => {}
     }
@@ -1565,7 +1569,12 @@ async fn handle_disconnected_client_tcp_command(
                         let _ = response.send(Err(RuntimeError::PathOpenTimedOut));
                         return;
                     }
-                    if let Err(err) = state.datagrams.attach(attachment_id, frames, failure) {
+                    if let Err(err) = state.datagrams.attach(
+                        attachment_id,
+                        frames,
+                        failure,
+                        runtime.codec_limits.max_payload_bytes,
+                    ) {
                         let _ = response.send(Err(err));
                         return;
                     }
@@ -1627,6 +1636,7 @@ async fn handle_disconnected_client_tcp_command(
         ReliablePathCommand::CancelTcpOpen { .. }
         | ReliablePathCommand::PreparedOriginal(_)
         | ReliablePathCommand::SendFrame(_)
+        | ReliablePathCommand::SendServerDatagram { .. }
         | ReliablePathCommand::ResetAndCloseStream { .. }
         | ReliablePathCommand::CloseStream(_) => {}
     }

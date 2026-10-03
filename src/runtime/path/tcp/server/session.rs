@@ -7,7 +7,7 @@ use super::super::heartbeat::{
     TcpCarrierHeartbeat, TcpCarrierHeartbeatClaim, TcpCarrierHeartbeatFailure,
 };
 use super::super::io::encrypted_framed_peer_closed;
-use super::datagram::{ServerTcpDatagramEffect, ServerTcpDatagramState};
+use super::datagram::{ServerTcpDatagramEffect, ServerTcpDatagramState, ServerTcpDatagramWork};
 use super::evidence::ServerTcpEvidenceState;
 use super::ip_tunnel::ServerTcpIpTunnelState;
 use super::stream::ServerTcpStreamState;
@@ -28,10 +28,9 @@ use crate::runtime::path::commands::{
 };
 use crate::runtime::path::input::PendingMailboxFrame;
 use crate::runtime::path::prepared::PreparedOriginalClaim;
+use crate::runtime::path::received::{PathFrameReceiver, ReceivedPathFrame};
 use crate::runtime::path::server_context::ServerPathContext;
-use crate::runtime::path::{
-    ServerCarrierPathRegistration, ServerDatagramOpenRequest, ServerStreamFrameRoute,
-};
+use crate::runtime::path::{ServerCarrierPathRegistration, ServerStreamFrameRoute};
 use crate::runtime::peer_status::PeerStatusCarrier;
 use crate::transport::encrypted::EncryptedFramedTransportError;
 use std::sync::Arc;
@@ -79,15 +78,16 @@ enum ServerTcpCarrierState {
 }
 
 enum ServerTcpPathEvent {
-    Frame(Frame),
+    Frame(ReceivedPathFrame),
     Command(ReliablePathCommand),
     PeerStatusRequest(u64),
     SenderObservationDue,
     HeartbeatDue,
+    DatagramWork(ServerTcpDatagramWork),
 }
 
 enum ServerTcpPathDrainEvent {
-    Incoming(Option<Result<Frame, EncryptedFramedTransportError>>),
+    Incoming(Option<Result<ReceivedPathFrame, EncryptedFramedTransportError>>),
     Command(Option<ReliablePathCommand>),
 }
 
@@ -98,8 +98,7 @@ pub(in crate::runtime::path::tcp) struct ServerTcpPathAdmission {
     pub(in crate::runtime::path::tcp) path_id: PathId,
     pub(in crate::runtime::path::tcp) path_registration: ServerCarrierPathRegistration,
     pub(in crate::runtime::path::tcp) writer: ServerTcpWriter,
-    pub(in crate::runtime::path::tcp) path_frames:
-        mpsc::Receiver<Result<Frame, EncryptedFramedTransportError>>,
+    pub(in crate::runtime::path::tcp) path_frames: PathFrameReceiver<EncryptedFramedTransportError>,
     pub(in crate::runtime::path::tcp) native_terminal:
         Option<tokio::sync::oneshot::Receiver<EncryptedFramedTransportError>>,
     pub(in crate::runtime::path::tcp) heartbeat: Arc<TcpCarrierHeartbeat>,
@@ -120,10 +119,10 @@ pub(in crate::runtime::path::tcp) struct ServerTcpPathSession {
     streams: ServerTcpStreamState,
     commands_rx: ReliablePathCommandReceivers,
     commands_tx: ReliablePathCommandSender,
-    path_frames: mpsc::Receiver<Result<Frame, EncryptedFramedTransportError>>,
+    path_frames: PathFrameReceiver<EncryptedFramedTransportError>,
     native_terminal: Option<tokio::sync::oneshot::Receiver<EncryptedFramedTransportError>>,
     heartbeat: Arc<TcpCarrierHeartbeat>,
-    deferred_input: Option<Frame>,
+    deferred_input: Option<ReceivedPathFrame>,
     writer: ServerTcpWriter,
     peer_status: PeerStatusCarrier,
     path_registration: ServerCarrierPathRegistration,
@@ -274,6 +273,10 @@ impl ServerTcpPathSession {
 
     async fn run_active(&mut self) -> Result<(), RuntimeError> {
         loop {
+            // A deferred requalification barrier can retry without reaching
+            // event receive. Cooperate between completed writer runs, before
+            // taking deferred input or synchronously queued priority work.
+            tokio::task::coop::consume_budget().await;
             let event = if let Some(frame) = self.deferred_input.take() {
                 self.commands_rx.withdraw_writer_ready();
                 Some(ServerTcpPathEvent::Frame(frame))
@@ -303,6 +306,9 @@ impl ServerTcpPathSession {
                         &mut self.peer_status,
                         self.evidence.next_sender_observation_at(),
                     ) => event?,
+                    completion = self.datagrams.next_work() => {
+                        Some(ServerTcpPathEvent::DatagramWork(completion?))
+                    }
                     result = self.writer.native_writable(), if !may_handoff => {
                         result?;
                         // One carrier wake, not a claimed stream's wait.
@@ -340,7 +346,15 @@ impl ServerTcpPathSession {
                         ServerTcpFrameDisposition::BeginPathDrain => {
                             return self.run_path_drain().await;
                         }
-                        ServerTcpFrameDisposition::SkipCommandPoll => continue,
+                        ServerTcpFrameDisposition::SkipCommandPoll => {
+                            if matches!(
+                                self.service_ready_datagram_work().await?,
+                                ServerTcpSessionDisposition::Stop
+                            ) {
+                                return Ok(());
+                            }
+                            continue;
+                        }
                         ServerTcpFrameDisposition::Stop => return Ok(()),
                     }
                     if let Some(command) = try_recv_reliable_path_command(&mut self.commands_rx)
@@ -361,11 +375,29 @@ impl ServerTcpPathSession {
                         return Ok(());
                     }
                 }
+                ServerTcpPathEvent::DatagramWork(completion) => {
+                    let effect = self
+                        .datagrams
+                        .finish_work(&self.context, completion)
+                        .await?;
+                    if matches!(
+                        self.apply_datagram_effect(effect).await?,
+                        ServerTcpFrameDisposition::Stop
+                    ) {
+                        return Ok(());
+                    }
+                }
                 ServerTcpPathEvent::SenderObservationDue => {}
                 ServerTcpPathEvent::HeartbeatDue => match self.send_due_heartbeat().await? {
                     ServerTcpSessionDisposition::Continue => {}
                     ServerTcpSessionDisposition::Stop => return Ok(()),
                 },
+            }
+            if matches!(
+                self.service_ready_datagram_work().await?,
+                ServerTcpSessionDisposition::Stop
+            ) {
+                return Ok(());
             }
         }
     }
@@ -375,14 +407,17 @@ impl ServerTcpPathSession {
     /// the first other frame is the existing writer/input ordering boundary.
     async fn handle_ready_input(
         &mut self,
-        frame: Frame,
+        frame: ReceivedPathFrame,
     ) -> Result<ServerTcpFrameDisposition, RuntimeError> {
-        let ready = if matches!(frame, Frame::StreamAck { .. } | Frame::StreamMaxData { .. }) {
+        let ready = if matches!(
+            frame,
+            ReceivedPathFrame::Frame(Frame::StreamAck { .. } | Frame::StreamMaxData { .. })
+        ) {
             self.path_frames.len()
         } else {
             0
         };
-        let disposition = self.handle_frame(frame).await?;
+        let disposition = self.handle_received_frame(frame).await?;
         if !matches!(disposition, ServerTcpFrameDisposition::Continue) {
             return Ok(disposition);
         }
@@ -390,9 +425,13 @@ impl ServerTcpPathSession {
             // A missing or closed Product may route synchronously without a
             // channel poll. Such input must still respect cooperative service.
             tokio::task::coop::consume_budget().await;
-            match self.path_frames.try_recv() {
-                Ok(Ok(frame @ (Frame::StreamAck { .. } | Frame::StreamMaxData { .. }))) => {
-                    let disposition = self.handle_frame(frame).await?;
+            match self.path_frames.try_recv_received() {
+                Ok(Ok(
+                    frame @ ReceivedPathFrame::Frame(
+                        Frame::StreamAck { .. } | Frame::StreamMaxData { .. },
+                    ),
+                )) => {
+                    let disposition = self.handle_received_frame(frame).await?;
                     if !matches!(disposition, ServerTcpFrameDisposition::Continue) {
                         return Ok(disposition);
                     }
@@ -446,6 +485,7 @@ impl ServerTcpPathSession {
 
     async fn run_path_drain(&mut self) -> Result<(), RuntimeError> {
         self.commands_rx.withdraw_writer_ready();
+        self.datagrams.cancel_openings();
         let deadline = self
             .commands_tx
             .path_drain_signal()
@@ -476,6 +516,9 @@ impl ServerTcpPathSession {
                         &mut self.peer_status,
                         self.evidence.next_sender_observation_at(),
                     ) => event?,
+                    completion = self.datagrams.next_work() => {
+                        Some(ServerTcpPathEvent::DatagramWork(completion?))
+                    }
                 }
             };
             let Some(event) = event else {
@@ -490,12 +533,22 @@ impl ServerTcpPathSession {
                         return Ok(());
                     }
                 }
-                ServerTcpPathEvent::Frame(frame) => match self.handle_frame(frame).await? {
-                    ServerTcpFrameDisposition::Continue
-                    | ServerTcpFrameDisposition::BeginPathDrain => {}
-                    ServerTcpFrameDisposition::SkipCommandPoll => continue,
-                    ServerTcpFrameDisposition::Stop => return Ok(()),
-                },
+                ServerTcpPathEvent::Frame(frame) => {
+                    match self.handle_received_frame(frame).await? {
+                        ServerTcpFrameDisposition::Continue
+                        | ServerTcpFrameDisposition::BeginPathDrain => {}
+                        ServerTcpFrameDisposition::SkipCommandPoll => {
+                            if matches!(
+                                self.service_ready_datagram_work().await?,
+                                ServerTcpSessionDisposition::Stop
+                            ) {
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                        ServerTcpFrameDisposition::Stop => return Ok(()),
+                    }
+                }
                 ServerTcpPathEvent::PeerStatusRequest(request_id) => {
                     if matches!(
                         self.write_reply(Frame::PeerStatusRequest { request_id })
@@ -505,8 +558,26 @@ impl ServerTcpPathSession {
                         return Ok(());
                     }
                 }
+                ServerTcpPathEvent::DatagramWork(completion) => {
+                    let effect = self
+                        .datagrams
+                        .finish_work(&self.context, completion)
+                        .await?;
+                    if matches!(
+                        self.apply_datagram_effect(effect).await?,
+                        ServerTcpFrameDisposition::Stop
+                    ) {
+                        return Ok(());
+                    }
+                }
                 ServerTcpPathEvent::SenderObservationDue => {}
                 ServerTcpPathEvent::HeartbeatDue => {}
+            }
+            if matches!(
+                self.service_ready_datagram_work().await?,
+                ServerTcpSessionDisposition::Stop
+            ) {
+                return Ok(());
             }
         }
 
@@ -514,7 +585,7 @@ impl ServerTcpPathSession {
 
         loop {
             if let Some(frame) = self.deferred_input.take() {
-                match self.handle_frame(frame).await? {
+                match self.handle_received_frame(frame).await? {
                     ServerTcpFrameDisposition::Continue
                     | ServerTcpFrameDisposition::BeginPathDrain
                     | ServerTcpFrameDisposition::SkipCommandPoll => continue,
@@ -527,7 +598,7 @@ impl ServerTcpPathSession {
                 tokio::pin!(command);
                 tokio::select! {
                     biased;
-                    incoming = self.path_frames.recv() => {
+                    incoming = self.path_frames.recv_received() => {
                         ServerTcpPathDrainEvent::Incoming(incoming)
                     }
                     command = &mut command => ServerTcpPathDrainEvent::Command(command),
@@ -541,7 +612,7 @@ impl ServerTcpPathSession {
                         Some(Err(err)) => return Err(RuntimeError::Encrypted(err)),
                         None => return Ok(()),
                     };
-                    match self.handle_frame(frame).await? {
+                    match self.handle_received_frame(frame).await? {
                         ServerTcpFrameDisposition::Continue
                         | ServerTcpFrameDisposition::BeginPathDrain
                         | ServerTcpFrameDisposition::SkipCommandPoll => {}
@@ -584,6 +655,34 @@ impl ServerTcpPathSession {
         }
         let _ = self.commands_rx.finish_planned_path_retirement();
         Ok(())
+    }
+
+    async fn handle_received_frame(
+        &mut self,
+        frame: ReceivedPathFrame,
+    ) -> Result<ServerTcpFrameDisposition, RuntimeError> {
+        match frame {
+            ReceivedPathFrame::Frame(frame) => self.handle_frame(frame).await,
+            ReceivedPathFrame::Datagram(data) => {
+                #[cfg(feature = "lab-diagnostics")]
+                lab_diagnostic(
+                    "server_tcp_datagram_request_received",
+                    format_args!(
+                        "session_id={} path_id={} flow_id={} datagram_id={} payload_bytes={} remaining_ttl_ms={}",
+                        self.session_id.0,
+                        self.path_id.0,
+                        data.flow_id.0,
+                        data.datagram_id.0,
+                        data.payload.len(),
+                        data.expires_at
+                            .saturating_duration_since(tokio::time::Instant::now())
+                            .as_millis(),
+                    ),
+                );
+                let effect = self.datagrams.handle_received_data(data)?;
+                self.apply_datagram_effect(effect).await
+            }
+        }
     }
 
     async fn handle_frame(
@@ -633,25 +732,17 @@ impl ServerTcpPathSession {
             Frame::OpenDatagramFlow {
                 flow_id, target, ..
             } if self.state == ServerTcpCarrierState::Active => {
-                let ingress =
-                    self.path_registration
-                        .mpp_ingress()
-                        .ok_or(RuntimeError::Protocol(
-                            "active TCP carrier is missing its authenticated socket peer",
-                        ))?;
+                // The physical actor binds its own writer queue once into
+                // this opening capability; downstream routes cannot substitute
+                // a different sender for this authenticated registration.
+                let carrier = self
+                    .context
+                    .reliable_streams
+                    .datagram_carrier_authority(&self.path_registration)?
+                    .bind_tcp_commands(self.commands_tx.clone())?;
                 let effect = self
                     .datagrams
-                    .open(
-                        &self.context,
-                        ServerDatagramOpenRequest {
-                            session_id: self.session_id,
-                            principal_permit: self.path_registration.principal_permit().clone(),
-                            flow_id,
-                            target,
-                            commands: self.commands_tx.clone(),
-                            ingress,
-                        },
-                    )
+                    .open(&self.context, carrier.open_request(flow_id, target)?)
                     .await?;
                 self.apply_datagram_effect(effect).await
             }
@@ -679,12 +770,15 @@ impl ServerTcpPathSession {
                 );
                 let effect = self
                     .datagrams
-                    .handle_data(flow_id, datagram_id, ttl_ms, payload)
-                    .await?;
+                    .handle_data(flow_id, datagram_id, ttl_ms, payload)?;
                 self.apply_datagram_effect(effect).await
             }
             Frame::DatagramFeedback { flow_id, received } => {
-                self.datagrams.handle_feedback(flow_id, received)?;
+                self.datagrams.handle_feedback(
+                    flow_id,
+                    received,
+                    self.context.codec_limits.max_ack_ranges,
+                )?;
                 Ok(ServerTcpFrameDisposition::Continue)
             }
             Frame::DatagramClose { flow_id } => {
@@ -732,7 +826,7 @@ impl ServerTcpPathSession {
                 )? {
                     ServerStreamFrameRoute::Routed => {}
                     ServerStreamFrameRoute::Barrier(frame) => {
-                        self.deferred_input = Some(frame);
+                        self.deferred_input = Some(ReceivedPathFrame::Frame(frame));
                     }
                     ServerStreamFrameRoute::Mailbox(_) => {
                         unreachable!("requalification uses reply credit, not the Product mailbox");
@@ -1063,6 +1157,55 @@ impl ServerTcpPathSession {
                     // refusals preserve the idle epoch and defer on real change.
                     break;
                 }
+                ReliablePathCommand::SendServerDatagram {
+                    mut frame,
+                    expires_at,
+                    mut settlement,
+                } => {
+                    let Frame::DatagramData { ttl_ms, .. } = &mut frame else {
+                        self.commands_rx
+                            .release_pending_command_bytes(pending_bytes);
+                        settlement.not_admitted_because(crate::runtime::path::commands::ServerDatagramWriteRefusal::EncodingFailed);
+                        return Err(RuntimeError::Protocol(
+                            "server datagram command is not payload",
+                        ));
+                    };
+                    if !settlement.try_start(expires_at) {
+                        self.commands_rx
+                            .release_pending_command_bytes(pending_bytes);
+                        break;
+                    }
+                    *ttl_ms = expires_at
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .as_millis()
+                        .max(1)
+                        .min(u128::from(u32::MAX)) as u32;
+                    writer_pending_bytes = writer_pending_bytes.checked_add(pending_bytes).ok_or(
+                        RuntimeError::Protocol("server TCP writer transaction byte overflow"),
+                    )?;
+                    if let Err(error) = self.writer.stage_transaction_frame(frame) {
+                        settlement.not_admitted_because(crate::runtime::path::commands::ServerDatagramWriteRefusal::EncodingFailed);
+                        return Err(error);
+                    }
+                    #[cfg(feature = "lab-diagnostics")]
+                    {
+                        sent_bytes = sent_bytes.saturating_add(writer_run_bytes);
+                        sent_items = sent_items.saturating_add(1);
+                    }
+                    // Once commit starts, cancellation/early carrier stop cannot
+                    // prove zero bytes. Dropping the started guard publishes that
+                    // uncertainty; never retry a partial TCP frame on this carrier.
+                    match self
+                        .commit_transaction_respecting_deferred_input(&mut writer_pending_bytes)
+                        .await?
+                    {
+                        ServerTcpSessionDisposition::Continue => settlement.admitted(),
+                        ServerTcpSessionDisposition::Stop => {
+                            return Ok(ServerTcpSessionDisposition::Stop);
+                        }
+                    }
+                    break;
+                }
                 ReliablePathCommand::SendFrame(frame)
                     if reliable_path_frame_requires_capacity_command(&frame) =>
                 {
@@ -1274,7 +1417,7 @@ impl ServerTcpPathSession {
                     biased;
                     result = &mut write => {
                         if let Some(pending) = mailbox.take() {
-                            self.deferred_input = Some(pending.into_frame());
+                            self.deferred_input = Some(ReceivedPathFrame::Frame(pending.into_frame()));
                         }
                         break result?;
                     }
@@ -1283,7 +1426,7 @@ impl ServerTcpPathSession {
                         mailbox = None;
                         routed_frames = routed_frames.saturating_add(1);
                     }
-                    incoming = self.path_frames.recv(), if self.deferred_input.is_none() && mailbox.is_none() => {
+                    incoming = self.path_frames.recv_received(), if self.deferred_input.is_none() && mailbox.is_none() => {
                         let frame = match incoming {
                             Some(Ok(frame)) => frame,
                             Some(Err(err)) if encrypted_framed_peer_closed(&err) => {
@@ -1291,6 +1434,13 @@ impl ServerTcpPathSession {
                             }
                             Some(Err(err)) => return Err(RuntimeError::Encrypted(err)),
                             None => return Ok(ServerTcpSessionDisposition::Stop),
+                        };
+                        let frame = match frame {
+                            ReceivedPathFrame::Frame(frame) => frame,
+                            data @ ReceivedPathFrame::Datagram(_) => {
+                                self.deferred_input = Some(data);
+                                continue;
+                            }
                         };
                         let stream_id = match &frame {
                             Frame::StreamData { stream_id, .. }
@@ -1317,11 +1467,11 @@ impl ServerTcpPathSession {
                                     routed_frames = routed_frames.saturating_add(1);
                                 }
                                 ServerStreamFrameRoute::Barrier(frame) => {
-                                    self.deferred_input = Some(frame);
+                                    self.deferred_input = Some(ReceivedPathFrame::Frame(frame));
                                 }
                                 ServerStreamFrameRoute::Mailbox(pending) => mailbox = Some(pending),
                             },
-                            None => self.deferred_input = Some(frame),
+                            None => self.deferred_input = Some(ReceivedPathFrame::Frame(frame)),
                         }
                     }
                 }
@@ -1360,6 +1510,27 @@ impl ServerTcpPathSession {
         } else {
             Ok(ServerTcpSessionDisposition::Stop)
         }
+    }
+
+    async fn service_ready_datagram_work(
+        &mut self,
+    ) -> Result<ServerTcpSessionDisposition, RuntimeError> {
+        // Do not step ahead of the existing deferred input/writer barrier.
+        if self.deferred_input.is_none()
+            && let Some(completion) = self.datagrams.take_ready_work().await?
+        {
+            let effect = self
+                .datagrams
+                .finish_work(&self.context, completion)
+                .await?;
+            if matches!(
+                self.apply_datagram_effect(effect).await?,
+                ServerTcpFrameDisposition::Stop
+            ) {
+                return Ok(ServerTcpSessionDisposition::Stop);
+            }
+        }
+        Ok(ServerTcpSessionDisposition::Continue)
     }
 
     async fn apply_datagram_effect(
@@ -1427,7 +1598,7 @@ fn server_tcp_frame_is_measurement_only(frame: &Frame) -> bool {
 }
 
 async fn recv_server_tcp_path_event(
-    path_frames: &mut mpsc::Receiver<Result<Frame, EncryptedFramedTransportError>>,
+    path_frames: &mut PathFrameReceiver<EncryptedFramedTransportError>,
     commands_rx: &mut ReliablePathCommandReceivers,
     peer_status: &mut PeerStatusCarrier,
     sender_observation_at: Option<std::time::Instant>,
@@ -1450,7 +1621,7 @@ async fn recv_server_tcp_path_event(
                     return Ok(Some(ServerTcpPathEvent::PeerStatusRequest(request_id)));
                 }
             }
-            frame = path_frames.recv() => {
+            frame = path_frames.recv_received() => {
                 return match frame {
                     Some(Ok(frame)) => Ok(Some(ServerTcpPathEvent::Frame(frame))),
                     Some(Err(err)) if encrypted_framed_peer_closed(&err) => Ok(None),

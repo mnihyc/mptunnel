@@ -370,7 +370,8 @@ fn secret_utf8(bytes: Vec<u8>, purpose: &'static str) -> Result<String, CliConfi
 
 #[derive(Debug, Args)]
 pub struct SessionArgs {
-    /// Bound carrierless stream retention and graceful TCP carrier retirement.
+    /// Bound carrierless retention, graceful TCP retirement, and server UDP
+    /// response lifetime. Each response deadline starts at target receive.
     #[arg(
         long = "session-retention-timeout-s",
         global = true,

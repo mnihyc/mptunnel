@@ -29,13 +29,47 @@ pub(in crate::runtime::path::tcp) enum AuthenticatedFrameDisposition {
 /// Observes an authenticated frame and may consume it before bounded actor
 /// delivery. This is used for carrier-local control that must not wait behind
 /// an actor blocked on ordered writes.
+#[cfg(test)]
 pub(in crate::runtime::path::tcp) fn spawn_encrypted_tcp_reader_with_filtered_observer<Observe>(
-    mut reader: EncryptedTcpReader,
+    reader: EncryptedTcpReader,
     queue_size: usize,
-    mut observe: Observe,
+    observe: Observe,
 ) -> mpsc::Receiver<Result<Frame, EncryptedFramedTransportError>>
 where
     Observe: FnMut(&Frame) -> AuthenticatedFrameDisposition + Send + 'static,
+{
+    spawn_encrypted_tcp_reader_mapped(reader, queue_size, observe, |frame, _| Some(frame))
+}
+
+pub(in crate::runtime::path::tcp) fn spawn_encrypted_tcp_reader_with_received_observer<Observe>(
+    reader: EncryptedTcpReader,
+    queue_size: usize,
+    max_payload: usize,
+    observe: Observe,
+) -> crate::runtime::path::received::PathFrameReceiver<EncryptedFramedTransportError>
+where
+    Observe: FnMut(&Frame) -> AuthenticatedFrameDisposition + Send + 'static,
+{
+    use crate::runtime::path::received::{InputInbox, PathFrameReceiver, ReceivedPathFrame};
+    let inbox = InputInbox::new(queue_size, max_payload);
+    PathFrameReceiver::new(spawn_encrypted_tcp_reader_mapped(
+        reader,
+        queue_size,
+        observe,
+        move |frame, at| inbox.admit(ReceivedPathFrame::decoded_at(frame, at)),
+    ))
+}
+
+pub(in crate::runtime::path::tcp) fn spawn_encrypted_tcp_reader_mapped<Observe, T, Map>(
+    mut reader: EncryptedTcpReader,
+    queue_size: usize,
+    mut observe: Observe,
+    mut map: Map,
+) -> mpsc::Receiver<Result<T, EncryptedFramedTransportError>>
+where
+    Observe: FnMut(&Frame) -> AuthenticatedFrameDisposition + Send + 'static,
+    T: Send + 'static,
+    Map: FnMut(Frame, Option<tokio::time::Instant>) -> Option<T> + Send + 'static,
 {
     let (frames_tx, frames_rx) = mpsc::channel(queue_size);
     tokio::spawn(async move {
@@ -44,6 +78,8 @@ where
                 _ = frames_tx.closed() => break,
                 frame = reader.read_frame() => frame,
             };
+            let decoded_at =
+                matches!(&frame, Ok(Frame::DatagramData { .. })).then(tokio::time::Instant::now);
             let disposition = if let Ok(frame) = frame.as_ref() {
                 observe(frame)
             } else {
@@ -61,6 +97,13 @@ where
                 .unwrap_or(0);
             #[cfg(feature = "lab-diagnostics")]
             let started = Instant::now();
+            let frame = match frame {
+                Ok(frame) => match map(frame, decoded_at) {
+                    Some(frame) => Ok(frame),
+                    None => continue,
+                },
+                Err(error) => Err(error),
+            };
             let send_result = frames_tx.send(frame).await;
             #[cfg(feature = "lab-diagnostics")]
             lab_perf_record("runtime.tcp_reader.queue_send", started.elapsed(), bytes);
@@ -108,14 +151,15 @@ where
 
 /// Terminal-result reader with an authenticated pre-queue consume boundary.
 /// Existing terminal publication ordering is preserved for transport errors.
+#[cfg(test)]
 pub(in crate::runtime::path::tcp) fn spawn_encrypted_tcp_reader_with_filtered_terminal_result<
     Observe,
     ObserveTerminal,
 >(
-    mut reader: EncryptedTcpReader,
+    reader: EncryptedTcpReader,
     queue_size: usize,
-    mut observe: Observe,
-    mut observe_terminal: ObserveTerminal,
+    observe: Observe,
+    observe_terminal: ObserveTerminal,
 ) -> (
     mpsc::Receiver<Result<Frame, EncryptedFramedTransportError>>,
     oneshot::Receiver<EncryptedFramedTransportError>,
@@ -123,6 +167,65 @@ pub(in crate::runtime::path::tcp) fn spawn_encrypted_tcp_reader_with_filtered_te
 where
     Observe: FnMut(&Frame) -> AuthenticatedFrameDisposition + Send + 'static,
     ObserveTerminal: FnMut() + Send + 'static,
+{
+    spawn_encrypted_tcp_reader_terminal_mapped(
+        reader,
+        queue_size,
+        observe,
+        observe_terminal,
+        |frame, _| Some(frame),
+    )
+}
+
+pub(in crate::runtime::path::tcp) fn spawn_encrypted_tcp_reader_with_received_terminal_result<
+    Observe,
+    ObserveTerminal,
+>(
+    reader: EncryptedTcpReader,
+    queue_size: usize,
+    max_payload: usize,
+    observe: Observe,
+    observe_terminal: ObserveTerminal,
+) -> (
+    crate::runtime::path::received::PathFrameReceiver<EncryptedFramedTransportError>,
+    oneshot::Receiver<EncryptedFramedTransportError>,
+)
+where
+    Observe: FnMut(&Frame) -> AuthenticatedFrameDisposition + Send + 'static,
+    ObserveTerminal: FnMut() + Send + 'static,
+{
+    use crate::runtime::path::received::{InputInbox, PathFrameReceiver, ReceivedPathFrame};
+    let inbox = InputInbox::new(queue_size, max_payload);
+    let (frames, terminal) = spawn_encrypted_tcp_reader_terminal_mapped(
+        reader,
+        queue_size,
+        observe,
+        observe_terminal,
+        move |frame, at| inbox.admit(ReceivedPathFrame::decoded_at(frame, at)),
+    );
+    (PathFrameReceiver::new(frames), terminal)
+}
+
+pub(in crate::runtime::path::tcp) fn spawn_encrypted_tcp_reader_terminal_mapped<
+    Observe,
+    ObserveTerminal,
+    T,
+    Map,
+>(
+    mut reader: EncryptedTcpReader,
+    queue_size: usize,
+    mut observe: Observe,
+    mut observe_terminal: ObserveTerminal,
+    mut map: Map,
+) -> (
+    mpsc::Receiver<Result<T, EncryptedFramedTransportError>>,
+    oneshot::Receiver<EncryptedFramedTransportError>,
+)
+where
+    Observe: FnMut(&Frame) -> AuthenticatedFrameDisposition + Send + 'static,
+    ObserveTerminal: FnMut() + Send + 'static,
+    T: Send + 'static,
+    Map: FnMut(Frame, Option<tokio::time::Instant>) -> Option<T> + Send + 'static,
 {
     let (frames_tx, frames_rx) = mpsc::channel(queue_size);
     let (terminal_tx, terminal_rx) = oneshot::channel();
@@ -134,6 +237,8 @@ where
             };
             match frame {
                 Ok(frame) => {
+                    let decoded_at = matches!(&frame, Frame::DatagramData { .. })
+                        .then(tokio::time::Instant::now);
                     if observe(&frame) == AuthenticatedFrameDisposition::Consume {
                         continue;
                     }
@@ -141,6 +246,9 @@ where
                     let bytes = reliable_path_frame_pacing_bytes(&frame);
                     #[cfg(feature = "lab-diagnostics")]
                     let started = Instant::now();
+                    let Some(frame) = map(frame, decoded_at) else {
+                        continue;
+                    };
                     let send_result = frames_tx.send(Ok(frame)).await;
                     #[cfg(feature = "lab-diagnostics")]
                     lab_perf_record("runtime.tcp_reader.queue_send", started.elapsed(), bytes);
@@ -352,5 +460,80 @@ mod tests {
                 .expect("actor queue retains decoded frame"),
             Ok(Frame::Ping { nonce: 91 })
         ));
+    }
+}
+
+#[cfg(test)]
+mod received_tests {
+    use super::*;
+    use crate::protocol::codec::CodecLimits;
+    use crate::protocol::{DatagramFlowId, DatagramId};
+    use crate::runtime::path::received::ReceivedPathFrame;
+    use crate::transport::encrypted::EncryptedFramedStream;
+    use bytes::Bytes;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn decoded_tcp_data_held_outside_mailbox_keeps_credit_and_drops_new_to_expose_control() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, server) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let client_tls = crate::transport::encrypted::test_client_tls_config();
+        let server_tls = crate::transport::encrypted::test_server_tls_config();
+        let limits = CodecLimits::default();
+        let (client, server) = tokio::join!(
+            EncryptedFramedStream::connect(client.unwrap(), &client_tls, limits),
+            EncryptedFramedStream::accept(server.unwrap().0, &server_tls, limits)
+        );
+        let mut client = client.unwrap();
+        let (reader, _writer) = server.unwrap().split().unwrap();
+        let mut frames = spawn_encrypted_tcp_reader_with_received_observer(
+            reader,
+            1,
+            limits.max_payload_bytes,
+            |_| AuthenticatedFrameDisposition::Forward,
+        );
+        let data = |id| Frame::DatagramData {
+            flow_id: DatagramFlowId(1),
+            datagram_id: DatagramId(id),
+            ttl_ms: 5_000,
+            payload: Bytes::from_static(b"data"),
+        };
+        client.write_frame(&data(1)).await.unwrap();
+        client.flush().await.unwrap();
+        let held = tokio::time::timeout(Duration::from_secs(5), frames.recv_received())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&held, ReceivedPathFrame::Datagram(data) if data.datagram_id == DatagramId(1))
+        );
+        client.write_frame(&data(2)).await.unwrap();
+        client.write_frame(&Frame::Ping { nonce: 3 }).await.unwrap();
+        client.flush().await.unwrap();
+        let control = tokio::time::timeout(Duration::from_secs(5), frames.recv_received())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(control, ReceivedPathFrame::Frame(Frame::Ping { nonce: 3 })),
+            "dequeue must not refund DATA credit; new DATA cannot hide following control"
+        );
+        drop(held);
+        client.write_frame(&data(4)).await.unwrap();
+        client.flush().await.unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(5), frames.recv_received())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(next, ReceivedPathFrame::Datagram(data) if data.datagram_id == DatagramId(4))
+        );
     }
 }

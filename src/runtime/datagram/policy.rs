@@ -43,18 +43,44 @@ pub(in crate::runtime) fn datagram_remaining_ttl_ms(expires_at: tokio::time::Ins
     remaining.as_millis().max(1).min(u128::from(u32::MAX)) as u32
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum DatagramLocalRefusal {
+    QueuePressure,
+    QueueTooSmall,
+    PacketTooLarge,
+}
+
+impl DatagramLocalRefusal {
+    pub(in crate::runtime) fn description(self) -> &'static str {
+        match self {
+            Self::QueuePressure => "native datagram queue is occupied",
+            Self::QueueTooSmall => "whole datagram exceeds native queue capacity",
+            Self::PacketTooLarge => "datagram exceeds native packetization limits",
+        }
+    }
+}
+
 pub(in crate::runtime) enum DatagramPathSendError {
+    /// A bounded local refusal. It grants no carrier or endpoint failure authority.
+    NotAdmitted(DatagramLocalRefusal),
+    /// Payload custody crossed an asynchronous writer; its outcome is not provably zero.
+    EmissionUncertain(RuntimeError),
     PayloadLimitExceeded {
         limit: usize,
     },
     Timeout,
     /// QUIC Product-open settlement already applied its endpoint/exact scope.
     /// The association may reselect, but must not publish a second failure.
+    #[cfg(test)]
     UdpPathOpen(RuntimeError),
     Runtime(RuntimeError),
 }
 
 impl DatagramPathSendError {
+    pub(in crate::runtime) fn may_have_emitted(&self) -> bool {
+        matches!(self, Self::EmissionUncertain(_))
+    }
+
     pub(in crate::runtime) fn runtime(source: RuntimeError) -> Self {
         Self::Runtime(source)
     }

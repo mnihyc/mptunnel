@@ -2,139 +2,6 @@ use super::*;
 use crate::model::path::next_carrier_path_instance_id;
 use crate::runtime::path::{ClientPathHealth, ClientPathHealthRecord};
 
-fn remote_metrics() -> PathMetrics {
-    PathMetrics {
-        path_id: PathId(0),
-        underlay: UnderlayProtocol::Udp,
-        direction: crate::protocol::PathMetricDirection::ServerToClient,
-        metric_epoch: 1,
-        metric_age_us: 0,
-        rate_valid_for_us: 1_000_000,
-        rate_observed: true,
-        srtt_us: 20_000,
-        rttvar_us: 2_000,
-        jitter_us: 2_000,
-        delivery_rate_bps: 80_000_000,
-        pacing_rate_bps: 100_000_000,
-        pacing_rate_observed: true,
-        loss_ppm: 0,
-        ecn_ppm: 0,
-        loss_observed: false,
-        ecn_observed: false,
-        bytes_in_flight_observed: true,
-        queue_observed: true,
-        bytes_in_flight: 0,
-        queue_bytes: 0,
-        inflight_limit_bytes: 512 * 1024,
-        inflight_hi_bytes: 512 * 1024,
-        confidence_ppm: 1_000_000,
-        app_limited: false,
-        has_ack_derived_data_sample: true,
-        data_sample_count: 8,
-        data_sample_bytes: 512 * 1024,
-        approximate_metrics: 0,
-    }
-}
-
-fn request_direction_remote_metrics() -> PathMetrics {
-    PathMetrics {
-        direction: crate::protocol::PathMetricDirection::ClientToServer,
-        ..remote_metrics()
-    }
-}
-
-#[test]
-fn remote_response_sender_metrics_do_not_become_client_request_evidence() {
-    assert!(remote_path_metrics_observation(remote_metrics()).is_none());
-}
-
-#[test]
-fn remote_path_metrics_rate_expires_at_advertised_remaining_budget_boundary() {
-    let metrics = request_direction_remote_metrics();
-
-    let received_at = Instant::now();
-    let near_boundary = remote_path_metrics_observation_at(
-        PathMetrics {
-            metric_age_us: u32::MAX,
-            rate_valid_for_us: 1,
-            ..metrics
-        },
-        received_at,
-    )
-    .expect("same-direction peer advisory");
-    assert!(near_boundary.rate_sample.is_some());
-    assert_eq!(
-        near_boundary.rate_sample_expires_at,
-        Some(received_at + Duration::from_micros(1))
-    );
-    let mut health = ClientPathHealthRecord::default();
-    health.mark_udp_datagram_feedback_at(near_boundary, received_at);
-    assert!(
-        health
-            .observation_at(received_at + Duration::from_nanos(999))
-            .measured_rate_bps
-            .is_some()
-    );
-    assert_eq!(
-        health
-            .observation_at(received_at + Duration::from_micros(1))
-            .measured_rate_bps,
-        None,
-        "receipt must preserve only the source sample's remaining lifetime"
-    );
-    assert!(
-        remote_path_metrics_observation_at(
-            PathMetrics {
-                metric_age_us: 0,
-                rate_valid_for_us: 0,
-                ..metrics
-            },
-            received_at,
-        )
-        .expect("same-direction peer advisory")
-        .rate_sample
-        .is_none(),
-        "an incoming stale advisory rate cannot be reborn as a fresh local one-second sample"
-    );
-}
-
-#[test]
-fn remote_path_metrics_missing_loss_is_unknown_not_observed_zero() {
-    let metrics = request_direction_remote_metrics();
-    assert_eq!(
-        remote_path_metrics_observation(metrics)
-            .expect("same-direction peer advisory")
-            .loss_rate,
-        None
-    );
-    assert_eq!(
-        remote_path_metrics_observation(PathMetrics {
-            loss_observed: true,
-            loss_ppm: 0,
-            ..metrics
-        })
-        .expect("same-direction peer advisory")
-        .loss_rate,
-        Some(0.0),
-        "canonical observed zero remains distinct from absent loss"
-    );
-}
-
-#[test]
-fn remote_ack_reachability_without_sample_volume_is_not_rate_capacity() {
-    let metrics = request_direction_remote_metrics();
-    let observation = remote_path_metrics_observation(PathMetrics {
-        data_sample_count: 0,
-        data_sample_bytes: 0,
-        approximate_metrics: 0,
-        ..metrics
-    })
-    .expect("same-direction peer advisory");
-    assert_eq!(observation.rtt, Duration::from_millis(20));
-    assert!(observation.rate_sample.is_none());
-    assert_eq!(observation.rate_sample_expires_at, None);
-}
-
 #[test]
 fn quic_datagram_status_uses_the_spawning_carrier_instance_fence() {
     let state = ClientPathState::new(ClientPathHealth::new(
@@ -220,4 +87,154 @@ fn quic_datagram_status_rejects_a_different_wire_path_id() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn datagram_receipt_batch_retires_all_covered_ids_with_one_deterministic_elapsed_sample() {
+    let now = Instant::now();
+    let records = [
+        (1, 1, 200, 100, true, 1_000),
+        (1, 2, 20, 200, true, 1_000),
+        (1, 3, 20, 65_000, true, 1_000),
+        (1, 4, 1, 100, false, 1_000), // ambiguous newer copy cannot win timing
+        (2, 1, 5, 100, true, 1_000),  // independent live flow
+        (3, 1, 300, 100, true, 100),  // unrelated expiry is not native loss
+    ];
+    for reverse_records in [false, true] {
+        for reverse_ranges in [false, true] {
+            let mut evidence = SentDatagramEvidence::new(MuxLimits::default());
+            let mut inputs = records.to_vec();
+            if reverse_records {
+                inputs.reverse();
+            }
+            for (flow, id, age_ms, bytes, sample_rtt, ttl_ms) in inputs {
+                evidence.insert(
+                    (DatagramFlowId(flow), DatagramId(id)),
+                    SentDatagram {
+                        sent_at: now - Duration::from_millis(age_ms),
+                        bytes,
+                        ttl: Duration::from_millis(ttl_ms),
+                        sample_rtt,
+                    },
+                );
+            }
+            let mut ranges = vec![
+                OffsetRange { start: 1, end: 3 },
+                OffsetRange { start: 2, end: 5 }, // overlapping coverage is still once
+            ];
+            if reverse_ranges {
+                ranges.reverse();
+            }
+            let mut previous = Some(Duration::from_millis(40));
+            let observation = retire_datagram_feedback_observation(
+                &mut evidence,
+                &mut previous,
+                DatagramFlowId(1),
+                &ranges,
+                now,
+            )
+            .expect("unambiguous positive receipt");
+            assert_eq!(observation.rtt, Duration::from_millis(20));
+            assert_eq!(observation.jitter, Duration::from_millis(20));
+            assert_eq!(previous, Some(Duration::from_millis(20)));
+            assert_eq!(observation.loss_rate, None);
+            assert!(observation.rate_sample.is_none());
+            assert_eq!(observation.rate_sample_expires_at, None);
+            assert_eq!(
+                evidence.keys().copied().collect::<Vec<_>>(),
+                vec![(DatagramFlowId(2), DatagramId(1))],
+                "all covered identities retire, including ambiguous copies; unrelated live work remains"
+            );
+            assert_eq!(evidence.bytes, 100);
+            assert!(
+                retire_datagram_feedback_observation(
+                    &mut evidence,
+                    &mut previous,
+                    DatagramFlowId(1),
+                    &ranges,
+                    now + Duration::from_millis(1),
+                )
+                .is_none()
+            );
+            assert_eq!(
+                previous,
+                Some(Duration::from_millis(20)),
+                "duplicate ACK has no new timing"
+            );
+        }
+    }
+}
+
+#[test]
+fn ambiguous_or_expired_datagram_receipt_retires_evidence_without_inventing_a_sample() {
+    let now = Instant::now();
+    let mut evidence = SentDatagramEvidence::new(MuxLimits::default());
+    for (id, sample_rtt, ttl) in [
+        (1, false, Duration::from_secs(1)),
+        (2, true, Duration::from_millis(10)),
+    ] {
+        evidence.insert(
+            (DatagramFlowId(1), DatagramId(id)),
+            SentDatagram {
+                sent_at: now - Duration::from_millis(10),
+                bytes: 7,
+                ttl,
+                sample_rtt,
+            },
+        );
+    }
+    let mut previous = Some(Duration::from_millis(40));
+    assert!(
+        retire_datagram_feedback_observation(
+            &mut evidence,
+            &mut previous,
+            DatagramFlowId(1),
+            &[OffsetRange { start: 1, end: 3 }],
+            now,
+        )
+        .is_none()
+    );
+    assert_eq!(evidence.keys().count(), 0);
+    assert_eq!(evidence.bytes, 0);
+    assert_eq!(previous, Some(Duration::from_millis(40)));
+    // The session still returns DatagramSessionEvent::Feedback irrespective of
+    // this optional sample; association logical retirement is not gated on RTT.
+}
+
+#[test]
+fn empty_datagram_positive_receipt_keeps_submillisecond_elapsed_and_current_instance_liveness() {
+    let now = Instant::now();
+    let mut evidence = SentDatagramEvidence::new(MuxLimits::default());
+    evidence.insert(
+        (DatagramFlowId(1), DatagramId(1)),
+        SentDatagram {
+            sent_at: now - Duration::from_micros(25),
+            bytes: 0,
+            ttl: Duration::from_secs(1),
+            sample_rtt: true,
+        },
+    );
+    let observation = retire_datagram_feedback_observation(
+        &mut evidence,
+        &mut None,
+        DatagramFlowId(1),
+        &[OffsetRange { start: 1, end: 2 }],
+        now,
+    )
+    .unwrap();
+    assert_eq!(observation.rtt, Duration::from_micros(25));
+    assert_eq!(observation.loss_rate, None);
+    assert!(observation.rate_sample.is_none());
+    let original = next_carrier_path_instance_id();
+    let replacement = next_carrier_path_instance_id();
+    let mut health = ClientPathHealthRecord::default();
+    health.install_peer_usage(original, 0, PathUsage::Available);
+    health.install_peer_usage(replacement, 0, PathUsage::Available);
+    assert!(!health.mark_udp_datagram_feedback_for_instance(original, observation));
+    assert_eq!(health.measured_srtt_ms, None);
+    assert!(health.mark_udp_datagram_feedback_for_instance(replacement, observation));
+    assert_eq!(health.measured_srtt_ms, Some(0.025));
+    assert!(health.measured_jitter_ms.is_some());
+    assert_eq!(health.measured_rate_bps, None);
+    assert_eq!(health.measured_loss_rate, None);
 }

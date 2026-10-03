@@ -9,8 +9,8 @@ use crate::protocol::codec::CodecLimits;
 use crate::protocol::{DatagramFlowId, DatagramId, Frame, IpPacketId, IpTunnelId};
 use bytes::{Buf, Bytes};
 use quinn::Connection;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -31,6 +31,7 @@ pub(super) use ip_observation::{IpEventKind, IpRejectReason, NativeIpTestObserva
 #[derive(Debug)]
 struct Route {
     generation: u64,
+    retired: Arc<AtomicBool>,
     tx: mpsc::Sender<BudgetedPacket>,
     ip_tx: Option<mpsc::UnboundedSender<BudgetedPacket>>,
 }
@@ -59,7 +60,8 @@ struct HubState {
     max_buffered_bytes: usize,
     max_routes: usize,
     max_pending_packets_per_route: usize,
-    active_reassemblies: AtomicUsize,
+    reassemblies: Mutex<ReassemblyPool>,
+    max_payload_bytes: usize,
     max_active_reassemblies: usize,
     dropped_packets: AtomicU64,
 }
@@ -83,18 +85,18 @@ pub(super) struct NativeDatagramSender {
 pub(super) struct NativeDatagramReceiver {
     request_stream_id: u64,
     generation: u64,
+    retired: Arc<AtomicBool>,
     state: Arc<HubState>,
     rx: mpsc::Receiver<BudgetedPacket>,
     ip_rx: Option<mpsc::UnboundedReceiver<BudgetedPacket>>,
-    reassemblies: HashMap<(DatagramFlowId, DatagramId), Reassembly>,
-    ip_reassemblies: HashMap<(IpTunnelId, IpPacketId), IpReassembly>,
 }
 
 #[derive(Debug)]
 pub(super) struct NativeReceivedFrame {
     pub(super) frame: Frame,
-    /// Receiver-owned bound for a native IP packet that overtook the reliable
-    /// tunnel-ready transition. UDP datagrams retain their wire TTL instead.
+    /// Receiver-owned absolute expiry: the first UDP fragment's lifetime, or
+    /// the IP packet's bound while it overtakes reliable tunnel readiness.
+    /// This survives reassembly and reliable-association deferral.
     pub(super) association_deadline: Option<Instant>,
 }
 
@@ -115,7 +117,7 @@ impl Drop for BudgetedPacket {
 
 #[derive(Debug)]
 struct Reassembly {
-    _permit: ReassemblyPermit,
+    admitted_at: Instant,
     deadline: Instant,
     ttl_ms: u32,
     total_len: usize,
@@ -138,7 +140,7 @@ struct Fragment {
 
 #[derive(Debug)]
 struct IpReassembly {
-    _permit: ReassemblyPermit,
+    admitted_at: Instant,
     deadline: Instant,
     total_len: usize,
     received_len: usize,
@@ -157,16 +159,193 @@ struct IpFragment {
     deadline: Instant,
 }
 
-#[derive(Debug)]
-struct ReassemblyPermit {
-    state: Arc<HubState>,
+// Exact pool custody includes kind and registration generation. Byte custody
+// can leave the pool, so only that budget retains its shared atomic counter.
+type UdpAssemblyKey = (u64, u64, DatagramFlowId, DatagramId);
+type IpAssemblyKey = (u64, u64, IpTunnelId, IpPacketId);
+type AssemblyOwner = (u64, u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AssemblyKey {
+    Udp(UdpAssemblyKey),
+    Ip(IpAssemblyKey),
 }
 
-impl Drop for ReassemblyPermit {
-    fn drop(&mut self) {
-        self.state
-            .active_reassemblies
-            .fetch_sub(1, Ordering::AcqRel);
+impl AssemblyKey {
+    fn owner(self) -> AssemblyOwner {
+        match self {
+            Self::Udp(key) => (key.0, key.1),
+            Self::Ip(key) => (key.0, key.1),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum PartialAssembly {
+    Udp(Reassembly),
+    Ip(IpReassembly),
+}
+
+#[derive(Debug, Default)]
+struct ReassemblyPool {
+    udp: HashMap<UdpAssemblyKey, Reassembly>,
+    ip: HashMap<IpAssemblyKey, IpReassembly>,
+    // Exact entries, never lazy tombstones. This length is the shared partial
+    // count authority; no independent counter/permit can diverge or own us.
+    age: BTreeSet<(Instant, AssemblyKey)>,
+    deadlines: HashMap<AssemblyOwner, BTreeSet<(Instant, AssemblyKey)>>,
+}
+
+impl ReassemblyPool {
+    fn index_insert(&mut self, key: AssemblyKey, admitted_at: Instant, deadline: Instant) {
+        assert!(
+            self.age.insert((admitted_at, key)),
+            "one age entry per partial"
+        );
+        assert!(
+            self.deadlines
+                .entry(key.owner())
+                .or_default()
+                .insert((deadline, key)),
+            "one deadline entry per partial"
+        );
+    }
+
+    fn index_remove(&mut self, key: AssemblyKey, admitted_at: Instant, deadline: Instant) {
+        assert!(
+            self.age.remove(&(admitted_at, key)),
+            "exact partial age exists"
+        );
+        let deadlines = self
+            .deadlines
+            .get_mut(&key.owner())
+            .expect("partial owner exists");
+        assert!(
+            deadlines.remove(&(deadline, key)),
+            "exact partial deadline exists"
+        );
+        if deadlines.is_empty() {
+            self.deadlines.remove(&key.owner());
+        }
+    }
+
+    fn insert_udp(&mut self, key: UdpAssemblyKey, entry: Reassembly) {
+        self.index_insert(AssemblyKey::Udp(key), entry.admitted_at, entry.deadline);
+        assert!(
+            self.udp.insert(key, entry).is_none(),
+            "new UDP partial identity"
+        );
+    }
+
+    fn insert_ip(&mut self, key: IpAssemblyKey, entry: IpReassembly) {
+        self.index_insert(AssemblyKey::Ip(key), entry.admitted_at, entry.deadline);
+        assert!(
+            self.ip.insert(key, entry).is_none(),
+            "new IP partial identity"
+        );
+    }
+
+    fn remove_udp(&mut self, key: UdpAssemblyKey) -> Option<Reassembly> {
+        let entry = self.udp.remove(&key)?;
+        self.index_remove(AssemblyKey::Udp(key), entry.admitted_at, entry.deadline);
+        Some(entry)
+    }
+
+    fn remove_ip(&mut self, key: IpAssemblyKey) -> Option<IpReassembly> {
+        let entry = self.ip.remove(&key)?;
+        self.index_remove(AssemblyKey::Ip(key), entry.admitted_at, entry.deadline);
+        Some(entry)
+    }
+
+    fn remove(&mut self, key: AssemblyKey) -> Option<PartialAssembly> {
+        match key {
+            AssemblyKey::Udp(key) => self.remove_udp(key).map(PartialAssembly::Udp),
+            AssemblyKey::Ip(key) => self.remove_ip(key).map(PartialAssembly::Ip),
+        }
+    }
+
+    fn shorten_deadline(&mut self, key: AssemblyKey, deadline: Instant) {
+        let old = match key {
+            AssemblyKey::Udp(key) => self.udp.get(&key).expect("UDP partial exists").deadline,
+            AssemblyKey::Ip(key) => self.ip.get(&key).expect("IP partial exists").deadline,
+        };
+        if deadline >= old {
+            return;
+        }
+        let deadlines = self
+            .deadlines
+            .get_mut(&key.owner())
+            .expect("partial owner exists");
+        assert!(deadlines.remove(&(old, key)), "exact old deadline exists");
+        assert!(
+            deadlines.insert((deadline, key)),
+            "new exact deadline entry"
+        );
+        match key {
+            AssemblyKey::Udp(key) => {
+                self.udp.get_mut(&key).expect("UDP partial exists").deadline = deadline
+            }
+            AssemblyKey::Ip(key) => {
+                self.ip.get_mut(&key).expect("IP partial exists").deadline = deadline
+            }
+        }
+    }
+
+    fn evict_oldest(&mut self, state: &HubState) -> bool {
+        let Some((_, key)) = self.age.first().copied() else {
+            return false;
+        };
+        let entry = self.remove(key).expect("indexed partial exists");
+        let dropped_parts = match &entry {
+            PartialAssembly::Udp(entry) => entry.parts.iter().filter(|part| part.is_some()).count(),
+            PartialAssembly::Ip(entry) => entry.parts.iter().filter(|part| part.is_some()).count(),
+        };
+        // Actual buffers leave custody now; no revoked payload waits in idle
+        // receivers. The index has no native buffers/leases of its own.
+        drop(entry);
+        state
+            .dropped_packets
+            .fetch_add(dropped_parts as u64, Ordering::Relaxed);
+        true
+    }
+
+    fn make_room(&mut self, state: &HubState) -> bool {
+        while self.age.len() >= state.max_active_reassemblies {
+            if !self.evict_oldest(state) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn next_expiry(&self, owner: AssemblyOwner) -> Option<Instant> {
+        self.deadlines
+            .get(&owner)?
+            .first()
+            .map(|(deadline, _)| *deadline)
+    }
+
+    fn remove_expired(
+        &mut self,
+        owner: AssemblyOwner,
+        now: Instant,
+    ) -> Option<(AssemblyKey, PartialAssembly)> {
+        let (deadline, key) = self.deadlines.get(&owner)?.first().copied()?;
+        if deadline > now {
+            return None;
+        }
+        Some((key, self.remove(key).expect("indexed partial exists")))
+    }
+
+    fn clear_owner(&mut self, stream: u64, generation: u64) {
+        while let Some(key) = self
+            .deadlines
+            .get(&(stream, generation))
+            .and_then(|deadlines| deadlines.first())
+            .map(|(_, key)| *key)
+        {
+            drop(self.remove(key).expect("indexed partial exists"));
+        }
     }
 }
 
@@ -176,6 +355,7 @@ impl NativeDatagramHub {
         max_buffered_bytes: usize,
         max_routes: usize,
         route_queue: usize,
+        max_payload_bytes: usize,
     ) -> Self {
         let state = Arc::new(HubState {
             #[cfg(test)]
@@ -186,7 +366,8 @@ impl NativeDatagramHub {
             max_buffered_bytes: max_buffered_bytes.max(1),
             max_routes: max_routes.max(1),
             max_pending_packets_per_route: route_queue.max(1),
-            active_reassemblies: AtomicUsize::new(0),
+            reassemblies: Mutex::new(ReassemblyPool::default()),
+            max_payload_bytes,
             max_active_reassemblies: (max_buffered_bytes / 1_200).clamp(16, 256),
             dropped_packets: AtomicU64::new(0),
         });
@@ -222,6 +403,7 @@ impl NativeDatagramHub {
     ) -> Result<NativeDatagramReceiver, QuicCarrierError> {
         let generation = self.state.next_generation.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(self.route_queue);
+        let retired = Arc::new(AtomicBool::new(false));
         let mut routing = self
             .state
             .routing
@@ -245,10 +427,13 @@ impl NativeDatagramHub {
         // Publish the active route only after the pre-route queue is drained
         // while holding the same lock used by the router. A newly arriving
         // packet therefore cannot jump ahead of the retained first flight.
-        routing.active.insert(
+        replace_active_route(
+            &self.state,
+            &mut routing,
             request_stream_id,
             Route {
                 generation,
+                retired: retired.clone(),
                 tx,
                 ip_tx: None,
             },
@@ -257,11 +442,10 @@ impl NativeDatagramHub {
         Ok(NativeDatagramReceiver {
             request_stream_id,
             generation,
+            retired,
             state: self.state.clone(),
             rx,
             ip_rx: None,
-            reassemblies: HashMap::new(),
-            ip_reassemblies: HashMap::new(),
         })
     }
 
@@ -277,6 +461,19 @@ impl NativeDatagramHub {
             routing.pending.len(),
             self.state.dropped_packets.load(Ordering::Acquire),
         )
+    }
+}
+
+fn replace_active_route(
+    state: &HubState,
+    routing: &mut RoutingTable,
+    request_stream_id: u64,
+    route: Route,
+) {
+    if let Some(previous) = routing.active.insert(request_stream_id, route) {
+        let mut pool = state.reassemblies.lock().expect("native partial pool lock");
+        previous.retired.store(true, Ordering::Release);
+        pool.clear_owner(request_stream_id, previous.generation);
     }
 }
 
@@ -308,6 +505,199 @@ fn make_room_for_active_route(state: &HubState, routing: &mut RoutingTable) -> b
             .fetch_add(packets.len() as u64, Ordering::Relaxed);
     }
     true
+}
+
+/// Whole-message native admission, distinct from transmission or peer receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeDatagramAdmission {
+    Admitted,
+    Blocked,
+    QueueTooSmall,
+    TooLarge,
+    Expired,
+}
+
+/// Immutable framing geometry minted by the exact native H3 sender.
+///
+/// Retains only a weak native cursor, validated request identity and codec
+/// limit. It grants no output authority and reserves no Product/native bytes.
+#[derive(Debug, Clone)]
+pub struct NativeDatagramEncodingGeometry {
+    quarter_stream_id: u64,
+    max_payload_bytes: usize,
+    sizing_capacity: quinn::DatagramCapacityCursor,
+}
+
+impl NativeDatagramEncodingGeometry {
+    /// Exact writer framing identity, independent of release/capability state.
+    /// A new sizing cursor from this writer must not be confused with another
+    /// H3 request on the same native connection or different codec limits.
+    pub fn same_framing(&self, other: &Self) -> bool {
+        self.quarter_stream_id == other.quarter_stream_id
+            && self.max_payload_bytes == other.max_payload_bytes
+            && self.sizing_capacity.same_connection(&other.sizing_capacity)
+    }
+
+    /// Capability actually used when this geometry was captured. A later
+    /// atomic refusal has its own same-lock cursor and may differ.
+    pub fn sizing_capacity(&self) -> &quinn::DatagramCapacityCursor {
+        &self.sizing_capacity
+    }
+
+    /// Recompute prospective encoding with fresh evidence from the same exact
+    /// native connection. This quantity is never a positive admission promise.
+    pub fn plan(
+        &self,
+        payload_bytes: usize,
+        capacity: &quinn::DatagramCapacityCursor,
+    ) -> Result<NativeDatagramEncodingPlan, NativeDatagramPlanRefusal> {
+        if !self.sizing_capacity.same_connection(capacity) {
+            return Err(NativeDatagramPlanRefusal::WrongConnection);
+        }
+        NativeDatagramEncodingPlan::new(
+            self.quarter_stream_id,
+            self.max_payload_bytes,
+            payload_bytes,
+            capacity
+                .max_datagram_size()
+                .ok_or(NativeDatagramPlanRefusal::Unavailable)?,
+        )
+    }
+}
+
+/// Structural planning outcomes, distinct from occupied native queue bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeDatagramPlanRefusal {
+    WrongConnection,
+    Unavailable,
+    PayloadLimit,
+    FragmentPayload,
+    FragmentCount,
+    LengthOverflow,
+}
+
+/// Checked plan used by the production encoder itself. No payload or native
+/// owner is retained; all fields are immutable and private.
+#[derive(Debug, Clone)]
+pub struct NativeDatagramEncodingPlan {
+    quarter_stream_id_bytes: [u8; 8],
+    quarter_stream_id_len: usize,
+    payload_len: u32,
+    fragment_payload_bytes: usize,
+    fragment_count: u16,
+    encoded_bytes: usize,
+    timed_charge: quinn::DatagramBatchCharge,
+}
+
+impl NativeDatagramEncodingPlan {
+    fn new(
+        quarter_stream_id: u64,
+        max_payload_bytes: usize,
+        payload_bytes: usize,
+        maximum: usize,
+    ) -> Result<Self, NativeDatagramPlanRefusal> {
+        if payload_bytes > max_payload_bytes {
+            return Err(NativeDatagramPlanRefusal::PayloadLimit);
+        }
+        let (quarter_stream_id_bytes, quarter_stream_id_len) =
+            encoded_varint_parts(quarter_stream_id)
+                .map_err(|_| NativeDatagramPlanRefusal::LengthOverflow)?;
+        let envelope_bytes = quarter_stream_id_len + NATIVE_FRAGMENT_HEADER_BYTES;
+        let fragment_payload_bytes = maximum
+            .checked_sub(envelope_bytes)
+            .filter(|value| *value > 0)
+            .ok_or(NativeDatagramPlanRefusal::FragmentPayload)?;
+        let fragment_count = payload_bytes.max(1).div_ceil(fragment_payload_bytes);
+        if fragment_count > MAX_NATIVE_FRAGMENTS {
+            return Err(NativeDatagramPlanRefusal::FragmentCount);
+        }
+        let payload_len =
+            u32::try_from(payload_bytes).map_err(|_| NativeDatagramPlanRefusal::LengthOverflow)?;
+        let encoded_bytes = fragment_count
+            .checked_mul(envelope_bytes)
+            .and_then(|headers| headers.checked_add(payload_bytes))
+            .ok_or(NativeDatagramPlanRefusal::LengthOverflow)?;
+        let timed_charge = quinn::timed_datagram_batch_charge(encoded_bytes, fragment_count);
+        Ok(Self {
+            quarter_stream_id_bytes,
+            quarter_stream_id_len,
+            payload_len,
+            fragment_payload_bytes,
+            fragment_count: fragment_count as u16, // Existing bound is 64.
+            encoded_bytes,
+            timed_charge,
+        })
+    }
+
+    pub fn fragment_count(&self) -> usize {
+        usize::from(self.fragment_count)
+    }
+    pub fn encoded_bytes(&self) -> usize {
+        self.encoded_bytes
+    }
+    pub fn timed_charge(&self) -> quinn::DatagramBatchCharge {
+        self.timed_charge
+    }
+
+    fn encode(
+        &self,
+        flow_id: DatagramFlowId,
+        datagram_id: DatagramId,
+        ttl_ms: u32,
+        payload: &Bytes,
+    ) -> Vec<Bytes> {
+        assert_eq!(
+            payload.len(),
+            self.payload_len as usize,
+            "encoding plan payload changed"
+        );
+        let mut packets = Vec::with_capacity(self.fragment_count());
+        for index in 0..self.fragment_count() {
+            let start = index * self.fragment_payload_bytes;
+            let end = start
+                .saturating_add(self.fragment_payload_bytes)
+                .min(payload.len());
+            let mut packet = Vec::with_capacity(
+                self.quarter_stream_id_len + NATIVE_FRAGMENT_HEADER_BYTES + end - start,
+            );
+            packet
+                .extend_from_slice(&self.quarter_stream_id_bytes[8 - self.quarter_stream_id_len..]);
+            packet.push(NATIVE_DATAGRAM_VERSION);
+            packet.extend_from_slice(&flow_id.0.to_be_bytes());
+            packet.extend_from_slice(&datagram_id.0.to_be_bytes());
+            packet.extend_from_slice(&ttl_ms.to_be_bytes());
+            packet.extend_from_slice(&(index as u16).to_be_bytes());
+            packet.extend_from_slice(&self.fragment_count.to_be_bytes());
+            packet.extend_from_slice(&self.payload_len.to_be_bytes());
+            packet.extend_from_slice(&payload[start..end]);
+            packets.push(Bytes::from(packet));
+        }
+        packets
+    }
+}
+
+/// Optional exact native refusal observation; existing request outcomes stay unchanged.
+#[derive(Debug, Clone)]
+pub struct ObservedNativeDatagramAdmission {
+    pub admission: NativeDatagramAdmission,
+    pub capacity: Option<quinn::DatagramCapacityCursor>,
+    /// Actual sizing identity/geometry; never substitute a later refusal cursor
+    /// for this baseline when an encoded layout crosses a capability change.
+    pub geometry: Option<NativeDatagramEncodingGeometry>,
+    /// Exact native preflight charge, present only for Blocked/QueueTooSmall.
+    /// Overflow remains explicit. This is negative evidence, not a permit.
+    pub charge: Option<quinn::DatagramBatchCharge>,
+}
+
+impl ObservedNativeDatagramAdmission {
+    pub(super) fn plain(admission: NativeDatagramAdmission) -> Self {
+        Self {
+            admission,
+            capacity: None,
+            geometry: None,
+            charge: None,
+        }
+    }
 }
 
 impl NativeDatagramSender {
@@ -389,6 +779,163 @@ impl NativeDatagramSender {
         Ok(())
     }
 
+    pub(super) fn try_send_frame(
+        &self,
+        frame: &Frame,
+        limits: CodecLimits,
+        expires_at: tokio::time::Instant,
+    ) -> Result<NativeDatagramAdmission, QuicCarrierError> {
+        self.try_send_frame_inner(frame, limits, expires_at, false)
+            .map(|result| result.admission)
+    }
+
+    pub(super) fn try_send_frame_observed(
+        &self,
+        frame: &Frame,
+        limits: CodecLimits,
+        expires_at: tokio::time::Instant,
+    ) -> Result<ObservedNativeDatagramAdmission, QuicCarrierError> {
+        self.try_send_frame_inner(frame, limits, expires_at, true)
+    }
+
+    pub(super) fn encoding_geometry(
+        &self,
+        limits: CodecLimits,
+    ) -> Result<NativeDatagramEncodingGeometry, QuicCarrierError> {
+        let quarter_stream_id = self.checked_quarter_stream_id()?;
+        Ok(NativeDatagramEncodingGeometry {
+            quarter_stream_id,
+            max_payload_bytes: limits.max_payload_bytes,
+            sizing_capacity: self.connection.datagram_capacity_cursor(),
+        })
+    }
+
+    fn checked_quarter_stream_id(&self) -> Result<u64, QuicCarrierError> {
+        if !self.request_stream_id.is_multiple_of(4) {
+            return Err(QuicCarrierError::InvalidNativeDatagram(
+                "HTTP Datagram must reference a client request stream",
+            ));
+        }
+        let quarter_stream_id = self.request_stream_id / 4;
+        // Division bounds every u64 input to the native varint's 62-bit range.
+        Ok(quarter_stream_id)
+    }
+
+    fn try_send_frame_inner(
+        &self,
+        frame: &Frame,
+        limits: CodecLimits,
+        expires_at: tokio::time::Instant,
+        observed: bool,
+    ) -> Result<ObservedNativeDatagramAdmission, QuicCarrierError> {
+        let Frame::DatagramData {
+            flow_id,
+            datagram_id,
+            ttl_ms,
+            payload,
+        } = frame
+        else {
+            return Err(QuicCarrierError::InvalidNativeDatagram(
+                "only DATAGRAM_DATA may use an HTTP Datagram",
+            ));
+        };
+        if *ttl_ms == 0 {
+            return Err(QuicCarrierError::InvalidNativeDatagram(
+                "expired datagram cannot be transmitted",
+            ));
+        }
+        if payload.len() > limits.max_payload_bytes {
+            return Ok(ObservedNativeDatagramAdmission::plain(
+                NativeDatagramAdmission::TooLarge,
+            ));
+        }
+        let quarter_stream_id = self.checked_quarter_stream_id()?;
+        // Unobserved callers do not activate native cursor accounting. The
+        // same immutable plan drives both observed and ordinary encoding.
+        let geometry = observed.then(|| NativeDatagramEncodingGeometry {
+            quarter_stream_id,
+            max_payload_bytes: limits.max_payload_bytes,
+            sizing_capacity: self.connection.datagram_capacity_cursor(),
+        });
+        let maximum = match geometry.as_ref() {
+            Some(geometry) => geometry.sizing_capacity.max_datagram_size(),
+            None => self.connection.max_datagram_size(),
+        }
+        .ok_or(QuicCarrierError::NativeDatagramUnavailable)?;
+        let plan = match NativeDatagramEncodingPlan::new(
+            quarter_stream_id,
+            limits.max_payload_bytes,
+            payload.len(),
+            maximum,
+        ) {
+            Ok(plan) => plan,
+            Err(
+                NativeDatagramPlanRefusal::FragmentPayload
+                | NativeDatagramPlanRefusal::FragmentCount,
+            ) => {
+                return Ok(ObservedNativeDatagramAdmission {
+                    admission: NativeDatagramAdmission::TooLarge,
+                    capacity: geometry
+                        .as_ref()
+                        .map(|geometry| geometry.sizing_capacity.clone()),
+                    geometry,
+                    charge: None,
+                });
+            }
+            Err(_) => return Err(QuicCarrierError::NativeDatagramTooLarge),
+        };
+        let packets = plan.encode(*flow_id, *datagram_id, *ttl_ms, payload);
+        if expires_at <= tokio::time::Instant::now() {
+            return Ok(ObservedNativeDatagramAdmission::plain(
+                NativeDatagramAdmission::Expired,
+            ));
+        }
+        use quinn::SendDatagramBatchError as BatchError;
+        let result = if observed {
+            self.connection
+                .try_send_datagram_batch_until_observed(packets, expires_at.into_std())
+                .map_err(|error| (error.error, Some(error.capacity), error.charge))
+        } else {
+            self.connection
+                .try_send_datagram_batch_until(packets, expires_at.into_std())
+                .map_err(|error| (error, None, None))
+        };
+        match result {
+            Ok(()) => Ok(ObservedNativeDatagramAdmission::plain(
+                NativeDatagramAdmission::Admitted,
+            )),
+            Err((BatchError::Expired, _, _)) => Ok(ObservedNativeDatagramAdmission::plain(
+                NativeDatagramAdmission::Expired,
+            )),
+            Err((BatchError::Blocked, capacity, charge)) => Ok(ObservedNativeDatagramAdmission {
+                admission: NativeDatagramAdmission::Blocked,
+                capacity,
+                geometry,
+                charge,
+            }),
+            Err((BatchError::BufferTooSmall, capacity, charge)) => {
+                Ok(ObservedNativeDatagramAdmission {
+                    admission: NativeDatagramAdmission::QueueTooSmall,
+                    capacity,
+                    geometry,
+                    charge,
+                })
+            }
+            Err((BatchError::TooLarge, capacity, _)) => Ok(ObservedNativeDatagramAdmission {
+                admission: NativeDatagramAdmission::TooLarge,
+                capacity,
+                geometry,
+                charge: None,
+            }),
+            Err((BatchError::Disabled, _, _)) => Err(quinn::SendDatagramError::Disabled.into()),
+            Err((BatchError::UnsupportedByPeer, _, _)) => {
+                Err(quinn::SendDatagramError::UnsupportedByPeer.into())
+            }
+            Err((BatchError::ConnectionLost(error), _, _)) => {
+                Err(quinn::SendDatagramError::ConnectionLost(error).into())
+            }
+        }
+    }
     pub(super) async fn send_ip_packet(
         &self,
         frame: &Frame,
@@ -528,6 +1075,15 @@ impl NativeDatagramReceiver {
             routing.active.remove(&self.request_stream_id);
             remember_retired_route(&self.state, &mut routing, self.request_stream_id);
         }
+        // Publish terminal state under the same fence used by insertion, then
+        // purge custody even if another generation has replaced this route.
+        let mut pool = self
+            .state
+            .reassemblies
+            .lock()
+            .expect("native partial pool lock");
+        self.retired.store(true, Ordering::Release);
+        pool.clear_owner(self.request_stream_id, self.generation);
     }
 
     pub(super) async fn recv_frame(
@@ -535,8 +1091,10 @@ impl NativeDatagramReceiver {
         limits: CodecLimits,
     ) -> Result<NativeReceivedFrame, QuicCarrierError> {
         loop {
-            self.expire_reassemblies();
-            let deadline = self.next_reassembly_expiry();
+            if self.retired.load(Ordering::Acquire) {
+                return Err(QuicCarrierError::H3DriverClosed);
+            }
+            let deadline = self.expire_reassemblies();
             let packet = if let Some(ip_rx) = self.ip_rx.as_mut() {
                 if let Some(deadline) = deadline {
                     tokio::select! {
@@ -566,10 +1124,10 @@ impl NativeDatagramReceiver {
             match packet.bytes.first().copied() {
                 Some(NATIVE_DATAGRAM_VERSION) => match decode_fragment(packet, limits) {
                     Ok(fragment) => {
-                        if let Some(frame) = self.insert_fragment(fragment) {
+                        if let Some((frame, deadline)) = self.insert_fragment(fragment) {
                             return Ok(NativeReceivedFrame {
                                 frame,
-                                association_deadline: None,
+                                association_deadline: Some(deadline),
                             });
                         }
                     }
@@ -599,7 +1157,7 @@ impl NativeDatagramReceiver {
         }
     }
 
-    fn insert_fragment(&mut self, fragment: Fragment) -> Option<Frame> {
+    fn insert_fragment(&mut self, fragment: Fragment) -> Option<(Frame, Instant)> {
         let now = Instant::now();
         let fragment_deadline =
             fragment.received_at + Duration::from_millis(u64::from(fragment.ttl_ms));
@@ -607,16 +1165,50 @@ impl NativeDatagramReceiver {
             self.state.dropped_packets.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let key = (fragment.flow_id, fragment.datagram_id);
-        if !self.reassemblies.contains_key(&key) {
-            let Some(permit) = try_acquire_reassembly(self.state.clone()) else {
+        let key = (
+            self.request_stream_id,
+            self.generation,
+            fragment.flow_id,
+            fragment.datagram_id,
+        );
+        let mut pool = self
+            .state
+            .reassemblies
+            .lock()
+            .expect("native partial pool lock");
+        if self.retired.load(Ordering::Acquire) {
+            return None;
+        }
+        if !pool.udp.contains_key(&key) {
+            if fragment.count == 1 {
+                drop(pool);
+                let remaining_ttl_ms = fragment_deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(u128::from(u32::MAX)) as u32;
+                if remaining_ttl_ms == 0 {
+                    return None;
+                }
+                return Some((
+                    Frame::DatagramData {
+                        flow_id: fragment.flow_id,
+                        datagram_id: fragment.datagram_id,
+                        ttl_ms: remaining_ttl_ms,
+                        payload: Bytes::copy_from_slice(
+                            &fragment.packet.bytes[fragment.payload_offset..],
+                        ),
+                    },
+                    fragment_deadline,
+                ));
+            }
+            if !pool.make_room(&self.state) {
                 self.state.dropped_packets.fetch_add(1, Ordering::Relaxed);
                 return None;
-            };
-            self.reassemblies.insert(
+            }
+            pool.insert_udp(
                 key,
                 Reassembly {
-                    _permit: permit,
+                    admitted_at: fragment.received_at,
                     deadline: fragment_deadline,
                     ttl_ms: fragment.ttl_ms,
                     total_len: fragment.total_len,
@@ -625,21 +1217,19 @@ impl NativeDatagramReceiver {
                 },
             );
         }
-        let entry = self
-            .reassemblies
-            .get_mut(&key)
-            .expect("native reassembly inserted");
+        let entry = pool.udp.get(&key).expect("native reassembly inserted");
         if entry.ttl_ms != fragment.ttl_ms
             || entry.total_len != fragment.total_len
             || entry.parts.len() != fragment.count
         {
-            self.reassemblies.remove(&key);
+            pool.remove_udp(key);
             self.state.dropped_packets.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        entry.deadline = entry.deadline.min(fragment_deadline);
+        pool.shorten_deadline(AssemblyKey::Udp(key), fragment_deadline);
+        let entry = pool.udp.get_mut(&key).expect("native reassembly inserted");
         let Some(slot) = entry.parts.get_mut(fragment.index) else {
-            self.reassemblies.remove(&key);
+            pool.remove_udp(key);
             self.state.dropped_packets.fetch_add(1, Ordering::Relaxed);
             return None;
         };
@@ -655,10 +1245,10 @@ impl NativeDatagramReceiver {
         if entry.received_len != entry.total_len || entry.parts.iter().any(Option::is_none) {
             return None;
         }
-        let complete = self
-            .reassemblies
-            .remove(&key)
+        let complete = pool
+            .remove_udp(key)
             .expect("completed native reassembly exists");
+        drop(pool);
         let remaining_ttl_ms = complete
             .deadline
             .saturating_duration_since(Instant::now())
@@ -676,12 +1266,15 @@ impl NativeDatagramReceiver {
             self.state.dropped_packets.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        Some(Frame::DatagramData {
-            flow_id: key.0,
-            datagram_id: key.1,
-            ttl_ms: remaining_ttl_ms,
-            payload: Bytes::from(payload),
-        })
+        Some((
+            Frame::DatagramData {
+                flow_id: key.2,
+                datagram_id: key.3,
+                ttl_ms: remaining_ttl_ms,
+                payload: Bytes::from(payload),
+            },
+            complete.deadline,
+        ))
     }
 
     fn insert_ip_fragment(&mut self, fragment: IpFragment) -> Option<(Frame, Instant)> {
@@ -722,9 +1315,65 @@ impl NativeDatagramReceiver {
             self.state.dropped_packets.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let key = (fragment.tunnel_id, fragment.packet_id);
-        if !self.ip_reassemblies.contains_key(&key) {
-            let Some(permit) = try_acquire_reassembly(self.state.clone()) else {
+        let key = (
+            self.request_stream_id,
+            self.generation,
+            fragment.tunnel_id,
+            fragment.packet_id,
+        );
+        let mut pool = self
+            .state
+            .reassemblies
+            .lock()
+            .expect("native partial pool lock");
+        if self.retired.load(Ordering::Acquire) {
+            return None;
+        }
+        if !pool.ip.contains_key(&key) {
+            if fragment.count == 1 {
+                drop(pool);
+                #[cfg(test)]
+                record(
+                    Instant::now(),
+                    IpEventKind::Inserted {
+                        index: fragment.index,
+                        parts: 1,
+                        bytes: fragment.total_len,
+                    },
+                );
+                if fragment.deadline <= Instant::now() {
+                    #[cfg(test)]
+                    if let Some(observation) = observation.as_ref() {
+                        record(
+                            Instant::now(),
+                            IpEventKind::AssemblyExpired {
+                                parts: 1,
+                                bytes: fragment.total_len,
+                                deadline: observation.elapsed(fragment.deadline),
+                            },
+                        );
+                    }
+                    return None;
+                }
+                let payload =
+                    Bytes::copy_from_slice(&fragment.packet.bytes[fragment.payload_offset..]);
+                #[cfg(test)]
+                record(
+                    Instant::now(),
+                    IpEventKind::Complete {
+                        bytes: payload.len(),
+                    },
+                );
+                return Some((
+                    Frame::IpPacket {
+                        tunnel_id: fragment.tunnel_id,
+                        packet_id: fragment.packet_id,
+                        payload,
+                    },
+                    fragment.deadline,
+                ));
+            }
+            if !pool.make_room(&self.state) {
                 #[cfg(test)]
                 record(
                     Instant::now(),
@@ -735,11 +1384,11 @@ impl NativeDatagramReceiver {
                 );
                 self.state.dropped_packets.fetch_add(1, Ordering::Relaxed);
                 return None;
-            };
-            self.ip_reassemblies.insert(
+            }
+            pool.insert_ip(
                 key,
                 IpReassembly {
-                    _permit: permit,
+                    admitted_at: fragment.packet.received_at,
                     deadline: fragment.deadline,
                     total_len: fragment.total_len,
                     received_len: 0,
@@ -747,10 +1396,7 @@ impl NativeDatagramReceiver {
                 },
             );
         }
-        let entry = self
-            .ip_reassemblies
-            .get_mut(&key)
-            .expect("native IP reassembly inserted");
+        let entry = pool.ip.get(&key).expect("native IP reassembly inserted");
         if entry.total_len != fragment.total_len || entry.parts.len() != fragment.count {
             #[cfg(test)]
             record(
@@ -760,11 +1406,15 @@ impl NativeDatagramReceiver {
                     reason: IpRejectReason::ShapeMismatch,
                 },
             );
-            self.ip_reassemblies.remove(&key);
+            pool.remove_ip(key);
             self.state.dropped_packets.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        entry.deadline = entry.deadline.min(fragment.deadline);
+        pool.shorten_deadline(AssemblyKey::Ip(key), fragment.deadline);
+        let entry = pool
+            .ip
+            .get_mut(&key)
+            .expect("native IP reassembly inserted");
         let Some(slot) = entry.parts.get_mut(fragment.index) else {
             #[cfg(test)]
             record(
@@ -774,7 +1424,7 @@ impl NativeDatagramReceiver {
                     reason: IpRejectReason::InvalidIndex,
                 },
             );
-            self.ip_reassemblies.remove(&key);
+            pool.remove_ip(key);
             self.state.dropped_packets.fetch_add(1, Ordering::Relaxed);
             return None;
         };
@@ -799,10 +1449,10 @@ impl NativeDatagramReceiver {
         if entry.received_len != entry.total_len || entry.parts.iter().any(Option::is_none) {
             return None;
         }
-        let complete = self
-            .ip_reassemblies
-            .remove(&key)
+        let complete = pool
+            .remove_ip(key)
             .expect("completed native IP reassembly exists");
+        drop(pool);
         if complete.deadline <= Instant::now() {
             #[cfg(test)]
             if let Some(observation) = observation.as_ref() {
@@ -843,50 +1493,53 @@ impl NativeDatagramReceiver {
         );
         Some((
             Frame::IpPacket {
-                tunnel_id: key.0,
-                packet_id: key.1,
+                tunnel_id: key.2,
+                packet_id: key.3,
                 payload: Bytes::from(payload),
             },
             complete.deadline,
         ))
     }
 
-    fn expire_reassemblies(&mut self) {
+    fn expire_reassemblies(&mut self) -> Option<Instant> {
         let now = Instant::now();
-        self.reassemblies
-            .retain(|_, reassembly| reassembly.deadline > now);
-        self.ip_reassemblies.retain(|key, reassembly| {
+        let mut pool = self
+            .state
+            .reassemblies
+            .lock()
+            .expect("native partial pool lock");
+        while let Some((key, entry)) =
+            pool.remove_expired((self.request_stream_id, self.generation), now)
+        {
             #[cfg(test)]
-            if reassembly.deadline <= now
+            if let (AssemblyKey::Ip(key), PartialAssembly::Ip(entry)) = (key, &entry)
                 && let Some(observation) = self.state.ip_observation.get()
             {
                 observation.record(
-                    self.request_stream_id,
                     key.0,
-                    key.1,
+                    key.2,
+                    key.3,
                     now,
                     IpEventKind::AssemblyExpired {
-                        parts: ip_part_mask(&reassembly.parts),
-                        bytes: reassembly.received_len,
-                        deadline: observation.elapsed(reassembly.deadline),
+                        parts: ip_part_mask(&entry.parts),
+                        bytes: entry.received_len,
+                        deadline: observation.elapsed(entry.deadline),
                     },
                 );
             }
             let _ = key;
-            reassembly.deadline > now
-        });
+            drop(entry);
+        }
+        pool.next_expiry((self.request_stream_id, self.generation))
     }
 
+    #[cfg(test)]
     fn next_reassembly_expiry(&self) -> Option<Instant> {
-        self.reassemblies
-            .values()
-            .map(|reassembly| reassembly.deadline)
-            .chain(
-                self.ip_reassemblies
-                    .values()
-                    .map(|reassembly| reassembly.deadline),
-            )
-            .min()
+        self.state
+            .reassemblies
+            .lock()
+            .expect("native partial pool lock")
+            .next_expiry((self.request_stream_id, self.generation))
     }
 }
 
@@ -931,59 +1584,179 @@ fn route_datagram(
     let (request_stream_id, header_len) = decode_quarter_stream_id(&packet).inspect_err(|_| {
         state.dropped_packets.fetch_add(1, Ordering::Relaxed);
     })?;
-    let payload = packet.slice(header_len..);
-    if !reserve_buffered_bytes(state, payload.len()) {
+    route_native_payload(
+        state,
+        request_stream_id,
+        packet.slice(header_len..),
+        Instant::now(),
+        || pending_route_wait(connection),
+    );
+    Ok(())
+}
+
+fn route_native_payload(
+    state: &HubState,
+    request_stream_id: u64,
+    payload: Bytes,
+    now: Instant,
+    route_wait: impl FnOnce() -> Duration,
+) {
+    // Before pressure can discard unrelated work, apply the same envelope
+    // rules as the receiver, including the actual configured payload bound.
+    let Ok(header) = decode_native_header(&payload, state.max_payload_bytes) else {
         state.dropped_packets.fetch_add(1, Ordering::Relaxed);
-        return Ok(());
+        return;
+    };
+    if header
+        .count
+        .checked_mul(header.payload_offset)
+        .and_then(|overhead| overhead.checked_add(header.total_len))
+        .is_none_or(|complete_bytes| complete_bytes > state.max_buffered_bytes)
+    {
+        state.dropped_packets.fetch_add(1, Ordering::Relaxed);
+        return;
     }
-    let now = Instant::now();
-    let ip_deadline = (payload.first().copied() == Some(NATIVE_IP_PACKET_VERSION))
-        .then(|| now + pending_route_wait(connection));
+    let mut route_wait = Some(route_wait);
+    let ip_deadline = (header.kind == NATIVE_IP_PACKET_VERSION)
+        .then(|| now + route_wait.take().expect("one native route wait")());
+    let mut routing = state.routing.lock().expect("native datagram route lock");
+    if let Some(route) = routing.active.get(&request_stream_id) {
+        // Keep exact route generation/retirement stable through publication.
+        // A bounded destination slot is reserved before any partial eviction.
+        if header.kind == NATIVE_IP_PACKET_VERSION
+            && let Some(ip_tx) = route.ip_tx.as_ref()
+        {
+            if !ip_tx.is_closed()
+                && let Some(packet) = admit_native_payload(
+                    state,
+                    request_stream_id,
+                    Some(route.generation),
+                    payload,
+                    header,
+                    now,
+                    ip_deadline,
+                )
+                && ip_tx.send(packet).is_ok()
+            {
+                return;
+            }
+        } else if let Ok(permit) = route.tx.try_reserve()
+            && let Some(packet) = admit_native_payload(
+                state,
+                request_stream_id,
+                Some(route.generation),
+                payload,
+                header,
+                now,
+                ip_deadline,
+            )
+        {
+            permit.send(packet);
+            return;
+        }
+        state.dropped_packets.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if routing.retired.contains(&request_stream_id)
+        || (!routing.pending.contains_key(&request_stream_id)
+            && routing.active.len().saturating_add(routing.pending.len()) >= state.max_routes)
+        || routing
+            .pending
+            .get(&request_stream_id)
+            .is_some_and(|queue| queue.len() >= state.max_pending_packets_per_route)
+    {
+        state.dropped_packets.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    // RFC 9297 permits bounded retention while a request stream is created.
+    // Keep the existing route/byte/queue/deadline policy for unknown IDs.
+    let deadline = ip_deadline.unwrap_or_else(|| {
+        pending_packet_deadline(
+            &payload,
+            now,
+            route_wait.take().expect("one native route wait")(),
+        )
+    });
+    let Some(packet) = admit_native_payload(
+        state,
+        request_stream_id,
+        None,
+        payload,
+        header,
+        now,
+        ip_deadline,
+    ) else {
+        state.dropped_packets.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    routing
+        .pending
+        .entry(request_stream_id)
+        .or_default()
+        .push_back(PendingPacket { deadline, packet });
+}
+
+fn admit_native_payload(
+    state: &HubState,
+    request_stream_id: u64,
+    generation: Option<u64>,
+    payload: Bytes,
+    header: NativeFragmentHeader,
+    now: Instant,
+    ip_deadline: Option<Instant>,
+) -> Option<BudgetedPacket> {
+    if !reserve_buffered_bytes(state, payload.len()) {
+        // The only nested order is routing -> partial pool. Receiver insertion
+        // and expiry take only the pool. Retirement/replacement use this same
+        // order. No native calls, awaits or payload assembly under the pool.
+        let mut pool = state.reassemblies.lock().expect("native partial pool lock");
+        if let Some(generation) = generation {
+            // A conflicting single-fragment shape must not turn into a new
+            // complete message merely because byte pressure erased its key.
+            if header.kind == NATIVE_DATAGRAM_VERSION {
+                let key = (
+                    request_stream_id,
+                    generation,
+                    DatagramFlowId(header.owner_id),
+                    DatagramId(header.message_id),
+                );
+                if pool.udp.get(&key).is_some_and(|entry| {
+                    entry.ttl_ms != header.ttl_ms
+                        || entry.total_len != header.total_len
+                        || entry.parts.len() != header.count
+                }) {
+                    pool.remove_udp(key);
+                    return None;
+                }
+            } else {
+                let key = (
+                    request_stream_id,
+                    generation,
+                    IpTunnelId(header.owner_id),
+                    IpPacketId(header.message_id),
+                );
+                if pool.ip.get(&key).is_some_and(|entry| {
+                    entry.total_len != header.total_len || entry.parts.len() != header.count
+                }) {
+                    pool.remove_ip(key);
+                    return None;
+                }
+            }
+        }
+        while !reserve_buffered_bytes(state, payload.len()) {
+            if !pool.evict_oldest(state) {
+                return None;
+            }
+        }
+    }
     #[cfg(test)]
     observe_native_ip_ingress(state, request_stream_id, &payload, now, ip_deadline);
-    let budgeted = BudgetedPacket {
+    Some(BudgetedPacket {
         bytes: payload,
         buffered_bytes: state.buffered_bytes.clone(),
         received_at: now,
         ip_deadline,
-    };
-    let mut routing = state.routing.lock().expect("native datagram route lock");
-    if let Some(route) = routing.active.get(&request_stream_id) {
-        if route_active_packet(&route.tx, route.ip_tx.as_ref(), budgeted).is_err() {
-            state.dropped_packets.fetch_add(1, Ordering::Relaxed);
-        }
-        return Ok(());
-    }
-    if routing.retired.contains(&request_stream_id) {
-        state.dropped_packets.fetch_add(1, Ordering::Relaxed);
-        return Ok(());
-    }
-    // RFC 9297 permits a receiver to retain an HTTP Datagram for roughly one
-    // RTT while the associated request stream is still being created. H3
-    // request opens may register concurrently, so stream-ID order cannot
-    // distinguish that race from a retired route. Exact active generations
-    // own retirement; unknown IDs remain within the route, byte, queue, and
-    // expiry bounds below. The wait adds no sender RTT and expiry still drops
-    // the packet.
-    if !routing.pending.contains_key(&request_stream_id)
-        && routing.active.len().saturating_add(routing.pending.len()) >= state.max_routes
-    {
-        state.dropped_packets.fetch_add(1, Ordering::Relaxed);
-        return Ok(());
-    }
-    let queue = routing.pending.entry(request_stream_id).or_default();
-    if queue.len() >= state.max_pending_packets_per_route {
-        state.dropped_packets.fetch_add(1, Ordering::Relaxed);
-        return Ok(());
-    }
-    let deadline = budgeted.ip_deadline.unwrap_or_else(|| {
-        pending_packet_deadline(&budgeted.bytes, now, pending_route_wait(connection))
-    });
-    queue.push_back(PendingPacket {
-        deadline,
-        packet: budgeted,
-    });
-    Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -1120,95 +1893,101 @@ fn reserve_buffered_bytes(state: &HubState, bytes: usize) -> bool {
         .is_ok()
 }
 
-fn decode_fragment(packet: BudgetedPacket, limits: CodecLimits) -> Result<Fragment, ()> {
-    let received_at = packet.received_at;
-    let bytes = &packet.bytes;
-    if bytes.len() < NATIVE_FRAGMENT_HEADER_BYTES {
+#[derive(Clone, Copy)]
+struct NativeFragmentHeader {
+    kind: u8,
+    owner_id: u64,
+    message_id: u64,
+    ttl_ms: u32,
+    index: usize,
+    count: usize,
+    total_len: usize,
+    payload_offset: usize,
+}
+
+fn decode_native_header(
+    bytes: &Bytes,
+    max_payload_bytes: usize,
+) -> Result<NativeFragmentHeader, ()> {
+    let kind = *bytes.first().ok_or(())?;
+    let payload_offset = match kind {
+        NATIVE_DATAGRAM_VERSION => NATIVE_FRAGMENT_HEADER_BYTES,
+        NATIVE_IP_PACKET_VERSION => NATIVE_IP_FRAGMENT_HEADER_BYTES,
+        _ => return Err(()),
+    };
+    if bytes.len() < payload_offset {
         return Err(());
     }
-    let mut cursor = bytes.clone();
-    let version = cursor.get_u8();
-    if version != NATIVE_DATAGRAM_VERSION {
-        return Err(());
-    }
-    let flow_id = DatagramFlowId(cursor.get_u64());
-    let datagram_id = DatagramId(cursor.get_u64());
-    let ttl_ms = cursor.get_u32();
+    let mut cursor = bytes.slice(1..);
+    let owner_id = cursor.get_u64();
+    let message_id = cursor.get_u64();
+    let ttl_ms = if kind == NATIVE_DATAGRAM_VERSION {
+        cursor.get_u32()
+    } else {
+        0
+    };
     let index = usize::from(cursor.get_u16());
     let count = usize::from(cursor.get_u16());
     let total_len = cursor.get_u32() as usize;
-    if ttl_ms == 0
+    if (kind == NATIVE_DATAGRAM_VERSION && ttl_ms == 0)
+        || (kind == NATIVE_IP_PACKET_VERSION && total_len == 0)
         || count == 0
         || count > MAX_NATIVE_FRAGMENTS
         || index >= count
-        || total_len > limits.max_payload_bytes
+        || total_len > max_payload_bytes
         || (total_len > 0 && count > total_len)
         || (total_len == 0 && (count != 1 || index != 0))
         || cursor.remaining() > total_len
+        || (count == 1 && cursor.remaining() != total_len)
     {
         return Err(());
     }
-    let payload_offset = bytes.len().saturating_sub(cursor.remaining());
-    Ok(Fragment {
-        flow_id,
-        datagram_id,
+    Ok(NativeFragmentHeader {
+        kind,
+        owner_id,
+        message_id,
         ttl_ms,
         index,
         count,
         total_len,
-        packet,
         payload_offset,
-        received_at,
+    })
+}
+
+fn decode_fragment(packet: BudgetedPacket, limits: CodecLimits) -> Result<Fragment, ()> {
+    let header = decode_native_header(&packet.bytes, limits.max_payload_bytes)?;
+    if header.kind != NATIVE_DATAGRAM_VERSION {
+        return Err(());
+    }
+    Ok(Fragment {
+        flow_id: DatagramFlowId(header.owner_id),
+        datagram_id: DatagramId(header.message_id),
+        ttl_ms: header.ttl_ms,
+        index: header.index,
+        count: header.count,
+        total_len: header.total_len,
+        payload_offset: header.payload_offset,
+        received_at: packet.received_at,
+        packet,
     })
 }
 
 fn decode_ip_fragment(packet: BudgetedPacket, limits: CodecLimits) -> Result<IpFragment, ()> {
     let deadline = packet.ip_deadline.ok_or(())?;
-    let bytes = &packet.bytes;
-    if bytes.len() < NATIVE_IP_FRAGMENT_HEADER_BYTES {
+    let header = decode_native_header(&packet.bytes, limits.max_payload_bytes)?;
+    if header.kind != NATIVE_IP_PACKET_VERSION {
         return Err(());
     }
-    let mut cursor = bytes.clone();
-    let version = cursor.get_u8();
-    if version != NATIVE_IP_PACKET_VERSION {
-        return Err(());
-    }
-    let tunnel_id = IpTunnelId(cursor.get_u64());
-    let packet_id = IpPacketId(cursor.get_u64());
-    let index = usize::from(cursor.get_u16());
-    let count = usize::from(cursor.get_u16());
-    let total_len = cursor.get_u32() as usize;
-    if total_len == 0
-        || count == 0
-        || count > MAX_NATIVE_FRAGMENTS
-        || index >= count
-        || total_len > limits.max_payload_bytes
-        || count > total_len
-        || cursor.remaining() > total_len
-    {
-        return Err(());
-    }
-    let payload_offset = bytes.len().saturating_sub(cursor.remaining());
     Ok(IpFragment {
-        tunnel_id,
-        packet_id,
-        index,
-        count,
-        total_len,
-        packet,
-        payload_offset,
+        tunnel_id: IpTunnelId(header.owner_id),
+        packet_id: IpPacketId(header.message_id),
+        index: header.index,
+        count: header.count,
+        total_len: header.total_len,
+        payload_offset: header.payload_offset,
         deadline,
+        packet,
     })
-}
-
-fn try_acquire_reassembly(state: Arc<HubState>) -> Option<ReassemblyPermit> {
-    state
-        .active_reassemblies
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-            (current < state.max_active_reassemblies).then_some(current + 1)
-        })
-        .ok()?;
-    Some(ReassemblyPermit { state })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1233,7 +2012,7 @@ fn decode_quarter_stream_id(packet: &Bytes) -> Result<(u64, usize), QuarterStrea
     Ok((value << 2, len))
 }
 
-fn encode_varint(value: u64, output: &mut Vec<u8>) -> Result<(), QuicCarrierError> {
+fn encoded_varint_parts(value: u64) -> Result<([u8; 8], usize), QuicCarrierError> {
     let (len, marker) = match value {
         0..=63 => (1, 0b00),
         64..=16_383 => (2, 0b01),
@@ -1242,7 +2021,12 @@ fn encode_varint(value: u64, output: &mut Vec<u8>) -> Result<(), QuicCarrierErro
         _ => return Err(QuicCarrierError::NativeDatagramTooLarge),
     };
     let encoded = value | ((marker as u64) << ((len * 8) - 2));
-    output.extend_from_slice(&encoded.to_be_bytes()[8 - len..]);
+    Ok((encoded.to_be_bytes(), len))
+}
+
+fn encode_varint(value: u64, output: &mut Vec<u8>) -> Result<(), QuicCarrierError> {
+    let (encoded, len) = encoded_varint_parts(value)?;
+    output.extend_from_slice(&encoded[8 - len..]);
     Ok(())
 }
 
@@ -1253,3 +2037,11 @@ mod tests;
 #[cfg(test)]
 #[path = "tests_ip_observation_calibration.rs"]
 mod ip_observation_calibration;
+
+#[cfg(test)]
+#[path = "tests_native_freshness.rs"]
+mod freshness_diagnostic;
+
+#[cfg(test)]
+#[path = "tests_reassembly_pressure.rs"]
+mod reassembly_pressure;

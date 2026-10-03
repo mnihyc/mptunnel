@@ -969,6 +969,24 @@ remaining TTL and the handoff interval in Section 15.3. The buffer MUST be
 bounded by routes, packets, bytes, flow IDs, and reassemblies. Fragment expiry
 starts at original packet receipt and releases every resource charge.
 
+Incomplete version-1 and version-2 messages share connection-owned count and
+byte custody, keyed by the exact request-stream registration generation and
+message kind as well as flow/tunnel and message identity. Under count or byte
+pressure the receiver MAY discard the oldest incomplete message to admit valid
+new work. Age is the original retained fragment's local receipt time, not its
+numeric identity. Complete single-fragment messages do not consume incomplete
+message credit; queued packets and completed payloads retain their byte charges
+until their actual owner releases them. Invalid geometry or a destination
+already known to be unavailable MUST NOT evict unrelated incomplete work.
+
+Pressure eviction produces no completed payload or positive Product receipt.
+It may discard a nearly complete message and does not guarantee fairness among
+flows. A retained assembly's deadline MUST NOT move later. As with expiry,
+completion and a conflicting shape, eviction ends that assembly's retained
+identity history; permanent replay protection remains outside this native
+fragment layer. Route retirement MUST prevent an old receiver from recreating
+custody or removing a replacement generation's work.
+
 A malformed Quarter Stream ID is handled as required by RFC 9297. Datagrams
 received after the associated request stream is closed are silently dropped.
 Datagrams for an unknown request association MAY be dropped or briefly
@@ -2019,9 +2037,12 @@ not promise to admit every first arrival within its TTL.
 
 ### 9.2 TTL, feedback, and retry
 
-A datagram is dropped when its remaining TTL cannot cover the selected carrier
-estimate. Forwarding and any retry consume the original absolute TTL; a carrier
-change does not restart it.
+During client request acquisition, a candidate is excluded when the remaining
+TTL cannot cover its carrier estimate. Server response publication instead
+requires an unexpired original deadline and the final admission checks below;
+it does not promise arrival before expiry from a transit estimate. Local
+queueing, forwarding and any retry consume the original local deadline; a
+carrier change does not restart it.
 
 At local UDP edge admission, the configured lifetime becomes one absolute
 local deadline. Edge queue residence and outbound acquisition consume that
@@ -2037,9 +2058,27 @@ processing may have begun. Response feedback permits cached response state to
 retire.
 
 Before feedback, an alternative-carrier attempt preserves the same identity.
-A duplicate request updates its retained response route without duplicate
-target forwarding. Target responses use an independent reverse-direction ID
-space and need not correlate one-to-one with requests.
+An authenticated `OPEN_DGRAM_FLOW` admits a response attachment. A duplicate
+request validates its retained association without duplicate target forwarding
+or a new response-copy opportunity. Target responses use an independent
+reverse-direction ID space and need not correlate one-to-one with requests.
+
+Each target UDP datagram accepted by the server creates a new reverse message
+with one fixed local deadline. The compatibility profile uses the server's
+configured session-retention duration (default 300 seconds) for this lifetime,
+starting at that target receive. Cache residence, command queueing and further
+response attempts consume it. A later request, feedback or reattachment MUST
+NOT renew it. This response clock is independent of detached-flow retention,
+even though both use the same configured duration. A request's TTL does not
+set the lifetime of future reverse messages.
+
+Relative wire TTL does not synchronize endpoint clocks or account for unknown
+network transit. The response deadline also excludes target application time
+and target socket receive-queue residence before the server accepts the data.
+Native admission transfers custody to the transport; native queue expiry can
+discard unpacketized data but cannot retract an encoded or transmitted packet.
+Receiver-local expiry therefore does not establish a hard original end-to-end
+application deadline.
 
 Multiple bounded request identities may be outstanding on one flow.
 `DGRAM_CLOSE` detaches that carrier binding. Another authenticated carrier may
@@ -2866,8 +2905,16 @@ projection.
 
 The receiving peer MUST NOT install, reconstruct, refresh, or downshift a local
 advisory rate or NativeOperational value from this detached record; only the
-producer's exact local evidence owner may publish such local authority. The
-producer publishes exactly the diagnostic rate selected by its temporary
+producer's exact local evidence owner may publish such local authority.
+For Product UDP, receiving `PATH_METRICS` also MUST NOT create a local
+request receipt, RTT/jitter observation, loss sample, or liveness success,
+even when its numeric path, underlay, direction, and epoch appear to match.
+It acknowledges no locally admitted datagram. Genuine `DGRAM_FEEDBACK`
+continues to retire covered local identities; only an unambiguous local
+send/receipt pair may supply its separate timing observation. Correlated
+`PEER_STATUS` remains a diagnostic projection with its own source identity.
+
+The producer publishes exactly the diagnostic rate selected by its temporary
 compatibility projection: an exact Native shape has first refusal, otherwise a
 qualified carrier sample, a qualified Product sample only when it won that
 projection, or a generic sample only when no higher source was selected. A
@@ -4771,6 +4818,11 @@ events, ordinary service, latency and the additional traffic/resource cost.
 
 ### 15.3 Datagram retry
 
+#### 15.3.1 Client request acquisition and retry
+
+The following acquisition ordering and request retry clocks apply to
+client-to-server payloads. Server responses use Section 15.3.2.
+
 Datagram payload eligibility is independent of its traffic class: a `no_udp`
 path MUST NOT be a candidate for a datagram classified as `Latency`.
 Candidate policy and ordering inputs are frozen before the mixed-carrier
@@ -4796,8 +4848,13 @@ native establishment errors and exact-instance terminal carrier failures
 retain their authority; cancelling pending acquisition retires only its
 owned, uncommitted work.
 
-Before request feedback, one datagram identity has at most two product
-attempts.
+Before request feedback, one datagram identity has at most two possible
+payload emissions. The sender MUST reserve an emission before asynchronous
+payload handoff. Only an exact definite no-emission outcome refunds it;
+partial or uncertain native writes keep the reservation. A failed acquisition
+that emitted no payload can therefore leave another configured candidate
+available without consuming the emission limit. Queue acceptance is not
+native admission or peer delivery.
 
 When a ranked, unattempted alternative exists, the first attempt waits one
 modeled response timeout derived from that carrier. It may then retry on the
@@ -4807,6 +4864,119 @@ configured carrier is not an alternative.
 The only or final attempt may wait three modeled response timeouts, capped by
 the absolute TTL. TCP and QUIC derive their response estimates independently.
 After matching request feedback, no further request attempt is permitted.
+
+#### 15.3.2 Independent reverse responses
+
+Every server-created reverse datagram keeps the identity, payload and original
+absolute deadline defined in Section 9.2. It has at most two possible payload
+emissions, on distinct underlay-qualified configured member slots. A physical
+replacement in an already charged member MUST NOT create another copy credit.
+Distinct member slots do not establish independent links or bottlenecks.
+
+The response owner MUST reserve its emission before publishing a writer
+command and may refund it only from that exact attempt's definite no-emission
+settlement. A Started reliable write or uncertain termination remains possibly
+emitted. Offering an alternative MUST NOT cancel a still-Queued original:
+Product queue acceptance or native admission of the alternative proves no
+peer delivery. Matching response feedback, original expiry, cache eviction or
+flow termination cancels any remaining Queued work; it cannot retract Started
+or native-accepted custody. After two irreversible possible emissions, replay
+payload may be released while bounded identity state remains until retirement.
+Attachment churn MUST NOT grant a third possible emission.
+
+One eligible source is offered initially. Each successful publication freezes
+an interval from that exact source's paired MPP peer timing:
+
+```text
+S = max(peer SRTT, 1 ms)
+V = max(peer RTTVAR, S / 8)
+opportunity = S + max(4 * V, 1 ms) + 25 ms
+```
+
+These are the existing round-trip variation, timer-granularity and Product
+datagram feedback-delay terms, not a new pacer or loss verdict. TCP uses MPP
+peer timing, with its coherent startup prior when unavailable; a near TCP
+termination leg MUST NOT replace it. QUIC uses its exact native peer timing
+or coherent prior. The Product feedback-delay term is independent of QUIC
+packet ACK-delay tuning and excludes target processing.
+
+Before settlement, the opportunity deadline is publication time plus the
+frozen interval. If native admission is observed before that opportunity has
+been offered, its deadline instead uses the recorded admission instant plus
+the same interval. Observing a receipt late MUST NOT restart the clock, and a
+later settlement MUST NOT reissue an already-offered opportunity. All such
+deadlines are clipped to the original response deadline. A definite refusal
+can reopen selection immediately under the refunded token and its exact
+source condition.
+
+An open opportunity is serviced independently of further requests. If no
+candidate can currently serve it, the owner waits for actual attachment,
+eligibility or capacity progress, or original expiry; an already-due
+opportunity timer MUST NOT cause repeated polling. Eligible discovery retains
+all current authenticated attachments, including temporarily ineligible
+ones. The two-emission limit is not a two-candidate inventory limit.
+
+A finite response pass observes regular sources before backups. Within each
+tier, it first considers the flow's established source preference, then stable
+first-authenticated attachment order. The first successful publication sets
+that preference until its exact source is retired. A later OPEN-only standby
+MUST NOT displace it merely by arriving. A source still has to be currently
+eligible; neither TCP nor QUIC has a fixed preferred role.
+
+The pass freezes its admitted-inventory horizon and preserves progress across
+cooperative deferral. New attachments and structural changes request a later
+pass, not a restart of the current prefix. Selected publication MUST recheck
+current policy, exact flow/attachment/registration, queue and original-deadline
+authority. Regular-before-backup specifies observed pass order, not atomic
+availability across carriers: a regular source can become ready after it was
+observed full while a backup commits. Its readiness MUST remain durable.
+
+Product slot readiness grants only exact Product queue credit. Native refusal
+conditions use the actual atomic batch charge, exact connection and encoding
+provenance. Occupied-queue refusal remains valid only until native release or
+capability change; an empty-queue size limit changes only with capability.
+These two demand classes MUST retain independent progress observation.
+Smaller encoded demands remain eligible for a fresh attempt. Product refunds,
+peer-rate estimates, timers and spurious wakes MUST NOT fabricate native
+progress; favorable projection never replaces final native admission. Local
+queue pressure, codec exclusion and caller expiry are not carrier failures.
+
+One retained response-feedback item may gate new publication while its
+already-created ID horizon is processed. Feedback MUST NOT retire future
+response IDs. Queued cancellation is per identity; an earlier Queued write can
+start before its cancellation visit, still under the same two-emission bound.
+After completing one item, the owner provides a response-specific round-robin
+work unit before receiving another. That unit advances a persistent response
+and candidate cursor and may publish at most one copy; this is not a bound on
+other ordinary service before the next feedback item is selected.
+
+This profile offers recovery when an eligible distinct source succeeds within
+the retained lifetime. It does not guarantee delivery whenever some configured
+link is healthy, repair singleton QUIC DATAGRAM loss, or guarantee delivery
+after both possible emissions fail. Native congestion control, receipt-history
+limits, cache eviction, flow/session retirement and original expiry retain
+their independent authority.
+
+#### 15.3.3 OPEN-only response standby
+
+After the first successful request payload handoff, a retained client flow
+prepares one additional eligible attachment using `OPEN_DGRAM_FLOW` only.
+Preparation is flow-owned, independent of response delivery and the initiating
+request TTL, and coalesces with an already pending demand acquisition for that
+exact source. It uses a finite candidate pass and existing native, acquisition
+and retained-flow limits, not a periodic setup loop. A successful existing
+alternative satisfies preparation; the allowance is not a total-two limit on
+attachments required by later payload demand.
+
+Preparation MUST NOT resend an acknowledged request, reserve a payload token,
+renew a detached-flow retention epoch or prevent response service while it
+waits. Bind-only eligibility uses the actual OPEN encoding and capability;
+unknown future responses still validate their own size and current authority.
+The wire provides no reverse-demand notification for an unseen response, so
+this preparation also incurs control and retained attachment costs for flows
+that never need the alternative.
+
+#### 15.3.4 Native pre-route handoff
 
 For native HTTP Datagrams that overtake their reliable flow open, the receiver
 handoff bound is:

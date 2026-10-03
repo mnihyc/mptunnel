@@ -9,6 +9,7 @@ use crate::runtime::error::RuntimeError;
 use crate::runtime::path::commands::{
     ClientTcpOpenedDatagramAttachment, ReliablePathCommand, ReliablePathCommandSender,
 };
+use crate::runtime::path::received::{InputInbox, ReceivedPathFrame};
 use crate::runtime::recent_ids::RecentIdCache;
 use crate::scheduler::PathSnapshot;
 use std::collections::HashMap;
@@ -17,8 +18,23 @@ use tokio::sync::{mpsc, oneshot};
 
 static NEXT_CLIENT_TCP_DATAGRAM_ATTACHMENT_ID: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Debug)]
+pub(in crate::runtime) enum ClientTcpDatagramWriteError {
+    NotAdmitted(RuntimeError),
+    EmissionUncertain(RuntimeError),
+}
+
+impl ClientTcpDatagramWriteError {
+    #[cfg(test)]
+    fn into_runtime(self) -> RuntimeError {
+        match self {
+            Self::NotAdmitted(error) | Self::EmissionUncertain(error) => error,
+        }
+    }
+}
+
 pub(in crate::runtime) struct ClientTcpDatagramInbound {
-    pub(in crate::runtime) frame: Frame,
+    pub(in crate::runtime) frame: ReceivedPathFrame,
     pub(in crate::runtime) received_at: tokio::time::Instant,
 }
 
@@ -95,9 +111,57 @@ pub(in crate::runtime) struct ClientTcpDatagramAttachment {
     path_instance_id: CarrierPathInstanceId,
     path_snapshot: PathSnapshot,
     commands: ReliablePathCommandSender,
+    inbound: Option<ClientTcpDatagramInboundOwner>,
+    retired: bool,
+}
+
+/// The unique input half of one exact TCP datagram attachment. Extraction does
+/// not clone native ownership or create a second carrier session. The original
+/// attachment still owns the synchronous exact retirement lane.
+pub(in crate::runtime) struct ClientTcpDatagramInboundOwner {
+    // Preserve the exact identities on the moved input half; producer tests
+    // verify extraction never substitutes a sibling attachment or incarnation.
+    #[allow(dead_code)]
+    attachment_id: u64,
+    #[allow(dead_code)]
+    path_instance_id: CarrierPathInstanceId,
     frames: mpsc::Receiver<Result<ClientTcpDatagramInbound, RuntimeError>>,
     failure: oneshot::Receiver<()>,
-    retired: bool,
+}
+
+impl ClientTcpDatagramInboundOwner {
+    #[cfg(test)]
+    pub(in crate::runtime) fn attachment_id(&self) -> u64 {
+        self.attachment_id
+    }
+    #[cfg(test)]
+    pub(in crate::runtime) fn path_instance_id(&self) -> CarrierPathInstanceId {
+        self.path_instance_id
+    }
+
+    pub(in crate::runtime) fn poll_frame(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<ClientTcpDatagramInbound, RuntimeError>> {
+        // Preserve the existing biased receiver ordering: already queued input
+        // is observed before terminal carrier failure.
+        if let std::task::Poll::Ready(frame) = self.frames.poll_recv(cx) {
+            return std::task::Poll::Ready(
+                frame.unwrap_or(Err(RuntimeError::ReliablePathSessionClosed)),
+            );
+        }
+        if std::future::Future::poll(std::pin::Pin::new(&mut self.failure), cx).is_ready() {
+            return std::task::Poll::Ready(Err(RuntimeError::ReliablePathSessionClosed));
+        }
+        std::task::Poll::Pending
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) async fn next_frame(
+        &mut self,
+    ) -> Result<ClientTcpDatagramInbound, RuntimeError> {
+        std::future::poll_fn(|cx| self.poll_frame(cx)).await
+    }
 }
 
 impl ClientTcpDatagramAttachment {
@@ -129,8 +193,12 @@ impl ClientTcpDatagramAttachment {
             path_instance_id,
             path_snapshot,
             commands,
-            frames,
-            failure,
+            inbound: Some(ClientTcpDatagramInboundOwner {
+                attachment_id,
+                path_instance_id,
+                frames,
+                failure,
+            }),
             retired: false,
         }
     }
@@ -178,49 +246,58 @@ impl ClientTcpDatagramAttachment {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) async fn send_frame(
         &self,
         frame: Frame,
         write_deadline: tokio::time::Instant,
         expires_at: Option<tokio::time::Instant>,
     ) -> Result<(), RuntimeError> {
-        let (response_tx, response_rx) = oneshot::channel();
-        tokio::select! {
-            biased;
-            result = self.commands.send_datagram_frame(
-                self.attachment_id,
-                frame,
-                write_deadline,
-                expires_at,
-                response_tx,
-            ) => result.map_err(|_| RuntimeError::ReliablePathSessionClosed)?,
-            _ = tokio::time::sleep_until(write_deadline) => {
-                return Err(RuntimeError::PathOpenTimedOut);
-            }
-        }
-        tokio::select! {
-            biased;
-            response = response_rx => {
-                response.map_err(|_| RuntimeError::ReliablePathSessionClosed)?
-            }
-            _ = tokio::time::sleep_until(write_deadline) => {
-                Err(RuntimeError::PathOpenTimedOut)
-            }
-        }
+        self.send_frame_with_outcome(frame, write_deadline, expires_at)
+            .await
+            .map_err(ClientTcpDatagramWriteError::into_runtime)
     }
 
+    pub(in crate::runtime) async fn send_frame_with_outcome(
+        &self,
+        frame: Frame,
+        write_deadline: tokio::time::Instant,
+        expires_at: Option<tokio::time::Instant>,
+    ) -> Result<(), ClientTcpDatagramWriteError> {
+        send_datagram_frame_with_outcome(
+            &self.commands,
+            self.attachment_id,
+            frame,
+            write_deadline,
+            expires_at,
+        )
+        .await
+    }
+
+    /// Move the only receiver into the association's input driver. The caller
+    /// must retain this attachment owner until input and writer work are closed.
+    pub(in crate::runtime) fn take_inbound(
+        &mut self,
+    ) -> Result<ClientTcpDatagramInboundOwner, RuntimeError> {
+        self.inbound.take().ok_or(RuntimeError::Protocol(
+            "TCP datagram receiver already transferred",
+        ))
+    }
+
+    #[cfg(test)]
     pub(in crate::runtime) async fn next_frame(
         &mut self,
     ) -> Result<ClientTcpDatagramInbound, RuntimeError> {
-        tokio::select! {
-            biased;
-            frame = self.frames.recv() => {
-                frame.ok_or(RuntimeError::ReliablePathSessionClosed)?
-            }
-            _ = &mut self.failure => Err(RuntimeError::ReliablePathSessionClosed),
-        }
+        self.inbound
+            .as_mut()
+            .ok_or(RuntimeError::Protocol(
+                "TCP datagram receiver already transferred",
+            ))?
+            .next_frame()
+            .await
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) async fn close(
         &mut self,
         close_deadline: tokio::time::Instant,
@@ -265,6 +342,9 @@ impl Drop for ClientTcpDatagramAttachment {
 
 struct ClientTcpDatagramAttachmentRoute {
     frames: mpsc::Sender<Result<ClientTcpDatagramInbound, RuntimeError>>,
+    // The existing attachment queue, shared by all flow IDs on this attachment.
+    // Physical reader custody remains one separate queue per actual carrier.
+    inbox: InputInbox,
     failure: Option<oneshot::Sender<()>>,
 }
 
@@ -295,6 +375,7 @@ impl ClientTcpDatagramState {
         attachment_id: u64,
         frames: mpsc::Sender<Result<ClientTcpDatagramInbound, RuntimeError>>,
         failure: oneshot::Sender<()>,
+        max_payload: usize,
     ) -> Result<(), RuntimeError> {
         if frames.is_closed() {
             return Err(RuntimeError::ReliablePathSessionClosed);
@@ -312,6 +393,7 @@ impl ClientTcpDatagramState {
         self.attachments.insert(
             attachment_id,
             ClientTcpDatagramAttachmentRoute {
+                inbox: InputInbox::new(frames.max_capacity(), max_payload),
                 frames,
                 failure: Some(failure),
             },
@@ -383,16 +465,21 @@ impl ClientTcpDatagramState {
 
     pub(in crate::runtime::path::tcp) fn route_inbound(
         &mut self,
-        frame: Frame,
+        frame: ReceivedPathFrame,
     ) -> Result<(), RuntimeError> {
+        // Includes time spent in physical inboxes, deferred interlocks and the
+        // caller's initial pending-open cleanup await. Expiry grants no ACK.
+        if matches!(&frame, ReceivedPathFrame::Datagram(data) if data.expires_at <= tokio::time::Instant::now())
+        {
+            return Ok(());
+        }
         let (flow_id, terminal) = match &frame {
-            Frame::DatagramData { flow_id, .. } | Frame::DatagramFeedback { flow_id, .. } => {
-                (*flow_id, false)
-            }
-            Frame::DatagramClose { flow_id } => (*flow_id, true),
+            ReceivedPathFrame::Datagram(data) => (data.flow_id, false),
+            ReceivedPathFrame::Frame(Frame::DatagramFeedback { flow_id, .. }) => (*flow_id, false),
+            ReceivedPathFrame::Frame(Frame::DatagramClose { flow_id }) => (*flow_id, true),
             _ => {
                 return Err(RuntimeError::Protocol(
-                    "TCP datagram router received a non-datagram frame",
+                    "TCP datagram router requires decoded DATA lifetime or datagram control",
                 ));
             }
         };
@@ -409,19 +496,33 @@ impl ClientTcpDatagramState {
                 "TCP datagram flow lost its attachment",
             ));
         };
-        let inbound = ClientTcpDatagramInbound {
-            frame,
-            received_at: tokio::time::Instant::now(),
+        let closed = match attachment.frames.try_reserve() {
+            Ok(permit) => {
+                let received_at = tokio::time::Instant::now();
+                match frame {
+                    ReceivedPathFrame::Datagram(data) => {
+                        // Exact route and concrete bounded destination precede
+                        // source credit refund. Retained logical DATA continues
+                        // consuming this same attachment's Q after mpsc dequeue.
+                        attachment.inbox.handoff_reserved(data, permit, |data| {
+                            Ok(ClientTcpDatagramInbound {
+                                frame: ReceivedPathFrame::Datagram(data),
+                                received_at,
+                            })
+                        });
+                    }
+                    frame => {
+                        permit.send(Ok(ClientTcpDatagramInbound { frame, received_at }));
+                    }
+                }
+                false
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => false,
+            Err(mpsc::error::TrySendError::Closed(_)) => true,
         };
-        match attachment.frames.try_send(Ok(inbound)) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                // Product feedback/reinjection recovers a dropped local handoff.
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.remove_attachment(attachment_id);
-                return Ok(());
-            }
+        if closed {
+            self.remove_attachment(attachment_id);
+            return Ok(());
         }
         if terminal {
             self.flows.remove(&flow_id);
@@ -470,3 +571,39 @@ impl ClientTcpDatagramState {
 #[cfg(test)]
 #[path = "tests_datagram.rs"]
 mod tests;
+
+async fn send_datagram_frame_with_outcome(
+    commands: &ReliablePathCommandSender,
+    attachment_id: u64,
+    frame: Frame,
+    write_deadline: tokio::time::Instant,
+    expires_at: Option<tokio::time::Instant>,
+) -> Result<(), ClientTcpDatagramWriteError> {
+    let (response_tx, response_rx) = oneshot::channel();
+    tokio::select! {
+        biased;
+        result = commands.send_datagram_frame(
+            attachment_id,
+            frame,
+            write_deadline,
+            expires_at,
+            response_tx,
+        ) => result.map_err(|_| ClientTcpDatagramWriteError::NotAdmitted(RuntimeError::ReliablePathSessionClosed))?,
+        _ = tokio::time::sleep_until(write_deadline) => {
+            return Err(ClientTcpDatagramWriteError::NotAdmitted(RuntimeError::PathOpenTimedOut));
+        }
+    }
+    tokio::select! {
+        biased;
+        response = response_rx => {
+            // The current writer replies Err only before its first write. Write/flush
+            // errors drop the sender instead, and therefore remain uncertain here.
+            response.map_err(|_| ClientTcpDatagramWriteError::EmissionUncertain(
+                RuntimeError::ReliablePathSessionClosed,
+            ))?.map_err(ClientTcpDatagramWriteError::NotAdmitted)
+        }
+        _ = tokio::time::sleep_until(write_deadline) => {
+            Err(ClientTcpDatagramWriteError::EmissionUncertain(RuntimeError::PathOpenTimedOut))
+        }
+    }
+}

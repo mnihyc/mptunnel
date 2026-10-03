@@ -23,6 +23,7 @@ use crate::runtime::path::commands::{
     recv_reliable_path_command, reliable_path_command_channels,
     reliable_path_command_pending_bytes, try_recv_reliable_path_command,
 };
+use crate::runtime::path::received::{InputInbox, PathFrameReceiver, ReceivedPathFrame};
 use crate::runtime::path::tcp::heartbeat::TcpCarrierHeartbeat;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::runtime::path::tcp::heartbeat::TcpCarrierHeartbeatFailure;
@@ -45,6 +46,67 @@ use tokio::sync::{mpsc, oneshot};
 
 #[path = "tests_prepared_response.rs"]
 mod prepared_response;
+
+// Tests inject at the authenticated decode boundary with the SAME shared
+// custody contract as the real reader; DATA send completion does not free it.
+#[derive(Clone)]
+struct TestPathFrameSender {
+    frames: mpsc::Sender<Result<ReceivedPathFrame, EncryptedFramedTransportError>>,
+    inbox: InputInbox,
+}
+impl TestPathFrameSender {
+    fn prepare(
+        &self,
+        frame: Result<Frame, EncryptedFramedTransportError>,
+    ) -> Option<Result<ReceivedPathFrame, EncryptedFramedTransportError>> {
+        match frame {
+            Ok(frame) => self
+                .inbox
+                .admit(ReceivedPathFrame::decoded_at(
+                    frame,
+                    Some(tokio::time::Instant::now()),
+                ))
+                .map(Ok),
+            Err(error) => Some(Err(error)),
+        }
+    }
+    async fn send(&self, frame: Result<Frame, EncryptedFramedTransportError>) -> Result<(), ()> {
+        let Some(frame) = self.prepare(frame) else {
+            return Ok(());
+        };
+        self.frames.send(frame).await.map_err(|_| ())
+    }
+    fn try_send(
+        &self,
+        frame: Result<Frame, EncryptedFramedTransportError>,
+    ) -> Result<(), mpsc::error::TrySendError<()>> {
+        let Some(frame) = self.prepare(frame) else {
+            return Ok(());
+        };
+        self.frames.try_send(frame).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => mpsc::error::TrySendError::Full(()),
+            mpsc::error::TrySendError::Closed(_) => mpsc::error::TrySendError::Closed(()),
+        })
+    }
+}
+fn test_path_frame_channel(
+    capacity: usize,
+) -> (
+    TestPathFrameSender,
+    PathFrameReceiver<EncryptedFramedTransportError>,
+) {
+    let (frames, receiver) = mpsc::channel(capacity);
+    (
+        TestPathFrameSender {
+            frames,
+            inbox: InputInbox::new(
+                capacity,
+                crate::protocol::codec::CodecLimits::default().max_payload_bytes,
+            ),
+        },
+        PathFrameReceiver::new(receiver),
+    )
+}
 
 struct PolicyDenyDatagramBackend;
 
@@ -76,6 +138,15 @@ impl ServerDatagramPortBackend for PolicyDenyDatagramBackend {
 struct ScriptedDatagramBackend {
     opens: Mutex<HashMap<u16, usize>>,
     feedback: Arc<std::sync::atomic::AtomicUsize>,
+    received: Arc<
+        Mutex<
+            Vec<(
+                crate::protocol::DatagramFlowId,
+                crate::protocol::DatagramId,
+                Bytes,
+            )>,
+        >,
+    >,
 }
 
 impl ScriptedDatagramBackend {
@@ -108,19 +179,32 @@ impl ServerDatagramPortBackend for ScriptedDatagramBackend {
             .entry(request.target.port())
             .or_default() += 1;
         let feedback = self.feedback.clone();
+        let received = self.received.clone();
         Box::pin(async move {
             match request.target.port() {
                 81 => Err(ServerDatagramOpenError::new(RuntimeError::RouteRejected)),
                 82 => Err(ServerDatagramOpenError::new(RuntimeError::RouteDropped)),
+                84 => Err(ServerDatagramOpenError::attachment_unavailable()),
+                85 => Err(ServerDatagramOpenError::target_unavailable(Arc::new(
+                    RuntimeError::OutboundConnect(
+                        crate::outbound::OutboundConnectError::ProxyRejected(5),
+                    ),
+                ))),
+                86 => Err(ServerDatagramOpenError::new(RuntimeError::Protocol(
+                    "fixture wrong-flow authority",
+                ))),
                 _ => {
+                    let flow_id = request.flow_id;
                     let (requests, mut receiver) = mpsc::channel(8);
                     tokio::spawn(async move {
                         while let Some(message) = receiver.recv().await {
                             match message {
                                 crate::runtime::path::ServerDatagramWorkerMessage::Request {
                                     admission,
+                                    request: datagram,
                                     ..
                                 } => {
+                                    received.lock().unwrap().push((flow_id, datagram.datagram_id, datagram.payload));
                                     let _ = admission.send(Ok(
                                         crate::runtime::path::ServerDatagramSendOutcome::Accepted,
                                     ));
@@ -137,14 +221,10 @@ impl ServerDatagramPortBackend for ScriptedDatagramBackend {
                             }
                         }
                     });
-                    Ok(AcceptedServerDatagramFlow::holding(
+                    Ok(request.carrier.accept_for_test(
                         request.flow_id,
                         requests,
-                        request.commands,
-                        Arc::new(()),
-                        Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                        crate::runtime::path::ServerSessionRetirement::active_for_test(),
-                        (),
+                        Arc::new(tokio::sync::Semaphore::new(8 + 1)),
                     ))
                 }
             }
@@ -164,7 +244,7 @@ async fn server_tcp_path_input_frame_bypasses_queued_bulk_output() {
         TrafficClass::Throughput,
     )
     .expect("fill bulk output command queue");
-    let (frame_tx, mut path_frames) = mpsc::channel(1);
+    let (frame_tx, mut path_frames) = test_path_frame_channel(1);
     let broker = PeerStatusBroker::new(false);
     let mut peer_status = broker.register(SessionId(1));
     frame_tx
@@ -182,7 +262,9 @@ async fn server_tcp_path_input_frame_bypasses_queued_bulk_output() {
     .expect("server path event")
     .expect("event")
     {
-        ServerTcpPathEvent::Frame(Frame::Ping { nonce }) => assert_eq!(nonce, 7),
+        ServerTcpPathEvent::Frame(ReceivedPathFrame::Frame(Frame::Ping { nonce })) => {
+            assert_eq!(nonce, 7)
+        }
         _ => panic!("expected inbound frame before queued bulk output"),
     }
 }
@@ -190,7 +272,7 @@ async fn server_tcp_path_input_frame_bypasses_queued_bulk_output() {
 #[tokio::test]
 async fn server_tcp_peer_eof_terminates_carrier_cleanly() {
     let (_commands_tx, mut commands_rx) = reliable_path_command_channels(1);
-    let (frame_tx, mut path_frames) = mpsc::channel(1);
+    let (frame_tx, mut path_frames) = test_path_frame_channel(1);
     let broker = PeerStatusBroker::new(false);
     let mut peer_status = broker.register(SessionId(1));
     frame_tx
@@ -212,7 +294,7 @@ async fn server_tcp_peer_eof_terminates_carrier_cleanly() {
 #[tokio::test]
 async fn server_tcp_native_sender_deadline_wakes_an_idle_actor() {
     let (_commands_tx, mut commands_rx) = reliable_path_command_channels(1);
-    let (_frame_tx, mut path_frames) = mpsc::channel(1);
+    let (_frame_tx, mut path_frames) = test_path_frame_channel(1);
     let broker = PeerStatusBroker::new(false);
     let mut peer_status = broker.register(SessionId(1));
     let deadline = std::time::Instant::now();
@@ -287,7 +369,7 @@ async fn server_tcp_test_session(
     ServerTcpPathSession,
     EncryptedFramedStream<TcpStream>,
     crate::runtime::path::commands::ReliablePathCommandSender,
-    mpsc::Sender<Result<Frame, EncryptedFramedTransportError>>,
+    TestPathFrameSender,
     crate::runtime::relay::ServerReliableRelayService,
 ) {
     server_tcp_test_session_with_mode(session_id, path_id, crate::config::ForwardingMode::L4, None)
@@ -303,7 +385,7 @@ async fn server_tcp_test_session_with_mode(
     ServerTcpPathSession,
     EncryptedFramedStream<TcpStream>,
     crate::runtime::path::commands::ReliablePathCommandSender,
-    mpsc::Sender<Result<Frame, EncryptedFramedTransportError>>,
+    TestPathFrameSender,
     crate::runtime::relay::ServerReliableRelayService,
 ) {
     let (session, client, commands, frames, relay, _reader) =
@@ -321,7 +403,7 @@ async fn server_tcp_test_session_with_reader(
     ServerTcpPathSession,
     EncryptedFramedStream<TcpStream>,
     crate::runtime::path::commands::ReliablePathCommandSender,
-    mpsc::Sender<Result<Frame, EncryptedFramedTransportError>>,
+    TestPathFrameSender,
     crate::runtime::relay::ServerReliableRelayService,
     crate::runtime::path::tcp::io::EncryptedTcpReader,
 ) {
@@ -348,7 +430,7 @@ async fn server_tcp_test_session_with_socket_setup(
     ServerTcpPathSession,
     EncryptedFramedStream<TcpStream>,
     crate::runtime::path::commands::ReliablePathCommandSender,
-    mpsc::Sender<Result<Frame, EncryptedFramedTransportError>>,
+    TestPathFrameSender,
     crate::runtime::relay::ServerReliableRelayService,
     crate::runtime::path::tcp::io::EncryptedTcpReader,
 ) {
@@ -422,7 +504,7 @@ async fn server_tcp_test_session_with_socket_setup(
     );
     let (commands_tx, commands_rx) = reliable_path_command_channels(command_capacity.unwrap_or(8));
     let commands = commands_tx.clone();
-    let (path_frames_tx, path_frames) = mpsc::channel(1);
+    let (path_frames_tx, path_frames) = test_path_frame_channel(1);
     let evidence = ServerTcpEvidenceState::new(None, None, context.mux_limits);
     let peer_status = context.peer_status.register(session_id);
     let heartbeat = Arc::new(TcpCarrierHeartbeat::new(
@@ -746,7 +828,7 @@ async fn server_tcp_due_heartbeat_preempts_ready_ordinary_command() {
 #[tokio::test]
 async fn server_tcp_heartbeat_repeats_and_overlaps_peer_ping() {
     use crate::runtime::path::commands::reliable_path_writer_frame_queue;
-    use crate::runtime::path::tcp::io::spawn_encrypted_tcp_reader_with_filtered_terminal_result;
+    use crate::runtime::path::tcp::io::spawn_encrypted_tcp_reader_with_received_terminal_result;
 
     let session_id = SessionId(732);
     let path_id = PathId(0);
@@ -771,9 +853,10 @@ async fn server_tcp_heartbeat_repeats_and_overlaps_peer_ping() {
     let observed_context = session.context.clone();
     let observed_heartbeat = heartbeat.clone();
     let terminal_commands = commands.clone();
-    let (path_frames, native_terminal) = spawn_encrypted_tcp_reader_with_filtered_terminal_result(
+    let (path_frames, native_terminal) = spawn_encrypted_tcp_reader_with_received_terminal_result(
         server_reader,
         reliable_path_writer_frame_queue(session.context.mux_limits),
+        session.context.codec_limits.max_payload_bytes,
         move |frame| {
             observe_authenticated_server_tcp_frame(
                 frame,
@@ -1550,6 +1633,9 @@ async fn server_tcp_datagram_tombstones_are_deterministic_bounded_and_flow_local
         })
         .await
         .expect("send accepted sibling data");
+    let completion = session.datagrams.next_admission().await.unwrap();
+    let effect = session.datagrams.finish_admission(completion).unwrap();
+    session.apply_datagram_effect(effect).await.unwrap();
     assert!(matches!(
         client.read_frame().await.expect("accepted feedback"),
         Frame::DatagramFeedback { flow_id, .. } if flow_id == accepted_id
@@ -1766,12 +1852,12 @@ async fn server_tcp_terminal_reset_precedes_detach_and_preserves_shared_session(
     let terminal = recv_reliable_path_command(&mut session.commands_rx)
         .await
         .expect("dequeue terminal TCP command");
-    session.deferred_input = Some(Frame::StreamRequalifyData {
+    session.deferred_input = Some(ReceivedPathFrame::Frame(Frame::StreamRequalifyData {
         stream_id: terminal_stream_id,
         probe_id: 301,
         offset: 0,
         payload: Bytes::from_static(b"deferred-terminal-probe"),
-    });
+    }));
     assert!(matches!(
         session
             .drain_commands(terminal)
@@ -1797,7 +1883,10 @@ async fn server_tcp_terminal_reset_precedes_detach_and_preserves_shared_session(
     assert_eq!(commands_for_streams.writer_pending_bytes(), 0);
     assert!(matches!(
         session.deferred_input,
-        Some(Frame::StreamRequalifyData { probe_id: 301, .. })
+        Some(ReceivedPathFrame::Frame(Frame::StreamRequalifyData {
+            probe_id: 301,
+            ..
+        }))
     ));
 
     let sibling_frame = Frame::StreamMaxData {
@@ -1847,7 +1936,10 @@ async fn server_tcp_terminal_reset_precedes_detach_and_preserves_shared_session(
     );
     assert!(matches!(
         session.deferred_input,
-        Some(Frame::StreamRequalifyData { probe_id: 301, .. })
+        Some(ReceivedPathFrame::Frame(Frame::StreamRequalifyData {
+            probe_id: 301,
+            ..
+        }))
     ));
 }
 
@@ -1866,12 +1958,12 @@ async fn server_tcp_deferred_probe_drain_releases_dequeued_command_accounting() 
     let command = recv_reliable_path_command(&mut session.commands_rx)
         .await
         .expect("dequeue exact ACK-lane filler");
-    session.deferred_input = Some(Frame::StreamRequalifyData {
+    session.deferred_input = Some(ReceivedPathFrame::Frame(Frame::StreamRequalifyData {
         stream_id,
         probe_id: 1,
         offset: 0,
         payload: Bytes::from_static(b"deferred"),
-    });
+    }));
 
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(5), session.drain_commands(command))
@@ -2200,10 +2292,11 @@ async fn server_tcp_real_reader_close_preserves_result_when_actor_polls_at_termi
     let (polled_tx, polled_rx) = oneshot::channel();
     let mut polled_tx = Some(polled_tx);
     let (frames, native_terminal) =
-        crate::runtime::path::tcp::io::spawn_encrypted_tcp_reader_with_terminal_result(
+        crate::runtime::path::tcp::io::spawn_encrypted_tcp_reader_with_received_terminal_result(
             reader,
             1,
-            |_| {},
+            session.context.codec_limits.max_payload_bytes,
+            |_| crate::runtime::path::tcp::io::AuthenticatedFrameDisposition::Forward,
             move || {
                 terminal_commands.terminate_failed_path();
                 // Force a consumer poll at the real producer's terminal fence.
@@ -2807,7 +2900,7 @@ async fn server_tcp_ready_feedback_preserves_original_frames_and_open_boundary()
     let mut product_input = accepted.take_stream();
     session.context.reliable_streams = port;
     session.path_registration = registration;
-    let (frames, receiver) = mpsc::channel(4);
+    let (frames, receiver) = test_path_frame_channel(4);
     session.path_frames = receiver;
 
     let first = Frame::StreamAck {
@@ -2834,15 +2927,29 @@ async fn server_tcp_ready_feedback_preserves_original_frames_and_open_boundary()
         frames.try_send(Ok(frame.clone())).unwrap();
     }
     assert!(matches!(
-        session.handle_ready_input(first.clone()).await.unwrap(),
+        session
+            .handle_ready_input(ReceivedPathFrame::Frame(first.clone()))
+            .await
+            .unwrap(),
         super::ServerTcpFrameDisposition::Continue,
     ));
     for expected in [&first, &credit, &malformed] {
         assert_eq!(product_input.try_recv_frame().unwrap().unwrap(), *expected);
     }
     assert!(product_input.try_recv_frame().is_none());
-    assert_eq!(session.deferred_input, Some(open));
-    assert_eq!(session.path_frames.try_recv().unwrap().unwrap(), first);
+    assert!(
+        matches!(session.deferred_input.as_ref(), Some(ReceivedPathFrame::Frame(frame)) if *frame == open)
+    );
+    assert_eq!(
+        session
+            .path_frames
+            .try_recv_received()
+            .unwrap()
+            .unwrap()
+            .into_current_frame()
+            .unwrap(),
+        first
+    );
 
     // Start a turn with its exact Product recipient full. A new frame added
     // while that first transfer waits must not extend the captured prefix.
@@ -2861,7 +2968,7 @@ async fn server_tcp_ready_feedback_preserves_original_frames_and_open_boundary()
     session.deferred_input = None;
     frames.try_send(Ok(credit.clone())).unwrap();
     tokio::task::yield_now().await;
-    let mut service = Box::pin(session.handle_ready_input(first.clone()));
+    let mut service = Box::pin(session.handle_ready_input(ReceivedPathFrame::Frame(first.clone())));
     assert!(matches!(
         futures::poll!(&mut service),
         std::task::Poll::Pending
@@ -2877,5 +2984,1335 @@ async fn server_tcp_ready_feedback_preserves_original_frames_and_open_boundary()
     assert_eq!(product_input.try_recv_frame().unwrap().unwrap(), first);
     assert_eq!(product_input.try_recv_frame().unwrap().unwrap(), credit);
     assert!(product_input.try_recv_frame().is_none());
-    assert_eq!(session.path_frames.try_recv().unwrap().unwrap(), first);
+    assert_eq!(
+        session
+            .path_frames
+            .try_recv_received()
+            .unwrap()
+            .unwrap()
+            .into_current_frame()
+            .unwrap(),
+        first
+    );
+}
+
+#[tokio::test]
+async fn server_tcp_deferred_input_cooperates_before_priority_dequeue() {
+    use std::future::Future;
+    use std::task::Poll;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut session, mut client, commands, path_frames, _relay) =
+            server_tcp_test_session(SessionId(812), PathId(0)).await;
+        // An unknown stream routes synchronously. The actual deferred-input
+        // branch must not reach its synchronous command drain at zero budget.
+        session.deferred_input = Some(ReceivedPathFrame::Frame(Frame::StreamMaxData {
+            stream_id: StreamId(812),
+            max_offset: 0,
+        }));
+        let priority = Frame::Ping { nonce: 812 };
+        commands
+            .send_control(ReliablePathCommand::SendFrame(priority.clone()))
+            .await
+            .unwrap();
+        let observed_commands = commands.clone();
+        let actor = tokio::spawn(async move {
+            let mut active = std::pin::pin!(session.run_active());
+            while tokio::task::coop::has_budget_remaining() {
+                tokio::task::coop::consume_budget().await;
+            }
+            std::future::poll_fn(|cx| {
+                assert!(active.as_mut().poll(cx).is_pending());
+                assert_eq!(
+                    observed_commands.control_queue_len_for_test(),
+                    1,
+                    "deferred input must not bypass the actor checkpoint",
+                );
+                assert_eq!(observed_commands.writer_pending_bytes(), 0);
+                Poll::Ready(())
+            })
+            .await;
+            active.await
+        });
+        assert_eq!(client.read_frame().await.unwrap(), priority);
+        // End the fixture's exact input owner and join the actor; do not leave
+        // a detached supervisor running after successful wire verification.
+        drop(path_frames);
+        actor.await.unwrap().unwrap();
+        assert_eq!(commands.pending_bytes(), 0);
+        assert_eq!(commands.writer_pending_bytes(), 0);
+    })
+    .await
+    .expect("TCP deferred-input checkpoint and continuation watchdog");
+}
+
+#[tokio::test]
+async fn server_tcp_response_settlement_skips_cancelled_and_expired_then_admits_live() {
+    use crate::runtime::path::commands::{ServerDatagramWriteGuard, ServerDatagramWriteOutcome};
+    let (mut session, mut client, commands, _frames, _relay) =
+        server_tcp_test_session(SessionId(910), PathId(0)).await;
+    let frame = Frame::DatagramData {
+        flow_id: crate::protocol::DatagramFlowId(910),
+        datagram_id: crate::protocol::DatagramId(0),
+        ttl_ms: 30_000,
+        payload: Bytes::from_static(b"response"),
+    };
+    for expired in [false, true] {
+        let deadline = if expired {
+            tokio::time::Instant::now()
+        } else {
+            tokio::time::Instant::now() + Duration::from_secs(30)
+        };
+        let (guard, receipt) = ServerDatagramWriteGuard::new(Arc::new(tokio::sync::Notify::new()));
+        commands
+            .try_reserve_admitted_frame(frame.clone(), TrafficClass::RealtimeDatagram)
+            .unwrap()
+            .commit_server_datagram(deadline, guard);
+        let receipt = if expired {
+            Some(receipt)
+        } else {
+            drop(receipt);
+            None
+        };
+        let command = recv_reliable_path_command(&mut session.commands_rx)
+            .await
+            .unwrap();
+        assert!(matches!(
+            session.drain_commands(command).await.unwrap(),
+            ServerTcpSessionDisposition::Continue
+        ));
+        if let Some(receipt) = receipt {
+            assert_eq!(
+                receipt.outcome(),
+                Some(ServerDatagramWriteOutcome::NotAdmitted)
+            );
+        }
+        assert_eq!(commands.pending_bytes(), 0);
+        assert_eq!(commands.writer_pending_bytes(), 0);
+    }
+    let (guard, receipt) = ServerDatagramWriteGuard::new(Arc::new(tokio::sync::Notify::new()));
+    commands
+        .try_reserve_admitted_frame(frame, TrafficClass::RealtimeDatagram)
+        .unwrap()
+        .commit_server_datagram(tokio::time::Instant::now() + Duration::from_secs(30), guard);
+    let command = recv_reliable_path_command(&mut session.commands_rx)
+        .await
+        .unwrap();
+    assert!(matches!(
+        session.drain_commands(command).await.unwrap(),
+        ServerTcpSessionDisposition::Continue
+    ));
+    assert_eq!(
+        receipt.outcome(),
+        Some(ServerDatagramWriteOutcome::Admitted)
+    );
+    assert!(
+        matches!(client.read_frame().await.unwrap(), Frame::DatagramData {
+        datagram_id: crate::protocol::DatagramId(0), payload, ttl_ms, ..
+    } if payload == Bytes::from_static(b"response") && ttl_ms > 0)
+    );
+    commands
+        .try_enqueue_admitted_frame(Frame::Ping { nonce: 910 }, TrafficClass::Control)
+        .unwrap();
+    let command = recv_reliable_path_command(&mut session.commands_rx)
+        .await
+        .unwrap();
+    session.drain_commands(command).await.unwrap();
+    assert_eq!(
+        client.read_frame().await.unwrap(),
+        Frame::Ping { nonce: 910 },
+        "cancelled/expired payloads never entered the protected stream"
+    );
+    assert_eq!(commands.pending_bytes(), 0);
+    assert_eq!(commands.writer_pending_bytes(), 0);
+    assert!(commands.terminal_signal().cause().is_none());
+}
+
+#[tokio::test]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+async fn server_tcp_started_response_cancelled_during_native_block_is_uncertain() {
+    use crate::runtime::path::commands::{ServerDatagramWriteGuard, ServerDatagramWriteOutcome};
+    use std::os::fd::AsFd;
+    let mut writer_socket = None;
+    let (mut session, _client, commands, _frames, _relay, _reader) =
+        server_tcp_test_session_with_socket_setup(
+            SessionId(911),
+            PathId(0),
+            crate::config::ForwardingMode::L4,
+            None,
+            |socket, client_socket| {
+                set_test_tcp_socket_buffer(client_socket, libc::SO_RCVBUF, 1024);
+                set_test_tcp_socket_buffer(socket, libc::SO_SNDBUF, 4096);
+                writer_socket = Some(socket.as_fd().try_clone_to_owned().unwrap());
+                None
+            },
+        )
+        .await;
+    let writer_socket = writer_socket.unwrap();
+    assert!(fill_server_tcp_send_queue_until_stably_blocked(&writer_socket).await > 0);
+    let (guard, receipt) = ServerDatagramWriteGuard::new(Arc::new(tokio::sync::Notify::new()));
+    commands
+        .try_reserve_admitted_frame(
+            Frame::DatagramData {
+                flow_id: crate::protocol::DatagramFlowId(911),
+                datagram_id: crate::protocol::DatagramId(0),
+                ttl_ms: 30_000,
+                payload: Bytes::from(vec![0x31; 16 * 1024]),
+            },
+            TrafficClass::RealtimeDatagram,
+        )
+        .unwrap()
+        .commit_server_datagram(tokio::time::Instant::now() + Duration::from_secs(30), guard);
+    let command = recv_reliable_path_command(&mut session.commands_rx)
+        .await
+        .unwrap();
+    let accounted_bytes = reliable_path_command_pending_bytes(&command);
+    let mut write = Box::pin(session.drain_commands(command));
+    assert!(
+        futures::poll!(&mut write).is_pending(),
+        "actual saturated socket stalls transaction"
+    );
+    assert_eq!(receipt.outcome(), None);
+    // Datagram payload has no reliable-carrier pacing charge. The typed
+    // cancellation outcome below proves Started custody while native I/O
+    // is pending; this counter only checks its existing accounting contract.
+    assert_eq!(commands.writer_pending_bytes(), accounted_bytes as u64);
+    drop(write);
+    assert_eq!(
+        receipt.outcome(),
+        Some(ServerDatagramWriteOutcome::EmissionUncertain)
+    );
+    // A cancelled partial protected transaction is terminal; never reuse it.
+    drop(session);
+    assert_eq!(commands.pending_bytes(), 0);
+    assert_eq!(commands.writer_pending_bytes(), 0);
+}
+
+#[tokio::test]
+async fn server_tcp_pending_target_admissions_allow_control_and_fence_reopened_flow() {
+    use crate::protocol::{DatagramFlowId, DatagramId, OffsetRange};
+    use crate::runtime::path::datagram_admission::tests::HeldDatagramBackend;
+    use crate::runtime::path::{ServerDatagramSendOutcome, ServerDatagramWorkerMessage};
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut session, mut client, _commands, frames, _relay) =
+            server_tcp_test_session(SessionId(920), PathId(0)).await;
+        let (backend, mut worker) = HeldDatagramBackend::new();
+        session.context.datagrams = Some(ServerDatagramPort::new(backend));
+        let flow_id = DatagramFlowId(920);
+        let open = Frame::OpenDatagramFlow {
+            flow_id, target: TargetAddr::Ip("127.0.0.1:9200".parse().unwrap()),
+        };
+        session.handle_frame(open.clone()).await.unwrap();
+        let actor = tokio::spawn(async move { session.run_active().await });
+        let request = |id| Frame::DatagramData {
+            flow_id, datagram_id: DatagramId(id), ttl_ms: 30_000,
+            payload: Bytes::from_static(b"held admission"),
+        };
+        frames.send(Ok(request(0))).await.unwrap();
+        let ServerDatagramWorkerMessage::Request { admission: first, request_lease: first_work, .. } = worker.recv().await.unwrap() else { panic!("first admission"); };
+        frames.send(Ok(request(1))).await.unwrap();
+        let ServerDatagramWorkerMessage::Request { admission: second, request_lease: second_work, .. } = worker.recv().await.unwrap() else { panic!("second admission must not wait for first"); };
+        frames.send(Ok(Frame::DatagramFeedback { flow_id, received: vec![OffsetRange { start: 40, end: 41 }] })).await.unwrap();
+        frames.send(Ok(Frame::Ping { nonce: 920 })).await.unwrap();
+        assert!(matches!(worker.recv().await.unwrap(), ServerDatagramWorkerMessage::ResponseFeedback { received, .. } if received == vec![OffsetRange { start: 40, end: 41 }]));
+        assert_eq!(client.read_frame().await.unwrap(), Frame::Pong { nonce: 920 });
+        first.send(Ok(ServerDatagramSendOutcome::Accepted)).unwrap();
+        drop(first_work);
+        assert_eq!(client.read_frame().await.unwrap(), Frame::DatagramFeedback {
+            flow_id, received: vec![OffsetRange { start: 0, end: 1 }],
+        }, "idle carrier wakes from exact target completion without another input frame");
+        frames.send(Ok(Frame::DatagramClose { flow_id })).await.unwrap();
+        frames.send(Ok(open)).await.unwrap();
+        frames.send(Ok(request(9))).await.unwrap();
+        frames.send(Ok(Frame::Ping { nonce: 921 })).await.unwrap();
+        let ServerDatagramWorkerMessage::Request { admission: replacement, request_lease: replacement_work, .. } = worker.recv().await.unwrap() else { panic!("replacement admission"); };
+        assert_eq!(client.read_frame().await.unwrap(), Frame::Pong { nonce: 921 });
+        assert!(second.is_closed(), "membership removal eagerly drops old receipt");
+        assert!(second.send(Ok(ServerDatagramSendOutcome::Accepted)).is_err());
+        drop(second_work);
+        replacement.send(Ok(ServerDatagramSendOutcome::Accepted)).unwrap();
+        drop(replacement_work);
+        assert_eq!(client.read_frame().await.unwrap(), Frame::DatagramFeedback {
+            flow_id, received: vec![OffsetRange { start: 9, end: 10 }],
+        }, "late old acceptance cannot acknowledge the same-ID replacement");
+        drop(frames);
+        actor.await.unwrap().unwrap();
+    }).await.expect("TCP pending target admission duplex watchdog");
+}
+
+#[tokio::test]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+async fn server_tcp_blocked_writer_releases_completed_shared_request_leases() {
+    use crate::protocol::{DatagramFlowId, DatagramId, OffsetRange};
+    use crate::runtime::path::commands::{ServerDatagramWriteGuard, ServerDatagramWriteOutcome};
+    use crate::runtime::path::datagram_admission::tests::HeldDatagramBackend;
+    use crate::runtime::path::{ServerDatagramSendOutcome, ServerDatagramWorkerMessage};
+    use std::os::fd::AsFd;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut writer_socket = None;
+        let (mut blocked, _blocked_client, commands, _frames, _relay, _reader) =
+            server_tcp_test_session_with_socket_setup(
+                SessionId(923),
+                PathId(0),
+                crate::config::ForwardingMode::L4,
+                None,
+                |socket, client_socket| {
+                    set_test_tcp_socket_buffer(client_socket, libc::SO_RCVBUF, 1024);
+                    set_test_tcp_socket_buffer(socket, libc::SO_SNDBUF, 4096);
+                    writer_socket = Some(socket.as_fd().try_clone_to_owned().unwrap());
+                    None
+                },
+            )
+            .await;
+        let (mut healthy, mut healthy_client, _healthy_commands, _healthy_frames, _healthy_relay) =
+            server_tcp_test_session(SessionId(923), PathId(1)).await;
+        let (backend, mut worker) = HeldDatagramBackend::new();
+        blocked.context.datagrams = Some(ServerDatagramPort::new(backend.clone()));
+        healthy.context.datagrams = Some(ServerDatagramPort::new(backend.clone()));
+        let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // A controlled target adapter holds actual request receipts; every
+        // Accepted below follows an actual UDP send/receive on this ONE socket.
+        // Production target-worker cancellation is covered by its own tests.
+        let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sender_addr = sender.local_addr().unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let flow_id = DatagramFlowId(923);
+        let open = Frame::OpenDatagramFlow {
+            flow_id,
+            target: TargetAddr::Ip(target_addr),
+        };
+        blocked.handle_frame(open.clone()).await.unwrap();
+        healthy.handle_frame(open).await.unwrap();
+        let request = |id| Frame::DatagramData {
+            flow_id,
+            datagram_id: DatagramId(id),
+            ttl_ms: 30_000,
+            payload: Bytes::from_static(b"target accepted"),
+        };
+        let mut held = Vec::new();
+        for id in 0..3 {
+            blocked.handle_frame(request(id)).await.unwrap();
+            held.push(worker.recv().await.unwrap());
+        }
+        assert_eq!(
+            backend.available_request_slots(),
+            0,
+            "existing N=2 plus one active lease"
+        );
+        assert!(fill_server_tcp_send_queue_until_stably_blocked(&writer_socket.unwrap()).await > 0);
+        let (guard, receipt) = ServerDatagramWriteGuard::new(Arc::new(tokio::sync::Notify::new()));
+        commands
+            .try_reserve_admitted_frame(
+                Frame::DatagramData {
+                    flow_id,
+                    datagram_id: DatagramId(700),
+                    ttl_ms: 30_000,
+                    payload: Bytes::from(vec![0x31; 16 * 1024]),
+                },
+                TrafficClass::RealtimeDatagram,
+            )
+            .unwrap()
+            .commit_server_datagram(tokio::time::Instant::now() + Duration::from_secs(30), guard);
+        let command = recv_reliable_path_command(&mut blocked.commands_rx)
+            .await
+            .unwrap();
+        let domain = blocked
+            .context
+            .reliable_streams
+            .session_execution_domain(SessionId(923))
+            .unwrap();
+        let mut write = Box::pin(domain.wrap(blocked.drain_commands(command)));
+        assert!(
+            futures::poll!(&mut write).is_pending(),
+            "actual native writer blocked"
+        );
+        assert_eq!(receipt.outcome(), None);
+        let mut buffer = [0_u8; 64];
+        for work in held {
+            let ServerDatagramWorkerMessage::Request {
+                request,
+                admission,
+                request_lease,
+                ..
+            } = work
+            else {
+                panic!("request");
+            };
+            sender.send_to(&request.payload, target_addr).await.unwrap();
+            let (length, peer) = target.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..length], request.payload.as_ref());
+            assert_eq!(peer, sender_addr);
+            admission
+                .send(Ok(ServerDatagramSendOutcome::Accepted))
+                .unwrap();
+            drop(request_lease);
+        }
+        // This wait never polls the blocked carrier or its facade. Its fixed
+        // completion child must free all N+1 leases, under the same domain.
+        while backend.available_request_slots() != 3 {
+            tokio::task::yield_now().await;
+        }
+        healthy.handle_frame(request(9)).await.unwrap();
+        let ServerDatagramWorkerMessage::Request {
+            request,
+            admission,
+            request_lease,
+            ..
+        } = worker.recv().await.unwrap()
+        else {
+            panic!("healthy attachment admission");
+        };
+        sender.send_to(&request.payload, target_addr).await.unwrap();
+        let (length, peer) = target.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(&buffer[..length], request.payload.as_ref());
+        assert_eq!(
+            peer, sender_addr,
+            "healthy attachment uses the same target-side socket"
+        );
+        admission
+            .send(Ok(ServerDatagramSendOutcome::Accepted))
+            .unwrap();
+        drop(request_lease);
+        let completion = healthy.datagrams.next_admission().await.unwrap();
+        let effect = healthy.datagrams.finish_admission(completion).unwrap();
+        healthy.apply_datagram_effect(effect).await.unwrap();
+        assert_eq!(
+            healthy_client.read_frame().await.unwrap(),
+            Frame::DatagramFeedback {
+                flow_id,
+                received: vec![OffsetRange { start: 9, end: 10 }],
+            }
+        );
+        assert!(
+            futures::poll!(&mut write).is_pending(),
+            "A stays blocked after B actual target delivery and ACK"
+        );
+        assert_eq!(receipt.outcome(), None);
+        drop(write);
+        assert_eq!(
+            receipt.outcome(),
+            Some(ServerDatagramWriteOutcome::EmissionUncertain)
+        );
+        // A cancelled protected partial write is terminal; never reuse it.
+        drop(blocked);
+        drop(healthy);
+        assert_eq!(backend.available_request_slots(), 3);
+        assert_eq!(commands.pending_bytes(), 0);
+        assert_eq!(commands.writer_pending_bytes(), 0);
+    })
+    .await
+    .expect("blocked native writer/shared request lease progress watchdog");
+}
+
+#[tokio::test]
+async fn server_tcp_unavailable_datagram_opens_preserve_sibling_and_bounded_refusals() {
+    use crate::protocol::{DatagramFlowId, DatagramId, OffsetRange};
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut session, mut client, _commands, _frames, _relay) =
+            server_tcp_test_session(SessionId(965), PathId(0)).await;
+        session.context.max_udp_flows_per_session = 2;
+        session.datagrams = ServerTcpDatagramState::new(2);
+        let backend = Arc::new(ScriptedDatagramBackend::default());
+        session.context.datagrams = Some(ServerDatagramPort::new(backend.clone()));
+        let sibling = DatagramFlowId(1);
+        session
+            .handle_frame(Frame::OpenDatagramFlow {
+                flow_id: sibling,
+                target: TargetAddr::Ip("127.0.0.1:90".parse().unwrap()),
+            })
+            .await
+            .unwrap();
+
+        // Three operational refusals exceed the existing independent LRU of
+        // two while the original accepted sibling remains attached.
+        for (ordinal, port) in [84_u16, 85, 84].into_iter().enumerate() {
+            let flow_id = DatagramFlowId(100 + ordinal as u64);
+            let open = Frame::OpenDatagramFlow {
+                flow_id,
+                target: TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], port))),
+            };
+            session.handle_frame(open.clone()).await.unwrap();
+            assert_eq!(
+                client.read_frame().await.unwrap(),
+                Frame::DatagramClose { flow_id }
+            );
+            for frame in [
+                Frame::DatagramData {
+                    flow_id,
+                    datagram_id: DatagramId(1000),
+                    ttl_ms: 0,
+                    payload: Bytes::from_static(
+                        b"late unavailable payload must never reach a target",
+                    ),
+                },
+                Frame::DatagramFeedback {
+                    flow_id,
+                    received: vec![OffsetRange { start: 0, end: 1 }],
+                },
+                open,
+            ] {
+                session.handle_frame(frame).await.unwrap();
+            }
+            assert_eq!(
+                client.read_frame().await.unwrap(),
+                Frame::DatagramClose { flow_id }
+            );
+            assert_eq!(session.datagrams.tombstone_count(), (ordinal + 1).min(2));
+
+            let id = DatagramId(ordinal as u64);
+            let payload = Bytes::from(format!("whole healthy sibling payload {ordinal}"));
+            session
+                .handle_frame(Frame::DatagramData {
+                    flow_id: sibling,
+                    datagram_id: id,
+                    ttl_ms: 30_000,
+                    payload: payload.clone(),
+                })
+                .await
+                .unwrap();
+            let completion = session.datagrams.next_admission().await.unwrap();
+            let effect = session.datagrams.finish_admission(completion).unwrap();
+            session.apply_datagram_effect(effect).await.unwrap();
+            assert_eq!(
+                client.read_frame().await.unwrap(),
+                Frame::DatagramFeedback {
+                    flow_id: sibling,
+                    received: vec![OffsetRange {
+                        start: id.0,
+                        end: id.0 + 1
+                    }],
+                }
+            );
+            assert_eq!(
+                backend.received.lock().unwrap().last(),
+                Some(&(sibling, id, payload))
+            );
+            session
+                .handle_frame(Frame::Ping { nonce: id.0 })
+                .await
+                .unwrap();
+            assert_eq!(
+                client.read_frame().await.unwrap(),
+                Frame::Pong { nonce: id.0 }
+            );
+        }
+        assert_eq!(backend.opens_for(84), 2);
+        assert_eq!(backend.opens_for(85), 1);
+        assert_eq!(backend.opens_for(90), 1);
+        assert_eq!(
+            backend.received.lock().unwrap().len(),
+            3,
+            "no refused DATA was admitted"
+        );
+        assert_eq!(
+            backend.feedback.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "refused response feedback never reaches the sibling worker"
+        );
+
+        // Preserve TCP's existing eviction semantics: after LRU removal a
+        // duplicate OPEN may be evaluated again, without another lifetime map.
+        session
+            .handle_frame(Frame::OpenDatagramFlow {
+                flow_id: DatagramFlowId(100),
+                target: TargetAddr::Ip("127.0.0.1:84".parse().unwrap()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            client.read_frame().await.unwrap(),
+            Frame::DatagramClose {
+                flow_id: DatagramFlowId(100)
+            }
+        );
+        assert_eq!(backend.opens_for(84), 3);
+        assert_eq!(session.datagrams.tombstone_count(), 2);
+        // An internal/authentication invariant is not covered by the local
+        // availability variants. A blanket RuntimeError-to-close fails here.
+        assert!(matches!(
+            session
+                .handle_frame(Frame::OpenDatagramFlow {
+                    flow_id: DatagramFlowId(200),
+                    target: TargetAddr::Ip("127.0.0.1:86".parse().unwrap()),
+                })
+                .await,
+            Err(RuntimeError::Protocol("fixture wrong-flow authority"))
+        ));
+    })
+    .await
+    .expect("flow-local TCP refusal and sibling watchdog");
+}
+
+#[tokio::test]
+async fn server_tcp_real_target_proxy_rejection_preserves_existing_udp_flow() {
+    use crate::product::{
+        EgressAction, InboundId, InitialDemand, RouteAction, RouteMatchSpec, RouteRuleSpec, RuleId,
+    };
+    use crate::protocol::{DatagramFlowId, DatagramId, OffsetRange};
+    use crate::runtime::datagram::{ServerDatagramService, ServerDatagramServiceConfig};
+    use crate::runtime::outbound_registry::{RuntimeOutboundLeaf, RuntimeOutboundRegistry};
+    use crate::runtime::product_policy::ClientIngressRouter;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_address = listener.local_addr().unwrap();
+        let proxy = tokio::spawn(async move {
+            let (mut healthy_control, _) = listener.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            healthy_control.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, crate::outbound::socks5::no_auth_greeting());
+            healthy_control.write_all(&[5, 0]).await.unwrap();
+            let mut associate = [0; 10];
+            healthy_control.read_exact(&mut associate).await.unwrap();
+            assert_eq!(
+                associate.as_slice(),
+                crate::outbound::socks5::udp_associate_request("0.0.0.0:0".parse().unwrap())
+                    .unwrap()
+            );
+            let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            healthy_control
+                .write_all(&crate::ingress::socks5::connect_reply(
+                    crate::ingress::socks5::Socks5Reply::Succeeded,
+                    relay.local_addr().unwrap(),
+                ))
+                .await
+                .unwrap();
+            let (mut failed_control, _) = listener.accept().await.unwrap();
+            failed_control.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, crate::outbound::socks5::no_auth_greeting());
+            failed_control.write_all(&[5, 0xff]).await.unwrap();
+            // This is an actual upstream proxy refusal, not an injected
+            // RuntimeError and not an MPP authentication failure.
+            (healthy_control, relay)
+        });
+        let (mut session, mut client, _commands, _frames, _relay) =
+            server_tcp_test_session(SessionId(966), PathId(0)).await;
+        session.context.reliable_streams.record_peer_path_usage(
+            &session.path_registration,
+            0,
+            PathUsage::Available,
+        );
+        let id = crate::product::OutboundId::parse("test-proxy").unwrap();
+        let registry = RuntimeOutboundRegistry::compile(
+            [RuntimeOutboundLeaf::Local {
+                id: id.clone(),
+                config: OutboundConfig::Socks5(crate::outbound::ProxyConfig::new(
+                    proxy_address.to_string().parse().unwrap(),
+                    None,
+                )),
+                connect_timeout: Duration::from_secs(2),
+                native_sockets: Arc::new(crate::transport::SystemNativeSocketConfigurator),
+            }],
+            &[],
+            crate::runtime::outbound_registry::test_dns_generation(),
+        )
+        .unwrap();
+        let router = ClientIngressRouter::new(
+            &crate::config::ProductPolicyConfig {
+                generation: 1,
+                routes: vec![RouteRuleSpec::new(
+                    RuleId::parse("default").unwrap(),
+                    RouteMatchSpec::default(),
+                    RouteAction::allow_restricted(
+                        EgressAction::Outbound(id),
+                        None,
+                        InitialDemand::Automatic,
+                    ),
+                )],
+            },
+            registry,
+        )
+        .unwrap();
+        session.context.datagrams = Some(ServerDatagramService::path_port(
+            ServerDatagramServiceConfig {
+                router,
+                inbound: InboundId::parse("test-proxy-inbound").unwrap(),
+                session_retention_timeout: Duration::from_secs(60),
+                flow_idle_timeout: None,
+                mux_limits: session.context.mux_limits,
+                reliable_streams: session.context.reliable_streams.clone(),
+                telemetry: session.context.telemetry.clone(),
+            },
+        ));
+        let healthy = DatagramFlowId(1);
+        let failed = DatagramFlowId(2);
+        let target: TargetAddr = TargetAddr::Ip("127.0.0.1:5300".parse().unwrap());
+        session
+            .handle_frame(Frame::OpenDatagramFlow {
+                flow_id: healthy,
+                target: target.clone(),
+            })
+            .await
+            .unwrap();
+        settle_direct_test_datagram_opens(&mut session).await;
+        let failed_open = Frame::OpenDatagramFlow {
+            flow_id: failed,
+            target: target.clone(),
+        };
+        session.handle_frame(failed_open.clone()).await.unwrap();
+        settle_direct_test_datagram_opens(&mut session).await;
+        assert_eq!(
+            client.read_frame().await.unwrap(),
+            Frame::DatagramClose { flow_id: failed }
+        );
+        let (healthy_control, relay) = proxy.await.unwrap();
+        session
+            .handle_frame(Frame::DatagramData {
+                flow_id: failed,
+                datagram_id: DatagramId(0),
+                ttl_ms: 30_000,
+                payload: Bytes::from_static(b"must never be forwarded"),
+            })
+            .await
+            .unwrap();
+        session.handle_frame(failed_open).await.unwrap();
+        assert_eq!(
+            client.read_frame().await.unwrap(),
+            Frame::DatagramClose { flow_id: failed }
+        );
+        let request = Bytes::from_static(b"healthy request after real sibling proxy failure");
+        session
+            .handle_frame(Frame::DatagramData {
+                flow_id: healthy,
+                datagram_id: DatagramId(7),
+                ttl_ms: 30_000,
+                payload: request.clone(),
+            })
+            .await
+            .unwrap();
+        let completion = session.datagrams.next_admission().await.unwrap();
+        let effect = session.datagrams.finish_admission(completion).unwrap();
+        session.apply_datagram_effect(effect).await.unwrap();
+        assert_eq!(
+            client.read_frame().await.unwrap(),
+            Frame::DatagramFeedback {
+                flow_id: healthy,
+                received: vec![OffsetRange { start: 7, end: 8 }],
+            }
+        );
+        let mut packet = [0; 256];
+        let (length, peer) = relay.recv_from(&mut packet).await.unwrap();
+        let (received, _) = crate::ingress::socks5::parse_udp_datagram(&packet[..length]).unwrap();
+        assert_eq!(received.target, target);
+        assert_eq!(received.payload, request);
+        let response = Bytes::from_static(b"healthy response on same proxy and MPP carrier");
+        relay
+            .send_to(
+                &crate::ingress::socks5::udp_datagram(&target, &response).unwrap(),
+                peer,
+            )
+            .await
+            .unwrap();
+        let command = recv_reliable_path_command(&mut session.commands_rx)
+            .await
+            .unwrap();
+        assert!(matches!(
+            session.drain_commands(command).await.unwrap(),
+            ServerTcpSessionDisposition::Continue
+        ));
+        let Frame::DatagramData {
+            flow_id,
+            datagram_id,
+            payload,
+            ..
+        } = client.read_frame().await.unwrap()
+        else {
+            panic!("healthy response survives isolated native target refusal");
+        };
+        assert_eq!(flow_id, healthy);
+        assert_eq!(payload, response);
+        session
+            .handle_frame(Frame::DatagramFeedback {
+                flow_id,
+                received: vec![OffsetRange {
+                    start: datagram_id.0,
+                    end: datagram_id.0 + 1,
+                }],
+            })
+            .await
+            .unwrap();
+        session
+            .handle_frame(Frame::Ping { nonce: 967 })
+            .await
+            .unwrap();
+        assert_eq!(
+            client.read_frame().await.unwrap(),
+            Frame::Pong { nonce: 967 }
+        );
+        assert_eq!(
+            relay.try_recv_from(&mut packet).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        session
+            .context
+            .datagrams
+            .as_ref()
+            .unwrap()
+            .retire_session(session.session_id);
+        drop(healthy_control);
+    })
+    .await
+    .expect("actual target proxy failure remains isolated to its UDP flow");
+}
+
+async fn settle_direct_test_datagram_opens(session: &mut ServerTcpPathSession) {
+    while session.datagrams.pending_open_count() != 0 {
+        let work = session.datagrams.next_work().await.unwrap();
+        let effect = session
+            .datagrams
+            .finish_work(&session.context, work)
+            .await
+            .unwrap();
+        session.apply_datagram_effect(effect).await.unwrap();
+    }
+}
+
+struct GatedOpen {
+    request: ServerDatagramOpenRequest,
+    result: oneshot::Sender<Result<AcceptedServerDatagramFlow, ServerDatagramOpenError>>,
+}
+struct GatedOpenBackend(mpsc::Sender<GatedOpen>);
+impl ServerDatagramPortBackend for GatedOpenBackend {
+    fn open<'a>(
+        &'a self,
+        request: ServerDatagramOpenRequest,
+    ) -> Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<AcceptedServerDatagramFlow, ServerDatagramOpenError>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let (result, receiver) = oneshot::channel();
+            self.0
+                .send(GatedOpen { request, result })
+                .await
+                .map_err(|_| ServerDatagramOpenError::attachment_unavailable())?;
+            receiver
+                .await
+                .map_err(|_| ServerDatagramOpenError::attachment_unavailable())?
+        })
+    }
+}
+fn accept_gated_open(
+    open: GatedOpen,
+) -> mpsc::Receiver<crate::runtime::path::ServerDatagramWorkerMessage> {
+    let (requests, receiver) = mpsc::channel(8);
+    let flow = open.request.carrier.accept_for_test(
+        open.request.flow_id,
+        requests,
+        Arc::new(tokio::sync::Semaphore::new(9)),
+    );
+    assert!(
+        open.result.send(Ok(flow)).is_ok(),
+        "current opening waiter must still own acceptance"
+    );
+    receiver
+}
+fn test_udp_open(id: u64, port: u16) -> Frame {
+    Frame::OpenDatagramFlow {
+        flow_id: crate::protocol::DatagramFlowId(id),
+        target: TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], port))),
+    }
+}
+async fn send_test_data_at_decode(
+    frames: &TestPathFrameSender,
+    flow: u64,
+    id: u64,
+    ttl_ms: u32,
+    payload: &'static [u8],
+) -> tokio::time::Instant {
+    let decoded_at = tokio::time::Instant::now();
+    let envelope = frames
+        .inbox
+        .admit(ReceivedPathFrame::decoded_at(
+            Frame::DatagramData {
+                flow_id: crate::protocol::DatagramFlowId(flow),
+                datagram_id: crate::protocol::DatagramId(id),
+                ttl_ms,
+                payload: Bytes::from_static(payload),
+            },
+            Some(decoded_at),
+        ))
+        .expect("fixture expects available original inbox custody");
+    frames.frames.send(Ok(envelope)).await.unwrap();
+    decoded_at + Duration::from_millis(u64::from(ttl_ms))
+}
+
+#[tokio::test]
+async fn server_tcp_stalled_open_keeps_control_sibling_and_original_data_deadlines() {
+    use crate::protocol::{DatagramFlowId, DatagramId};
+    use crate::runtime::path::{ServerDatagramSendOutcome, ServerDatagramWorkerMessage};
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut session, mut client, _commands, _old_frames, _relay) =
+            server_tcp_test_session(SessionId(980), PathId(0)).await;
+        session.context.max_udp_flows_per_session = 2;
+        let (frames, receiver) = test_path_frame_channel(2);
+        session.path_frames = receiver;
+        let (opens, mut opening) = mpsc::channel(2);
+        session.context.datagrams =
+            Some(ServerDatagramPort::new(Arc::new(GatedOpenBackend(opens))));
+        let actor = tokio::spawn(session.run());
+        frames.send(Ok(test_udp_open(1, 5300))).await.unwrap();
+        let mut healthy = accept_gated_open(opening.recv().await.unwrap());
+        frames.send(Ok(test_udp_open(2, 5301))).await.unwrap();
+        let blocked = opening.recv().await.unwrap();
+        assert_eq!(blocked.request.flow_id, DatagramFlowId(2));
+        send_test_data_at_decode(
+            &frames,
+            1,
+            7,
+            30_000,
+            b"healthy sibling while target setup waits",
+        )
+        .await;
+        let ServerDatagramWorkerMessage::Request {
+            request,
+            admission,
+            request_lease,
+            ..
+        } = healthy.recv().await.unwrap()
+        else {
+            panic!("healthy request");
+        };
+        assert_eq!(
+            request.payload,
+            Bytes::from_static(b"healthy sibling while target setup waits")
+        );
+        admission
+            .send(Ok(ServerDatagramSendOutcome::Accepted))
+            .unwrap();
+        drop(request_lease);
+        assert!(matches!(
+            client.read_frame().await.unwrap(),
+            Frame::DatagramFeedback {
+                flow_id: DatagramFlowId(1),
+                ..
+            }
+        ));
+
+        let first_deadline =
+            send_test_data_at_decode(&frames, 2, 10, 1_000, b"expired during OPEN").await;
+        let second_deadline =
+            send_test_data_at_decode(&frames, 2, 11, 1_000, b"also expired during OPEN").await;
+        // Both retained DATA frames still own the shared two-slot inbox. Extra
+        // DATA is dropped, yet subsequent control must reach the live actor.
+        frames
+            .send(Ok(Frame::DatagramData {
+                flow_id: DatagramFlowId(1),
+                datagram_id: DatagramId(999),
+                ttl_ms: 30_000,
+                payload: Bytes::from_static(b"drop-new at original input bound"),
+            }))
+            .await
+            .unwrap();
+        frames.send(Ok(Frame::Ping { nonce: 980 })).await.unwrap();
+        assert_eq!(
+            client.read_frame().await.unwrap(),
+            Frame::Pong { nonce: 980 }
+        );
+        assert!(healthy.try_recv().is_err());
+        // Accepted+opening shares the existing cap; no third target is started.
+        frames.send(Ok(test_udp_open(3, 5302))).await.unwrap();
+        assert_eq!(
+            client.read_frame().await.unwrap(),
+            Frame::DatagramClose {
+                flow_id: DatagramFlowId(3)
+            }
+        );
+        assert!(opening.try_recv().is_err());
+        tokio::time::sleep_until(first_deadline.max(second_deadline)).await;
+        // Observe actual credit reclamation while the target remains gated;
+        // timer/test scheduling order cannot manufacture this assertion.
+        loop {
+            if frames
+                .inbox
+                .admit(ReceivedPathFrame::decoded_at(
+                    Frame::DatagramData {
+                        flow_id: DatagramFlowId(1),
+                        datagram_id: DatagramId(1000),
+                        ttl_ms: 30_000,
+                        payload: Bytes::from_static(b"credit probe discarded locally"),
+                    },
+                    Some(tokio::time::Instant::now()),
+                ))
+                .is_some()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!blocked.result.is_closed());
+        let first =
+            send_test_data_at_decode(&frames, 2, 12, 30_000, b"fresh first original payload").await;
+        let second =
+            send_test_data_at_decode(&frames, 2, 13, 30_000, b"fresh second original payload")
+                .await;
+        frames.send(Ok(Frame::Ping { nonce: 981 })).await.unwrap();
+        assert_eq!(
+            client.read_frame().await.unwrap(),
+            Frame::Pong { nonce: 981 }
+        );
+        let mut worker = accept_gated_open(blocked);
+        for (id, payload, deadline) in [
+            (12, &b"fresh first original payload"[..], first),
+            (13, &b"fresh second original payload"[..], second),
+        ] {
+            let ServerDatagramWorkerMessage::Request {
+                request,
+                expires_at,
+                admission,
+                request_lease,
+                ..
+            } = worker.recv().await.unwrap()
+            else {
+                panic!("fresh queued setup request");
+            };
+            assert_eq!(request.datagram_id, DatagramId(id));
+            assert_eq!(request.payload.as_ref(), payload);
+            assert_eq!(
+                expires_at, deadline,
+                "OPEN/actor queue residence cannot renew lifetime"
+            );
+            admission
+                .send(Ok(ServerDatagramSendOutcome::Accepted))
+                .unwrap();
+            drop(request_lease);
+        }
+        assert!(
+            worker.try_recv().is_err(),
+            "expired requests never reach target admission"
+        );
+        drop(frames);
+        actor.await.unwrap().unwrap();
+    })
+    .await
+    .expect("retained OPEN duplex/expiry watchdog");
+}
+
+#[tokio::test]
+async fn server_tcp_pending_open_duplicates_keep_first_result_and_refusal_local() {
+    use crate::protocol::DatagramFlowId;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut session, mut client, _commands, frames, _relay) =
+            server_tcp_test_session(SessionId(982), PathId(0)).await;
+        let (opens, mut opening) = mpsc::channel(2);
+        session.context.datagrams =
+            Some(ServerDatagramPort::new(Arc::new(GatedOpenBackend(opens))));
+        let actor = tokio::spawn(session.run());
+        for (flow, denied) in [(1, true), (2, false)] {
+            frames.send(Ok(test_udp_open(flow, 81))).await.unwrap();
+            let original = opening.recv().await.unwrap();
+            frames.send(Ok(test_udp_open(flow, 81))).await.unwrap();
+            frames.send(Ok(test_udp_open(flow, 82))).await.unwrap();
+            frames.send(Ok(Frame::Ping { nonce: flow })).await.unwrap();
+            assert_eq!(
+                client.read_frame().await.unwrap(),
+                Frame::Pong { nonce: flow }
+            );
+            assert_eq!(
+                original.request.target.port(),
+                81,
+                "conflicting repeat cannot retarget first owner"
+            );
+            assert!(opening.try_recv().is_err());
+            let error = if denied {
+                RuntimeError::RouteRejected
+            } else {
+                RuntimeError::RouteDropped
+            };
+            assert!(
+                original
+                    .result
+                    .send(Err(ServerDatagramOpenError::new(error)))
+                    .is_ok()
+            );
+            // Drive one control round trip after the result, accepting either
+            // service ordering but exactly one close for the overlapping group.
+            frames
+                .send(Ok(Frame::Ping { nonce: flow + 10 }))
+                .await
+                .unwrap();
+            let mut closes = 0;
+            let mut pong = false;
+            while !pong || (denied && closes == 0) {
+                match client.read_frame().await.unwrap() {
+                    Frame::DatagramClose { flow_id } => {
+                        assert_eq!(flow_id, DatagramFlowId(flow));
+                        closes += 1;
+                    }
+                    Frame::Pong { nonce } => {
+                        assert_eq!(nonce, flow + 10);
+                        pong = true;
+                    }
+                    other => panic!("unexpected pending refusal output: {other:?}"),
+                }
+            }
+            assert_eq!(closes, usize::from(denied));
+            frames.send(Ok(test_udp_open(flow, 99))).await.unwrap();
+            frames
+                .send(Ok(Frame::Ping { nonce: flow + 20 }))
+                .await
+                .unwrap();
+            if denied {
+                assert_eq!(
+                    client.read_frame().await.unwrap(),
+                    Frame::DatagramClose {
+                        flow_id: DatagramFlowId(flow)
+                    }
+                );
+            }
+            assert_eq!(
+                client.read_frame().await.unwrap(),
+                Frame::Pong { nonce: flow + 20 }
+            );
+            assert!(
+                opening.try_recv().is_err(),
+                "resolved repeat stays in existing tombstone"
+            );
+        }
+        frames.send(Ok(test_udp_open(3, 90))).await.unwrap();
+        let accepted = opening.recv().await.unwrap();
+        frames.send(Ok(test_udp_open(3, 91))).await.unwrap();
+        frames.send(Ok(Frame::Ping { nonce: 99 })).await.unwrap();
+        assert_eq!(
+            client.read_frame().await.unwrap(),
+            Frame::Pong { nonce: 99 }
+        );
+        let mut worker = accept_gated_open(accepted);
+        assert!(matches!(
+            actor.await.unwrap(),
+            Err(RuntimeError::Protocol("duplicate TCP datagram flow"))
+        ));
+        assert!(
+            worker.recv().await.is_none(),
+            "successful duplicate does not leak accepted attachment"
+        );
+    })
+    .await
+    .expect("pending duplicate semantics watchdog");
+}
+
+#[tokio::test]
+async fn server_tcp_close_reopen_and_carrier_retirement_cancel_exact_pending_owner() {
+    use crate::protocol::{DatagramFlowId, DatagramId};
+    use crate::runtime::path::ServerDatagramWorkerMessage;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut session, mut client, commands, frames, _relay) =
+            server_tcp_test_session(SessionId(983), PathId(0)).await;
+        let (opens, mut opening) = mpsc::channel(2);
+        session.context.datagrams =
+            Some(ServerDatagramPort::new(Arc::new(GatedOpenBackend(opens))));
+        let actor = tokio::spawn(session.run());
+        frames.send(Ok(test_udp_open(1, 90))).await.unwrap();
+        let old = opening.recv().await.unwrap();
+        send_test_data_at_decode(&frames, 1, 0, 30_000, b"old incarnation payload").await;
+        frames
+            .send(Ok(Frame::DatagramClose {
+                flow_id: DatagramFlowId(1),
+            }))
+            .await
+            .unwrap();
+        frames.send(Ok(test_udp_open(1, 91))).await.unwrap();
+        let replacement = opening.recv().await.unwrap();
+        assert!(
+            old.result.is_closed(),
+            "Close destroys exact target waiter without deferred cancelled task"
+        );
+        assert_eq!(replacement.request.target.port(), 91);
+        send_test_data_at_decode(&frames, 1, 1, 30_000, b"replacement payload").await;
+        let mut worker = accept_gated_open(replacement);
+        let ServerDatagramWorkerMessage::Request {
+            request,
+            admission,
+            request_lease,
+            ..
+        } = worker.recv().await.unwrap()
+        else {
+            panic!("replacement request");
+        };
+        assert_eq!(request.datagram_id, DatagramId(1));
+        assert_eq!(request.payload, Bytes::from_static(b"replacement payload"));
+        admission
+            .send(Ok(
+                crate::runtime::path::ServerDatagramSendOutcome::Accepted,
+            ))
+            .unwrap();
+        drop(request_lease);
+        assert!(matches!(
+            client.read_frame().await.unwrap(),
+            Frame::DatagramFeedback {
+                flow_id: DatagramFlowId(1),
+                ..
+            }
+        ));
+        assert!(worker.try_recv().is_err());
+        frames.send(Ok(test_udp_open(2, 92))).await.unwrap();
+        let pending = opening.recv().await.unwrap();
+        frames.send(Ok(Frame::Ping { nonce: 983 })).await.unwrap();
+        assert_eq!(
+            client.read_frame().await.unwrap(),
+            Frame::Pong { nonce: 983 }
+        );
+        commands.terminate_failed_path();
+        let _ = actor.await.unwrap();
+        assert!(
+            pending.result.is_closed(),
+            "carrier retirement drops target acquisition owner"
+        );
+        assert!(
+            worker.recv().await.is_none(),
+            "accepted attachment also releases on carrier retirement"
+        );
+    })
+    .await
+    .expect("exact retained OPEN cancellation watchdog");
+}
+
+#[tokio::test]
+async fn server_tcp_real_reader_stalled_open_and_full_data_custody_keep_ping_and_sibling() {
+    use crate::protocol::{DatagramFlowId, DatagramId};
+    use crate::runtime::path::tcp::io::spawn_encrypted_tcp_reader_with_received_terminal_result;
+    use crate::runtime::path::{ServerDatagramSendOutcome, ServerDatagramWorkerMessage};
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let session_id = SessionId(984);
+        let path_id = PathId(0);
+        let (mut session, mut client, commands, old_frames, _relay, reader) =
+            server_tcp_test_session_with_reader(
+                session_id,
+                path_id,
+                crate::config::ForwardingMode::L4,
+                None,
+            )
+            .await;
+        drop(old_frames);
+        let observed_commands = commands.clone();
+        let state = session.path_registration.state_handle();
+        let context = session.context.clone();
+        let heartbeat = session.heartbeat.clone();
+        let terminal_commands = commands.clone();
+        let (frames, native_terminal) = spawn_encrypted_tcp_reader_with_received_terminal_result(
+            reader,
+            1,
+            session.context.codec_limits.max_payload_bytes,
+            move |frame| {
+                observe_authenticated_server_tcp_frame(
+                    frame,
+                    session_id,
+                    path_id,
+                    &observed_commands,
+                    &state,
+                    &context,
+                    &heartbeat,
+                )
+            },
+            move || terminal_commands.terminate_failed_path(),
+        );
+        session.path_frames = frames;
+        session.native_terminal = Some(native_terminal);
+        let (opens, mut opening) = mpsc::channel(2);
+        session.context.datagrams =
+            Some(ServerDatagramPort::new(Arc::new(GatedOpenBackend(opens))));
+        let actor = tokio::spawn(session.run());
+        client.write_frame(&test_udp_open(1, 90)).await.unwrap();
+        client.flush().await.unwrap();
+        let mut healthy = accept_gated_open(opening.recv().await.unwrap());
+        client.write_frame(&test_udp_open(2, 91)).await.unwrap();
+        client.flush().await.unwrap();
+        let blocked = opening.recv().await.unwrap();
+        client
+            .write_frame(&Frame::DatagramData {
+                flow_id: DatagramFlowId(1),
+                datagram_id: DatagramId(20),
+                ttl_ms: 30_000,
+                payload: Bytes::from_static(b"authenticated healthy sibling while OPEN blocked"),
+            })
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        let ServerDatagramWorkerMessage::Request {
+            request,
+            admission,
+            request_lease,
+            ..
+        } = healthy.recv().await.unwrap()
+        else {
+            panic!("real reader sibling request");
+        };
+        assert_eq!(
+            request.payload,
+            Bytes::from_static(b"authenticated healthy sibling while OPEN blocked")
+        );
+        admission
+            .send(Ok(ServerDatagramSendOutcome::Accepted))
+            .unwrap();
+        drop(request_lease);
+        assert!(matches!(
+            client.read_frame().await.unwrap(),
+            Frame::DatagramFeedback {
+                flow_id: DatagramFlowId(1),
+                ..
+            }
+        ));
+        for id in [30, 31] {
+            client
+                .write_frame(&Frame::DatagramData {
+                    flow_id: DatagramFlowId(2),
+                    datagram_id: DatagramId(id),
+                    ttl_ms: 30_000,
+                    payload: Bytes::from_static(b"one original inbox slot while OPEN blocked"),
+                })
+                .await
+                .unwrap();
+        }
+        client
+            .write_frame(&Frame::Ping { nonce: 984 })
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        assert_eq!(
+            client.read_frame().await.unwrap(),
+            Frame::Pong { nonce: 984 }
+        );
+        assert!(
+            !blocked.result.is_closed(),
+            "input/control did not cancel unrelated target setup"
+        );
+        let mut newly_accepted = accept_gated_open(blocked);
+        let ServerDatagramWorkerMessage::Request {
+            request,
+            admission,
+            request_lease,
+            ..
+        } = newly_accepted.recv().await.unwrap()
+        else {
+            panic!("retained native decoded DATA");
+        };
+        assert_eq!(request.datagram_id, DatagramId(30));
+        assert_eq!(
+            request.payload,
+            Bytes::from_static(b"one original inbox slot while OPEN blocked")
+        );
+        admission
+            .send(Ok(ServerDatagramSendOutcome::Accepted))
+            .unwrap();
+        drop(request_lease);
+        assert!(matches!(
+            client.read_frame().await.unwrap(),
+            Frame::DatagramFeedback {
+                flow_id: DatagramFlowId(2),
+                ..
+            }
+        ));
+        assert!(
+            newly_accepted.try_recv().is_err(),
+            "second DATA was dropped at shared native inbox bound, without false ACK"
+        );
+        drop(client);
+        actor.await.unwrap().unwrap();
+    })
+    .await
+    .expect("real protected TCP retained OPEN watchdog");
 }

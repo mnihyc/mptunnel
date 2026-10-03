@@ -4,8 +4,8 @@ use crate::model::advisory_score::{
 };
 use crate::model::capacity::{
     MAX_PRODUCT_DATAGRAM_PAYLOAD_BYTES, MAX_RELIABLE_SERVICE_QUANTUM_BYTES, PATH_OPEN_SCORE_BYTES,
-    PathRateSample, QUIC_PERSISTENT_CONGESTION_THRESHOLD, QUIC_TIMER_GRANULARITY,
-    RELIABLE_INITIAL_RTT, RELIABLE_INITIAL_WINDOW_PACKETS, UDP_BASELINE_PACKET_PAYLOAD_BYTES,
+    PathRateSample, QUIC_PERSISTENT_CONGESTION_THRESHOLD, RELIABLE_INITIAL_RTT,
+    RELIABLE_INITIAL_WINDOW_PACKETS, UDP_BASELINE_PACKET_PAYLOAD_BYTES,
     reliable_product_feedback_window_bytes,
 };
 use crate::model::carrier_rate_authority::{CarrierRateAuthorityBasis, CarrierRateAuthorityStamp};
@@ -73,7 +73,6 @@ pub(in crate::runtime) struct PacketPathCandidate {
 
 #[derive(Debug, Clone, Copy)]
 pub(in crate::runtime) struct UdpPathRuntimeModel {
-    pub(in crate::runtime) pacing_rate_bps: f64,
     pub(in crate::runtime) response_timeout: Duration,
     pub(in crate::runtime) max_payload_bytes: usize,
 }
@@ -86,14 +85,9 @@ impl UdpPathRuntimeModel {
     ) -> Self {
         let ttl_timeout = Duration::from_millis(u64::from(ttl_ms));
         let pto = transport_pto_from_snapshot(Some(snapshot));
-        let pacing_payload_bytes = max_payload_bytes.clamp(1, UDP_BASELINE_PACKET_PAYLOAD_BYTES);
-        let loss_backoff = datagram_loss_backoff(snapshot, pacing_payload_bytes);
-        let min_pacing_rate_bps = datagram_min_pacing_rate_bps(pacing_payload_bytes, pto);
-        let pacing_rate_bps = (snapshot.delivery_rate_bps * loss_backoff).max(min_pacing_rate_bps);
         let timeout_loss_gain = 1.0 + snapshot.loss_rate.clamp(0.0, 1.0);
         let response_timeout = pto.mul_f64(timeout_loss_gain).min(ttl_timeout);
         Self {
-            pacing_rate_bps,
             response_timeout,
             max_payload_bytes,
         }
@@ -102,36 +96,11 @@ impl UdpPathRuntimeModel {
     pub(in crate::runtime) fn accepts_payload(self, payload_bytes: usize) -> bool {
         payload_bytes <= self.max_payload_bytes
     }
-
-    pub(in crate::runtime) fn pacing_interval(self, payload_bytes: usize) -> Duration {
-        if payload_bytes == 0 {
-            return Duration::ZERO;
-        }
-        Duration::from_secs_f64(payload_bytes as f64 * 8.0 / self.pacing_rate_bps)
-    }
-}
-
-fn datagram_loss_backoff(snapshot: PathSnapshot, payload_bytes: usize) -> f64 {
-    let loss = snapshot.loss_rate.clamp(0.0, 1.0);
-    let min_progress = adaptive_transport_byte_floor_factor(
-        payload_bytes.max(1) as f64,
-        path_bdp_floor_bytes(snapshot),
-    );
-    (1.0 - loss).max(min_progress)
-}
-
-fn datagram_min_pacing_rate_bps(payload_bytes: usize, pto: Duration) -> f64 {
-    let payload_bits = payload_bytes.max(1) as f64 * 8.0;
-    payload_bits / pto.max(QUIC_TIMER_GRANULARITY).as_secs_f64()
 }
 
 fn path_bdp_floor_bytes(path: PathSnapshot) -> f64 {
     let rate = path.delivery_rate_bps.max(path.pacing_rate_bps).max(1.0);
     rate / 8.0 * path.peer_timing().srtt_ms().max(1.0) / 1000.0
-}
-
-fn adaptive_transport_byte_floor_factor(minimum_bytes: f64, model_bytes: f64) -> f64 {
-    minimum_bytes.max(1.0) / model_bytes.max(minimum_bytes).max(1.0)
 }
 
 pub(in crate::runtime) fn path_record_failure_cooldown(

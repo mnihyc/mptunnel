@@ -207,7 +207,7 @@ impl ServerRegisteredPath {
         if self.retirement_started {
             return false;
         }
-        self.advance_eligibility_epoch();
+        self.apply_authority.retire_structural_eligibility();
         self.retirement_started = true;
         self.state = PeerPathState::Draining;
         true

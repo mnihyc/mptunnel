@@ -12,6 +12,9 @@ pub(in crate::runtime) mod authority;
 mod carrier_inventory;
 mod client_session;
 pub(super) mod commands;
+mod datagram_admission;
+mod datagram_open;
+mod datagram_write;
 mod health;
 mod initial_open;
 pub(in crate::runtime) mod input;
@@ -23,6 +26,7 @@ pub(in crate::runtime) mod prepared;
 pub(super) mod proof;
 mod queue;
 pub(in crate::runtime) mod quic;
+pub(in crate::runtime) mod received;
 mod selection;
 mod server_context;
 mod set;
@@ -54,16 +58,22 @@ pub(in crate::runtime) use ports::{
     AcceptedServerDatagramFlow, CarrierDeliveryRateSample, CarrierNativeWindowSample,
     OpenedReliableCarrierStream, ServerCarrierPathApplyAuthority, ServerCarrierPathIdentity,
     ServerCarrierPathRegistration, ServerCarrierPathRetirement, ServerCarrierPathStateHandle,
-    ServerCarrierPathStatusSnapshot, ServerCarrierPeer, ServerDatagramOpenError,
-    ServerDatagramOpenFailure, ServerDatagramOpenRequest, ServerDatagramPort,
-    ServerDatagramPortBackend, ServerDatagramRequest, ServerDatagramSendOutcome,
-    ServerDatagramTombstone, ServerDatagramTombstoneCache, ServerDatagramWorkerMessage,
-    ServerLocalPathProperties, ServerMppIngress, ServerMppIngressObserver, ServerNewStreamPolicy,
-    ServerPathValidation, ServerRealtimeFlowLease, ServerSessionManagementSnapshot,
-    ServerSessionRetirement, ServerStreamFrameRoute, ServerStreamInputClosed,
-    ServerStreamManagementSnapshot, ServerStreamOpenOutcome, ServerStreamOpenRequest,
-    ServerStreamPathAttachment, ServerStreamPort, ServerStreamPortBackend, ServerTargetAdmission,
-    fence_server_carrier_readiness,
+    ServerCarrierPathStatusSnapshot, ServerCarrierPathStructuralCursor,
+    ServerCarrierPathStructuralEnd, ServerCarrierPathStructuralIdentity, ServerCarrierPeer,
+    ServerDatagramAttachmentLifetime, ServerDatagramCarrierAuthority, ServerDatagramCarrierContext,
+    ServerDatagramFlowAuthority, ServerDatagramMember, ServerDatagramOpenError,
+    ServerDatagramOpenFailure, ServerDatagramOpenRequest, ServerDatagramPendingAdmission,
+    ServerDatagramPort, ServerDatagramPortBackend, ServerDatagramRequest,
+    ServerDatagramResponseAttachmentKey, ServerDatagramResponseFeedbackSource,
+    ServerDatagramResponseRoute, ServerDatagramResponseTiming,
+    ServerDatagramRetirementRegistrationError, ServerDatagramRouteRefusal,
+    ServerDatagramRouteSnapshot, ServerDatagramSendOutcome, ServerDatagramTombstone,
+    ServerDatagramTombstoneCache, ServerDatagramWorkerMessage, ServerLocalPathProperties,
+    ServerMppIngress, ServerNewStreamPolicy, ServerPathValidation, ServerRealtimeFlowLease,
+    ServerSessionManagementSnapshot, ServerSessionRetirement, ServerStreamFrameRoute,
+    ServerStreamInputClosed, ServerStreamManagementSnapshot, ServerStreamOpenOutcome,
+    ServerStreamOpenRequest, ServerStreamPathAttachment, ServerStreamPort, ServerStreamPortBackend,
+    ServerTargetAdmission, fence_server_carrier_readiness,
 };
 #[cfg(test)]
 pub(super) use proof::*;
@@ -89,3 +99,9 @@ pub(in crate::runtime) use tcp::capacity::{
 pub(in crate::runtime) use webhook::{
     ClientPathWebhookObserver, ConfiguredPathObservation, ProbeTrigger as WebhookProbeTrigger,
 };
+
+#[cfg(test)]
+pub(in crate::runtime) use ports::ServerDatagramResponseSourceEnd;
+
+#[cfg(test)]
+pub(in crate::runtime) use quic::datagram::ServerUdpDatagramResponseWriterForTest;

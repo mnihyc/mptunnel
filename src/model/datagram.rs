@@ -48,6 +48,7 @@ impl DatagramReceiveWindow {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn admit(
         &mut self,
         datagram_id: u64,

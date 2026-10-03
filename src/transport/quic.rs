@@ -22,9 +22,18 @@ pub(crate) use congestion::{
 };
 pub use driven_source::{DrivenSource, NativeSourceRegistration, NativeSourceStopped};
 pub use endpoint::{Connection, Endpoint};
+pub use native_datagram::{
+    NativeDatagramAdmission, NativeDatagramEncodingGeometry, NativeDatagramEncodingPlan,
+    NativeDatagramPlanRefusal, ObservedNativeDatagramAdmission,
+};
 pub use stream::IpPacketSender;
+pub(crate) use stream::{
+    DatagramFlowView, DatagramResponseSource, PreparedDatagramRefusal, prepare_datagram_refusal,
+    write_prepared_datagram_refusal,
+};
 pub use stream::{
-    RecvStream, SendStream, finish_stream, read_frame, retain_datagram_denial,
+    ReceivedFrame, RecvStream, SendStream, finish_stream, read_frame, read_frame_with_deadline,
+    retain_datagram_denial, try_write_datagram_frame, try_write_datagram_frame_observed,
     write_datagram_refusal, write_frame, write_frames,
 };
 

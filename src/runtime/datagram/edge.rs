@@ -5,7 +5,7 @@
 //! entering its payload loop.
 
 use super::DatagramClientAssociation;
-use super::association::{DatagramClientReceive, DatagramClientSendOutcome};
+use super::association::DatagramClientSendOutcome;
 use crate::mux::MuxLimits;
 use crate::outbound::Socks5UdpAssociation;
 use crate::protocol::TargetAddr;
@@ -17,6 +17,7 @@ use crate::runtime::product_policy::ClientOutboundPlan;
 use crate::runtime::telemetry::ProductFlowCounter;
 use crate::scheduler::TrafficClass;
 use bytes::Bytes;
+#[cfg(test)]
 use std::future::Future;
 use std::sync::Arc;
 use tokio::net::UdpSocket;
@@ -24,12 +25,14 @@ use tokio::sync::mpsc;
 
 const NATIVE_UDP_RECV_BUFFER_BYTES: usize = u16::MAX as usize;
 
+#[cfg(test)]
 #[derive(Debug)]
 enum IdleClosePublicationError {
     Failed(RuntimeError),
     TimedOut,
 }
 
+#[cfg(test)]
 async fn bounded_idle_close_publication<F>(
     timeout: std::time::Duration,
     close: F,
@@ -150,6 +153,10 @@ fn fence_udp_edge_idle<M>(
 impl<M> Drop for UdpEdgeLane<M> {
     fn drop(&mut self) {
         if self.handle.take().is_some() {
+            self.retirement
+                .lock()
+                .expect("UDP edge retirement gate poisoned")
+                .accepting = false;
             // Dropping a JoinHandle detaches rather than cancels the actor.
             // Signal its single retirement branch and leave the runtime-owned
             // actor to release Product state and settle transport close.
@@ -537,15 +544,13 @@ async fn run_mpp_udp_edge_lane<M>(
 ) where
     M: Clone + Eq + Send + Sync + 'static,
 {
-    let mut idle = Box::pin(activity.wait_until_idle_candidate(idle_timeout));
+    use super::association::owned::{OwnedDatagramAssociation, OwnerEvent};
     let reported_target = initial.target.clone();
     let session_retirement = context.session_retirement().wait();
     tokio::pin!(session_retirement);
-    let mut association = match DatagramClientAssociation::new(context).await {
-        Ok(association) => association,
+    let core = match DatagramClientAssociation::new(context).await {
+        Ok(core) => core,
         Err(error) => {
-            // Once association construction is terminal, this actor must stop
-            // accepting before feedback or completion reporting can block.
             requests.close();
             if let Some(lease) = gateway_lease.as_mut()
                 && let Err(feedback) = lease.failed(error.to_string())
@@ -554,7 +559,7 @@ async fn run_mpp_udp_edge_lane<M>(
                     Warn,
                     "udp_balancer",
                     "open_feedback_failed",
-                    "MPP balancer UDP open-failure feedback failed: {feedback}"
+                    "balancer UDP open-outcome feedback failed: {feedback}"
                 );
             }
             report_terminal_udp_edge_requests(
@@ -569,233 +574,101 @@ async fn run_mpp_udp_edge_lane<M>(
             return;
         }
     };
-
-    if activity.is_idle(idle_timeout)
-        && matches!(
-            fence_udp_edge_idle(idle_timeout, &mut requests, &retirement),
-            UdpEdgeIdleFence::Retired
-        )
-    {
-        report_terminal_udp_edge_requests(
-            lane_id,
-            &mut requests,
-            &completions,
-            &mut cancelled,
-            Some(initial),
-            RuntimeError::ProductIdleTimeout,
-        )
-        .await;
-        retire_mpp_udp_product_lifetime(association, product_flow, &mut gateway_lease).await;
-        return;
-    }
-
-    if !send_mpp_request(
-        &mut association,
-        MppUdpSendContext {
-            lane_id,
-            local_metadata: &local_metadata,
-            routed_target: &routed_target,
-            routed_traffic_class,
-            gateway_lease: &mut gateway_lease,
-            completions: &completions,
-            cancelled: &mut cancelled,
-        },
-        initial,
-    )
-    .await
-    {
-        if *cancelled.borrow() {
-            retire_mpp_udp_product_lifetime(association, product_flow, &mut gateway_lease).await;
-        }
-        return;
-    }
-
-    let mut terminal_session_reason = None;
-    let mut product_retired = false;
+    let mut owner = OwnedDatagramAssociation::new(core, routed_target);
+    let mut idle = Box::pin(activity.wait_until_idle_candidate(idle_timeout));
+    // Original ingress custody: one selected request, then its one completion.
+    // No new payload inbox or per-packet task is introduced.
+    let mut incoming = Some(initial);
+    let mut active_metadata: Option<(TargetAddr, M)> = None;
+    let mut report: Option<UdpEdgeCompletion<M>> = None;
+    let mut terminal = None;
+    let mut publish_response_next = true;
     loop {
-        if activity.is_idle(idle_timeout) {
-            match fence_udp_edge_idle(idle_timeout, &mut requests, &retirement) {
-                UdpEdgeIdleFence::Active => {
-                    idle = Box::pin(activity.wait_until_idle_candidate(idle_timeout));
-                }
-                UdpEdgeIdleFence::Retired => {
-                    report_terminal_udp_edge_requests(
+        tokio::task::consume_budget().await;
+        if *cancelled.borrow() {
+            break;
+        }
+        if activity.is_idle(idle_timeout)
+            && matches!(
+                fence_udp_edge_idle(idle_timeout, &mut requests, &retirement),
+                UdpEdgeIdleFence::Retired
+            )
+        {
+            terminal = Some(RuntimeError::ProductIdleTimeout);
+            break;
+        }
+        if let Some(request) = incoming.take() {
+            let UdpEdgeRequest {
+                target,
+                payload,
+                expires_at,
+                metadata,
+            } = request;
+            debug_assert!(metadata == local_metadata);
+            active_metadata = Some((target, metadata));
+            match owner.start(payload, expires_at, routed_traffic_class) {
+                Ok(None) => {}
+                result => {
+                    let result = result.map(|ready| ready.expect("immediate owner result"));
+                    let (target, metadata) = active_metadata.take().unwrap();
+                    report = Some(mpp_request_completion(
                         lane_id,
-                        &mut requests,
-                        &completions,
-                        &mut cancelled,
-                        None,
-                        RuntimeError::ProductIdleTimeout,
-                    )
-                    .await;
-                    product_retired = true;
-                    break;
+                        target,
+                        metadata,
+                        result,
+                        &mut gateway_lease,
+                    ));
                 }
             }
         }
-        let retry_deadline = association.next_retry_deadline();
-        let has_retry = retry_deadline.is_some();
-        let retry_deadline = retry_deadline.unwrap_or_else(tokio::time::Instant::now);
+        let may_request = active_metadata.is_none() && report.is_none() && owner.can_start();
+        let may_publish = report.is_some() || owner.has_delivery();
+        // Randomized readiness keeps an always-ready carrier from starving an
+        // ingress request/completion. Cancellation and exact publication are
+        // additionally fenced synchronously, independent of select ordering.
         tokio::select! {
-            biased;
-            reason = &mut session_retirement => {
-                terminal_session_reason = Some(reason);
-                break;
+            reason=&mut session_retirement=>{terminal=Some(RuntimeError::RemoteClosed(reason));break;}
+            changed=cancelled.changed()=>{if changed.is_err()||*cancelled.borrow(){break;}}
+            permit=completions.reserve(),if may_publish=>{
+                let Ok(permit)=permit else {break;};
+                if owner.has_delivery() && (publish_response_next || report.is_none()) {
+                    let gate=retirement.lock().expect("UDP edge retirement gate poisoned");
+                    if !gate.accepting || *cancelled.borrow(){drop(permit);break;}
+                    // The immutable lane metadata includes external generation;
+                    // its owner fences this same gate before removing membership.
+                    if owner.publish_delivery(permit,|payload|UdpEdgeCompletion::Received {target:reported_target.clone(),metadata:local_metadata.clone(),payload}) {activity.record();}
+                    drop(gate);publish_response_next=false;
+                } else if let Some(completion)=report.take(){permit.send(completion);publish_response_next=true;}
             }
-            result = cancelled.changed() => {
-                if result.is_err() || *cancelled.borrow() {
-                    product_retired = true;
-                    break;
-                }
-            }
-            incoming = association.next_carrier_frame(), if association.can_receive() => {
-                match incoming {
-                    Ok(event) => match association.handle_carrier_frame(event).await {
-                        Ok(DatagramClientReceive::Deliver { target, payload, receipt }) => {
-                            debug_assert_eq!(target, routed_target);
-                            activity.record();
-                            if !send_udp_edge_completion(
-                                &completions,
-                                &mut cancelled,
-                                UdpEdgeCompletion::Received {
-                                    target: reported_target.clone(),
-                                    metadata: local_metadata.clone(),
-                                    payload,
-                                },
-                            ).await {
-                                break;
-                            }
-                            if let Err(error) = association.acknowledge_received(receipt).await {
-                                crate::observability::process_event!(
-                                    Warn,
-                                    "udp_edge",
-                                    "response_feedback_failed",
-                                    "UDP response feedback failed: {error}"
-                                );
-                            }
-                        }
-                        Ok(DatagramClientReceive::Duplicate(receipt)) => {
-                            if let Err(error) = association.acknowledge_received(receipt).await {
-                                crate::observability::process_event!(
-                                    Warn,
-                                    "udp_edge",
-                                    "duplicate_feedback_failed",
-                                    "duplicate UDP response feedback failed: {error}"
-                                );
-                            }
-                        }
-                        Ok(DatagramClientReceive::Control) => {}
-                        Err(error) => crate::observability::process_event!(
-                            Warn,
-                            "udp_edge",
-                            "carrier_frame_failed",
-                            "UDP carrier frame failed: {error}"
-                        ),
-                    },
-                    Err(error) => {
-                        crate::observability::process_event!(
-                            Warn,
-                            "udp_edge",
-                            "carrier_receive_failed",
-                            "UDP carrier receive failed: {error}"
-                        );
+            event=owner.next_event()=>{
+                match event {
+                    OwnerEvent::Progress=>{},
+                    OwnerEvent::RequestFinished(result)=>{
+                        let (target,metadata)=active_metadata.take().expect("one selected fresh request");
+                        report=Some(mpp_request_completion(lane_id,target,metadata,result,&mut gateway_lease));
                     }
+                    OwnerEvent::Terminal(error)=>{terminal=Some(error);break;}
                 }
             }
-            _ = tokio::time::sleep_until(retry_deadline), if has_retry => {
-                if let Err(error) = association.retry_due_datagram().await {
-                    crate::observability::process_event!(
-                        Warn,
-                        "udp_edge",
-                        "reinjection_failed",
-                        "UDP datagram reinjection failed: {error}"
-                    );
-                }
+            request=requests.recv(),if may_request=>{match request {Some(request)=>incoming=Some(request),None=>break}}
+            ()=&mut idle=>{
+                if matches!(fence_udp_edge_idle(idle_timeout,&mut requests,&retirement),UdpEdgeIdleFence::Retired){terminal=Some(RuntimeError::ProductIdleTimeout);break;}
+                idle=Box::pin(activity.wait_until_idle_candidate(idle_timeout));
             }
-            request = requests.recv() => {
-                let Some(request) = request else {
-                    break;
-                };
-                if !send_mpp_request(
-                    &mut association,
-                    MppUdpSendContext {
-                        lane_id,
-                        local_metadata: &local_metadata,
-                        routed_target: &routed_target,
-                        routed_traffic_class,
-                        gateway_lease: &mut gateway_lease,
-                        completions: &completions,
-                        cancelled: &mut cancelled,
-                    },
-                    request,
-                ).await {
-                    break;
-                }
-            }
-            () = &mut idle => {
-                match fence_udp_edge_idle(
-                    idle_timeout,
-                    &mut requests,
-                    &retirement,
-                ) {
-                    UdpEdgeIdleFence::Active => {
-                        idle = Box::pin(activity.wait_until_idle_candidate(idle_timeout));
-                    }
-                    UdpEdgeIdleFence::Retired => {
-                        report_terminal_udp_edge_requests(
-                            lane_id,
-                            &mut requests,
-                            &completions,
-                            &mut cancelled,
-                            None,
-                            RuntimeError::ProductIdleTimeout,
-                        )
-                        .await;
-                        product_retired = true;
-                        break;
-                    }
-                }
-            },
         }
     }
-    // Completion publication also observes the lane cancellation. Preserve
-    // that ownership handoff when it ends a send branch before the select can
-    // take `cancelled.changed()` itself.
-    product_retired |= *cancelled.borrow();
-    if let Some(reason) = terminal_session_reason {
-        report_terminal_udp_edge_requests(
-            lane_id,
-            &mut requests,
-            &completions,
-            &mut cancelled,
-            None,
-            RuntimeError::RemoteClosed(reason),
-        )
-        .await;
-    }
-
-    if product_retired {
-        retire_mpp_udp_product_lifetime(association, product_flow, &mut gateway_lease).await;
-        return;
-    }
-
-    let association_close_error = match association.close().await {
-        Ok(()) => None,
-        Err(error) => {
-            crate::observability::process_event!(
-                Warn,
-                "udp_edge",
-                "association_close_failed",
-                "UDP edge association close failed: {error}"
-            );
-            Some(error.to_string())
-        }
-    };
-    let close_error = terminal_session_reason
-        .map(|reason| RuntimeError::RemoteClosed(reason).to_string())
-        .or(association_close_error);
+    // Stop every publication/admission before native or Product cleanup.
+    retirement
+        .lock()
+        .expect("UDP edge retirement gate poisoned")
+        .accepting = false;
+    requests.close();
+    // Explicit logical completion precedes bounded best-effort transport close;
+    // the exact native rows keep their existing leases until their own Drop.
+    owner.begin_close();
+    drop(product_flow);
     if let Some(lease) = gateway_lease.as_mut()
-        && let Err(error) = lease.completed(close_error)
+        && let Err(error) = lease.completed(terminal.as_ref().map(ToString::to_string))
     {
         crate::observability::process_event!(
             Warn,
@@ -804,127 +677,63 @@ async fn run_mpp_udp_edge_lane<M>(
             "balancer UDP flow-outcome feedback failed: {error}"
         );
     }
-}
-
-async fn retire_mpp_udp_product_lifetime(
-    association: DatagramClientAssociation,
-    product_flow: OpenedProductFlow,
-    gateway_lease: &mut Option<GatewayFlowLease>,
-) {
-    // Establish one transport-only terminal owner before Product admission,
-    // telemetry, and session ownership are released. Its Drop path retains a
-    // cancellation-safe TCP retirement lane and QUIC request-stream close.
-    let mut retirement = association.begin_product_retirement();
-    drop(product_flow);
-    if let Some(lease) = gateway_lease.as_mut()
-        && let Err(error) = lease.completed(None)
-    {
+    if let Err(error) = owner.close().await {
         crate::observability::process_event!(
-            Warn,
-            "udp_balancer",
-            "outcome_feedback_failed",
-            "balancer UDP retirement feedback failed: {error}"
+            Debug,
+            "udp_edge",
+            "idle_close_publication_failed",
+            "UDP association close publication failed after logical retirement: {error}"
         );
     }
-    // This lane actor remains the transport-close supervisor after every
-    // Product owner above is gone. Cancellation of its ingress owner transfers
-    // the actor's JoinHandle before signalling it, so terminal publication is
-    // never delegated to an untracked detached future.
-    let Some(timeout) = retirement.publication_timeout() else {
-        return;
-    };
-    match bounded_idle_close_publication(timeout, retirement.close()).await {
-        Ok(()) => {}
-        Err(IdleClosePublicationError::Failed(error)) => {
-            crate::observability::process_event!(
-                Debug,
-                "udp_edge",
-                "idle_close_publication_failed",
-                "idle UDP association close publication failed after logical retirement: {error}"
-            );
-        }
-        Err(IdleClosePublicationError::TimedOut) => {
-            crate::observability::process_event!(
-                Debug,
-                "udp_edge",
-                "idle_close_publication_timed_out",
-                "idle UDP association close publication exceeded the carrier-liveness horizon"
-            );
-        }
+    if let Some(report) = report {
+        let _ = send_udp_edge_completion(&completions, &mut cancelled, report).await;
     }
+    if let Some((target, metadata)) = active_metadata {
+        let completion = UdpEdgeCompletion::Sent {
+            lane_id,
+            target,
+            metadata,
+            result: Err(Arc::new(RuntimeError::ReliablePathRetired)),
+        };
+        let _ = send_udp_edge_completion(&completions, &mut cancelled, completion).await;
+    }
+    report_terminal_udp_edge_requests(
+        lane_id,
+        &mut requests,
+        &completions,
+        &mut cancelled,
+        incoming,
+        terminal.unwrap_or(RuntimeError::ReliablePathRetired),
+    )
+    .await;
 }
 
-struct MppUdpSendContext<'a, M> {
+fn mpp_request_completion<M>(
     lane_id: usize,
-    local_metadata: &'a M,
-    routed_target: &'a TargetAddr,
-    routed_traffic_class: TrafficClass,
-    gateway_lease: &'a mut Option<GatewayFlowLease>,
-    completions: &'a mpsc::Sender<UdpEdgeCompletion<M>>,
-    cancelled: &'a mut tokio::sync::watch::Receiver<bool>,
-}
-
-async fn send_mpp_request<M>(
-    association: &mut DatagramClientAssociation,
-    context: MppUdpSendContext<'_, M>,
-    request: UdpEdgeRequest<M>,
-) -> bool
-where
-    M: Clone + Eq + Send + Sync + 'static,
-{
-    if request.is_expired() {
-        return send_udp_edge_completion(
-            context.completions,
-            context.cancelled,
-            UdpEdgeCompletion::Discarded {
-                lane_id: context.lane_id,
-            },
-        )
-        .await;
-    }
-    let UdpEdgeRequest {
-        target,
-        payload,
-        expires_at,
-        metadata,
-        ..
-    } = request;
-    debug_assert!(metadata == *context.local_metadata);
-    let result = match association
-        .send_to_fresh_datagram_until(
-            context.routed_target.clone(),
-            payload,
-            expires_at,
-            None,
-            context.routed_traffic_class,
-        )
-        .await
-    {
-        Ok(DatagramClientSendOutcome::Submitted) => Ok(()),
-        Ok(DatagramClientSendOutcome::Expired) => {
-            return send_udp_edge_completion(
-                context.completions,
-                context.cancelled,
-                UdpEdgeCompletion::Discarded {
-                    lane_id: context.lane_id,
-                },
-            )
-            .await;
+    target: TargetAddr,
+    metadata: M,
+    result: Result<DatagramClientSendOutcome, RuntimeError>,
+    gateway: &mut Option<GatewayFlowLease>,
+) -> UdpEdgeCompletion<M> {
+    let result = match result {
+        Ok(DatagramClientSendOutcome::Expired | DatagramClientSendOutcome::Discarded) => {
+            return UdpEdgeCompletion::Discarded { lane_id };
+        }
+        Ok(DatagramClientSendOutcome::Submitted | DatagramClientSendOutcome::EmissionUncertain) => {
+            Ok(())
         }
         Err(error) => Err(error),
     };
-    if let Some(lease) = context.gateway_lease.as_mut()
-        && lease.is_pending()
-    {
-        let feedback = if result.is_ok() {
-            lease.opened()
+    if let Some(lease) = gateway.as_mut() {
+        let feedback = if lease.is_pending() {
+            match &result {
+                Ok(()) => lease.opened(),
+                Err(error) => lease.failed(error.to_string()),
+            }
+        } else if let Err(error) = &result {
+            lease.completed(Some(error.to_string()))
         } else {
-            lease.failed(
-                result
-                    .as_ref()
-                    .expect_err("failed MPP UDP send has an error")
-                    .to_string(),
-            )
+            Ok(())
         };
         if let Err(error) = feedback {
             crate::observability::process_event!(
@@ -934,28 +743,13 @@ where
                 "MPP balancer UDP outcome feedback failed: {error}"
             );
         }
-    } else if let Some(lease) = context.gateway_lease.as_mut()
-        && let Err(error) = result.as_ref()
-        && let Err(feedback) = lease.completed(Some(error.to_string()))
-    {
-        crate::observability::process_event!(
-            Warn,
-            "udp_balancer",
-            "flow_failure_feedback_failed",
-            "MPP balancer UDP flow-failure feedback failed: {feedback}"
-        );
     }
-    send_udp_edge_completion(
-        context.completions,
-        context.cancelled,
-        UdpEdgeCompletion::Sent {
-            lane_id: context.lane_id,
-            target,
-            metadata,
-            result: result.map_err(Arc::new),
-        },
-    )
-    .await
+    UdpEdgeCompletion::Sent {
+        lane_id,
+        target,
+        metadata,
+        result: result.map_err(Arc::new),
+    }
 }
 
 trait NativeUdpIo {

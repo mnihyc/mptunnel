@@ -1312,10 +1312,17 @@ async fn datagram_product_open_deadline_does_not_fail_the_live_udp_carrier() {
         )
         .await
         .expect_err("the sole QUIC bidi credit remains owned by the control stream");
+    // A shorter acquisition budget can expire first, or the original Product
+    // lifetime can expire (the relative-TTL test helper maps Expired to
+    // DatagramResponseTimedOut). Neither admits payload or changes health.
     assert!(
-        matches!(error, RuntimeError::PathOpenTimedOut),
+        matches!(
+            error,
+            RuntimeError::PathOpenTimedOut | RuntimeError::DatagramResponseTimedOut
+        ),
         "unexpected stream-credit deadline outcome: {error:?}"
     );
+    assert_eq!(association.next_retry_deadline(), None);
     assert_eq!(context.datagram_candidate_attempts_for_test(), 1);
     assert!(
         started_at.elapsed() < budget + Duration::from_secs(1),

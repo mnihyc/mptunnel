@@ -22,10 +22,14 @@ struct NativeSourceH3Fixture {
 async fn native_source_h3_fixture() -> NativeSourceH3Fixture {
     // Restrict this stream's peer credit, keeping connection credit available
     // for a sibling. The test payload crosses both this limit and MPP records.
-    let mux_limits = MuxLimits {
+    native_source_h3_fixture_with_limits(MuxLimits {
         max_stream_window_bytes: 4 * 1024,
         ..MuxLimits::default()
-    };
+    })
+    .await
+}
+
+async fn native_source_h3_fixture_with_limits(mux_limits: MuxLimits) -> NativeSourceH3Fixture {
     let limits = CodecLimits::default();
     let server = Endpoint::bind_server(
         "127.0.0.1:0".parse().expect("server addr"),
@@ -2465,4 +2469,507 @@ async fn native_ip_packets_require_ready_and_preserve_fragmented_identity() {
         }
     }
     result.expect("native IP fixture deadline; see phase and packet observations");
+}
+
+#[tokio::test]
+async fn request_native_pressure_is_refused_without_eviction_or_carrier_failure() {
+    use super::super::NativeDatagramAdmission;
+    let mut fixture = native_source_h3_fixture_with_limits(MuxLimits {
+        max_payload_bytes: 2048,
+        max_datagram_queue_bytes: 4096,
+        max_reliable_relay_chunk_bytes: 2048,
+        ..MuxLimits::default()
+    })
+    .await;
+    let limits = CodecLimits::default();
+    write_frame(
+        &mut fixture.send,
+        &Frame::OpenDatagramFlow {
+            flow_id: DatagramFlowId(42),
+            target: TargetAddr::Ip("127.0.0.1:53".parse().unwrap()),
+        },
+        limits,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        read_frame(&mut fixture.server_recv, limits).await.unwrap(),
+        Frame::OpenDatagramFlow {
+            flow_id: DatagramFlowId(42),
+            ..
+        }
+    ));
+    fixture
+        .send
+        .stream
+        .ensure_datagrams_negotiated()
+        .await
+        .unwrap();
+    let quarter = u64::from(fixture.send.request_stream_id) / 4;
+    assert!(quarter < 64, "fixture uses one-byte quarter stream ID");
+    let maximum = fixture.send.connection.max_datagram_size().unwrap();
+    let mut filler_id = 0u64;
+    // Current-thread fixture: no driver poll can run during this synchronous fill.
+    // Valid envelopes prevent malformed filler from closing HTTP/3 after the refusal.
+    loop {
+        let available = fixture.send.connection.datagram_send_buffer_space();
+        if available < 30 {
+            break;
+        }
+        let packet_len = available.min(maximum);
+        let payload_len = packet_len - 30;
+        let mut packet = Vec::with_capacity(packet_len);
+        packet.push(quarter as u8);
+        packet.push(1); // existing MPP native datagram version
+        packet.extend_from_slice(&42u64.to_be_bytes());
+        packet.extend_from_slice(&filler_id.to_be_bytes());
+        packet.extend_from_slice(&30_000u32.to_be_bytes());
+        packet.extend_from_slice(&0u16.to_be_bytes());
+        packet.extend_from_slice(&1u16.to_be_bytes());
+        packet.extend_from_slice(&(payload_len as u32).to_be_bytes());
+        packet.resize(packet_len, 0);
+        fixture
+            .send
+            .connection
+            .send_datagram(packet.into())
+            .unwrap();
+        filler_id += 1;
+    }
+    assert!(filler_id > 0);
+    let before = fixture.send.connection.datagram_send_buffer_space();
+    let frame = Frame::DatagramData {
+        flow_id: DatagramFlowId(42),
+        datagram_id: DatagramId(1000),
+        ttl_ms: 30_000,
+        payload: Bytes::from_static(b"fresh request after native queue pressure"),
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut blocked = Box::pin(try_write_datagram_frame(
+        &mut fixture.send,
+        &frame,
+        limits,
+        deadline,
+    ));
+    assert!(matches!(
+        futures::poll!(&mut blocked),
+        std::task::Poll::Ready(Ok(NativeDatagramAdmission::Blocked))
+    ));
+    drop(blocked);
+    assert_eq!(fixture.send.connection.datagram_send_buffer_space(), before);
+    assert!(fixture.send.connection.close_reason().is_none());
+    write_frame(&mut fixture.send, &Frame::Ping { nonce: 99 }, limits)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match read_frame(&mut fixture.server_recv, limits).await.unwrap() {
+                Frame::Ping { nonce: 99 } => break,
+                Frame::DatagramData { datagram_id, .. } => assert!(datagram_id.0 < filler_id),
+                frame => panic!("unexpected frame while draining native pressure: {frame:?}"),
+            }
+        }
+    })
+    .await
+    .expect("reliable control must progress despite refused native payload");
+    // Wait for native drain by consuming admitted filler if needed. Every filler fits
+    // one native packet and this local no-loss fixture has only a 4 KiB queue.
+    let required_payload = match &frame {
+        Frame::DatagramData { payload, .. } => payload.len() + 30,
+        _ => unreachable!(),
+    };
+    timeout(Duration::from_secs(5), async {
+        while fixture.send.connection.datagram_send_buffer_space() < required_payload {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("native driver drains without Product capacity waiting");
+    assert_eq!(
+        try_write_datagram_frame(&mut fixture.send, &frame, limits, deadline)
+            .await
+            .unwrap(),
+        NativeDatagramAdmission::Admitted
+    );
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match read_frame(&mut fixture.server_recv, limits).await.unwrap() {
+                Frame::DatagramData {
+                    datagram_id: DatagramId(1000),
+                    payload,
+                    ..
+                } => {
+                    assert_eq!(
+                        payload,
+                        Bytes::from_static(b"fresh request after native queue pressure")
+                    );
+                    break;
+                }
+                Frame::DatagramData { datagram_id, .. } => assert!(datagram_id.0 < filler_id),
+                frame => panic!("unexpected fresh request frame: {frame:?}"),
+            }
+        }
+    })
+    .await
+    .expect("fresh request survives on the same carrier after native drain");
+}
+
+#[tokio::test]
+async fn request_native_batch_rejects_impossible_whole_message_and_original_expiry() {
+    use super::super::NativeDatagramAdmission;
+    let mut fixture = native_source_h3_fixture_with_limits(MuxLimits {
+        max_payload_bytes: 2048,
+        max_datagram_queue_bytes: 2048,
+        max_reliable_relay_chunk_bytes: 2048,
+        ..MuxLimits::default()
+    })
+    .await;
+    let limits = CodecLimits::default();
+    write_frame(
+        &mut fixture.send,
+        &Frame::OpenDatagramFlow {
+            flow_id: DatagramFlowId(43),
+            target: TargetAddr::Ip("127.0.0.1:53".parse().unwrap()),
+        },
+        limits,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        read_frame(&mut fixture.server_recv, limits).await.unwrap(),
+        Frame::OpenDatagramFlow { .. }
+    ));
+    fixture
+        .send
+        .stream
+        .ensure_datagrams_negotiated()
+        .await
+        .unwrap();
+    let frame = Frame::DatagramData {
+        flow_id: DatagramFlowId(43),
+        datagram_id: DatagramId(1001),
+        ttl_ms: 30_000,
+        payload: Bytes::from(vec![0x55; 2048]),
+    };
+    let before = fixture.send.connection.datagram_send_buffer_space();
+    assert_eq!(
+        try_write_datagram_frame(
+            &mut fixture.send,
+            &frame,
+            limits,
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        )
+        .await
+        .unwrap(),
+        NativeDatagramAdmission::QueueTooSmall
+    );
+    assert_eq!(fixture.send.connection.datagram_send_buffer_space(), before);
+    assert_eq!(
+        try_write_datagram_frame(
+            &mut fixture.send,
+            &frame,
+            limits,
+            tokio::time::Instant::now(),
+        )
+        .await
+        .unwrap(),
+        NativeDatagramAdmission::Expired
+    );
+    assert_eq!(fixture.send.connection.datagram_send_buffer_space(), before);
+    assert!(fixture.send.connection.close_reason().is_none());
+}
+
+#[tokio::test]
+async fn native_datagram_deferred_for_open_preserves_exact_first_fragment_expiry() {
+    let mut fixture = native_source_h3_fixture().await;
+    let flow_id = DatagramFlowId(831);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    fixture.server_recv.defer_native(NativeReceivedFrame {
+        frame: Frame::DatagramData {
+            flow_id,
+            datagram_id: DatagramId(9),
+            // Deliberately much larger than the remaining absolute lifetime.
+            ttl_ms: 120_000,
+            payload: Bytes::from_static(b"held before reliable OPEN"),
+        },
+        association_deadline: Some(deadline),
+    });
+    assert_eq!(fixture.server_recv.deferred_native.len(), 1);
+    assert_eq!(fixture.server_recv.deferred_native[0].deadline, deadline);
+    assert!(fixture.server_recv.pop_ready_native().is_none());
+    fixture
+        .server_recv
+        .known_datagram_flows
+        .lock()
+        .expect("flow registry")
+        .apply_transitions(&[Frame::OpenDatagramFlow {
+            flow_id,
+            target: TargetAddr::Ip("127.0.0.1:53".parse().expect("target")),
+        }])
+        .expect("reliable OPEN transition");
+    let received = fixture
+        .server_recv
+        .pop_ready_native()
+        .expect("eligible after OPEN");
+    assert_eq!(received.association_deadline, Some(deadline));
+    assert_eq!(fixture.server_recv.deferred_native_bytes, 0);
+    let received = ReceivedFrame::native(received).expect("native deadline");
+    assert!(
+        matches!(&received, ReceivedFrame::Datagram { expires_at, .. } if *expires_at == deadline)
+    );
+    let Frame::DatagramData { ttl_ms, .. } = received.into_current_frame().expect("live data")
+    else {
+        panic!("datagram projection");
+    };
+    assert!(
+        ttl_ms > 0 && ttl_ms <= 60_000,
+        "OPEN wait must never restore wire TTL"
+    );
+}
+
+#[tokio::test]
+async fn expired_native_datagram_cannot_enter_deferred_open_custody() {
+    let mut fixture = native_source_h3_fixture().await;
+    fixture.server_recv.defer_native(NativeReceivedFrame {
+        frame: Frame::DatagramData {
+            flow_id: DatagramFlowId(832),
+            datagram_id: DatagramId(10),
+            ttl_ms: 120_000,
+            payload: Bytes::from_static(b"already expired before OPEN"),
+        },
+        association_deadline: Some(std::time::Instant::now() - Duration::from_secs(1)),
+    });
+    assert!(fixture.server_recv.deferred_native.is_empty());
+    assert_eq!(fixture.server_recv.deferred_native_bytes, 0);
+    assert!(fixture.server_recv.pop_ready_native().is_none());
+}
+
+#[test]
+fn legacy_native_projection_drops_expired_data_and_reliable_frames_keep_no_deadline() {
+    assert!(
+        ReceivedFrame::Datagram {
+            flow_id: DatagramFlowId(833),
+            datagram_id: DatagramId(11),
+            payload: Bytes::from_static(b"expired"),
+            expires_at: std::time::Instant::now() - Duration::from_secs(1),
+        }
+        .into_current_frame()
+        .is_none()
+    );
+    let reliable = ReceivedFrame::decoded(Frame::Ping { nonce: 83 });
+    assert!(matches!(
+        &reliable,
+        ReceivedFrame::Frame(Frame::Ping { nonce: 83 })
+    ));
+    assert_eq!(
+        reliable.into_current_frame(),
+        Some(Frame::Ping { nonce: 83 })
+    );
+}
+
+#[tokio::test]
+async fn already_decoded_datagram_open_observes_later_refusal_eviction_as_terminal() {
+    let mut fixture = native_source_h3_fixture().await;
+    let flow_id = DatagramFlowId(834);
+    let successor = DatagramFlowId(835);
+    let open = Frame::OpenDatagramFlow {
+        flow_id,
+        target: TargetAddr::Ip("127.0.0.1:53".parse().unwrap()),
+    };
+    // Decode first, leaving an owned OPEN outside the native registry. Later
+    // actor-side refusal eviction cannot recall this queued Rust value.
+    let decoded = fixture
+        .server_recv
+        .accept_reliable_frame(open.clone())
+        .unwrap()
+        .unwrap();
+    assert_eq!(decoded, open);
+    assert!(!fixture._server_send.datagram_flow_is_terminal(flow_id));
+    fixture
+        .server_recv
+        .accept_reliable_frame(Frame::OpenDatagramFlow {
+            flow_id: successor,
+            target: TargetAddr::Ip("127.0.0.1:54".parse().unwrap()),
+        })
+        .unwrap();
+    {
+        let mut flows = fixture.server_recv.known_datagram_flows.lock().unwrap();
+        flows.retain_refusal(flow_id, None, 1).unwrap();
+        assert_eq!(flows.state(flow_id), DatagramFlowState::Refused);
+        flows.retain_refusal(successor, Some(flow_id), 1).unwrap();
+    }
+    assert!(matches!(decoded, Frame::OpenDatagramFlow { .. }));
+    assert!(fixture._server_send.datagram_flow_is_terminal(flow_id));
+    assert!(!fixture._server_send.datagram_flow_is_terminal(successor));
+}
+
+#[tokio::test]
+async fn datagram_lifecycle_view_tracks_actual_owner_and_preserves_refusal_state() {
+    timeout(Duration::from_secs(5), async {
+        let mut fixture = native_source_h3_fixture().await;
+        let limits = CodecLimits::default();
+        let first = DatagramFlowId(840);
+        let second = DatagramFlowId(841);
+        for flow_id in [first, second] {
+            let open = Frame::OpenDatagramFlow {
+                flow_id,
+                target: TargetAddr::Ip("127.0.0.1:53".parse().unwrap()),
+            };
+            write_frame(&mut fixture.send, &open, limits).await.unwrap();
+            assert_eq!(
+                read_frame(&mut fixture.server_recv, limits).await.unwrap(),
+                open
+            );
+        }
+        let view = fixture._server_send.datagram_flow_view();
+        let source = fixture
+            ._server_send
+            .datagram_response_source(limits)
+            .unwrap();
+        let same = fixture
+            ._server_send
+            .datagram_response_source(limits)
+            .unwrap();
+        assert!(source.geometry().same_framing(same.geometry()));
+        let different_codec = fixture
+            ._server_send
+            .datagram_response_source(CodecLimits {
+                max_payload_bytes: limits.max_payload_bytes - 1,
+                ..limits
+            })
+            .unwrap();
+        assert!(!source.geometry().same_framing(different_codec.geometry()));
+        let opposite = fixture.send.datagram_response_source(limits).unwrap();
+        assert!(!source.geometry().same_framing(opposite.geometry()));
+        assert!(!source.is_terminal(first));
+        let prepared = prepare_datagram_refusal(&mut fixture._server_send, first, None, 1).unwrap();
+        assert!(
+            !view.is_terminal(first),
+            "repeatable refusal is not permanent Close"
+        );
+        let changed = view.changed();
+        tokio::pin!(changed);
+        assert!(
+            futures::poll!(&mut changed).is_pending(),
+            "a refusal touch is not terminal progress"
+        );
+        // Client and server both know numeric first, but their exact registries
+        // differ. A prepared write cannot cross that authority boundary.
+        assert!(matches!(
+            write_prepared_datagram_refusal(&mut fixture.send, prepared, limits).await,
+            Err(QuicCarrierError::InvalidNativeDatagram(
+                "refusal belongs to another request"
+            ))
+        ));
+        let prepared = prepare_datagram_refusal(&mut fixture._server_send, first, None, 1).unwrap();
+        write_prepared_datagram_refusal(&mut fixture._server_send, prepared, limits)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_frame(&mut fixture._recv, limits).await.unwrap(),
+            Frame::DatagramClose { flow_id: first }
+        );
+        assert!(!view.is_terminal(first));
+        assert!(
+            !source.is_terminal(first),
+            "actual Refused state is not permanent source closure"
+        );
+        assert!(futures::poll!(&mut changed).is_pending());
+        let _ =
+            prepare_datagram_refusal(&mut fixture._server_send, second, Some(first), 1).unwrap();
+        changed.await;
+        assert!(view.is_terminal(first));
+        assert!(source.is_terminal(first));
+        assert!(!view.is_terminal(second));
+        assert!(
+            !source.is_terminal(second),
+            "one closed flow preserves exact sibling authority"
+        );
+        // Transition before registration retains a permit. Local permanent
+        // Close intent is visible before any protected wire operation is polled.
+        fixture._server_send.retire_datagram_flow(second).unwrap();
+        view.changed().await;
+        assert!(view.is_terminal(second));
+        let repeat = Frame::OpenDatagramFlow {
+            flow_id: second,
+            target: TargetAddr::Ip("127.0.0.1:54".parse().unwrap()),
+        };
+        assert!(
+            fixture
+                .server_recv
+                .accept_reliable_frame(repeat)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!fixture.server_connection.is_closed());
+    })
+    .await
+    .expect("exact native datagram lifecycle publication watchdog");
+}
+
+#[tokio::test]
+async fn datagram_lifecycle_view_does_not_retain_registry_and_wakes_on_owner_drop() {
+    let changed = Arc::new(tokio::sync::Notify::new());
+    let mut flows = DatagramFlowRegistry::new(1);
+    flows.terminal_changed = Some(changed.clone());
+    let registry = Arc::new(Mutex::new(flows));
+    let view = DatagramFlowView {
+        registry: Arc::downgrade(&registry),
+        changed,
+    };
+    let wake = view.changed();
+    tokio::pin!(wake);
+    assert!(futures::poll!(&mut wake).is_pending());
+    drop(registry);
+    wake.await;
+    assert!(view.is_terminal(DatagramFlowId(0)));
+}
+
+#[tokio::test]
+async fn response_source_distinguishes_actual_h3_siblings_and_keeps_only_weak_registry() {
+    timeout(Duration::from_secs(5), async {
+        let fixture = native_source_h3_fixture().await;
+        let limits = CodecLimits::default();
+        let source = fixture
+            ._server_send
+            .datagram_response_source(limits)
+            .unwrap();
+        let weak_registry = Arc::downgrade(&fixture.server_recv.known_datagram_flows);
+        let (client_sibling, server_sibling) = tokio::join!(
+            fixture.client_connection.open_bi(),
+            fixture.server_connection.accept_bi()
+        );
+        let (mut sibling_send, _sibling_recv) = client_sibling.unwrap();
+        let (server_sibling_send, mut server_sibling_recv) = server_sibling.unwrap();
+        // Establish the sibling's actual request before taking its descriptor.
+        write_frame(&mut sibling_send, &Frame::Ping { nonce: 851 }, limits)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_frame(&mut server_sibling_recv, limits).await.unwrap(),
+            Frame::Ping { nonce: 851 }
+        );
+        let sibling = server_sibling_send
+            .datagram_response_source(limits)
+            .unwrap();
+        assert_eq!(
+            source.geometry().sizing_capacity().identity(),
+            sibling.geometry().sizing_capacity().identity()
+        );
+        assert!(
+            !source.geometry().same_framing(sibling.geometry()),
+            "shared native connection does not make H3 framing interchangeable"
+        );
+        drop(fixture);
+        assert!(
+            weak_registry.upgrade().is_none(),
+            "source descriptor cannot retain request routing/native custody"
+        );
+        assert!(source.is_terminal(DatagramFlowId(852)));
+        assert!(
+            !sibling.is_terminal(DatagramFlowId(852)),
+            "live sibling registry remains independent"
+        );
+    })
+    .await
+    .expect("bounded exact response source fixture");
 }

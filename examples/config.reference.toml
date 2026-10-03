@@ -113,9 +113,12 @@
 #| max_restarts = 10
 
 #| [session]
-# Established streams survive a complete carrier outage for five minutes.
+# Carrierless streams and UDP flows can be retained for this duration.
 # The same absolute ceiling bounds graceful TCP carrier retirement.
-# Healthy idle streams with an authenticated carrier do not consume it.
+# Healthy idle flows with a carrier do not consume carrierless retention.
+# This duration also sets each server-created reverse UDP message's lifetime
+# from target receive, independently of detached-flow retention. Queueing,
+# retries and reattachment do not restart that response deadline.
 #| retention_timeout_s = 300
 
 #| [flow]
@@ -478,6 +481,8 @@
 # Optional fixed-target local port forwards. Unlike proxy listeners, `listen`
 # and `target` are required and port zero is rejected. Each accepted flow uses
 # the normal routing, DNS, outbound, and balancer pipeline.
+# For both UDP examples below, datagram_ttl_s applies to locally admitted
+# outbound datagrams; reverse lifetime uses the server's session retention.
 #
 # [[inbounds]]
 # name = "local-tcp-forward"

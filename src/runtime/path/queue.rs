@@ -57,7 +57,7 @@ pub(in crate::runtime) struct ReliablePathCommandReceivers {
     // These Send-only waits belong to the exclusive physical writer. Async
     // writer helpers retain &mut Self, not a shared receiver across await.
     prepared_waits: mpsc::UnboundedReceiver<PreparedOriginalWait>,
-    deferred_prepared: FuturesUnordered<PreparedOriginalWait>,
+    deferred_prepared: FuturesUnordered<CooperativePreparedWait>,
     // One capability belongs to this physical writer, not a metadata claim
     // or logical stream. Refused claims leave the same idle epoch current.
     writer_ready: Option<ReliableWriterReadyGuard>,
@@ -260,10 +260,81 @@ impl Drop for ReliablePathDatagramRetirementFence {
     }
 }
 
+/// Weak identity for this exact priority queue. No carrier/attachment/native
+/// owner or payload is retained while the response owner has no pending wait.
+#[derive(Clone)]
+pub(in crate::runtime) struct ServerDatagramPriorityQueue {
+    queue: mpsc::WeakSender<QueuedReliablePathCommand>,
+    // Exactly one priority channel is constructed for each metrics allocation.
+    // Holding Weak prevents allocation ABA without retaining native fields.
+    identity: Weak<ReliablePathCommandQueueMetrics>,
+}
+
+impl std::fmt::Debug for ServerDatagramPriorityQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerDatagramPriorityQueue")
+            .field("identity", &self.identity.as_ptr())
+            .finish_non_exhaustive()
+    }
+}
+impl PartialEq for ServerDatagramPriorityQueue {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_queue(other)
+    }
+}
+impl Eq for ServerDatagramPriorityQueue {}
+impl std::hash::Hash for ServerDatagramPriorityQueue {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self.identity.as_ptr(), state);
+    }
+}
+
+pub(in crate::runtime) struct ServerDatagramPrioritySlot {
+    permit: mpsc::OwnedPermit<QueuedReliablePathCommand>,
+}
+
+impl ServerDatagramPriorityQueue {
+    pub(in crate::runtime) fn same_queue(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.identity, &other.identity)
+    }
+
+    /// One native semaphore wait per exact queue within the response owner.
+    /// Owner cancellation must drop this future/ready slot when demand or its
+    /// last live source disappears. The future owns only the raw mpsc sender.
+    pub(in crate::runtime) async fn reserve(
+        self,
+    ) -> Result<ServerDatagramPrioritySlot, RuntimeError> {
+        let queue = self
+            .queue
+            .upgrade()
+            .ok_or(RuntimeError::ReliablePathSessionClosed)?;
+        let permit = queue
+            .reserve_owned()
+            .await
+            .map_err(|_| RuntimeError::ReliablePathSessionClosed)?;
+        Ok(ServerDatagramPrioritySlot { permit })
+    }
+}
+
+enum FrameQueuePermit<'a> {
+    Borrowed(mpsc::Permit<'a, QueuedReliablePathCommand>),
+    Owned(mpsc::OwnedPermit<QueuedReliablePathCommand>),
+}
+impl FrameQueuePermit<'_> {
+    fn send(self, command: QueuedReliablePathCommand) {
+        match self {
+            Self::Borrowed(permit) => permit.send(command),
+            Self::Owned(permit) => {
+                drop(permit.send(command));
+            }
+        }
+    }
+}
+
 /// Holds queue capacity without publishing a frame. Response transactions use
 /// this to make their metadata visible before the carrier can dequeue work.
 pub(in crate::runtime) struct ReliablePathFrameReservation<'a> {
-    permit: Option<mpsc::Permit<'a, QueuedReliablePathCommand>>,
+    permit: Option<FrameQueuePermit<'a>>,
     frame: Option<Frame>,
     datagram_retirement: Option<Arc<ReliablePathDatagramRetirementFence>>,
     accounted_bytes: Option<usize>,
@@ -278,7 +349,29 @@ pub(in crate::runtime) struct ReliablePathFrameReservation<'a> {
 }
 
 impl ReliablePathFrameReservation<'_> {
-    pub(in crate::runtime) fn commit(mut self) {
+    pub(in crate::runtime) fn commit(self) {
+        self.commit_with_datagram_settlement(None);
+    }
+
+    pub(in crate::runtime) fn commit_server_datagram(
+        self,
+        expires_at: tokio::time::Instant,
+        settlement: super::commands::ServerDatagramWriteGuard,
+    ) {
+        assert!(matches!(
+            self.frame.as_ref(),
+            Some(Frame::DatagramData { .. })
+        ));
+        self.commit_with_datagram_settlement(Some((expires_at, settlement)));
+    }
+
+    fn commit_with_datagram_settlement(
+        mut self,
+        settlement: Option<(
+            tokio::time::Instant,
+            super::commands::ServerDatagramWriteGuard,
+        )>,
+    ) {
         #[cfg(feature = "lab-diagnostics")]
         let frame_kind =
             reliable_path_frame_kind(self.frame.as_ref().expect("reserved reliable path frame"));
@@ -291,14 +384,21 @@ impl ReliablePathFrameReservation<'_> {
             .accounted_bytes
             .take()
             .expect("reserved reliable path byte ownership");
+        let frame = self.frame.take().expect("reserved reliable path frame");
+        let command = match settlement {
+            Some((expires_at, settlement)) => ReliablePathCommand::SendServerDatagram {
+                frame,
+                expires_at,
+                settlement,
+            },
+            None => ReliablePathCommand::SendFrame(frame),
+        };
         self.permit
             .take()
             .expect("reserved reliable path queue permit")
             .send(
                 QueuedReliablePathCommand::new(
-                    ReliablePathCommand::SendFrame(
-                        self.frame.take().expect("reserved reliable path frame"),
-                    ),
+                    command,
                     accounted_bytes,
                     self.metrics.clone(),
                     self.attachment.take(),
@@ -1090,7 +1190,8 @@ impl ReliablePathCommandReceivers {
         work: PreparedOriginalWork,
         wait: impl std::future::Future<Output = ()> + Send + 'static,
     ) {
-        self.deferred_prepared.push(work.after_wait(Box::pin(wait)));
+        self.deferred_prepared
+            .push(CooperativePreparedWait(work.after_wait(Box::pin(wait))));
     }
 
     #[cfg(feature = "lab-diagnostics")]
@@ -1890,6 +1991,7 @@ impl ReliablePathCommandSender {
             ));
         }
         let requires_product_admission = reliable_path_frame_requires_product_admission(&frame);
+        #[cfg(feature = "lab-diagnostics")]
         let bytes = reliable_path_frame_pacing_bytes(&frame);
         #[cfg(feature = "lab-diagnostics")]
         let frame_kind = reliable_path_frame_kind(&frame);
@@ -1935,6 +2037,71 @@ impl ReliablePathCommandSender {
                 return Err(error);
             }
         };
+        self.bind_frame_permit(
+            frame,
+            lane,
+            effective_lane,
+            queue_name,
+            FrameQueuePermit::Borrowed(permit),
+        )
+    }
+
+    /// Exact new-response admission boundary. Unlike generic Product data
+    /// readiness this observes the actual priority channel consumed by UDP.
+    pub(in crate::runtime) fn server_datagram_admission_open(&self) -> bool {
+        !self.priority.is_closed() && self.metrics.lifecycle.admits_new_command(true)
+    }
+
+    pub(in crate::runtime) fn datagram_priority_queue(&self) -> ServerDatagramPriorityQueue {
+        ServerDatagramPriorityQueue {
+            queue: self.priority.downgrade(),
+            identity: Arc::downgrade(&self.metrics),
+        }
+    }
+
+    /// A ready raw slot has not admitted Product work. Bind it once to the
+    /// exact current queue and frame, then use the ordinary final flow fence.
+    pub(in crate::runtime) fn bind_datagram_priority_slot(
+        &self,
+        slot: ServerDatagramPrioritySlot,
+        frame: Frame,
+    ) -> Result<ReliablePathFrameReservation<'_>, RuntimeError> {
+        if !matches!(frame, Frame::DatagramData { .. }) {
+            return Err(RuntimeError::Protocol(
+                "response slot requires DatagramData",
+            ));
+        }
+        if !slot.permit.same_channel_as_sender(&self.priority) {
+            return Err(RuntimeError::Protocol(
+                "response slot belongs to another priority queue",
+            ));
+        }
+        // OwnedPermit::send is allowed after receiver.close(); unbound queue
+        // credit must not turn into new Product admission after that boundary.
+        if self.priority.is_closed() {
+            return Err(RuntimeError::ReliablePathSessionClosed);
+        }
+        self.bind_frame_permit(
+            frame,
+            TrafficClass::RealtimeDatagram,
+            TrafficClass::RealtimeDatagram,
+            "priority",
+            FrameQueuePermit::Owned(slot.permit),
+        )
+    }
+
+    fn bind_frame_permit<'a>(
+        &'a self,
+        frame: Frame,
+        lane: TrafficClass,
+        effective_lane: TrafficClass,
+        queue_name: &'static str,
+        permit: FrameQueuePermit<'a>,
+    ) -> Result<ReliablePathFrameReservation<'a>, RuntimeError> {
+        #[cfg(not(feature = "lab-diagnostics"))]
+        let _ = (lane, effective_lane, queue_name);
+        let requires_product_admission = reliable_path_frame_requires_product_admission(&frame);
+        let bytes = reliable_path_frame_pacing_bytes(&frame);
         if !self
             .metrics
             .lifecycle
@@ -2126,6 +2293,7 @@ fn reliable_path_command_requires_product_admission(command: &ReliablePathComman
         | ReliablePathCommand::OpenDatagramAttachment { .. }
         | ReliablePathCommand::OpenDatagramFlow { .. } => true,
         ReliablePathCommand::SendDatagramFrame { frame, .. }
+        | ReliablePathCommand::SendServerDatagram { frame, .. }
         | ReliablePathCommand::SendFrame(frame) => {
             reliable_path_frame_requires_product_admission(frame)
         }
@@ -2188,20 +2356,62 @@ fn path_command_receiver_may_recv<T>(receiver: &mpsc::Receiver<T>) -> bool {
     !receiver.is_closed() || !receiver.is_empty()
 }
 
+/// Charge actual metadata polls even when an owned wait stays Pending. Notify
+/// and custom observation futures need not consume Tokio's cooperative budget.
+/// Keep the wrapper inline in FuturesUnordered, without another boxed future.
+struct CooperativePreparedWait(PreparedOriginalWait);
+
+impl std::future::Future for CooperativePreparedWait {
+    type Output = ();
+
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let budget = match tokio::task::coop::poll_proceed(cx) {
+            Poll::Ready(budget) => budget,
+            Poll::Pending => {
+                // Tokio defers its cooperative wake until this task yields.
+                // Mark this child ready now as well: FuturesUnordered can then
+                // recognize a yielding child instead of scanning the remaining
+                // ready cohort with zero budget. The child stays owned here.
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+        };
+        budget.made_progress();
+        drop(budget);
+        std::future::Future::poll(self.0.as_mut(), cx)
+    }
+}
+
 /// Polling these owned waits only republishes notices into their existing
-/// lanes. It never returns work ahead of retirement/control/repair ordering.
+/// lanes. Interleave admissions with deferred work so a continuously ready
+/// metadata channel cannot consume every turn before existing waits are polled.
+/// Both admissions and actual child polls consume the existing task budget.
 fn poll_prepared_waits(
     waits: &mut mpsc::UnboundedReceiver<PreparedOriginalWait>,
-    deferred: &mut FuturesUnordered<PreparedOriginalWait>,
+    deferred: &mut FuturesUnordered<CooperativePreparedWait>,
     cx: &mut Context<'_>,
 ) -> Poll<()> {
     let mut progressed = false;
-    while let Poll::Ready(Some(wait)) = waits.poll_recv(cx) {
-        deferred.push(wait);
-        progressed = true;
-    }
-    while let Poll::Ready(Some(())) = deferred.poll_next_unpin(cx) {
-        progressed = true;
+    loop {
+        if !tokio::task::coop::has_budget_remaining() {
+            // This may precede registration of the next channel/child waker.
+            // Async receive installs its real waker again after a synchronous
+            // try-receive (whose Context deliberately uses a noop waker).
+            cx.waker().wake_by_ref();
+            break;
+        }
+        let admitted = match waits.poll_recv(cx) {
+            Poll::Ready(Some(wait)) => {
+                deferred.push(CooperativePreparedWait(wait));
+                true
+            }
+            Poll::Ready(None) | Poll::Pending => false,
+        };
+        let completed = matches!(deferred.poll_next_unpin(cx), Poll::Ready(Some(())));
+        progressed |= admitted || completed;
+        if !admitted && !completed {
+            break;
+        }
     }
     if progressed {
         Poll::Ready(())
@@ -2264,6 +2474,12 @@ pub(in crate::runtime) async fn recv_reliable_path_command(
     }
 
     loop {
+        // A ready priority lane must not bypass every cooperative checkpoint.
+        // The existing executor budget also preserves multiple commands/turn.
+        tokio::task::coop::consume_budget().await;
+        if let Some(command) = recv_ready_priority_command(receivers) {
+            return Some(command);
+        }
         std::future::poll_fn(|cx| {
             let _ = poll_prepared_waits(
                 &mut receivers.prepared_waits,
@@ -2275,6 +2491,15 @@ pub(in crate::runtime) async fn recv_reliable_path_command(
         .await;
         if let Some(command) = recv_ready_priority_command(receivers) {
             return Some(command);
+        }
+        // Metadata can spend the remaining cooperative budget. Still admit
+        // one already queued data command before the next turn; otherwise a
+        // continuing metadata backlog can starve data.recv() at budget zero.
+        if let Ok(queued) = receivers.data.try_recv() {
+            if let Some(command) = receivers.take_live_queued_command(queued) {
+                return Some(command);
+            }
+            continue;
         }
         if reliable_path_receivers_closed(receivers) {
             // Weak retry bookkeeping alone never retains an otherwise closed
@@ -2404,6 +2629,9 @@ pub(in crate::runtime) async fn recv_reliable_path_command_during_drain(
 pub(in crate::runtime) fn try_recv_reliable_path_command(
     receivers: &mut ReliablePathCommandReceivers,
 ) -> Option<ReliablePathCommand> {
+    if let Some(command) = recv_ready_priority_command(receivers) {
+        return Some(command);
+    }
     poll_ready_prepared_waits(receivers);
     loop {
         if let Some(command) = recv_ready_priority_command(receivers) {
@@ -2419,6 +2647,9 @@ pub(in crate::runtime) fn try_recv_reliable_path_command(
 pub(in crate::runtime) fn try_recv_reliable_path_priority_command(
     receivers: &mut ReliablePathCommandReceivers,
 ) -> Option<ReliablePathCommand> {
+    if let Some(command) = recv_ready_priority_command(receivers) {
+        return Some(command);
+    }
     poll_ready_prepared_waits(receivers);
     recv_ready_priority_command(receivers)
 }
@@ -2631,7 +2862,8 @@ pub(in crate::runtime) fn reliable_path_command_pending_bytes(
     match command {
         ReliablePathCommand::PreparedOriginal(_) => 0,
         ReliablePathCommand::SendFrame(frame)
-        | ReliablePathCommand::SendDatagramFrame { frame, .. } => {
+        | ReliablePathCommand::SendDatagramFrame { frame, .. }
+        | ReliablePathCommand::SendServerDatagram { frame, .. } => {
             reliable_path_frame_pacing_bytes(frame)
         }
         #[cfg(test)]
@@ -2660,7 +2892,8 @@ pub(in crate::runtime) fn reliable_path_command_writer_run_bytes(
     match command {
         ReliablePathCommand::PreparedOriginal(_) => 0,
         ReliablePathCommand::SendFrame(frame)
-        | ReliablePathCommand::SendDatagramFrame { frame, .. } => {
+        | ReliablePathCommand::SendDatagramFrame { frame, .. }
+        | ReliablePathCommand::SendServerDatagram { frame, .. } => {
             crate::protocol::codec::encoded_frame_capacity_hint(frame).max(1)
         }
         #[cfg(test)]
@@ -2691,6 +2924,7 @@ fn reliable_path_command_stream_id(command: &ReliablePathCommand) -> Option<Stre
         ReliablePathCommand::PreparedOriginal(work) => Some(work.stream_id()),
         ReliablePathCommand::SendFrame(frame) => reliable_path_frame_stream_id(frame),
         ReliablePathCommand::SendDatagramFrame { .. }
+        | ReliablePathCommand::SendServerDatagram { .. }
         | ReliablePathCommand::OpenDatagramAttachment { .. }
         | ReliablePathCommand::OpenDatagramFlow { .. }
         | ReliablePathCommand::CloseDatagramAttachment { .. } => None,
@@ -2731,7 +2965,8 @@ fn reliable_path_command_kind(command: &ReliablePathCommand) -> &'static str {
         ReliablePathCommand::CancelTcpOpen { .. } => "cancel_tcp_open",
         ReliablePathCommand::OpenDatagramAttachment { .. } => "open_datagram_attachment",
         ReliablePathCommand::OpenDatagramFlow { .. } => "open_datagram_flow",
-        ReliablePathCommand::SendDatagramFrame { frame, .. } => reliable_path_frame_kind(frame),
+        ReliablePathCommand::SendDatagramFrame { frame, .. }
+        | ReliablePathCommand::SendServerDatagram { frame, .. } => reliable_path_frame_kind(frame),
         ReliablePathCommand::CloseDatagramAttachment { .. } => "close_datagram_attachment",
         ReliablePathCommand::SendFrame(frame) => reliable_path_frame_kind(frame),
         #[cfg(test)]
@@ -2789,3 +3024,461 @@ fn reliable_path_frame_kind(frame: &Frame) -> &'static str {
 #[cfg(test)]
 #[path = "tests_queue.rs"]
 mod tests;
+
+// Kept beside the implementation so queue-credit/lifetime assertions need no
+// production accessor into Tokio channels or native-owner fields.
+#[cfg(test)]
+mod datagram_priority_slot_tests {
+    use super::*;
+    use crate::model::carrier_rate_authority::CarrierRateAuthorityScope;
+    use crate::protocol::{DatagramId, PathMetricDirection};
+    use bytes::Bytes;
+    use std::future::Future;
+
+    fn response(flow: u64) -> Frame {
+        Frame::DatagramData {
+            flow_id: DatagramFlowId(flow),
+            datagram_id: DatagramId(1),
+            ttl_ms: 1000,
+            payload: Bytes::from_static(b"response"),
+        }
+    }
+
+    fn native_authority() -> Arc<NativeCarrierRateAuthorityHandle> {
+        NativeCarrierRateAuthorityHandle::from_observation_for_test(
+            CarrierRateAuthorityScope::new(
+                CarrierPathInstanceId::from_raw(1701),
+                PathMetricDirection::ServerToClient,
+            ),
+            8_000_000,
+            1,
+            1,
+            Some(8_000_000),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn response_slot_wakes_on_dequeue_before_writer_releases_bytes() {
+        let (commands, mut receivers) = reliable_path_command_channels(1);
+        commands
+            .try_enqueue_admitted_frame(
+                Frame::StreamData {
+                    stream_id: StreamId(1),
+                    offset: 0,
+                    payload: Bytes::from_static(b"held by the exclusive writer"),
+                },
+                TrafficClass::Latency,
+            )
+            .unwrap();
+        let queue = commands.datagram_priority_queue();
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+        let waiter = tokio::spawn(async move {
+            let wait = queue.reserve();
+            tokio::pin!(wait);
+            let mut parked = Some(parked_tx);
+            std::future::poll_fn(|cx| {
+                let poll = wait.as_mut().poll(cx);
+                if let Some(parked) = parked.take() {
+                    assert!(poll.is_pending(), "priority queue starts full");
+                    parked.send(()).unwrap();
+                }
+                poll
+            })
+            .await
+        });
+        parked_rx.await.unwrap();
+        let notify = commands.capacity_notify();
+        let accounting_changed = notify.notified();
+        tokio::pin!(accounting_changed);
+        assert!(futures::poll!(&mut accounting_changed).is_pending());
+        let held_write = try_recv_reliable_path_command(&mut receivers).unwrap();
+        let held_bytes = reliable_path_command_pending_bytes(&held_write);
+        assert!(held_bytes > 0);
+        let slot = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("real dequeue must wake semaphore waiter")
+            .unwrap()
+            .unwrap();
+        assert_eq!(commands.pending_bytes(), held_bytes as u64);
+        assert_eq!(commands.writer_pending_bytes(), held_bytes as u64);
+        assert!(
+            futures::poll!(&mut accounting_changed).is_pending(),
+            "no writer-byte release or synthetic accounting wake was needed"
+        );
+        commands
+            .bind_datagram_priority_slot(slot, response(2))
+            .unwrap()
+            .commit();
+        let queued = try_recv_reliable_path_command(&mut receivers).unwrap();
+        assert!(matches!(
+            queued,
+            ReliablePathCommand::SendFrame(Frame::DatagramData {
+                flow_id: DatagramFlowId(2),
+                ..
+            })
+        ));
+        receivers.release_pending_command_bytes(reliable_path_command_pending_bytes(&queued));
+        receivers.release_pending_command_bytes(held_bytes);
+        drop(held_write);
+        assert_eq!(commands.pending_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelling_pending_and_ready_response_slots_returns_exact_credit() {
+        let (commands, mut receivers) = reliable_path_command_channels(1);
+        commands
+            .try_enqueue_admitted_frame(response(1), TrafficClass::RealtimeDatagram)
+            .unwrap();
+        let queue = commands.datagram_priority_queue();
+        let mut cancelled = Box::pin(queue.clone().reserve());
+        let mut survivor = Box::pin(queue.clone().reserve());
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        assert!(futures::poll!(&mut survivor).is_pending());
+        drop(cancelled);
+        let queued = try_recv_reliable_path_command(&mut receivers).unwrap();
+        receivers.release_pending_command_bytes(reliable_path_command_pending_bytes(&queued));
+        let slot = tokio::time::timeout(Duration::from_secs(5), survivor)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(commands.priority.capacity(), 0);
+        assert!(
+            commands
+                .metrics
+                .datagram_retirements
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "raw queue credit must not create Product flow admission"
+        );
+        let mut next = Box::pin(queue.reserve());
+        assert!(futures::poll!(&mut next).is_pending());
+        drop(slot);
+        let returned = tokio::time::timeout(Duration::from_secs(5), next)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(commands.priority.capacity(), 0);
+        drop(returned);
+        assert_eq!(commands.priority.capacity(), 1);
+        assert_eq!(commands.pending_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn response_slot_rejects_other_queue_and_non_datagram_without_leaking_credit() {
+        let (a, mut incoming_a) = reliable_path_command_channels(1);
+        let (b, mut incoming_b) = reliable_path_command_channels(1);
+        let slot = a.datagram_priority_queue().reserve().await.unwrap();
+        assert!(matches!(
+            b.bind_datagram_priority_slot(slot, response(1)),
+            Err(RuntimeError::Protocol(
+                "response slot belongs to another priority queue"
+            ))
+        ));
+        assert_eq!(a.priority.capacity(), 1);
+        assert_eq!(b.priority.capacity(), 1);
+        let slot = a.datagram_priority_queue().reserve().await.unwrap();
+        assert!(matches!(
+            a.bind_datagram_priority_slot(slot, Frame::Ping { nonce: 1 }),
+            Err(RuntimeError::Protocol(
+                "response slot requires DatagramData"
+            ))
+        ));
+        assert_eq!(a.priority.capacity(), 1);
+        assert!(try_recv_reliable_path_command(&mut incoming_a).is_none());
+        assert!(try_recv_reliable_path_command(&mut incoming_b).is_none());
+    }
+
+    #[tokio::test]
+    async fn raw_ready_response_slot_is_not_admission_after_close_drain_or_failure() {
+        for transition in 0..3 {
+            let (commands, mut receivers) = reliable_path_command_channels(1);
+            let slot = commands.datagram_priority_queue().reserve().await.unwrap();
+            match transition {
+                // Exercise Tokio receiver.close independently of Product state.
+                0 => receivers.priority.close(),
+                1 => commands.begin_path_drain(),
+                _ => commands.terminate_failed_path(),
+            }
+            assert!(matches!(
+                commands.bind_datagram_priority_slot(slot, response(1)),
+                Err(RuntimeError::ReliablePathSessionClosed)
+            ));
+            assert!(try_recv_reliable_path_command(&mut receivers).is_none());
+            assert_eq!(commands.pending_bytes(), 0);
+            assert!(
+                commands
+                    .metrics
+                    .datagram_retirements
+                    .lock()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn already_bound_borrowed_and_owned_response_reservations_keep_planned_drain() {
+        for owned in [false, true] {
+            let (commands, mut receivers) = reliable_path_command_channels(1);
+            let reservation = if owned {
+                let slot = commands.datagram_priority_queue().reserve().await.unwrap();
+                commands
+                    .bind_datagram_priority_slot(slot, response(1))
+                    .unwrap()
+            } else {
+                commands
+                    .try_reserve_admitted_frame(response(1), TrafficClass::RealtimeDatagram)
+                    .unwrap()
+            };
+            receivers.close_for_path_drain();
+            reservation.commit();
+            let command = recv_reliable_path_command_during_drain(&mut receivers)
+                .await
+                .unwrap();
+            assert!(matches!(
+                command,
+                ReliablePathCommand::SendFrame(Frame::DatagramData { .. })
+            ));
+            receivers.release_pending_command_bytes(reliable_path_command_pending_bytes(&command));
+            assert!(
+                recv_reliable_path_command_during_drain(&mut receivers)
+                    .await
+                    .is_none()
+            );
+            assert_eq!(commands.pending_bytes(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_response_slot_cannot_bypass_flow_retirement_and_sibling_still_works() {
+        let (commands, mut receivers) = reliable_path_command_channels(1);
+        let slot = commands.datagram_priority_queue().reserve().await.unwrap();
+        commands
+            .retire_server_datagram_flow(DatagramFlowId(1))
+            .unwrap();
+        assert!(matches!(
+            commands.bind_datagram_priority_slot(slot, response(1)),
+            Err(RuntimeError::ReliablePathRetired)
+        ));
+        let sibling = commands.datagram_priority_queue().reserve().await.unwrap();
+        commands
+            .bind_datagram_priority_slot(sibling, response(2))
+            .unwrap()
+            .commit();
+        let close = try_recv_reliable_path_command(&mut receivers).unwrap();
+        assert!(matches!(
+            close,
+            ReliablePathCommand::SendFrame(Frame::DatagramClose {
+                flow_id: DatagramFlowId(1)
+            })
+        ));
+        receivers.release_pending_command_bytes(reliable_path_command_pending_bytes(&close));
+        let command = try_recv_reliable_path_command(&mut receivers).unwrap();
+        assert!(matches!(
+            command,
+            ReliablePathCommand::SendFrame(Frame::DatagramData {
+                flow_id: DatagramFlowId(2),
+                ..
+            })
+        ));
+        receivers.release_pending_command_bytes(reliable_path_command_pending_bytes(&command));
+    }
+
+    #[tokio::test]
+    async fn response_queue_identity_follows_writer_not_shared_native_authority() {
+        let native = native_authority();
+        let (a, _incoming_a) = reliable_path_command_channels(1);
+        let (b, _incoming_b) = reliable_path_command_channels(1);
+        let a = a.with_native_rate_authority(native.clone());
+        let b = b.with_native_rate_authority(native);
+        let sibling = a.for_new_attachment(StreamId(2));
+        assert!(Arc::ptr_eq(
+            a.native_rate_authority().unwrap(),
+            b.native_rate_authority().unwrap()
+        ));
+        assert!(
+            a.datagram_priority_queue()
+                .same_queue(&sibling.datagram_priority_queue())
+        );
+        assert!(
+            !a.datagram_priority_queue()
+                .same_queue(&b.datagram_priority_queue())
+        );
+        let held_a = a.datagram_priority_queue().reserve().await.unwrap();
+        let mut same = Box::pin(sibling.datagram_priority_queue().reserve());
+        assert!(futures::poll!(&mut same).is_pending());
+        let held_b = tokio::time::timeout(
+            Duration::from_secs(5),
+            b.datagram_priority_queue().reserve(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(held_a);
+        drop(
+            tokio::time::timeout(Duration::from_secs(5), same)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        drop(held_b);
+    }
+
+    #[tokio::test]
+    async fn weak_response_queue_alone_does_not_keep_actor_input_open() {
+        let (commands, mut receivers) = reliable_path_command_channels(1);
+        let queue = commands.datagram_priority_queue();
+        drop(commands);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), receivers.priority.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            queue.reserve().await,
+            Err(RuntimeError::ReliablePathSessionClosed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn retired_zero_byte_envelope_releases_slot_without_accounting_notification() {
+        let (commands, mut receivers) = reliable_path_command_channels(1);
+        commands
+            .try_enqueue_admitted_frame(response(1), TrafficClass::RealtimeDatagram)
+            .unwrap();
+        commands
+            .retire_server_datagram_flow(DatagramFlowId(1))
+            .unwrap();
+        let close = try_recv_reliable_path_command(&mut receivers).unwrap();
+        assert!(matches!(
+            close,
+            ReliablePathCommand::SendFrame(Frame::DatagramClose { .. })
+        ));
+        receivers.release_pending_command_bytes(reliable_path_command_pending_bytes(&close));
+        assert_eq!(commands.priority.capacity(), 0);
+        let mut wait = Box::pin(commands.datagram_priority_queue().reserve());
+        assert!(futures::poll!(&mut wait).is_pending());
+        let notify = commands.capacity_notify();
+        let accounting_changed = notify.notified();
+        tokio::pin!(accounting_changed);
+        assert!(futures::poll!(&mut accounting_changed).is_pending());
+        // Actual actor dequeue discards the retired envelope. Its pacing charge
+        // is zero, so the generic byte-release Notify is deliberately silent.
+        assert!(try_recv_reliable_path_command(&mut receivers).is_none());
+        let slot = tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(futures::poll!(&mut accounting_changed).is_pending());
+        commands
+            .bind_datagram_priority_slot(slot, response(2))
+            .unwrap()
+            .commit();
+        assert!(matches!(
+            try_recv_reliable_path_command(&mut receivers),
+            Some(ReliablePathCommand::SendFrame(Frame::DatagramData {
+                flow_id: DatagramFlowId(2),
+                ..
+            }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn weak_queue_pending_wait_and_ready_slot_do_not_pin_sender_native_or_attachment() {
+        for pending in [false, true] {
+            let native = native_authority();
+            let weak_native = Arc::downgrade(&native);
+            let (commands, receivers) = reliable_path_command_channels(1);
+            let commands = commands
+                .with_native_rate_authority(native)
+                .for_new_attachment(StreamId(1));
+            let weak_attachment = Arc::downgrade(commands.attachment.as_ref().unwrap());
+            let weak_metrics = Arc::downgrade(&commands.metrics);
+            if pending {
+                // Fill the actual queue without a sender attachment/native owner.
+                // Queued envelopes legitimately retain their own metrics until drop.
+                assert!(
+                    commands
+                        .priority
+                        .try_send(QueuedReliablePathCommand::new(
+                            ReliablePathCommand::SendFrame(response(1)),
+                            0,
+                            commands.metrics.clone(),
+                            None,
+                        ))
+                        .is_ok()
+                );
+            }
+            let queue = commands.datagram_priority_queue();
+            let mut wait = Box::pin(queue.clone().reserve());
+            let ready = if pending {
+                assert!(futures::poll!(&mut wait).is_pending());
+                None
+            } else {
+                Some(wait.as_mut().await.unwrap())
+            };
+            drop(commands);
+            assert!(weak_native.upgrade().is_none());
+            assert!(weak_attachment.upgrade().is_none());
+            drop(receivers);
+            assert!(
+                weak_metrics.upgrade().is_none(),
+                "raw channel credit must not retain receiver/native-commitment metadata"
+            );
+            if pending {
+                assert!(matches!(
+                    wait.await,
+                    Err(RuntimeError::ReliablePathSessionClosed)
+                ));
+            }
+            drop(ready);
+            assert!(matches!(
+                queue.reserve().await,
+                Err(RuntimeError::ReliablePathSessionClosed)
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod datagram_source_identity_tests {
+    use super::*;
+
+    #[test]
+    #[allow(
+        clippy::mutable_key_type,
+        reason = "hash and equality use immutable allocation identity, independently of queue contents"
+    )]
+    fn response_source_uses_actual_priority_lane_and_weak_exact_queue_identity() {
+        let (commands, mut incoming) = reliable_path_command_channels(1);
+        let (other, _other_incoming) = reliable_path_command_channels(1);
+        let key = commands.datagram_priority_queue();
+        let allocation = Arc::downgrade(&commands.metrics);
+        let mut keys = std::collections::HashSet::new();
+        assert!(keys.insert(key.clone()));
+        assert!(!keys.insert(commands.clone().datagram_priority_queue()));
+        assert!(keys.insert(other.datagram_priority_queue()));
+        assert!(commands.server_datagram_admission_open());
+        incoming.data.close();
+        assert!(!commands.product_admission_active());
+        assert!(
+            commands.server_datagram_admission_open(),
+            "data-only closure is not priority termination evidence"
+        );
+        incoming.priority.close();
+        assert!(!commands.server_datagram_admission_open());
+        drop(commands);
+        drop(incoming);
+        assert!(
+            allocation.upgrade().is_none(),
+            "queue keys retain no metrics/native owner"
+        );
+        assert!(
+            keys.contains(&key),
+            "allocation Weak preserves hash identity after destruction"
+        );
+    }
+}

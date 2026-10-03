@@ -45,10 +45,10 @@ pub use bloom_token_log::BloomTokenLog;
 mod connection;
 pub use crate::connection::{
     ActivePathSnapshot, ActivePathSnapshotRef, Chunk, Chunks, ClosedStream, Connection,
-    ConnectionError, ConnectionStats, Datagrams, Event, FinishError, FrameStats, PathStats,
-    ReadError, ReadableError, RecvStream, RttEstimator, SendDatagramBatchError, SendDatagramError,
-    SendStream, SendStreamProgress, ShouldTransmit, StreamEvent, Streams, UdpStats, WriteError,
-    Written,
+    ConnectionError, ConnectionStats, DatagramBatchCharge, DatagramCapacitySnapshot, Datagrams,
+    Event, FinishError, FrameStats, PathStats, ReadError, ReadableError, RecvStream, RttEstimator,
+    SendDatagramBatchError, SendDatagramError, SendStream, SendStreamProgress, ShouldTransmit,
+    StreamEvent, Streams, UdpStats, WriteError, Written, timed_datagram_batch_charge,
 };
 #[cfg(feature = "qlog")]
 pub use connection::qlog::QlogStream;

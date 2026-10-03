@@ -1454,3 +1454,57 @@ async fn scoped_lan_override_authorizes_matching_domain_port_for_tcp_and_udp() {
     tcp_server.await.expect("TCP server");
     udp_server.await.expect("UDP server");
 }
+
+#[tokio::test]
+async fn split_direct_udp_directions_preserve_one_socket_with_pending_receive() {
+    let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let local = socket.local_addr().unwrap();
+    socket.connect(target.local_addr().unwrap()).await.unwrap();
+    let mut outbound = OutboundUdpSocket::Direct(socket);
+    let (send, mut receive, control) = outbound.split_io();
+    let mut response = [0; 32];
+    let mut receiving = Box::pin(receive.recv(&mut response));
+    assert!(futures::poll!(&mut receiving).is_pending());
+    send.send(b"request").await.unwrap();
+    let mut packet = [0; 32];
+    let (len, peer) = target.recv_from(&mut packet).await.unwrap();
+    assert_eq!(peer, local);
+    assert_eq!(&packet[..len], b"request");
+    target.send_to(b"response", peer).await.unwrap();
+    let len = tokio::time::timeout(Duration::from_secs(1), receiving)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&response[..len], b"response");
+    let mut terminal = Box::pin(control.closed());
+    assert!(
+        futures::poll!(&mut terminal).is_pending(),
+        "Direct UDP has no separate proxy-control owner"
+    );
+}
+
+#[tokio::test]
+async fn split_socks5_control_eof_precedes_ready_send_and_pending_receive() {
+    let (association, relay) = socks5_udp_association_with_control_eof().await;
+    let mut outbound = OutboundUdpSocket::Socks5(association);
+    let (send, mut receive, control) = outbound.split_io();
+    let mut packet = [0; 512];
+    let mut receiving = Box::pin(receive.recv(&mut packet));
+    assert!(futures::poll!(&mut receiving).is_pending());
+    // Exactly the worker's outer terminal-first arbitration: only one control
+    // observer, and neither half privately races another control reader.
+    let result = tokio::select! {
+        biased;
+        error = control.closed() => Err(error),
+        result = send.send(b"expired-request") => result,
+        result = &mut receiving => result,
+    };
+    assert!(matches!(result, Err(OutboundConnectError::Io(error))
+        if error.kind() == std::io::ErrorKind::UnexpectedEof));
+    drop(receiving);
+    assert_eq!(
+        relay.try_recv_from(&mut packet).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}

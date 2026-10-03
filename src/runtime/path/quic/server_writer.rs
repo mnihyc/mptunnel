@@ -110,6 +110,7 @@ pub(super) async fn drain_one_server_udp_command_while_input_deferred(
         | ReliablePathCommand::OpenDatagramAttachment { .. }
         | ReliablePathCommand::OpenDatagramFlow { .. }
         | ReliablePathCommand::SendDatagramFrame { .. }
+        | ReliablePathCommand::SendServerDatagram { .. }
         | ReliablePathCommand::CloseDatagramAttachment { .. } => {
             commands.release_pending_command_bytes(pending_bytes);
             Err(RuntimeError::Protocol(
@@ -399,6 +400,7 @@ pub(super) async fn drain_server_udp_reliable_commands(
             | ReliablePathCommand::OpenDatagramAttachment { .. }
             | ReliablePathCommand::OpenDatagramFlow { .. }
             | ReliablePathCommand::SendDatagramFrame { .. }
+            | ReliablePathCommand::SendServerDatagram { .. }
             | ReliablePathCommand::CloseDatagramAttachment { .. } => {
                 return Err(RuntimeError::Protocol(
                     "server QUIC UDP path stream received client TCP session command",

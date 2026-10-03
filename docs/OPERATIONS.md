@@ -354,9 +354,11 @@ over reject.
 explicit non-zero listeners and one canonical `target`; `mixed-forward` binds
 both transports on every listed address. TCP overload is closed immediately at
 `max_connections`; UDP silently drops new sources at `max_associations`,
-expires source associations at `idle_timeout_s`, and bounds each datagram by
-`datagram_ttl_s`. All three use the ordinary route/DNS/outbound/balancer
-path; they do not dial around configured outbounds.
+expires source associations at `idle_timeout_s`, and gives each locally
+admitted outbound UDP datagram the lifetime `datagram_ttl_s`. This setting does
+not negotiate the MPP server's reverse-message lifetime. All three use the
+ordinary route/DNS/outbound/balancer path; they do not dial around configured
+outbounds.
 
 The inbound protocols determine the forwarding family. SOCKS5, HTTP CONNECT,
 mixed proxy, fixed port forwarding, `tun`, and `mpp` are L4. Experimental
@@ -564,11 +566,26 @@ DNS TTLs; in external mode it bounds redirected UDP associations.
 
 `[session].retention_timeout_s` and
 `--session-retention-timeout-s` set the absolute time an established logical
-stream may remain without any authenticated carrier and the absolute ceiling
-for graceful TCP carrier retirement. The default is 300 seconds. Retries and
-retirement progress never extend a deadline. Healthy idle streams with a live
-carrier do not consume it; TCP heartbeat and native QUIC idle timers remain
-separate.
+stream or UDP flow may remain without any authenticated carrier and the
+absolute ceiling for graceful TCP carrier retirement. The default is 300
+seconds. Retries and retirement progress never extend a deadline. Healthy idle
+flows with a live carrier do not consume carrierless retention; TCP heartbeat
+and native QUIC idle timers remain separate.
+
+The same configured duration also supplies the MPP server's lifetime for each
+reverse UDP message, starting when the server accepts a target datagram.
+Changing session retention therefore changes response lifetime too. Each
+response keeps its own deadline while carriers are connected; queueing,
+retries, later requests and reattachment do not restart it. Detached-flow
+retention has a separate clock, which target response traffic does not extend.
+Cache limits, flow/session termination or positive MPP admission feedback can
+release cached responses earlier; this lifetime is not a delivery guarantee.
+
+Response age before the server's target receive is unknown. Relative wire TTL
+does not measure network transit or synchronize clocks. Native queue expiry
+can discard unpacketized data but cannot retract an encoded or transmitted
+packet, so these local deadlines do not guarantee end-to-end application
+freshness.
 
 `[flow].idle_timeout_s` is the independent established Product-flow lifetime;
 the default is 300 seconds and zero explicitly disables it. Positive TCP
@@ -1101,7 +1118,8 @@ transmission modes and not desired memory occupancy.
 
 The two datagram entry controls are positive per-flow counts. Replay history
 retains exact admitted identities per direction; the response cache retains
-server reverse payloads, also subject to `max_datagram_queue_bytes`. Explicit
+server reverse identities and any replay payload. Its replay payload is also
+subject to `max_datagram_queue_bytes`. Explicit
 values are independent of ACK encoding. Omission preserves the previous
 configured `max_ack_ranges` count (256 with default settings).
 
@@ -1111,6 +1129,12 @@ Retired IDs are dropped without claiming receipt. Finite history can still
 reject a valid first arrival after sufficiently many newer admissions, even
 within its TTL. These entry caps bound local state; they do not guarantee an
 arbitrary reordering delay or constitute one aggregate process memory budget.
+
+The native QUIC send queue additionally charges per-datagram metadata; its
+byte limit is not payload-only capacity. MPP multipart enqueue is atomic: a
+batch that cannot fit is refused as a whole without displacing earlier queued
+data. This bounds accepted queue custody, but does not give a newly offered
+message priority over older unexpired data.
 
 Each heartbeat/keep-alive interval is a maximum idle delay, renewed within
 80%--100% of that interval. TCP also uses that cadence for an authenticated peer
@@ -1294,16 +1318,43 @@ native dispatch. If that incarnation disappears or the decision expires, the
 queued intent is removed for fresh evaluation; it is never silently moved to a
 different carrier.
 
-MPP datagram feedback confirms that the server accepted a datagram for target
-forwarding, not end-to-end delivery. Before feedback, the runtime makes at most
-two carrier delivery attempts. Both retain the same session, flow, and datagram
-identity; the shared server
-flow forwards that identity to the target at most once and replays a bounded
-cached response to the retry carrier. A ranked alternative is tried after one
-calculated response timeout; the final or only attempt keeps three such timeouts,
-capped by the absolute TTL. After feedback, the request is never replayed and
-its response may be awaited until that TTL. The guarantee is at-most-once target
-forwarding within retained MPP state, not end-to-end exactly-once UDP delivery.
+MPP request feedback confirms admission for target forwarding, not end-to-end
+delivery. Before feedback, a request reserves at most two possible payload
+emissions, preserving its session, flow, direction, ID and payload. A definite
+no-emission refusal refunds its reservation. A ranked alternative is tried
+after one calculated response timeout; the final or only attempt keeps three
+such timeouts, capped by the original request TTL. Matching feedback ends
+request replay. The shared server forwards a retained request identity to its
+target at most once.
+
+Each target response has an independent identity and deadline, using the
+server's session-retention duration from target receive. Later requests and
+reattachment do not extend it. The response owner can offer a second distinct
+configured member after one peer-timing opportunity, even without another
+request. It keeps a Queued original, prefers regular sources before backups,
+and allows at most two possible emissions. The client prepares one additional
+OPEN-only attachment after its first successful payload handoff; this costs
+control traffic and retained state even when unused, but does not replay the
+request. Copy limits do not imply independent physical links or guaranteed
+UDP delivery. Cache pressure, expiry and flow retirement can discard retained
+responses, and native acceptance cannot prove application delivery.
+
+Within each policy tier, the response owner preserves the preference established
+by its first successful publication until that exact source retires. A later
+standby does not displace it merely by arriving. This preference can change how
+return traffic divides between TCP and QUIC; it does not continuously choose
+the fastest path. Extra OPENs, retained attachments and any second response
+copy consume CPU, memory and wire traffic. A change in underlay distribution
+also changes relay work, so lower relay CPU alone does not show greater tunnel
+efficiency at equivalent path usage.
+
+QUIC fragments lost in transit can leave incomplete messages. The receiver
+bounds those buffers across the connection and, under pressure, discards the
+oldest incomplete message so fresh traffic can continue. Small complete
+datagrams do not consume partial-message credit. This can sacrifice a nearly
+complete message during heavy loss or reordering; it does not promise delivery
+or fairness between flows. Queued complete work keeps its byte budget, and
+changing the configured response lifetime is not required to reclaim partials.
 
 Configured QUIC paths retain their authenticated native connection, while each
 TCP endpoint reconciles its bounded group toward the configured maximum.

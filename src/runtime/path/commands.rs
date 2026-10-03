@@ -3,6 +3,10 @@
 //! Commands describe carrier work and lifetime fences; queue capacity,
 //! prioritization, and byte accounting remain in `queue`.
 
+pub(in crate::runtime) use super::datagram_write::{
+    ServerDatagramNativeRefusal, ServerDatagramWriteGuard, ServerDatagramWriteOutcome,
+    ServerDatagramWriteReceipt, ServerDatagramWriteRefusal,
+};
 use super::ports::OpenedReliableCarrierStream;
 use super::queue::TcpCapacityProbeLease;
 use super::tcp::capacity::RequestTcpCapacityProbeLease;
@@ -25,7 +29,8 @@ use tokio::sync::{mpsc, oneshot};
 pub(in crate::runtime) use super::queue::recv_reliable_path_command_during_drain;
 pub(in crate::runtime) use super::queue::{
     ReliablePathCarrierTerminalCause, ReliablePathCarrierTerminalSignal, ReliablePathCommandSender,
-    ReliablePathFrameReservation, ReliablePathLoadRegistration,
+    ReliablePathFrameReservation, ReliablePathLoadRegistration, ServerDatagramPriorityQueue,
+    ServerDatagramPrioritySlot,
 };
 pub(in crate::runtime) use super::queue::{
     ReliablePathCommandQueueSnapshot, ReliablePathCommandReceivers, recv_reliable_path_command,
@@ -269,6 +274,13 @@ pub(in crate::runtime) enum ReliablePathCommand {
     CloseDatagramAttachment {
         attachment_id: u64,
         response: Option<oneshot::Sender<Result<(), RuntimeError>>>,
+    },
+    /// A single logical response with exact writer settlement. This is distinct
+    /// from client attachment commands and generic control/reliable frames.
+    SendServerDatagram {
+        frame: Frame,
+        expires_at: tokio::time::Instant,
+        settlement: ServerDatagramWriteGuard,
     },
     SendFrame(Frame),
     #[cfg(test)]

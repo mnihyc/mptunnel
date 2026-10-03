@@ -11,6 +11,7 @@ use crate::model::path::CarrierPathInstanceId;
 use crate::mux::MuxLimits;
 use crate::protocol::{DatagramFlowId, DatagramId, Frame, OffsetRange, TargetAddr};
 use crate::runtime::error::RuntimeError;
+use crate::runtime::path::tcp::client::ClientTcpDatagramWriteError;
 use crate::runtime::path::tcp::client::{ClientTcpDatagramAttachment, ClientTcpDatagramInbound};
 use crate::runtime::path::{ClientPathContext, RelayPathLoadLease};
 use crate::scheduler::PathSnapshot;
@@ -79,7 +80,11 @@ impl TcpDatagramClientSession {
         self.attachment.path_instance_id()
     }
 
-    pub(in crate::runtime) async fn send_to(
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one exact request includes distinct setup and payload deadlines plus RTT eligibility"
+    )]
+    pub(in crate::runtime) async fn send_to_with_sampling(
         &mut self,
         target: TargetAddr,
         flow_id: DatagramFlowId,
@@ -87,6 +92,7 @@ impl TcpDatagramClientSession {
         payload: Bytes,
         fallback_deadline: tokio::time::Instant,
         product_deadline: tokio::time::Instant,
+        allow_rtt_sample: bool,
     ) -> Result<(), DatagramPathSendError> {
         // Carrier acquisition may have consumed the last local lifetime. Do
         // not open a new Product binding for work already expired at handoff.
@@ -124,6 +130,7 @@ impl TcpDatagramClientSession {
                 sent_at,
                 bytes: request_len,
                 ttl: Duration::from_millis(u64::from(ttl_ms)),
+                sample_rtt: false,
             },
         );
         let frame = Frame::DatagramData {
@@ -134,10 +141,12 @@ impl TcpDatagramClientSession {
         };
         match self
             .attachment
-            .send_frame(frame, fallback_deadline, Some(product_deadline))
+            .send_frame_with_outcome(frame, fallback_deadline, Some(product_deadline))
             .await
         {
             Ok(()) => {
+                self.sent_datagrams
+                    .set_rtt_sample(&request_key, allow_rtt_sample);
                 #[cfg(feature = "lab-diagnostics")]
                 lab_diagnostic(
                     "tcp_datagram_request_written",
@@ -148,22 +157,41 @@ impl TcpDatagramClientSession {
                 );
                 Ok(())
             }
-            Err(RuntimeError::ReliablePathSessionClosed) => {
+            Err(ClientTcpDatagramWriteError::NotAdmitted(
+                RuntimeError::ReliablePathSessionClosed,
+            )) => {
                 self.sent_datagrams.remove(&request_key);
                 self.connection_usable = false;
                 Err(DatagramPathSendError::runtime(
                     RuntimeError::ReliablePathSessionClosed,
                 ))
             }
-            Err(RuntimeError::PathOpenTimedOut) => {
+            Err(ClientTcpDatagramWriteError::NotAdmitted(RuntimeError::PathOpenTimedOut)) => {
                 self.sent_datagrams.remove(&request_key);
                 Err(DatagramPathSendError::Timeout)
             }
-            Err(err) => {
+            Err(ClientTcpDatagramWriteError::EmissionUncertain(err)) => {
+                // Keep correlation for positive late feedback, but never use this
+                // ambiguous write as an RTT sample. Native receipt loss is not zero.
+                if matches!(err, RuntimeError::ReliablePathSessionClosed) {
+                    self.connection_usable = false;
+                }
+                Err(DatagramPathSendError::EmissionUncertain(err))
+            }
+            Err(ClientTcpDatagramWriteError::NotAdmitted(err)) => {
                 self.sent_datagrams.remove(&request_key);
                 Err(DatagramPathSendError::runtime(err))
             }
         }
+    }
+
+    pub(super) fn invalidate_rtt_sample(
+        &mut self,
+        flow_id: DatagramFlowId,
+        datagram_id: DatagramId,
+    ) {
+        self.sent_datagrams
+            .set_rtt_sample(&(flow_id, datagram_id), false);
     }
 
     pub(in crate::runtime) async fn next_frame(
@@ -176,35 +204,28 @@ impl TcpDatagramClientSession {
         &mut self,
         inbound: ClientTcpDatagramInbound,
     ) -> Result<DatagramSessionEvent, RuntimeError> {
-        let ClientTcpDatagramInbound { frame, received_at } = inbound;
+        let ClientTcpDatagramInbound { frame, .. } = inbound;
+        let frame = match frame {
+            crate::runtime::path::received::ReceivedPathFrame::Datagram(data) => {
+                if data.expires_at <= tokio::time::Instant::now() {
+                    return Ok(DatagramSessionEvent::Control);
+                }
+                // Direct callers still own exactly one selected response.
+                // Original decoder expiry survives physical/logical queue age;
+                // the retained actor instead keeps the entire custody envelope.
+                return Ok(DatagramSessionEvent::Received(ReceivedDatagram {
+                    flow_id: data.flow_id,
+                    datagram_id: data.datagram_id,
+                    expires_at: data.expires_at,
+                    payload: data.payload,
+                }));
+            }
+            crate::runtime::path::received::ReceivedPathFrame::Frame(frame) => frame,
+        };
         match frame {
             Frame::DatagramFeedback { flow_id, received } => {
                 self.handle_datagram_feedback(flow_id, &received)?;
                 Ok(DatagramSessionEvent::Feedback { flow_id, received })
-            }
-            Frame::DatagramData {
-                flow_id,
-                datagram_id,
-                ttl_ms,
-                payload,
-            } => {
-                // This is server-to-client response delivery. The caller owns
-                // logical-flow accounting; it cannot update this client's
-                // client-to-server sender evidence.
-                if ttl_ms == 0 {
-                    return Err(RuntimeError::Protocol(
-                        "expired TCP response datagram received",
-                    ));
-                }
-                let Some(expires_at) = received_tcp_datagram_expires_at(received_at, ttl_ms) else {
-                    return Ok(DatagramSessionEvent::Control);
-                };
-                Ok(DatagramSessionEvent::Received(ReceivedDatagram {
-                    flow_id,
-                    datagram_id,
-                    expires_at,
-                    payload,
-                }))
             }
             Frame::DatagramClose { .. } => Err(RuntimeError::Protocol("TCP datagram flow closed")),
             _ => Err(RuntimeError::Protocol(
@@ -293,7 +314,9 @@ impl TcpDatagramClientSession {
             })
             .collect::<Vec<_>>();
         for key in feedback_keys {
-            if let Some(sent) = self.sent_datagrams.remove(&key) {
+            if let Some(sent) = self.sent_datagrams.remove(&key)
+                && sent.sample_rtt
+            {
                 self.observe_datagram_response(sent, now);
             }
         }
@@ -323,6 +346,7 @@ impl TcpDatagramClientSession {
     }
 }
 
+#[cfg(test)]
 fn received_tcp_datagram_expires_at(
     received_at: tokio::time::Instant,
     ttl_ms: u32,

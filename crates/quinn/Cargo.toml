@@ -229,6 +229,7 @@ features = [
     "rt-multi-thread",
     "time",
     "macros",
+    "test-util",
 ]
 
 [dev-dependencies.tracing-futures]

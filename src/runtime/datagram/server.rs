@@ -1,36 +1,41 @@
 //! Session-level UDP target flows shared by TCP and QUIC carrier attachments.
 
+use super::response_owner::ResponseOwner;
 use crate::model::datagram::{DatagramAdmission, DatagramPayloadIdentity, DatagramReceiveWindow};
 use crate::mux::MuxLimits;
 use crate::outbound;
 use crate::product::InboundId;
-use crate::protocol::{DatagramFlowId, DatagramId, Frame, OffsetRange, SessionId, TargetAddr};
+#[cfg(test)]
+use crate::protocol::Frame;
+#[cfg(test)]
+use crate::protocol::OffsetRange;
+use crate::protocol::{DatagramFlowId, DatagramId, SessionId, TargetAddr};
 use crate::runtime::error::RuntimeError;
 use crate::runtime::path::commands::ReliablePathCommandSender;
 use crate::runtime::path::{
-    AcceptedServerDatagramFlow, ServerDatagramOpenError, ServerDatagramOpenRequest,
-    ServerDatagramPort, ServerDatagramPortBackend, ServerDatagramSendOutcome,
+    AcceptedServerDatagramFlow, ServerDatagramFlowAuthority, ServerDatagramOpenError,
+    ServerDatagramOpenRequest, ServerDatagramPort, ServerDatagramPortBackend,
+    ServerDatagramResponseRoute, ServerDatagramRouteRefusal, ServerDatagramSendOutcome,
     ServerDatagramWorkerMessage, ServerStreamPort,
 };
 use crate::runtime::product_lifecycle::ProductFlowActivity;
 use crate::runtime::product_policy::{ClientIngressRouter, ClientPolicyDisposition, ClientRoute};
 use crate::runtime::telemetry::{ProductFlowLease, RuntimeTelemetry};
+#[cfg(test)]
 use crate::scheduler::TrafficClass;
-use bytes::Bytes;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use tokio::sync::{OnceCell, mpsc};
+use tokio::sync::{OnceCell, mpsc, watch};
 use tokio::time::Instant;
 
 #[cfg(feature = "lab-diagnostics")]
 use crate::lab_diagnostics::lab_diagnostic;
 
 const OUTBOUND_UDP_RECV_BUFFER_BYTES: usize = u16::MAX as usize;
-const MAX_DATAGRAM_RESPONSE_ROUTES: usize = 2;
 
 type ServerDatagramFlowKey = (SessionId, DatagramFlowId);
 type ServerDatagramFlowRegistry =
@@ -48,9 +53,32 @@ pub(in crate::runtime) struct ServerDatagramService {
     flows: ServerDatagramFlowRegistry,
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct ServerTargetSendGate {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
 struct ServerDatagramFlowSlot {
     target: TargetAddr,
+    // Minted once for Opening -> Active; future neutral route/feedback handles
+    // must carry this exact token, never reconstruct authority from numeric IDs.
+    _incarnation: Arc<()>,
+    // OnceCell is publication only. No caller-owned async initializer may retry it.
     worker: OnceCell<mpsc::Sender<ServerDatagramWorkerMessage>>,
+    opening: watch::Sender<Option<Result<(), ServerDatagramOwnerOpenFailure>>>,
+    owner_started: AtomicBool,
+    owner_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    execution_domain: Option<quinn::ExecutionDomain>,
+    open_waiters: AtomicUsize,
+    request_slots: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    target_send_gate: Mutex<Option<Arc<ServerTargetSendGate>>>,
+    #[cfg(test)]
+    response_inventory_at_ack: Mutex<Option<[usize; 4]>>,
+    #[cfg(test)]
+    held_attach_probe: Mutex<Option<Arc<ServerHeldAttachTestProbe>>>,
     attachments: Arc<AtomicUsize>,
     attachment_routes: Arc<Mutex<Vec<Weak<ServerDatagramAttachmentRoute>>>>,
     attachment_changes: Arc<tokio::sync::Notify>,
@@ -141,6 +169,10 @@ pub(in crate::runtime) struct ServerDatagramServiceConfig {
 
 impl ServerDatagramService {
     pub(in crate::runtime) fn path_port(config: ServerDatagramServiceConfig) -> ServerDatagramPort {
+        ServerDatagramPort::new(Arc::new(Self::new(config)))
+    }
+
+    fn new(config: ServerDatagramServiceConfig) -> Self {
         let ServerDatagramServiceConfig {
             router,
             inbound,
@@ -150,7 +182,7 @@ impl ServerDatagramService {
             reliable_streams,
             telemetry,
         } = config;
-        ServerDatagramPort::new(Arc::new(Self {
+        Self {
             router,
             inbound,
             session_retention_timeout,
@@ -159,16 +191,27 @@ impl ServerDatagramService {
             reliable_streams,
             telemetry,
             flows: Arc::new(Mutex::new(HashMap::new())),
-        }))
+        }
     }
 
     fn flow_slot(
         &self,
         key: ServerDatagramFlowKey,
         target: TargetAddr,
+        execution_domain: Option<quinn::ExecutionDomain>,
     ) -> Result<Arc<ServerDatagramFlowSlot>, ServerDatagramOpenError> {
         let mut flows = self.flows.lock().expect("server datagram registry lock");
         if let Some(slot) = flows.get(&key) {
+            if let Some(domain) = &execution_domain
+                && !slot
+                    .execution_domain
+                    .as_ref()
+                    .is_some_and(|current| current.same_domain(domain))
+            {
+                return Err(ServerDatagramOpenError::new(RuntimeError::Protocol(
+                    "datagram flow execution owner changed",
+                )));
+            }
             if slot.target != target {
                 return Err(ServerDatagramOpenError::new(RuntimeError::Protocol(
                     "datagram flow reopened with a different target",
@@ -187,7 +230,26 @@ impl ServerDatagramService {
         }
         let slot = Arc::new(ServerDatagramFlowSlot {
             target,
+            _incarnation: Arc::new(()),
             worker: OnceCell::new(),
+            opening: watch::channel(None).0,
+            owner_started: AtomicBool::new(false),
+            owner_task: Mutex::new(None),
+            execution_domain,
+            open_waiters: AtomicUsize::new(0),
+            // Before duplex progress, one active send plus N queued requests
+            // retained at most N+1 payloads. Preserve that effective bound.
+            request_slots: Arc::new(tokio::sync::Semaphore::new(
+                server_datagram_request_queue_len(self.mux_limits)
+                    .saturating_add(1)
+                    .min(tokio::sync::Semaphore::MAX_PERMITS),
+            )),
+            #[cfg(test)]
+            target_send_gate: Mutex::new(None),
+            #[cfg(test)]
+            response_inventory_at_ack: Mutex::new(None),
+            #[cfg(test)]
+            held_attach_probe: Mutex::new(None),
             attachments: Arc::new(AtomicUsize::new(0)),
             attachment_routes: Arc::new(Mutex::new(Vec::new())),
             attachment_changes: Arc::new(tokio::sync::Notify::new()),
@@ -202,13 +264,401 @@ impl ServerDatagramService {
         key: ServerDatagramFlowKey,
         slot: &Arc<ServerDatagramFlowSlot>,
     ) {
-        let mut flows = registry.lock().expect("server datagram registry lock");
+        let mut flows = registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if flows
             .get(&key)
             .is_some_and(|current| Arc::ptr_eq(current, slot))
         {
             flows.remove(&key);
         }
+    }
+}
+
+/// Demand belongs to the waiting attachment, while establishment belongs to
+/// the fixed flow owner. Retirement and demand registration share the same
+/// short membership fence; no async/native operation executes under it.
+struct ServerDatagramOpenWaiter {
+    slot: Arc<ServerDatagramFlowSlot>,
+}
+
+impl ServerDatagramOpenWaiter {
+    fn new(slot: Arc<ServerDatagramFlowSlot>) -> Result<Self, RuntimeError> {
+        {
+            let _routes = slot
+                .attachment_routes
+                .lock()
+                .expect("datagram attachment routes");
+            if slot.retired.load(Ordering::Acquire) {
+                return Err(RuntimeError::ReliablePathRetired);
+            }
+            slot.open_waiters
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                    count.checked_add(1)
+                })
+                .map_err(|_| RuntimeError::Protocol("datagram open waiter overflow"))?;
+        }
+        slot.attachment_changes.notify_one();
+        Ok(Self { slot })
+    }
+}
+
+impl Drop for ServerDatagramOpenWaiter {
+    fn drop(&mut self) {
+        let previous = self.slot.open_waiters.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(previous > 0);
+        self.slot.attachment_changes.notify_one();
+    }
+}
+
+fn shared_server_datagram_open_error(error: Arc<RuntimeError>) -> RuntimeError {
+    // Preserve the policy/terminal variants inspected by both carrier adapters.
+    // Other sources stay typed and shared; never stringify an establishment
+    // error or invent native-health authority from a caller's deadline.
+    match error.as_ref() {
+        RuntimeError::RouteRejected => RuntimeError::RouteRejected,
+        RuntimeError::RouteDropped => RuntimeError::RouteDropped,
+        RuntimeError::RemoteClosed(reason) => RuntimeError::RemoteClosed(*reason),
+        RuntimeError::ReliablePathRetired => RuntimeError::ReliablePathRetired,
+        RuntimeError::ReliablePathSessionClosed => RuntimeError::ReliablePathSessionClosed,
+        RuntimeError::ReliablePathAttachmentRefused => RuntimeError::ReliablePathAttachmentRefused,
+        RuntimeError::AuthenticationRejected(message) => {
+            RuntimeError::AuthenticationRejected(message)
+        }
+        RuntimeError::SessionRetentionTimeout => RuntimeError::SessionRetentionTimeout,
+        RuntimeError::Protocol(message) => RuntimeError::Protocol(message),
+        _ => RuntimeError::SharedDatagramTargetOpen(error),
+    }
+}
+
+#[derive(Clone)]
+struct ServerDatagramOwnerOpenFailure {
+    cause: Arc<RuntimeError>,
+    scope: ServerDatagramOpenFailureScope,
+}
+
+#[derive(Clone, Copy)]
+enum ServerDatagramOpenFailureScope {
+    Attachment,
+    Target,
+    Capacity,
+    Runtime,
+}
+
+impl AsRef<RuntimeError> for ServerDatagramOwnerOpenFailure {
+    fn as_ref(&self) -> &RuntimeError {
+        self.cause.as_ref()
+    }
+}
+
+impl From<RuntimeError> for ServerDatagramOwnerOpenFailure {
+    fn from(error: RuntimeError) -> Self {
+        let scope = match &error {
+            RuntimeError::ReliablePathRetired
+            | RuntimeError::ReliablePathAttachmentRefused
+            | RuntimeError::SessionRetentionTimeout => ServerDatagramOpenFailureScope::Attachment,
+            // Every ProductAdmissionRejection is an explicit resource ceiling.
+            RuntimeError::ProductAdmission(_) => ServerDatagramOpenFailureScope::Capacity,
+            _ => ServerDatagramOpenFailureScope::Runtime,
+        };
+        Self {
+            cause: Arc::new(error),
+            scope,
+        }
+    }
+}
+
+impl ServerDatagramOwnerOpenFailure {
+    /// This classification is valid only at the outgoing target-plan boundary.
+    /// A carrier's TCP/QUIC error must never reach this conversion.
+    fn target_open(error: RuntimeError) -> Self {
+        use crate::dns::DnsRuntimeError as Dns;
+        use crate::outbound::OutboundConnectError as Connect;
+        use crate::outbound::socks5::Socks5ClientError as Socks;
+        use crate::transport::tcp::TcpTransportError as Tcp;
+        use crate::transport::udp::UdpTransportError as Udp;
+        let mut classified = Self::from(error);
+        classified.scope = match classified.cause.as_ref() {
+            RuntimeError::OutboundConnect(Connect::Dns(
+                Dns::AtCapacity { .. } | Dns::ProductAtCapacity { .. },
+            )) => ServerDatagramOpenFailureScope::Capacity,
+            RuntimeError::OutboundConnect(
+                Connect::Io(_)
+                | Connect::Tcp(
+                    Tcp::ResolutionEmpty(_)
+                    | Tcp::ResolutionTimedOut(_)
+                    | Tcp::NoCompatibleAddress
+                    | Tcp::ConnectTimedOut(_)
+                    | Tcp::Io(_),
+                )
+                | Connect::Udp(
+                    Udp::ResolutionEmpty(_)
+                    | Udp::NoCompatibleAddress
+                    | Udp::ConnectTimedOut(_)
+                    | Udp::Io(_),
+                )
+                | Connect::Dns(
+                    Dns::Timeout { .. }
+                    | Dns::NoRecords { .. }
+                    | Dns::TooManyAnswers { .. }
+                    | Dns::AllUpstreamsFailed { .. },
+                )
+                | Connect::Socks5Client(
+                    Socks::Incomplete
+                    | Socks::UnsupportedVersion(_)
+                    | Socks::UnsupportedAuthVersion(_)
+                    | Socks::AuthenticationRejected
+                    | Socks::UnsupportedAddressType(_)
+                    | Socks::InvalidReservedByte,
+                )
+                | Connect::HttpConnectClient(_)
+                | Connect::ProxyAuthRejected(_)
+                | Connect::ConnectTimeout
+                | Connect::ProxyTimeout
+                | Connect::ProxyRejected(_)
+                | Connect::InvalidProxyResponse,
+            ) => ServerDatagramOpenFailureScope::Target,
+            _ => classified.scope,
+        };
+        classified
+    }
+
+    fn into_open_error(self) -> ServerDatagramOpenError {
+        match self.scope {
+            ServerDatagramOpenFailureScope::Attachment => {
+                ServerDatagramOpenError::attachment_unavailable()
+            }
+            ServerDatagramOpenFailureScope::Target => {
+                ServerDatagramOpenError::target_unavailable(self.cause)
+            }
+            ServerDatagramOpenFailureScope::Capacity => ServerDatagramOpenError::capacity(),
+            ServerDatagramOpenFailureScope::Runtime => {
+                ServerDatagramOpenError::new(shared_server_datagram_open_error(self.cause))
+            }
+        }
+    }
+}
+
+fn server_datagram_open_error(error: RuntimeError) -> ServerDatagramOpenError {
+    ServerDatagramOwnerOpenFailure::from(error).into_open_error()
+}
+
+fn server_datagram_route_open_error(error: ServerDatagramRouteRefusal) -> ServerDatagramOpenError {
+    match error {
+        ServerDatagramRouteRefusal::Retired
+        | ServerDatagramRouteRefusal::Ineligible
+        | ServerDatagramRouteRefusal::StaleAuthority => {
+            ServerDatagramOpenError::attachment_unavailable()
+        }
+        ServerDatagramRouteRefusal::WrongFlow => ServerDatagramOpenError::new(
+            RuntimeError::Protocol("datagram carrier belongs to another flow owner"),
+        ),
+        ServerDatagramRouteRefusal::WrongTimingScope => ServerDatagramOpenError::new(
+            RuntimeError::Protocol("datagram carrier has foreign timing authority"),
+        ),
+        ServerDatagramRouteRefusal::UnexpectedQueue(error) => ServerDatagramOpenError::new(error),
+        _ => ServerDatagramOpenError::new(RuntimeError::Protocol(
+            "datagram binding returned a reservation-only refusal",
+        )),
+    }
+}
+
+async fn wait_for_server_datagram_open(
+    slot: &ServerDatagramFlowSlot,
+) -> Result<mpsc::Sender<ServerDatagramWorkerMessage>, ServerDatagramOpenError> {
+    let mut opening = slot.opening.subscribe();
+    loop {
+        // Read immutable failure before retired, so all existing waiters see
+        // the same first failure even after its exact registry entry is removed.
+        let result = opening.borrow_and_update().clone();
+        if let Some(Err(error)) = result {
+            return Err(error.into_open_error());
+        }
+        if matches!(result, Some(Ok(()))) {
+            if slot.retired.load(Ordering::Acquire) {
+                return Err(ServerDatagramOpenError::attachment_unavailable());
+            }
+            return slot.worker.get().cloned().ok_or_else(|| {
+                ServerDatagramOpenError::new(RuntimeError::Protocol(
+                    "datagram owner published no worker",
+                ))
+            });
+        }
+        opening.changed().await.map_err(|_| {
+            ServerDatagramOpenError::new(RuntimeError::Protocol("datagram open owner stopped"))
+        })?;
+    }
+}
+
+/// Declared before owned native work. On task abort/panic/unpolled cancellation,
+/// the inner operation is destroyed first, then this exact slot is released.
+struct ServerDatagramOwnerCleanup {
+    registry: ServerDatagramFlowRegistry,
+    key: ServerDatagramFlowKey,
+    slot: Arc<ServerDatagramFlowSlot>,
+}
+
+impl Drop for ServerDatagramOwnerCleanup {
+    fn drop(&mut self) {
+        {
+            let _membership = self
+                .slot
+                .attachment_routes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.slot.retired.store(true, Ordering::Release);
+        }
+        self.slot.opening.send_if_modified(|result| {
+            if result.is_some() {
+                return false;
+            }
+            *result = Some(Err(
+                RuntimeError::Protocol("datagram flow owner stopped").into()
+            ));
+            true
+        });
+        // This owns no native value, receipt, payload or Product registration.
+        // DomainFuture has already dropped the inner operation before cleanup.
+        ServerDatagramService::remove_flow_slot_if_current(&self.registry, self.key, &self.slot);
+    }
+}
+
+impl ServerDatagramService {
+    fn start_flow_owner(
+        &self,
+        key: ServerDatagramFlowKey,
+        slot: Arc<ServerDatagramFlowSlot>,
+        principal_permit: crate::product::PrincipalPermit,
+        ingress: crate::runtime::path::ServerMppIngress,
+    ) {
+        let domain = slot
+            .execution_domain
+            .as_ref()
+            .expect("admitted datagram session domain")
+            .clone();
+        let router = self.router.clone();
+        let inbound = self.inbound.clone();
+        let reliable_streams = self.reliable_streams.clone();
+        let telemetry = self.telemetry.clone();
+        let mux_limits = self.mux_limits;
+        let retention = self.session_retention_timeout;
+        let idle_timeout = self.flow_idle_timeout;
+        let registry = self.flows.clone();
+        domain.with_exclusive(|| {
+            let mut owner = slot.owner_task.lock().expect("datagram flow owner task");
+            if slot.owner_started.load(Ordering::Acquire) || slot.retired.load(Ordering::Acquire) {
+                return;
+            }
+            slot.owner_started.store(true, Ordering::Release);
+            let cleanup = ServerDatagramOwnerCleanup { registry, key, slot: slot.clone() };
+            let owned_slot = slot.clone();
+            *owner = Some(tokio::spawn(domain.wrap(async move {
+                let _cleanup = cleanup;
+                let result = async {
+                    // Keep the authenticated permit, exact ingress identity,
+                    // Product/session registration and policy plan with this
+                    // owner, independently of any one opening caller.
+                    let _principal_permit = principal_permit;
+                    let realtime_registration = reliable_streams.register_realtime_flow(key.0)?;
+                    let flow_authority = ServerDatagramFlowAuthority::for_slot(
+                        &reliable_streams, key.0, key.1, owned_slot._incarnation.clone(),
+                        owned_slot.retired.clone(), realtime_registration.retirement().clone(),
+                        owned_slot.execution_domain.as_ref().expect("flow owner domain").clone(),
+                    )?;
+                    let route = router.route_mpp_udp_with_ingress(
+                        &owned_slot.target, _principal_permit.principal().clone(), inbound, &ingress,
+                    )?;
+                    let plan = match route {
+                        ClientRoute::Open(plan) => plan,
+                        ClientRoute::Deny(ClientPolicyDisposition::Reject) => return Err(RuntimeError::RouteRejected.into()),
+                        ClientRoute::Deny(ClientPolicyDisposition::Drop) => return Err(RuntimeError::RouteDropped.into()),
+                    };
+                    let opened = {
+                        // The one native establishment future is retained across
+                        // every waiter arrival/drop. Existing no-attachment
+                        // retention applies while no waiter needs this flow.
+                        let native = plan.open_udp(&owned_slot.target);
+                        tokio::pin!(native);
+                        let retirement = realtime_registration.retirement().wait();
+                        tokio::pin!(retirement);
+                        let mut detached_deadline = None;
+                        loop {
+                            tokio::task::coop::consume_budget().await;
+                            if owned_slot.retired.load(Ordering::Acquire) {
+                                return Err(RuntimeError::ReliablePathRetired.into());
+                            }
+                            let now = Instant::now();
+                            if owned_slot.open_waiters.load(Ordering::Acquire) == 0 {
+                                let deadline = detached_deadline.get_or_insert(now + retention);
+                                if now >= *deadline {
+                                    // Recheck demand and commit retirement under
+                                    // the same membership fence as a new waiter.
+                                    // A neutral port caller need not itself be
+                                    // polling inside this session domain.
+                                    if retire_detached_server_datagram_attachments(key.1, &Arc::downgrade(&owned_slot)) {
+                                        return Err(RuntimeError::SessionRetentionTimeout.into());
+                                    }
+                                    detached_deadline = None;
+                                }
+                            } else {
+                                detached_deadline = None;
+                            }
+                            let detach_wait = async {
+                                if let Some(deadline) = detached_deadline {
+                                    tokio::time::sleep_until(deadline).await;
+                                } else { std::future::pending::<()>().await; }
+                            };
+                            tokio::select! {
+                                biased;
+                                reason = &mut retirement => return Err(RuntimeError::RemoteClosed(reason).into()),
+                                _ = detach_wait => {},
+                                result = &mut native => break result.map_err(ServerDatagramOwnerOpenFailure::target_open)?,
+                                _ = owned_slot.attachment_changes.notified() => {},
+                            }
+                        }
+                    };
+                    let crate::runtime::outbound_registry::OpenedUdpOutbound::Local {
+                        socket: outbound_socket, _gateway_lease, _product_flow,
+                    } = opened else {
+                        return Err(RuntimeError::Protocol("MPP inbound cannot route UDP to an MPP outbound").into());
+                    };
+                    // Establish destruction order immediately after receiving
+                    // native ownership, including the pre-publication retired
+                    // and duplicate-publication error branches below.
+                    let target_owner = ServerDatagramTargetOwner { socket: outbound_socket,
+                        gateway_lease: _gateway_lease, _product_flow, realtime_registration,
+                        flow_authority };
+                    // Same-domain retirement cannot interleave this synchronous
+                    // publication with the completed native establishment poll.
+                    if owned_slot.retired.load(Ordering::Acquire) || target_owner.realtime_registration.retirement().is_retired() {
+                        return Err(RuntimeError::ReliablePathRetired.into());
+                    }
+                    let telemetry_flow = telemetry.scoped(target_owner._product_flow.scope().clone())
+                        .open_datagram_flow(Some(key.0), key.1, owned_slot.target.clone());
+                    let (requests_tx, requests_rx) = mpsc::channel(server_datagram_request_queue_len(mux_limits));
+                    owned_slot.worker.set(requests_tx).map_err(|_| RuntimeError::Protocol("datagram owner published twice"))?;
+                    owned_slot.opening.send_replace(Some(Ok(())));
+                    // Continue into the existing active worker on THIS task.
+                    // No detached replacement initializer or second flow worker.
+                    run_server_datagram_flow_worker(
+                        key, target_owner,
+                        mux_limits, retention, idle_timeout, telemetry_flow,
+                        Arc::downgrade(&owned_slot), requests_rx,
+                    ).await;
+                    Ok::<(), ServerDatagramOwnerOpenFailure>(())
+                }.await;
+                if let Err(error) = result {
+                    owned_slot.opening.send_if_modified(|state| {
+                        if state.is_some() { return false; }
+                        *state = Some(Err(error));
+                        true
+                    });
+                }
+                // All native/Product values in the inner operation have gone
+                // before exact membership cleanup permits a same-key successor.
+            })));
+        });
     }
 }
 
@@ -225,6 +675,7 @@ impl ServerDatagramPortBackend for ServerDatagramService {
     > {
         Box::pin(async move {
             let ServerDatagramOpenRequest {
+                carrier,
                 session_id,
                 principal_permit,
                 flow_id,
@@ -235,65 +686,35 @@ impl ServerDatagramPortBackend for ServerDatagramService {
             outbound::validate_target(&target)
                 .map_err(|error| ServerDatagramOpenError::new(error.into()))?;
             let key = (session_id, flow_id);
-            let slot = self.flow_slot(key, target.clone())?;
-            let principal = principal_permit.principal().clone();
-            let worker = slot
-                .worker
-                .get_or_try_init(|| async {
-                    let realtime_registration =
-                        self.reliable_streams.register_realtime_flow(session_id)?;
-                    let route = self.router.route_mpp_udp_with_ingress(
-                        &target,
-                        principal,
-                        self.inbound.clone(),
-                        &ingress,
-                    )?;
-                    let plan = match route {
-                        ClientRoute::Open(plan) => plan,
-                        ClientRoute::Deny(ClientPolicyDisposition::Reject) => {
-                            return Err(RuntimeError::RouteRejected);
-                        }
-                        ClientRoute::Deny(ClientPolicyDisposition::Drop) => {
-                            return Err(RuntimeError::RouteDropped);
-                        }
-                    };
-                    let opened = plan.open_udp(&target).await?;
-                    let crate::runtime::outbound_registry::OpenedUdpOutbound::Local {
-                        socket: outbound_socket,
-                        _gateway_lease,
-                        _product_flow,
-                    } = opened
-                    else {
-                        return Err(RuntimeError::Protocol(
-                            "MPP inbound cannot route UDP to an MPP outbound",
-                        ));
-                    };
-                    let telemetry_flow = self
-                        .telemetry
-                        .scoped(_product_flow.scope().clone())
-                        .open_datagram_flow(Some(session_id), flow_id, target.clone());
-                    Ok::<_, RuntimeError>(spawn_server_datagram_flow_worker(
-                        key,
-                        outbound_socket,
-                        _gateway_lease,
-                        _product_flow,
-                        self.mux_limits,
-                        self.session_retention_timeout,
-                        self.flow_idle_timeout,
-                        telemetry_flow,
-                        realtime_registration,
-                        self.flows.clone(),
-                        Arc::downgrade(&slot),
-                    ))
-                })
-                .await;
-            let worker = match worker {
-                Ok(worker) => worker.clone(),
-                Err(error) => {
-                    Self::remove_flow_slot_if_current(&self.flows, key, &slot);
-                    return Err(ServerDatagramOpenError::new(error));
-                }
-            };
+            let domain = self
+                .reliable_streams
+                .session_execution_domain(session_id)
+                .map_err(ServerDatagramOpenError::new)?;
+            let slot = self.flow_slot(key, target.clone(), Some(domain.clone()))?;
+            // Register demand before starting its one owner. Cancelling this
+            // waiter drops only demand; it cannot drop/retry native establishment.
+            let _waiter =
+                ServerDatagramOpenWaiter::new(slot.clone()).map_err(server_datagram_open_error)?;
+            self.start_flow_owner(key, slot.clone(), principal_permit, ingress);
+            let worker = wait_for_server_datagram_open(&slot).await?;
+            let session_retirement = self
+                .reliable_streams
+                .session_retirement(session_id)
+                .map_err(ServerDatagramOpenError::new)?;
+            let flow_authority = ServerDatagramFlowAuthority::for_slot(
+                &self.reliable_streams,
+                session_id,
+                flow_id,
+                slot._incarnation.clone(),
+                slot.retired.clone(),
+                session_retirement.clone(),
+                domain.clone(),
+            )
+            .map_err(ServerDatagramOpenError::new)?;
+            let route_lifetime = crate::runtime::path::ServerDatagramAttachmentLifetime::new();
+            let route = carrier
+                .bind_flow(&flow_authority, &route_lifetime)
+                .map_err(server_datagram_route_open_error)?;
             let attachment = ServerDatagramAttachment::new(
                 flow_id,
                 commands.clone(),
@@ -302,9 +723,9 @@ impl ServerDatagramPortBackend for ServerDatagramService {
                 slot.attachment_changes.clone(),
                 &slot.retired,
             );
-            let route_lifetime = Arc::new(());
             attach_server_datagram_route(
                 &worker,
+                route.clone(),
                 commands.clone(),
                 Arc::downgrade(&route_lifetime),
                 &attachment,
@@ -312,13 +733,15 @@ impl ServerDatagramPortBackend for ServerDatagramService {
             )
             .await
             .map_err(ServerDatagramOpenError::new)?;
-            let session_retirement = self
-                .reliable_streams
-                .session_retirement(session_id)
-                .map_err(ServerDatagramOpenError::new)?;
             if let Some(reason) = session_retirement.reason() {
-                slot.retired.store(true, Ordering::Release);
-                Self::remove_flow_slot_if_current(&self.flows, key, &slot);
+                domain.with_exclusive(|| {
+                    let _membership = slot
+                        .attachment_routes
+                        .lock()
+                        .expect("datagram attachment routes");
+                    slot.retired.store(true, Ordering::Release);
+                });
+                slot.attachment_changes.notify_one();
                 return Err(ServerDatagramOpenError::new(RuntimeError::RemoteClosed(
                     reason,
                 )));
@@ -326,8 +749,10 @@ impl ServerDatagramPortBackend for ServerDatagramService {
             Ok(AcceptedServerDatagramFlow::holding(
                 flow_id,
                 worker,
+                slot.request_slots.clone(),
                 commands,
                 route_lifetime,
+                route,
                 slot.retired.clone(),
                 session_retirement,
                 attachment,
@@ -336,28 +761,53 @@ impl ServerDatagramPortBackend for ServerDatagramService {
     }
 
     fn retire_session(&self, session_id: SessionId) {
-        let retired = {
-            let mut flows = self.flows.lock().expect("server datagram registry lock");
-            let keys = flows
-                .keys()
-                .filter(|(flow_session_id, _)| *flow_session_id == session_id)
-                .copied()
-                .collect::<Vec<_>>();
-            keys.into_iter()
-                .filter_map(|key| flows.remove(&key))
-                .collect::<Vec<_>>()
-        };
-        for slot in retired {
-            slot.retired.store(true, Ordering::Release);
-            slot.attachment_changes.notify_waiters();
+        let slots = self
+            .flows
+            .lock()
+            .expect("server datagram registry lock")
+            .iter()
+            .filter(|(key, _)| key.0 == session_id)
+            .map(|(key, slot)| (*key, slot.clone()))
+            .collect::<Vec<_>>();
+        for (key, slot) in slots {
+            let retire = || {
+                {
+                    let _membership = slot
+                        .attachment_routes
+                        .lock()
+                        .expect("datagram attachment routes");
+                    slot.retired.store(true, Ordering::Release);
+                }
+                slot.opening.send_if_modified(|result| {
+                    if result.is_some() {
+                        return false;
+                    }
+                    *result = Some(Err(RuntimeError::ReliablePathRetired.into()));
+                    true
+                });
+                // Retain the exact slot quota until its owner has actually
+                // dropped native work and Product registration. Both Opening
+                // and Active arbitrate this sticky flag with one stored wake;
+                // normal retirement runs their ordered cleanup/telemetry path.
+                slot.attachment_changes.notify_one();
+            };
+            if let Some(domain) = &slot.execution_domain {
+                domain.with_exclusive(retire);
+            } else {
+                retire();
+            }
+            if !slot.owner_started.load(Ordering::Acquire) {
+                Self::remove_flow_slot_if_current(&self.flows, key, &slot);
+            }
         }
     }
 }
 
 async fn attach_server_datagram_route(
     worker: &mpsc::Sender<ServerDatagramWorkerMessage>,
+    route: ServerDatagramResponseRoute,
     commands: ReliablePathCommandSender,
-    route_lifetime: Weak<()>,
+    route_lifetime: Weak<crate::runtime::path::ServerDatagramAttachmentLifetime>,
     attachment: &ServerDatagramAttachment,
     retired: &AtomicBool,
 ) -> Result<(), RuntimeError> {
@@ -370,6 +820,7 @@ async fn attach_server_datagram_route(
     let (attached, attachment_ready) = tokio::sync::oneshot::channel();
     if worker
         .send(ServerDatagramWorkerMessage::Attach {
+            route,
             commands,
             attachment: route_lifetime,
             attached,
@@ -401,552 +852,764 @@ fn server_datagram_request_queue_len(mux_limits: MuxLimits) -> usize {
         .max(1)
 }
 
-struct CachedServerDatagram {
-    datagram_id: DatagramId,
-    deadline: Instant,
-    response: Bytes,
-    queued_once: bool,
+struct QueuedServerDatagramRequest {
+    route: ServerDatagramResponseRoute,
+    request: crate::runtime::path::ServerDatagramRequest,
+    commands: ReliablePathCommandSender,
+    attachment: Weak<crate::runtime::path::ServerDatagramAttachmentLifetime>,
+    admission: tokio::sync::oneshot::Sender<Result<ServerDatagramSendOutcome, RuntimeError>>,
+    expires_at: Instant,
+    // Shared with the pending admission handle until completion is consumed.
+    _request_lease: Arc<tokio::sync::OwnedSemaphorePermit>,
 }
 
-struct ServerDatagramRoute {
+/// FIFO and expiry indexes contain exactly the same live request leases.
+/// No completed/tombstone nodes accumulate while a native send is blocked.
+#[derive(Default)]
+struct DeferredServerDatagramRequests {
+    next_sequence: u64,
+    requests: BTreeMap<u64, QueuedServerDatagramRequest>,
+    expiry: BTreeSet<(Instant, u64)>,
+}
+
+impl DeferredServerDatagramRequests {
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the original request and its credit on refusal without a second allocation"
+    )]
+    fn push(
+        &mut self,
+        request: QueuedServerDatagramRequest,
+    ) -> Result<(), QueuedServerDatagramRequest> {
+        let Some(next) = self.next_sequence.checked_add(1) else {
+            return Err(request);
+        };
+        let sequence = self.next_sequence;
+        self.next_sequence = next;
+        self.expiry.insert((request.expires_at, sequence));
+        self.requests.insert(sequence, request);
+        Ok(())
+    }
+
+    fn pop_front(&mut self) -> Option<QueuedServerDatagramRequest> {
+        let (sequence, request) = self.requests.pop_first()?;
+        self.expiry.remove(&(request.expires_at, sequence));
+        Some(request)
+    }
+
+    // Retire one due owner per arbitration turn. The remaining earliest expiry
+    // stays ready, so receive/control/native completion regain a polling turn.
+    fn expire_one(&mut self, now: Instant) {
+        if self
+            .expiry
+            .first()
+            .is_some_and(|(deadline, _)| *deadline <= now)
+        {
+            let (_, sequence) = self.expiry.pop_first().expect("earliest pending expiry");
+            let request = self
+                .requests
+                .remove(&sequence)
+                .expect("expiry owns a live request");
+            let _ = request.admission.send(Ok(ServerDatagramSendOutcome::Full));
+        }
+    }
+
+    fn next_expiry(&self) -> Option<Instant> {
+        self.expiry.first().map(|(deadline, _)| *deadline)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.requests.is_empty()
+    }
+}
+
+struct PendingServerTargetSend<'a> {
+    request: QueuedServerDatagramRequest,
+    identity: DatagramPayloadIdentity,
+    write:
+        Pin<Box<dyn Future<Output = Result<ServerDatagramSendOutcome, RuntimeError>> + Send + 'a>>,
+}
+
+struct PendingServerDatagramAttach {
+    route: ServerDatagramResponseRoute,
     commands: ReliablePathCommandSender,
-    attachment: Weak<()>,
-    next_response_id: u64,
+    attachment: Weak<crate::runtime::path::ServerDatagramAttachmentLifetime>,
+    attached: tokio::sync::oneshot::Sender<()>,
+    #[cfg(test)]
+    test_probe: Option<Arc<ServerHeldAttachTestProbe>>,
+}
+
+// Scheduling fault injection only: hold one actual worker Attach's successful
+// finalization while all real owner, cancellation, timer and control polls run.
+// The fixed observation owns no source authority, payload or native handle.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum HeldAttachTestStage {
+    #[default]
+    Armed,
+    Held,
+    Cancelled,
+    Terminated,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+struct HeldAttachTestSnapshot {
+    stage: HeldAttachTestStage,
+    fence_reached: bool,
+    inventory: [usize; 4],
+    retained_responses: usize,
+    response_bytes: usize,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct ServerHeldAttachTestProbe {
+    snapshot: Mutex<HeldAttachTestSnapshot>,
+    changed: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl ServerHeldAttachTestProbe {
+    fn observe(&self, stage: HeldAttachTestStage, owner: &ResponseOwner) {
+        let (retained_responses, response_bytes) = owner.response_cache_counts_for_test();
+        *self.snapshot.lock().expect("held Attach test observation") = HeldAttachTestSnapshot {
+            stage,
+            fence_reached: owner.attachment_ready(),
+            inventory: owner.inventory_counts_for_test(),
+            retained_responses,
+            response_bytes,
+        };
+        self.changed.notify_one();
+    }
+
+    fn snapshot(&self) -> HeldAttachTestSnapshot {
+        *self.snapshot.lock().expect("held Attach test observation")
+    }
+}
+
+enum ServerDatagramIoEvent {
+    Wake,
+    Owner(Result<(), RuntimeError>),
+    AttachmentChanged,
+    AttachmentCancelled,
+    TargetWrite(Result<ServerDatagramSendOutcome, RuntimeError>),
+    Message(Option<ServerDatagramWorkerMessage>),
+    TargetRead(Result<usize, outbound::OutboundConnectError>),
+    DetachedExpired,
+    ProductIdle,
 }
 
 struct ServerDatagramFlowState {
+    authority: ServerDatagramFlowAuthority,
     received_requests: DatagramReceiveWindow,
     next_response_id: u64,
-    routes: VecDeque<ServerDatagramRoute>,
-    cached_responses: VecDeque<CachedServerDatagram>,
-    cached_response_bytes: usize,
+    responses: ResponseOwner,
 }
 
 impl ServerDatagramFlowState {
-    fn new(mux_limits: MuxLimits) -> Self {
+    fn new(mux_limits: MuxLimits, authority: ServerDatagramFlowAuthority) -> Self {
         Self {
+            responses: ResponseOwner::new(authority.clone(), mux_limits),
+            authority,
             received_requests: DatagramReceiveWindow::new(mux_limits.max_datagram_replay_entries),
             next_response_id: 0,
-            routes: VecDeque::new(),
-            cached_responses: VecDeque::new(),
-            cached_response_bytes: 0,
         }
     }
 }
 
+// Field order is also the cancellation/panic order: close native socket/control
+// custody before releasing gateway/Product/session admission. Explicit normal
+// cleanup below still settles writer receipts before registration release.
+struct ServerDatagramTargetOwner {
+    socket: outbound::OutboundUdpSocket,
+    gateway_lease: Option<crate::runtime::gateway::GatewayFlowLease>,
+    _product_flow: crate::runtime::outbound_registry::OpenedProductFlow,
+    realtime_registration: crate::runtime::path::ServerRealtimeFlowLease,
+    flow_authority: ServerDatagramFlowAuthority,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn spawn_server_datagram_flow_worker(
+async fn run_server_datagram_flow_worker(
     key: ServerDatagramFlowKey,
-    mut outbound_socket: outbound::OutboundUdpSocket,
-    mut gateway_lease: Option<crate::runtime::gateway::GatewayFlowLease>,
-    product_flow: crate::runtime::outbound_registry::OpenedProductFlow,
+    mut target_owner: ServerDatagramTargetOwner,
     mux_limits: MuxLimits,
     session_retention_timeout: Duration,
     flow_idle_timeout: Option<Duration>,
     telemetry_flow: ProductFlowLease,
-    realtime_registration: crate::runtime::path::ServerRealtimeFlowLease,
-    registry: ServerDatagramFlowRegistry,
     slot: Weak<ServerDatagramFlowSlot>,
-) -> mpsc::Sender<ServerDatagramWorkerMessage> {
-    let (requests_tx, mut requests_rx) =
-        mpsc::channel(server_datagram_request_queue_len(mux_limits));
-    tokio::spawn(async move {
-        let _product_flow = product_flow;
-        let product_counter = telemetry_flow.counter();
-        let mut failure = None;
-        let response_buffer_len = mux_limits
-            .max_payload_bytes
-            .min(OUTBOUND_UDP_RECV_BUFFER_BYTES);
-        let mut response_buffer = bytes::BytesMut::zeroed(response_buffer_len);
-        let mut state = ServerDatagramFlowState::new(mux_limits);
-        let activity = ProductFlowActivity::new();
-        let product_idle = activity.wait_until_idle(flow_idle_timeout);
-        tokio::pin!(product_idle);
-        let mut detached_deadline = Some(Instant::now() + session_retention_timeout);
-        let session_retirement = realtime_registration.retirement().wait();
-        tokio::pin!(session_retirement);
-        loop {
-            let now = Instant::now();
-            let attachment_count = slot
+    mut requests_rx: mpsc::Receiver<ServerDatagramWorkerMessage>,
+) {
+    let product_counter = telemetry_flow.counter();
+    let mut failure = None;
+    let response_buffer_len = mux_limits
+        .max_payload_bytes
+        .min(OUTBOUND_UDP_RECV_BUFFER_BYTES);
+    let mut response_buffer = bytes::BytesMut::zeroed(response_buffer_len);
+    let mut state = ServerDatagramFlowState::new(mux_limits, target_owner.flow_authority.clone());
+    let (target_send, mut target_recv, target_control) = target_owner.socket.split_io();
+    let mut deferred_requests = DeferredServerDatagramRequests::default();
+    let mut pending_target: Option<PendingServerTargetSend<'_>> = None;
+    let mut response_service_due = false;
+    let mut pending_attach: Option<PendingServerDatagramAttach> = None;
+    let activity = ProductFlowActivity::new();
+    let product_idle = activity.wait_until_idle(flow_idle_timeout);
+    tokio::pin!(product_idle);
+    let mut detached_deadline = Some(Instant::now() + session_retention_timeout);
+    let session_retirement = target_owner.realtime_registration.retirement().wait();
+    tokio::pin!(session_retirement);
+    loop {
+        // Cancelled/deferred work can advance without a channel or socket
+        // poll. Such ready turns still share the runtime's existing budget.
+        tokio::task::coop::consume_budget().await;
+        if target_owner.realtime_registration.retirement().is_retired()
+            || slot
                 .upgrade()
-                .map(|slot| slot.attachments.load(Ordering::Acquire))
-                .unwrap_or(0);
-            if attachment_count == 0 {
-                let deadline =
-                    detached_deadline.get_or_insert_with(|| now + session_retention_timeout);
-                if now >= *deadline {
-                    if retire_detached_server_datagram_attachments(key.1, &slot) {
-                        break;
-                    }
-                    detached_deadline = None;
-                }
-            } else {
-                detached_deadline = None;
-            }
-            prune_server_datagram_state(&mut state, mux_limits, now);
-            queue_server_datagram_responses(key.1, &mut state);
-            let pending_capacity = server_datagram_pending_capacity_wait(key.1, &state);
-            let has_pending_capacity = pending_capacity.is_some();
-            let attachment_changes = slot.upgrade().map(|slot| slot.attachment_changes.clone());
-            let has_attachment_changes = attachment_changes.is_some();
-            tokio::select! {
-                biased;
-                _ = &mut session_retirement => {
+                .is_some_and(|slot| slot.retired.load(Ordering::Acquire))
+        {
+            break;
+        }
+        let now = Instant::now();
+        let attachment_count = slot
+            .upgrade()
+            .map(|slot| {
+                slot.attachments.load(Ordering::Acquire) + slot.open_waiters.load(Ordering::Acquire)
+            })
+            .unwrap_or(0);
+        if attachment_count == 0 {
+            let deadline = detached_deadline.get_or_insert_with(|| now + session_retention_timeout);
+            if now >= *deadline {
+                if retire_detached_server_datagram_attachments(key.1, &slot) {
                     break;
                 }
-                message = requests_rx.recv() => {
-                    let Some(message) = message else {
-                        break;
-                    };
-                    match message {
-                        ServerDatagramWorkerMessage::Attach { commands, attachment, attached } => {
-                            update_server_datagram_route(
-                                &mut state,
+                detached_deadline = None;
+            }
+        } else {
+            detached_deadline = None;
+        }
+        deferred_requests.expire_one(now);
+        if pending_target.is_none()
+            && let Some(queued) = deferred_requests.pop_front()
+        {
+            if queued.admission.is_closed() || queued.expires_at <= now {
+                let _ = queued.admission.send(Ok(ServerDatagramSendOutcome::Full));
+            } else {
+                match classify_server_datagram_request(key.1, &mut state, &queued, mux_limits) {
+                    Ok((DatagramAdmission::Fresh, identity)) => {
+                        let payload = queued.request.payload.clone();
+                        let expires_at = queued.expires_at;
+                        #[cfg(test)]
+                        let gate = slot.upgrade().and_then(|slot| {
+                            slot.target_send_gate
+                                .lock()
+                                .expect("test target send gate")
+                                .take()
+                        });
+                        pending_target = Some(PendingServerTargetSend {
+                            request: queued,
+                            identity,
+                            write: Box::pin(async move {
+                                let send = async {
+                                    #[cfg(test)]
+                                    if let Some(gate) = gate {
+                                        gate.entered.notify_one();
+                                        gate.release.notified().await;
+                                    }
+                                    target_send.send(&payload).await
+                                };
+                                tokio::select! {
+                                    biased;
+                                    _ = tokio::time::sleep_until(expires_at) => Ok(ServerDatagramSendOutcome::Full),
+                                    result = send => match result {
+                                        Ok(_) => Ok(ServerDatagramSendOutcome::Accepted),
+                                        Err(error) => Err(RuntimeError::OutboundConnect(error)),
+                                    },
+                                }
+                            }),
+                        });
+                    }
+                    Ok((DatagramAdmission::Duplicate, _)) => {
+                        report_server_datagram_request_result(
+                            Ok(ServerDatagramSendOutcome::Accepted),
+                            queued.admission,
+                            &mut target_owner.gateway_lease,
+                        );
+                    }
+                    Ok((DatagramAdmission::Retired, _)) => {
+                        report_server_datagram_request_result(
+                            Ok(ServerDatagramSendOutcome::Retired),
+                            queued.admission,
+                            &mut target_owner.gateway_lease,
+                        );
+                    }
+                    Err(error) => report_server_datagram_request_result(
+                        Err(error),
+                        queued.admission,
+                        &mut target_owner.gateway_lease,
+                    ),
+                }
+            }
+        }
+        let local_expiry = state
+            .responses
+            .next_wake()
+            .into_iter()
+            .chain(deferred_requests.next_expiry())
+            .min();
+        let response_maintenance = state.responses.has_maintenance();
+        let can_receive_response = state.responses.can_receive_response();
+        let attachment_changes = slot.upgrade().map(|slot| slot.attachment_changes.clone());
+        let has_attachment_changes = attachment_changes.is_some();
+        let has_pending_target = pending_target.is_some();
+        let has_pending_attach = pending_attach.is_some();
+        let can_start_deferred = !has_pending_target && !deferred_requests.is_empty();
+        let event = {
+            // Fair nonterminal categories keep hot request input from always
+            // preceding response receive. Their native operations are retained.
+            let progress = async {
+                if response_service_due {
+                    // One retained-response step advances its persistent scan;
+                    // general maintenance cannot consume this opportunity.
+                    let result = state.responses.service_between_ack_items().await;
+                    response_service_due = false;
+                    return ServerDatagramIoEvent::Owner(result);
+                }
+                tokio::select! {
+                    _ = async {
+                        match local_expiry {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => ServerDatagramIoEvent::Wake,
+                    result = state.responses.step() => ServerDatagramIoEvent::Owner(result),
+                    _ = std::future::ready(()), if can_start_deferred => ServerDatagramIoEvent::Wake,
+                    result = async {
+                        pending_target.as_mut().expect("retained target send").write.as_mut().await
+                    }, if has_pending_target => ServerDatagramIoEvent::TargetWrite(result),
+                    message = requests_rx.recv(), if !response_maintenance => ServerDatagramIoEvent::Message(message),
+                    _ = async { pending_attach.as_mut().expect("held attachment").attached.closed().await },
+                        if has_pending_attach => ServerDatagramIoEvent::AttachmentCancelled,
+                    received = async {
+                        response_buffer.resize(response_buffer_len, 0);
+                        target_recv.recv(&mut response_buffer[..]).await
+                    }, if can_receive_response => ServerDatagramIoEvent::TargetRead(received),
+                    _ = wait_for_server_datagram_attachment_change(attachment_changes), if has_attachment_changes => ServerDatagramIoEvent::AttachmentChanged,
+                    _ = async {
+                        match detached_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => ServerDatagramIoEvent::DetachedExpired,
+                    () = &mut product_idle => ServerDatagramIoEvent::ProductIdle,
+                }
+            };
+            tokio::pin!(progress);
+            // Exactly one SOCKS5 control observer precedes every native send
+            // poll, preserving the old ready-EOF-before-send contract. It is
+            // independent of both the pending send and receive directions.
+            tokio::select! {
+                biased;
+                _ = &mut session_retirement => break,
+                error = target_control.closed() => {
+                    failure = Some(error.to_string());
+                    retire_server_datagram_attachments(key.1, &slot);
+                    break;
+                }
+                event = &mut progress => event,
+            }
+        };
+        match event {
+            ServerDatagramIoEvent::Wake => {}
+            ServerDatagramIoEvent::Owner(result) => {
+                if let Err(error) = result {
+                    failure = Some(error.to_string());
+                    retire_server_datagram_attachments(key.1, &slot);
+                    break;
+                }
+                #[cfg(test)]
+                if let Some(probe) = pending_attach
+                    .as_ref()
+                    .and_then(|pending| pending.test_probe.as_ref())
+                {
+                    probe.observe(HeldAttachTestStage::Held, &state.responses);
+                }
+                let complete_attachment = state.responses.attachment_ready();
+                #[cfg(test)]
+                let complete_attachment = complete_attachment
+                    && pending_attach.as_ref().is_none_or(|pending| {
+                        // Real caller cancellation must still take the ordinary
+                        // closed-check branch even when finalization is held.
+                        pending.test_probe.is_none() || pending.attached.is_closed()
+                    });
+                if complete_attachment {
+                    let pending = pending_attach
+                        .take()
+                        .expect("attachment fence retains original worker item");
+                    if pending.attached.is_closed() {
+                        state.responses.cancel_attachment();
+                        #[cfg(test)]
+                        if let Some(probe) = &pending.test_probe {
+                            probe.observe(HeldAttachTestStage::Cancelled, &state.responses);
+                        }
+                    } else {
+                        let result = validate_server_datagram_response_route(
+                            &state,
+                            &pending.route,
+                            &pending.commands,
+                            &pending.attachment,
+                        )
+                        .and_then(|()| state.responses.finish_attachment(pending.route));
+                        if let Err(error) = result {
+                            failure = Some(error.to_string());
+                            retire_server_datagram_attachments(key.1, &slot);
+                            break;
+                        }
+                        #[cfg(test)]
+                        record_response_inventory_at_ack(&slot, &state.responses);
+                        let _ = pending.attached.send(());
+                        detached_deadline = None;
+                    }
+                }
+                if response_maintenance && !state.responses.has_maintenance() {
+                    response_service_due = true;
+                }
+            }
+            // The next loop observes actual attachment/open-waiter demand for
+            // detached lifetime. Logical Drop has its own exact retirement key;
+            // a coalesced count change must not scan every live alias.
+            ServerDatagramIoEvent::AttachmentChanged => {}
+            ServerDatagramIoEvent::AttachmentCancelled => {
+                state.responses.cancel_attachment();
+                #[cfg(test)]
+                if let Some(probe) = pending_attach
+                    .as_ref()
+                    .and_then(|pending| pending.test_probe.as_ref())
+                {
+                    probe.observe(HeldAttachTestStage::Cancelled, &state.responses);
+                }
+                drop(pending_attach.take());
+                response_service_due = true;
+            }
+            ServerDatagramIoEvent::TargetWrite(result) => {
+                let completed = pending_target
+                    .take()
+                    .expect("completed retained target send");
+                if matches!(&result, Ok(ServerDatagramSendOutcome::Accepted)) {
+                    state
+                        .received_requests
+                        .record_fresh(completed.request.request.datagram_id.0, completed.identity);
+                    product_counter
+                        .record_datagram_from_peer(completed.request.request.payload.len() as u64);
+                    activity.record();
+                    #[cfg(feature = "lab-diagnostics")]
+                    lab_diagnostic(
+                        "server_udp_outbound_request_sent",
+                        format_args!(
+                            "flow_id={} datagram_id={} payload_bytes={}",
+                            key.1.0,
+                            completed.request.request.datagram_id.0,
+                            completed.request.request.payload.len(),
+                        ),
+                    );
+                }
+                report_server_datagram_request_result(
+                    result,
+                    completed.request.admission,
+                    &mut target_owner.gateway_lease,
+                );
+            }
+            ServerDatagramIoEvent::Message(None) => break,
+            ServerDatagramIoEvent::Message(Some(message)) => match message {
+                ServerDatagramWorkerMessage::Attach {
+                    route,
+                    commands,
+                    attachment,
+                    attached,
+                } => {
+                    if !route.flow().same_flow(&state.authority) {
+                        // This is an internal ownership violation. Never attach
+                        // another generation's writer to this target worker.
+                        drop(attached);
+                        continue;
+                    }
+                    if attached.is_closed() {
+                        continue;
+                    }
+                    let result = validate_server_datagram_response_route(
+                        &state,
+                        &route,
+                        &commands,
+                        &attachment,
+                    )
+                    .and_then(|()| state.responses.begin_attachment(&route));
+                    match result {
+                        Ok(true) => {
+                            // Keep exactly this original message while its fixed
+                            // published-retirement prefix drains. No second queue.
+                            #[cfg(test)]
+                            let test_probe = slot.upgrade().and_then(|slot| {
+                                slot.held_attach_probe
+                                    .lock()
+                                    .expect("next held Attach test")
+                                    .take()
+                            });
+                            pending_attach = Some(PendingServerDatagramAttach {
+                                route,
                                 commands,
                                 attachment,
-                            );
+                                attached,
+                                #[cfg(test)]
+                                test_probe,
+                            });
+                            #[cfg(test)]
+                            if let Some(probe) = pending_attach
+                                .as_ref()
+                                .and_then(|pending| pending.test_probe.as_ref())
+                            {
+                                probe.observe(HeldAttachTestStage::Held, &state.responses);
+                            }
+                        }
+                        Ok(false) => {
                             detached_deadline = None;
-                            queue_server_datagram_responses(key.1, &mut state);
+                            #[cfg(test)]
+                            record_response_inventory_at_ack(&slot, &state.responses);
                             let _ = attached.send(());
                         }
-                        ServerDatagramWorkerMessage::Request {
+                        Err(error) => {
+                            drop(attached);
+                            failure = Some(error.to_string());
+                            retire_server_datagram_attachments(key.1, &slot);
+                            break;
+                        }
+                    }
+                }
+                ServerDatagramWorkerMessage::Request {
+                    route,
+                    request,
+                    commands,
+                    attachment,
+                    admission,
+                    expires_at,
+                    request_lease,
+                } => {
+                    if !route.flow().same_flow(&state.authority) {
+                        let _ = admission.send(Err(RuntimeError::Protocol(
+                            "datagram request belongs to another flow generation",
+                        )));
+                        continue;
+                    }
+                    if !admission.is_closed()
+                        && let Err(request) = deferred_requests.push(QueuedServerDatagramRequest {
+                            route,
                             request,
                             commands,
                             attachment,
                             admission,
-                        } => {
-                            if admission.is_closed() {
-                                if activity.is_idle(flow_idle_timeout) {
-                                    retire_server_datagram_attachments(key.1, &slot);
-                                    break;
-                                }
-                                continue;
-                            }
-                            let result = admit_server_datagram_request(
-                                key.1,
-                                &mut outbound_socket,
-                                &mut state,
-                                request,
-                                commands,
-                                attachment,
-                                mux_limits,
-                                &product_counter,
-                            )
-                            .await;
-                            if result.as_ref().is_ok_and(|(_, fresh)| *fresh) {
-                                activity.record();
-                            }
-                            let result = result.map(|(outcome, _)| outcome);
-                            if let Err(error) = result.as_ref()
-                                && let Some(lease) = gateway_lease.as_mut()
-                                && let Err(feedback) =
-                                    lease.completed(Some(error.to_string()))
-                            {
-                                crate::observability::process_event!(
-                                    Warn,
-                                    "udp_balancer",
-                                    "server_flow_failure_feedback_failed",
-                                    "balancer server UDP flow-failure feedback failed: {feedback}"
-                                );
-                            }
-                            let _ = admission.send(result);
-                        }
-                        ServerDatagramWorkerMessage::ResponseFeedback { received } => {
-                            acknowledge_server_datagram_responses(
-                                &mut state,
-                                &received,
-                            );
-                        }
+                            expires_at,
+                            _request_lease: request_lease,
+                        })
+                    {
+                        let _ = request.admission.send(Err(RuntimeError::Protocol(
+                            "server UDP pending request sequence exhausted",
+                        )));
+                        failure = Some("server UDP pending request sequence exhausted".to_string());
+                        retire_server_datagram_attachments(key.1, &slot);
+                        break;
                     }
                 }
-                received = async {
-                    response_buffer.resize(response_buffer_len, 0);
-                    outbound_socket.recv(&mut response_buffer[..]).await
-                } => {
-                    let len = match received {
-                        Ok(len) => len,
-                        Err(err) => {
-                            failure = Some(err.to_string());
-                            crate::observability::process_event!(
-                                Warn,
-                                "udp_outbound",
-                                "receive_failed",
-                                "UDP outbound receive failed: {err}"
-                            );
-                            retire_server_datagram_attachments(key.1, &slot);
-                            break;
-                        }
-                    };
-                    response_buffer.truncate(len);
-                    let datagram_id = DatagramId(state.next_response_id);
-                    state.next_response_id = match state.next_response_id.checked_add(1) {
-                        Some(next) => next,
-                        None => {
-                            failure = Some("server UDP response ID exhausted".to_string());
-                            retire_server_datagram_attachments(key.1, &slot);
-                            break;
-                        }
-                    };
-                    #[cfg(feature = "lab-diagnostics")]
-                    lab_diagnostic(
-                        "server_udp_outbound_response_received",
-                        format_args!(
-                            "flow_id={} datagram_id={} payload_bytes={}",
-                            key.1.0,
-                            datagram_id.0,
-                            len,
-                        ),
-                    );
-                    let payload = response_buffer.split_to(len).freeze();
-                    let deadline = Instant::now() + session_retention_timeout;
-                    cache_server_datagram_response(
-                        &mut state,
-                        CachedServerDatagram {
-                            datagram_id,
-                            deadline,
-                            response: payload,
-                            queued_once: false,
-                        },
-                        mux_limits,
-                    );
-                    product_counter.record_datagram_to_peer(len as u64);
-                    activity.record();
-                    queue_server_datagram_responses(key.1, &mut state);
-                }
-                _ = wait_for_server_datagram_route_capacity(pending_capacity), if has_pending_capacity => {
-                    queue_server_datagram_responses(key.1, &mut state);
-                }
-                _ = wait_for_server_datagram_attachment_change(attachment_changes), if has_attachment_changes => {
-                    // Wake only. The next loop iteration reconciles ownership
-                    // before any biased, always-ready traffic branch can win.
-                }
-                _ = async {
-                    match detached_deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending::<()>().await,
+                ServerDatagramWorkerMessage::ResponseFeedback { source, received } => {
+                    // Move this codec-bounded original item into the owner.
+                    // Further worker messages and target reads remain paused
+                    // until its finite response-ID traversal completes.
+                    if let Err(error) = state.responses.acknowledge(source, received) {
+                        failure = Some(error.to_string());
+                        retire_server_datagram_attachments(key.1, &slot);
+                        break;
                     }
-                } => {
-                    if !retire_detached_server_datagram_attachments(key.1, &slot) {
-                        detached_deadline = None;
-                        continue;
-                    }
-                    break;
                 }
-                () = &mut product_idle => {
+            },
+            ServerDatagramIoEvent::TargetRead(received) => {
+                let len = match received {
+                    Ok(len) => len,
+                    Err(err) => {
+                        failure = Some(err.to_string());
+                        crate::observability::process_event!(
+                            Warn,
+                            "udp_outbound",
+                            "receive_failed",
+                            "UDP outbound receive failed: {err}"
+                        );
+                        retire_server_datagram_attachments(key.1, &slot);
+                        break;
+                    }
+                };
+                response_buffer.truncate(len);
+                let datagram_id = DatagramId(state.next_response_id);
+                state.next_response_id = match state.next_response_id.checked_add(1) {
+                    Some(next) => next,
+                    None => {
+                        failure = Some("server UDP response ID exhausted".to_string());
+                        retire_server_datagram_attachments(key.1, &slot);
+                        break;
+                    }
+                };
+                #[cfg(feature = "lab-diagnostics")]
+                lab_diagnostic(
+                    "server_udp_outbound_response_received",
+                    format_args!(
+                        "flow_id={} datagram_id={} payload_bytes={}",
+                        key.1.0, datagram_id.0, len,
+                    ),
+                );
+                let payload = response_buffer.split_to(len).freeze();
+                let deadline = Instant::now() + session_retention_timeout;
+                if let Err(error) = state.responses.insert(datagram_id, payload, deadline) {
+                    failure = Some(error.to_string());
                     retire_server_datagram_attachments(key.1, &slot);
                     break;
                 }
+                product_counter.record_datagram_to_peer(len as u64);
+                activity.record();
             }
-            // Attachment, feedback, retry-capacity, and duplicate traffic are
-            // deliberately ahead of the timer for ownership consistency. An
-            // explicit post-event check prevents those non-payload branches
-            // from indefinitely starving Product-idle reclamation.
-            if activity.is_idle(flow_idle_timeout) {
+            ServerDatagramIoEvent::DetachedExpired => {
+                if !retire_detached_server_datagram_attachments(key.1, &slot) {
+                    detached_deadline = None;
+                    continue;
+                }
+                break;
+            }
+            ServerDatagramIoEvent::ProductIdle => {
                 retire_server_datagram_attachments(key.1, &slot);
                 break;
             }
         }
-        if let Some(slot) = slot.upgrade() {
-            slot.retired.store(true, Ordering::Release);
-            ServerDatagramService::remove_flow_slot_if_current(&registry, key, &slot);
+        // Hot attachment/feedback/duplicate events cannot indefinitely defer
+        // Product-idle reclamation even when the fair I/O selection wins.
+        if activity.is_idle(flow_idle_timeout) {
+            retire_server_datagram_attachments(key.1, &slot);
+            break;
         }
-        drop(realtime_registration);
-        if let Some(lease) = gateway_lease.as_mut()
-            && let Err(error) = lease.completed(failure.clone())
-        {
-            crate::observability::process_event!(
-                Warn,
-                "udp_balancer",
-                "flow_outcome_feedback_failed",
-                "balancer UDP flow-outcome feedback failed: {error}"
-            );
-        }
-        if failure.is_none() {
-            telemetry_flow.complete();
-        }
-    });
-    requests_tx
+    }
+    if let Some(slot) = slot.upgrade() {
+        let _membership = slot
+            .attachment_routes
+            .lock()
+            .expect("datagram attachment routes");
+        slot.retired.store(true, Ordering::Release);
+    }
+    // Cancel native operations and return every shared request lease before
+    // releasing this flow's Product/session lifetime or its telemetry.
+    state.responses.cancel_attachment();
+    #[cfg(test)]
+    if let Some(probe) = pending_attach
+        .as_ref()
+        .and_then(|pending| pending.test_probe.as_ref())
+    {
+        probe.observe(HeldAttachTestStage::Terminated, &state.responses);
+    }
+    drop(pending_attach);
+    drop(pending_target);
+    drop(deferred_requests);
+    drop(requests_rx);
+    // End the split-socket borrows before moving their owner below.
+    #[allow(
+        clippy::drop_non_drop,
+        reason = "explicitly end split target-socket borrows at the lifecycle boundary"
+    )]
+    {
+        drop(target_recv);
+        drop(target_control);
+    }
+    drop(target_owner.socket);
+    // Cancel every still-queued response writer before releasing Product
+    // registration. Started writes retain their conservative settlement.
+    drop(state);
+    drop(target_owner.realtime_registration);
+    if let Some(lease) = target_owner.gateway_lease.as_mut()
+        && let Err(error) = lease.completed(failure.clone())
+    {
+        crate::observability::process_event!(
+            Warn,
+            "udp_balancer",
+            "flow_outcome_feedback_failed",
+            "balancer UDP flow-outcome feedback failed: {error}"
+        );
+    }
+    if failure.is_none() {
+        telemetry_flow.complete();
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn admit_server_datagram_request(
+fn classify_server_datagram_request(
     flow_id: DatagramFlowId,
-    outbound_socket: &mut outbound::OutboundUdpSocket,
     state: &mut ServerDatagramFlowState,
-    request: crate::runtime::path::ServerDatagramRequest,
-    commands: ReliablePathCommandSender,
-    attachment: Weak<()>,
+    queued: &QueuedServerDatagramRequest,
     mux_limits: MuxLimits,
-    product_counter: &crate::runtime::telemetry::ProductFlowCounter,
-) -> Result<(ServerDatagramSendOutcome, bool), RuntimeError> {
-    let now = Instant::now();
-    prune_server_datagram_state(state, mux_limits, now);
-    if request.ttl_ms == 0 {
-        return Ok((ServerDatagramSendOutcome::Full, false));
+) -> Result<(DatagramAdmission, DatagramPayloadIdentity), RuntimeError> {
+    if !queued.route.flow().same_flow(&state.authority) {
+        return Err(RuntimeError::Protocol(
+            "datagram request generation changed",
+        ));
     }
-    update_server_datagram_route(state, commands, attachment);
-
-    if request.payload.len() > mux_limits.max_payload_bytes {
+    debug_assert_eq!(flow_id, state.authority.flow_id());
+    validate_server_datagram_response_route(
+        state,
+        &queued.route,
+        &queued.commands,
+        &queued.attachment,
+    )?;
+    state.responses.refresh_attachment(&queued.route)?;
+    if queued.request.payload.len() > mux_limits.max_payload_bytes {
         return Err(RuntimeError::Protocol(
             "datagram payload exceeds server limit",
         ));
     }
-    let payload = DatagramPayloadIdentity::new(&request.payload);
-    match state
+    let identity = DatagramPayloadIdentity::new(&queued.request.payload);
+    let admission = state
         .received_requests
-        .classify(request.datagram_id.0, payload)
+        .classify(queued.request.datagram_id.0, identity)
+        .map_err(|()| RuntimeError::Protocol("datagram ID reused with a different payload"))?;
+    // A duplicate request is replay evidence only. Exact existing attachment
+    // refresh is idempotent and cannot open another response opportunity.
+    Ok((admission, identity))
+}
+
+fn report_server_datagram_request_result(
+    result: Result<ServerDatagramSendOutcome, RuntimeError>,
+    admission: tokio::sync::oneshot::Sender<Result<ServerDatagramSendOutcome, RuntimeError>>,
+    gateway_lease: &mut Option<crate::runtime::gateway::GatewayFlowLease>,
+) {
+    if let Err(error) = result.as_ref()
+        && let Some(lease) = gateway_lease.as_mut()
+        && let Err(feedback) = lease.completed(Some(error.to_string()))
     {
-        Ok(DatagramAdmission::Duplicate) => {
-            queue_server_datagram_responses(flow_id, state);
-            return Ok((ServerDatagramSendOutcome::Accepted, false));
-        }
-        Ok(DatagramAdmission::Fresh) => {}
-        Ok(DatagramAdmission::Retired) => {
-            // An unseen late ID and an evicted admitted ID are indistinguishable.
-            return Ok((ServerDatagramSendOutcome::Retired, false));
-        }
-        Err(()) => {
-            return Err(RuntimeError::Protocol(
-                "datagram ID reused with a different payload",
-            ));
-        }
+        crate::observability::process_event!(
+            Warn,
+            "udp_balancer",
+            "server_flow_failure_feedback_failed",
+            "balancer server UDP flow-failure feedback failed: {feedback}"
+        );
     }
-
-    outbound_socket
-        .send(&request.payload)
-        .await
-        .map_err(RuntimeError::OutboundConnect)?;
-    #[cfg(feature = "lab-diagnostics")]
-    lab_diagnostic(
-        "server_udp_outbound_request_sent",
-        format_args!(
-            "flow_id={} datagram_id={} payload_bytes={}",
-            flow_id.0,
-            request.datagram_id.0,
-            request.payload.len(),
-        ),
-    );
-    product_counter.record_datagram_from_peer(request.payload.len() as u64);
-    state
-        .received_requests
-        .record_fresh(request.datagram_id.0, payload);
-    Ok((ServerDatagramSendOutcome::Accepted, true))
+    let _ = admission.send(result);
 }
 
-fn prune_server_datagram_state(
-    state: &mut ServerDatagramFlowState,
-    mux_limits: MuxLimits,
-    now: Instant,
-) {
-    let mut retained = VecDeque::with_capacity(state.cached_responses.len());
-    state.cached_response_bytes = 0;
-    while let Some(response) = state.cached_responses.pop_front() {
-        if response.deadline > now {
-            state.cached_response_bytes = state
-                .cached_response_bytes
-                .saturating_add(response.response.len());
-            retained.push_back(response);
-        }
-    }
-    state.cached_responses = retained;
-    while state.cached_responses.len() > mux_limits.max_datagram_response_cache_entries.max(1)
-        || state.cached_response_bytes > mux_limits.max_datagram_queue_bytes
-    {
-        let Some(expired) = state.cached_responses.pop_front() else {
-            break;
-        };
-        state.cached_response_bytes = state
-            .cached_response_bytes
-            .saturating_sub(expired.response.len());
-    }
-    advance_server_datagram_route_floor(state);
-}
-
-fn cache_server_datagram_response(
-    state: &mut ServerDatagramFlowState,
-    response: CachedServerDatagram,
-    mux_limits: MuxLimits,
-) {
-    state.cached_response_bytes = state
-        .cached_response_bytes
-        .saturating_add(response.response.len());
-    state.cached_responses.push_back(response);
-    prune_server_datagram_state(state, mux_limits, Instant::now());
-}
-
-fn acknowledge_server_datagram_responses(
-    state: &mut ServerDatagramFlowState,
-    received: &[OffsetRange],
-) {
-    let mut retained = VecDeque::with_capacity(state.cached_responses.len());
-    state.cached_response_bytes = 0;
-    while let Some(response) = state.cached_responses.pop_front() {
-        if received.iter().any(|range| {
-            response.datagram_id.0 >= range.start && response.datagram_id.0 < range.end
-        }) {
-            continue;
-        }
-        state.cached_response_bytes = state
-            .cached_response_bytes
-            .saturating_add(response.response.len());
-        retained.push_back(response);
-    }
-    state.cached_responses = retained;
-    advance_server_datagram_route_floor(state);
-}
-
-fn update_server_datagram_route(
-    state: &mut ServerDatagramFlowState,
-    commands: ReliablePathCommandSender,
-    attachment: Weak<()>,
-) {
-    let existing = state
-        .routes
-        .iter()
-        .position(|route| Weak::ptr_eq(&route.attachment, &attachment))
-        .and_then(|position| state.routes.remove(position));
-    state
-        .routes
-        .retain(|route| route.attachment.strong_count() > 0);
-    let response_floor = state
-        .cached_responses
-        .front()
-        .map(|response| response.datagram_id.0)
-        .unwrap_or(state.next_response_id);
-    state.routes.push_back(ServerDatagramRoute {
-        commands,
-        attachment,
-        next_response_id: existing
-            .map(|route| route.next_response_id)
-            .unwrap_or(response_floor),
-    });
-    while state.routes.len() > MAX_DATAGRAM_RESPONSE_ROUTES {
-        state.routes.pop_front();
-    }
-}
-
-fn advance_server_datagram_route_floor(state: &mut ServerDatagramFlowState) {
-    let response_floor = state
-        .cached_responses
-        .front()
-        .map(|response| response.datagram_id.0)
-        .unwrap_or(state.next_response_id);
-    for route in &mut state.routes {
-        route.next_response_id = route.next_response_id.max(response_floor);
-    }
-}
-
-fn server_datagram_response_frame(
-    flow_id: DatagramFlowId,
-    response: &CachedServerDatagram,
-) -> Frame {
-    Frame::DatagramData {
-        flow_id,
-        datagram_id: response.datagram_id,
-        ttl_ms: server_datagram_remaining_ttl_ms(response.deadline),
-        payload: response.response.clone(),
-    }
-}
-
-fn queue_server_datagram_responses(flow_id: DatagramFlowId, state: &mut ServerDatagramFlowState) {
-    state
-        .routes
-        .retain(|route| route.attachment.strong_count() > 0);
-
-    for response_index in 0..state.cached_responses.len() {
-        if state.cached_responses[response_index].queued_once {
-            continue;
-        }
-        let frame =
-            server_datagram_response_frame(flow_id, &state.cached_responses[response_index]);
-        let response_id = state.cached_responses[response_index].datagram_id.0;
-        let mut queued = false;
-        for route in state.routes.iter_mut().rev() {
-            if try_send_server_datagram_realtime_frame(&route.commands, frame.clone()).is_ok() {
-                route.next_response_id = response_id.saturating_add(1);
-                queued = true;
-                break;
-            }
-        }
-        if queued {
-            state.cached_responses[response_index].queued_once = true;
-        } else {
-            break;
-        }
-    }
-
-    let Some(route) = state.routes.back_mut() else {
-        return;
-    };
-    for response in &mut state.cached_responses {
-        if response.datagram_id.0 < route.next_response_id {
-            continue;
-        }
-        let frame = server_datagram_response_frame(flow_id, response);
-        if try_send_server_datagram_realtime_frame(&route.commands, frame).is_err() {
-            break;
-        }
-        route.next_response_id = response.datagram_id.0.saturating_add(1);
-        response.queued_once = true;
-    }
-}
-
-fn server_datagram_pending_capacity_wait(
-    flow_id: DatagramFlowId,
+fn validate_server_datagram_response_route(
     state: &ServerDatagramFlowState,
-) -> Option<(Frame, Vec<ReliablePathCommandSender>)> {
-    if let Some(response) = state
-        .cached_responses
-        .iter()
-        .find(|response| !response.queued_once)
-    {
-        let routes = state
-            .routes
-            .iter()
-            .filter(|route| route.attachment.strong_count() > 0)
-            .map(|route| route.commands.clone())
-            .collect::<Vec<_>>();
-        return (!routes.is_empty())
-            .then(|| (server_datagram_response_frame(flow_id, response), routes));
+    route: &ServerDatagramResponseRoute,
+    commands: &ReliablePathCommandSender,
+    attachment: &Weak<crate::runtime::path::ServerDatagramAttachmentLifetime>,
+) -> Result<(), RuntimeError> {
+    if !route.flow().same_flow(&state.authority) {
+        return Err(RuntimeError::Protocol(
+            "response attachment belongs to another flow generation",
+        ));
     }
-
-    let latest = state
-        .routes
-        .back()
-        .filter(|route| route.attachment.strong_count() > 0)?;
-    let response = state
-        .cached_responses
-        .iter()
-        .find(|response| response.datagram_id.0 >= latest.next_response_id)?;
-    Some((
-        server_datagram_response_frame(flow_id, response),
-        vec![latest.commands.clone()],
-    ))
-}
-
-async fn wait_for_server_datagram_route_capacity(
-    pending: Option<(Frame, Vec<ReliablePathCommandSender>)>,
-) {
-    let Some((frame, routes)) = pending else {
-        std::future::pending::<()>().await;
-        return;
-    };
-    loop {
-        let mut waits = routes
-            .iter()
-            .map(|route| Box::pin(route.capacity_notify().notified_owned()))
-            .collect::<Vec<_>>();
-        for wait in &mut waits {
-            wait.as_mut().enable();
-        }
-        if routes
-            .iter()
-            .any(|route| route.can_enqueue_frame_now(&frame, TrafficClass::RealtimeDatagram))
-        {
-            return;
-        }
-        let _ = futures::future::select_all(waits).await;
+    if !route.same_commands(commands) || !route.same_attachment(attachment) {
+        return Err(RuntimeError::Protocol(
+            "response attachment source binding changed",
+        ));
     }
+    Ok(())
 }
 
 async fn wait_for_server_datagram_attachment_change(changes: Option<Arc<tokio::sync::Notify>>) {
@@ -954,14 +1617,6 @@ async fn wait_for_server_datagram_attachment_change(changes: Option<Arc<tokio::s
         Some(changes) => changes.notified().await,
         None => std::future::pending::<()>().await,
     }
-}
-
-fn server_datagram_remaining_ttl_ms(deadline: Instant) -> u32 {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return 0;
-    }
-    remaining.as_millis().max(1).min(u128::from(u32::MAX)) as u32
 }
 
 fn retire_server_datagram_attachments(
@@ -986,30 +1641,41 @@ fn retire_server_datagram_attachments_inner(
     let Some(slot) = slot.upgrade() else {
         return true;
     };
-    let routes = {
-        let mut routes = slot
-            .attachment_routes
-            .lock()
-            .expect("server datagram attachment routes lock");
-        if require_detached && slot.attachments.load(Ordering::Acquire) > 0 {
-            return false;
+    let retire = || {
+        let routes = {
+            let mut routes = slot
+                .attachment_routes
+                .lock()
+                .expect("server datagram attachment routes lock");
+            if require_detached
+                && (slot.attachments.load(Ordering::Acquire) > 0
+                    || slot.open_waiters.load(Ordering::Acquire) > 0)
+            {
+                return false;
+            }
+            if slot.retired.load(Ordering::Acquire) {
+                return true;
+            }
+            // Registration checks this flag while holding the same lock. Thus an
+            // attachment either enters this close fanout or observes retirement
+            // and publishes its own flow-local close; it cannot fall between them.
+            slot.retired.store(true, Ordering::Release);
+            routes.retain(|route| route.strong_count() > 0);
+            routes.iter().filter_map(Weak::upgrade).collect::<Vec<_>>()
+        };
+        for route in routes {
+            let _ = route.commands.retire_server_datagram_flow(flow_id);
         }
-        if slot.retired.load(Ordering::Acquire) {
-            return true;
-        }
-        // Registration checks this flag while holding the same lock. Thus an
-        // attachment either enters this close fanout or observes retirement
-        // and publishes its own flow-local close; it cannot fall between them.
-        slot.retired.store(true, Ordering::Release);
-        routes.retain(|route| route.strong_count() > 0);
-        routes.iter().filter_map(Weak::upgrade).collect::<Vec<_>>()
+        true
     };
-    for route in routes {
-        let _ = route.commands.retire_server_datagram_flow(flow_id);
+    match &slot.execution_domain {
+        Some(domain) => domain.with_exclusive(retire),
+        // Only unstarted neutral lifecycle fixtures have no admitted domain.
+        None => retire(),
     }
-    true
 }
 
+#[cfg(test)]
 pub(in crate::runtime) fn try_send_server_datagram_realtime_frame(
     commands: &ReliablePathCommandSender,
     frame: Frame,
@@ -1036,3 +1702,57 @@ async fn send_server_datagram_realtime_frame_until(
 #[cfg(test)]
 #[path = "tests_server.rs"]
 mod tests;
+
+#[cfg(test)]
+fn record_response_inventory_at_ack(slot: &Weak<ServerDatagramFlowSlot>, owner: &ResponseOwner) {
+    if let Some(slot) = slot.upgrade() {
+        *slot
+            .response_inventory_at_ack
+            .lock()
+            .expect("test response inventory") = Some(owner.inventory_counts_for_test());
+    }
+}
+
+/// Classification-only test bridge. The message must be actual Request custody
+/// from Accepted::begin_send_until. No target send, admission success or gateway
+/// feedback is simulated; dropping the consumed sender cancels its receipt.
+#[cfg(test)]
+pub(super) fn classify_queued_response_request_for_test(
+    owner: ResponseOwner,
+    message: ServerDatagramWorkerMessage,
+    limits: MuxLimits,
+) -> (ResponseOwner, Result<DatagramAdmission, RuntimeError>) {
+    let ServerDatagramWorkerMessage::Request {
+        route,
+        request,
+        commands,
+        attachment,
+        admission,
+        expires_at,
+        request_lease,
+    } = message
+    else {
+        panic!("classification bridge requires actual queued Request");
+    };
+    let authority = owner.flow_for_test();
+    let flow_id = authority.flow_id();
+    let mut state = ServerDatagramFlowState {
+        authority,
+        received_requests: DatagramReceiveWindow::new(limits.max_datagram_replay_entries),
+        next_response_id: 0,
+        responses: owner,
+    };
+    let queued = QueuedServerDatagramRequest {
+        route,
+        request,
+        commands,
+        attachment,
+        admission,
+        expires_at,
+        _request_lease: request_lease,
+    };
+    let result = classify_server_datagram_request(flow_id, &mut state, &queued, limits)
+        .map(|(admission, _)| admission);
+    drop(queued);
+    (state.responses, result)
+}

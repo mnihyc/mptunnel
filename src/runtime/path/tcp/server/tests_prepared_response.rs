@@ -31,7 +31,7 @@ type ProtectedCarrier = (
     ServerTcpPathSession,
     EncryptedFramedStream<TcpStream>,
     ReliablePathCommandSender,
-    mpsc::Sender<Result<Frame, EncryptedFramedTransportError>>,
+    TestPathFrameSender,
     crate::runtime::relay::ServerReliableRelayService,
 );
 

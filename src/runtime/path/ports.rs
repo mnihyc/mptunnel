@@ -28,6 +28,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{mpsc, oneshot, watch};
 
+#[path = "datagram_route.rs"]
+mod datagram_route;
+#[cfg(test)]
+pub(in crate::runtime) use datagram_route::ServerDatagramResponseSourceEnd;
+pub(in crate::runtime) use datagram_route::{
+    ServerDatagramAttachmentLifetime, ServerDatagramCarrierAuthority, ServerDatagramCarrierContext,
+    ServerDatagramFlowAuthority, ServerDatagramMember, ServerDatagramResponseAttachmentKey,
+    ServerDatagramResponseFeedbackSource, ServerDatagramResponseRoute,
+    ServerDatagramResponseTiming, ServerDatagramRetirementRegistrationError,
+    ServerDatagramRouteRefusal, ServerDatagramRouteSnapshot,
+};
+
 /// A positive-ACK, non-application-limited delivery sample for one carrier.
 ///
 /// Product ACK evidence remains stream-owned. This sample only describes the
@@ -103,6 +115,10 @@ pub(in crate::runtime) struct ServerSessionRetirement {
 }
 
 impl ServerSessionRetirement {
+    fn same_epoch(&self, other: &Self) -> bool {
+        self.reason.same_channel(&other.reason)
+    }
+
     pub(in crate::runtime) fn pending(reason: watch::Receiver<Option<CloseReason>>) -> Self {
         Self { reason }
     }
@@ -198,23 +214,31 @@ impl std::fmt::Debug for ServerRealtimeFlowLease {
 /// One target-bound datagram handed from a carrier to the product worker.
 pub(in crate::runtime) struct ServerDatagramRequest {
     pub(in crate::runtime) datagram_id: crate::protocol::DatagramId,
+    // Retain original wire TTL provenance; production admission uses the
+    // separately captured absolute deadline instead of renewing this value.
+    #[allow(dead_code)]
     pub(in crate::runtime) ttl_ms: u32,
     pub(in crate::runtime) payload: Bytes,
 }
 
 pub(in crate::runtime) enum ServerDatagramWorkerMessage {
     Attach {
+        route: ServerDatagramResponseRoute,
         commands: ReliablePathCommandSender,
-        attachment: Weak<()>,
+        attachment: Weak<ServerDatagramAttachmentLifetime>,
         attached: oneshot::Sender<()>,
     },
     Request {
+        route: ServerDatagramResponseRoute,
         request: ServerDatagramRequest,
         commands: ReliablePathCommandSender,
-        attachment: Weak<()>,
+        attachment: Weak<ServerDatagramAttachmentLifetime>,
         admission: oneshot::Sender<Result<ServerDatagramSendOutcome, RuntimeError>>,
+        expires_at: tokio::time::Instant,
+        request_lease: Arc<tokio::sync::OwnedSemaphorePermit>,
     },
     ResponseFeedback {
+        source: ServerDatagramResponseFeedbackSource,
         received: Vec<OffsetRange>,
     },
 }
@@ -234,6 +258,8 @@ pub(in crate::runtime) enum ServerDatagramTombstone {
     Reject,
     Drop,
     CapacityReject,
+    /// Operational target or attachment refusal, distinct from policy denial.
+    Unavailable,
 }
 
 /// A carrier-local, independently bounded LRU of non-accepted datagram opens.
@@ -320,28 +346,42 @@ impl ServerDatagramTombstoneCache {
 pub(in crate::runtime) struct AcceptedServerDatagramFlow {
     flow_id: crate::protocol::DatagramFlowId,
     requests: mpsc::Sender<ServerDatagramWorkerMessage>,
+    request_slots: Arc<tokio::sync::Semaphore>,
     commands: ReliablePathCommandSender,
-    route_lifetime: Arc<()>,
+    route_lifetime: Arc<ServerDatagramAttachmentLifetime>,
+    route: ServerDatagramResponseRoute,
     retired: Arc<AtomicBool>,
     session_retirement: ServerSessionRetirement,
     _attachment: Box<dyn Send + Sync>,
 }
 
 impl AcceptedServerDatagramFlow {
+    // Keep exact lifetime/queue capabilities explicit at this constructor.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn holding(
         flow_id: crate::protocol::DatagramFlowId,
         requests: mpsc::Sender<ServerDatagramWorkerMessage>,
+        request_slots: Arc<tokio::sync::Semaphore>,
         commands: ReliablePathCommandSender,
-        route_lifetime: Arc<()>,
+        route_lifetime: Arc<ServerDatagramAttachmentLifetime>,
+        route: ServerDatagramResponseRoute,
         retired: Arc<AtomicBool>,
         session_retirement: ServerSessionRetirement,
         attachment: impl Send + Sync + 'static,
     ) -> Self {
+        // Temporary legacy fields remain only for the old worker transition;
+        // all identities must agree with the one opaque route capability.
+        assert_eq!(route.flow().flow_id(), flow_id);
+        assert!(route.same_commands(&commands));
+        assert!(route.same_attachment(&Arc::downgrade(&route_lifetime)));
+        assert!(route.matches_lifetime(&retired, &session_retirement));
         Self {
             flow_id,
             requests,
+            request_slots,
             commands,
             route_lifetime,
+            route,
             retired,
             session_retirement,
             _attachment: Box::new(attachment),
@@ -352,28 +392,66 @@ impl AcceptedServerDatagramFlow {
         self.flow_id
     }
 
-    pub(in crate::runtime) async fn send(
+    /// Queue custody is immediate; the bounded handle may be polled beside
+    /// carrier input/output instead of awaiting target I/O inside that branch.
+    #[cfg(test)]
+    pub(in crate::runtime) fn begin_send(
         &self,
         request: ServerDatagramRequest,
-    ) -> Result<ServerDatagramSendOutcome, RuntimeError> {
+    ) -> Result<ServerDatagramPendingAdmission, ServerDatagramSendOutcome> {
+        let expires_at = tokio::time::Instant::now()
+            + std::time::Duration::from_millis(u64::from(request.ttl_ms));
+        self.begin_send_until(request, expires_at)
+    }
+
+    /// Preserve original authenticated decode/native first-fragment lifetime
+    /// across carrier mailbox and retained OPEN work; never restamp wire TTL.
+    pub(in crate::runtime) fn begin_send_until(
+        &self,
+        request: ServerDatagramRequest,
+        expires_at: tokio::time::Instant,
+    ) -> Result<ServerDatagramPendingAdmission, ServerDatagramSendOutcome> {
         if self.retired.load(Ordering::Acquire) || self.session_retirement.is_retired() {
-            return Ok(ServerDatagramSendOutcome::Closed);
+            return Err(ServerDatagramSendOutcome::Closed);
         }
+        if expires_at <= tokio::time::Instant::now() {
+            return Err(ServerDatagramSendOutcome::Full);
+        }
+        let request_lease = Arc::new(
+            self.request_slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| ServerDatagramSendOutcome::Full)?,
+        );
         let (admission, admitted) = oneshot::channel();
-        match self
-            .requests
+        self.requests
             .try_send(ServerDatagramWorkerMessage::Request {
+                route: self.route.clone(),
                 request,
                 commands: self.commands.clone(),
                 attachment: Arc::downgrade(&self.route_lifetime),
                 admission,
-            }) {
-            Ok(()) => match admitted.await {
-                Ok(result) => result,
-                Err(_) => Ok(ServerDatagramSendOutcome::Closed),
-            },
-            Err(mpsc::error::TrySendError::Full(_)) => Ok(ServerDatagramSendOutcome::Full),
-            Err(mpsc::error::TrySendError::Closed(_)) => Ok(ServerDatagramSendOutcome::Closed),
+                expires_at,
+                request_lease: request_lease.clone(),
+            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => ServerDatagramSendOutcome::Full,
+                mpsc::error::TrySendError::Closed(_) => ServerDatagramSendOutcome::Closed,
+            })?;
+        Ok(ServerDatagramPendingAdmission {
+            admitted,
+            _request_lease: request_lease,
+        })
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) async fn send(
+        &self,
+        request: ServerDatagramRequest,
+    ) -> Result<ServerDatagramSendOutcome, RuntimeError> {
+        match self.begin_send(request) {
+            Ok(pending) => pending.await,
+            Err(outcome) => Ok(outcome),
         }
     }
 
@@ -383,7 +461,34 @@ impl AcceptedServerDatagramFlow {
         }
         let _ = self
             .requests
-            .try_send(ServerDatagramWorkerMessage::ResponseFeedback { received });
+            .try_send(ServerDatagramWorkerMessage::ResponseFeedback {
+                source: self.route.response_feedback_source(),
+                received,
+            });
+    }
+}
+
+/// The same lease is shared by queued/active work and its caller. It is
+/// released only after both settle/drop, including completed-but-unpolled work.
+pub(in crate::runtime) struct ServerDatagramPendingAdmission {
+    admitted: oneshot::Receiver<Result<ServerDatagramSendOutcome, RuntimeError>>,
+    _request_lease: Arc<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl std::future::Future for ServerDatagramPendingAdmission {
+    type Output = Result<ServerDatagramSendOutcome, RuntimeError>;
+
+    fn poll(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        match Pin::new(&mut self.get_mut().admitted).poll(cx) {
+            std::task::Poll::Ready(Ok(result)) => std::task::Poll::Ready(result),
+            std::task::Poll::Ready(Err(_)) => {
+                std::task::Poll::Ready(Ok(ServerDatagramSendOutcome::Closed))
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
     }
 }
 
@@ -403,6 +508,13 @@ pub(in crate::runtime) struct ServerDatagramOpenError {
 
 pub(in crate::runtime) enum ServerDatagramOpenFailure {
     Capacity,
+    /// The exact authenticated attachment retired or became ineligible.
+    AttachmentUnavailable,
+    /// Operational native target setup failure; never inferred from carrier I/O.
+    // Preserve the exact shared target-open error through cancellation and
+    // fanout, even when the carrier needs only its typed failure class.
+    #[allow(dead_code)]
+    TargetUnavailable(Arc<RuntimeError>),
     Runtime(RuntimeError),
 }
 
@@ -419,6 +531,18 @@ impl ServerDatagramOpenError {
         }
     }
 
+    pub(in crate::runtime) fn attachment_unavailable() -> Self {
+        Self {
+            failure: ServerDatagramOpenFailure::AttachmentUnavailable,
+        }
+    }
+
+    pub(in crate::runtime) fn target_unavailable(error: Arc<RuntimeError>) -> Self {
+        Self {
+            failure: ServerDatagramOpenFailure::TargetUnavailable(error),
+        }
+    }
+
     pub(in crate::runtime) fn into_failure(self) -> ServerDatagramOpenFailure {
         self.failure
     }
@@ -432,6 +556,8 @@ impl std::fmt::Debug for ServerDatagramOpenError {
                 "kind",
                 &match &self.failure {
                     ServerDatagramOpenFailure::Capacity => "capacity",
+                    ServerDatagramOpenFailure::AttachmentUnavailable => "attachment-unavailable",
+                    ServerDatagramOpenFailure::TargetUnavailable(_) => "target-unavailable",
                     ServerDatagramOpenFailure::Runtime(_) => "runtime",
                 },
             )
@@ -440,6 +566,7 @@ impl std::fmt::Debug for ServerDatagramOpenError {
 }
 
 pub(in crate::runtime) struct ServerDatagramOpenRequest {
+    pub(in crate::runtime) carrier: ServerDatagramCarrierContext,
     pub(in crate::runtime) session_id: SessionId,
     pub(in crate::runtime) principal_permit: PrincipalPermit,
     pub(in crate::runtime) flow_id: crate::protocol::DatagramFlowId,
@@ -527,6 +654,8 @@ pub(in crate::runtime) struct ServerCarrierPathApplySnapshot {
 
 #[derive(Debug)]
 struct ServerCarrierPathApplyState {
+    retired: bool,
+    structural_changed: Option<Arc<tokio::sync::Notify>>,
     eligibility_epoch: Option<u64>,
     native_scheduling_shape: Option<NativeCarrierSchedulingShapeSnapshot>,
 }
@@ -546,6 +675,8 @@ impl ServerCarrierPathApplyAuthority {
     pub(in crate::runtime) fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(ServerCarrierPathApplyState {
+                retired: false,
+                structural_changed: None,
                 eligibility_epoch: Some(1),
                 native_scheduling_shape: None,
             })),
@@ -564,13 +695,74 @@ impl ServerCarrierPathApplyAuthority {
     }
 
     pub(in crate::runtime) fn advance_eligibility_epoch(&self) {
+        let changed = {
+            let mut state = self
+                .inner
+                .lock()
+                .expect("server carrier apply-authority lock");
+            let previous = state.eligibility_epoch;
+            state.eligibility_epoch = previous.and_then(|epoch| epoch.checked_add(1));
+            (state.eligibility_epoch != previous)
+                .then(|| state.structural_changed.clone())
+                .flatten()
+        };
+        if let Some(changed) = changed {
+            changed.notify_waiters();
+        }
+    }
+
+    /// Called only by the exact registry's begin-retirement transition, also
+    /// reached by final registration destruction. The terminal publication is
+    /// durable even if structural epoch exhaustion happened earlier.
+    pub(in crate::runtime) fn retire_structural_eligibility(&self) {
+        let changed = {
+            let mut state = self
+                .inner
+                .lock()
+                .expect("server carrier apply-authority lock");
+            if state.retired {
+                return;
+            }
+            state.retired = true;
+            state.eligibility_epoch = state
+                .eligibility_epoch
+                .and_then(|epoch| epoch.checked_add(1));
+            state.structural_changed.clone()
+        };
+        if let Some(changed) = changed {
+            changed.notify_waiters();
+        }
+    }
+
+    pub(in crate::runtime) fn is_retired(&self) -> bool {
+        self.inner
+            .lock()
+            .expect("server carrier apply-authority lock")
+            .retired
+    }
+
+    /// Lazy subscription to state/peer-usage/retirement only. Native shape,
+    /// metrics, rate and ordinary custody updates never publish this signal.
+    pub(in crate::runtime) fn structural_cursor(
+        &self,
+    ) -> Result<ServerCarrierPathStructuralCursor, ServerCarrierPathStructuralEnd> {
         let mut state = self
             .inner
             .lock()
             .expect("server carrier apply-authority lock");
-        state.eligibility_epoch = state
+        if state.retired {
+            return Err(ServerCarrierPathStructuralEnd::Retired);
+        }
+        let epoch = state
             .eligibility_epoch
-            .and_then(|epoch| epoch.checked_add(1));
+            .ok_or(ServerCarrierPathStructuralEnd::EpochExhausted)?;
+        state
+            .structural_changed
+            .get_or_insert_with(|| Arc::new(tokio::sync::Notify::new()));
+        Ok(ServerCarrierPathStructuralCursor {
+            authority: self.clone(),
+            epoch,
+        })
     }
 
     #[cfg(test)]
@@ -649,6 +841,93 @@ impl ServerCarrierPathApplyAuthority {
             return None;
         }
         Some(commit())
+    }
+}
+
+/// A structural-only observation of one exact physical apply fence. Retaining
+/// this cursor cannot retain a carrier registration, flow, or attachment.
+#[derive(Debug, Clone)]
+pub(in crate::runtime) struct ServerCarrierPathStructuralCursor {
+    authority: ServerCarrierPathApplyAuthority,
+    epoch: u64,
+}
+
+/// Stable grouping of one physical apply fence, independent of its epoch.
+#[derive(Debug, Clone)]
+pub(in crate::runtime) struct ServerCarrierPathStructuralIdentity {
+    authority: Weak<Mutex<ServerCarrierPathApplyState>>,
+}
+impl PartialEq for ServerCarrierPathStructuralIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.authority, &other.authority)
+    }
+}
+impl Eq for ServerCarrierPathStructuralIdentity {}
+impl std::hash::Hash for ServerCarrierPathStructuralIdentity {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self.authority.as_ptr(), state);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum ServerCarrierPathStructuralEnd {
+    Retired,
+    EpochExhausted,
+}
+
+impl PartialEq for ServerCarrierPathStructuralCursor {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_carrier(other) && self.epoch == other.epoch
+    }
+}
+
+impl Eq for ServerCarrierPathStructuralCursor {}
+
+impl ServerCarrierPathStructuralCursor {
+    pub(in crate::runtime) fn identity(&self) -> ServerCarrierPathStructuralIdentity {
+        ServerCarrierPathStructuralIdentity {
+            authority: Arc::downgrade(&self.authority.inner),
+        }
+    }
+
+    pub(in crate::runtime) fn same_carrier(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.authority.inner, &other.authority.inner)
+    }
+
+    pub(in crate::runtime) fn current(&self) -> Result<Self, ServerCarrierPathStructuralEnd> {
+        self.authority.structural_cursor()
+    }
+
+    /// Enable before rereading the durable epoch, including the first poll.
+    /// The result is an observation, never an eligibility or output permit.
+    pub(in crate::runtime) fn changed(
+        &self,
+    ) -> impl Future<Output = Result<Self, ServerCarrierPathStructuralEnd>> + Send + 'static {
+        let observed = self.clone();
+        async move {
+            let changed = {
+                let state = observed
+                    .authority
+                    .inner
+                    .lock()
+                    .expect("server carrier apply-authority lock");
+                state
+                    .structural_changed
+                    .as_ref()
+                    .expect("structural cursor initialized notification")
+                    .clone()
+            };
+            loop {
+                let notified = changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let current = observed.current()?;
+                if current != observed {
+                    return Ok(current);
+                }
+                notified.await;
+            }
+        }
     }
 }
 
@@ -1964,5 +2243,125 @@ mod session_retirement_tests {
             !readiness_polled.load(Ordering::Acquire),
             "the biased terminal fence must win before readiness is polled",
         );
+    }
+}
+
+#[cfg(test)]
+mod datagram_admission_custody_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pending_admission_lease_covers_queue_active_and_unconsumed_completion() {
+        let (requests, mut worker) = mpsc::channel(1);
+        let slots = Arc::new(tokio::sync::Semaphore::new(1 + 1));
+        let (commands, _commands_rx) = super::super::commands::reliable_path_command_channels(1);
+        let owner =
+            Arc::new(crate::runtime::stream::ServerReliableStreamRegistry::new(8)).path_port();
+        let registration = owner
+            .register_carrier_path_with_observed_peer_and_authority(
+                SessionId(410),
+                UnderlayProtocol::Tcp,
+                PathId(1),
+                ConfiguredMemberSlot(1),
+                ServerLocalPathProperties::default(),
+                PathUsage::Available,
+                1,
+                PrincipalPermit::for_test("datagram-custody-peer"),
+                ServerCarrierPeer::fixed("203.0.113.7:51000".parse().unwrap()),
+                None,
+            )
+            .unwrap();
+        let retired = Arc::new(AtomicBool::new(false));
+        let session = registration.session_retirement();
+        let scope = ServerDatagramFlowAuthority::for_slot(
+            &owner,
+            SessionId(410),
+            crate::protocol::DatagramFlowId(1),
+            Arc::new(()),
+            retired.clone(),
+            session.clone(),
+            owner.session_execution_domain(SessionId(410)).unwrap(),
+        )
+        .unwrap();
+        let route_lifetime = ServerDatagramAttachmentLifetime::new();
+        let route = owner
+            .datagram_carrier_for_test(&registration, commands.clone())
+            .bind_flow(&scope, &route_lifetime)
+            .unwrap();
+        let flow = AcceptedServerDatagramFlow::holding(
+            crate::protocol::DatagramFlowId(1),
+            requests,
+            slots.clone(),
+            commands,
+            route_lifetime,
+            route,
+            retired,
+            session,
+            (),
+        );
+        let request = |id| ServerDatagramRequest {
+            datagram_id: crate::protocol::DatagramId(id),
+            ttl_ms: 30_000,
+            payload: Bytes::from_static(b"request"),
+        };
+        let first = flow.begin_send(request(0)).unwrap();
+        let ServerDatagramWorkerMessage::Request {
+            admission: first_done,
+            request_lease: first_work,
+            ..
+        } = worker.recv().await.unwrap()
+        else {
+            panic!("first request custody");
+        };
+        let second = flow.begin_send(request(1)).unwrap();
+        let ServerDatagramWorkerMessage::Request {
+            admission: second_done,
+            request_lease: second_work,
+            ..
+        } = worker.recv().await.unwrap()
+        else {
+            panic!("second request custody");
+        };
+        assert!(
+            matches!(
+                flow.begin_send(request(2)),
+                Err(ServerDatagramSendOutcome::Full)
+            ),
+            "an empty mailbox does not erase two outstanding owners"
+        );
+        first_done
+            .send(Ok(ServerDatagramSendOutcome::Accepted))
+            .unwrap();
+        drop(first_work);
+        assert_eq!(
+            slots.available_permits(),
+            0,
+            "unconsumed completed receipt retains its lease"
+        );
+        assert!(matches!(
+            flow.begin_send(request(2)),
+            Err(ServerDatagramSendOutcome::Full)
+        ));
+        assert_eq!(first.await.unwrap(), ServerDatagramSendOutcome::Accepted);
+        assert_eq!(slots.available_permits(), 1);
+        let third = flow.begin_send(request(2)).unwrap();
+        drop(third);
+        assert_eq!(
+            slots.available_permits(),
+            0,
+            "caller cancellation cannot release queued work's lease"
+        );
+        drop(worker.recv().await.unwrap());
+        assert_eq!(slots.available_permits(), 1);
+        drop(second);
+        assert!(second_done.is_closed());
+        assert_eq!(
+            slots.available_permits(),
+            1,
+            "active work still holds the remaining lease"
+        );
+        drop(second_done);
+        drop(second_work);
+        assert_eq!(slots.available_permits(), 2);
     }
 }

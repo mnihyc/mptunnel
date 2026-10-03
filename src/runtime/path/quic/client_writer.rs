@@ -351,6 +351,7 @@ pub(super) async fn drain_client_udp_stream_commands(
             | ReliablePathCommand::OpenDatagramAttachment { .. }
             | ReliablePathCommand::OpenDatagramFlow { .. }
             | ReliablePathCommand::SendDatagramFrame { .. }
+            | ReliablePathCommand::SendServerDatagram { .. }
             | ReliablePathCommand::CloseDatagramAttachment { .. } => {
                 return Err(RuntimeError::Protocol(
                     "client QUIC UDP path stream received TCP session command",

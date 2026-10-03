@@ -13,7 +13,8 @@ use crate::protocol::{DatagramFlowId, Frame, IpTunnelId, StreamId};
 use bytes::{Bytes, BytesMut};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use tokio::sync::Notify;
 
 const FRAME_LEN_BYTES: usize = 4;
 const QUIC_STREAM_RECORD_PAYLOAD_BYTES: usize = 10 * 1200;
@@ -28,6 +29,60 @@ pub struct SendStream {
     pub(super) telemetry: Arc<QuicCarrierTelemetry>,
     pub(super) known_datagram_flows: Arc<Mutex<DatagramFlowRegistry>>,
     pub(super) known_ip_tunnel: Arc<Mutex<IpTunnelRegistry>>,
+}
+
+/// Read-only lifecycle evidence for the exact request whose exclusive writer
+/// may currently be owned by a retained operation. This does not keep native
+/// stream resources alive, authorize a write, or mint Product capacity.
+#[derive(Debug, Clone)]
+pub(crate) struct DatagramFlowView {
+    registry: Weak<Mutex<DatagramFlowRegistry>>,
+    changed: Arc<Notify>,
+}
+
+impl DatagramFlowView {
+    pub fn is_terminal(&self, flow_id: DatagramFlowId) -> bool {
+        let Some(registry) = self.registry.upgrade() else {
+            return true;
+        };
+        registry
+            .lock()
+            .expect("HTTP Datagram flow lock")
+            .state(flow_id)
+            == DatagramFlowState::Closed
+    }
+
+    /// One coalesced lifecycle wake for the owning actor. The actor rechecks
+    /// exact current membership; notification count is not a history or credit.
+    pub fn changed(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let changed = self.changed.clone();
+        async move { changed.notified().await }
+    }
+}
+
+/// Read-only response prerequisites from one actual H3 writer. The private
+/// constructor binds framing and logical lifecycle together; neither field can
+/// be swapped for a sibling writer by a Product caller.
+#[derive(Debug, Clone)]
+pub(crate) struct DatagramResponseSource {
+    geometry: super::NativeDatagramEncodingGeometry,
+    flows: DatagramFlowView,
+}
+impl DatagramResponseSource {
+    pub(crate) fn geometry(&self) -> &super::NativeDatagramEncodingGeometry {
+        &self.geometry
+    }
+    pub(crate) fn is_terminal(&self, flow_id: DatagramFlowId) -> bool {
+        self.flows.is_terminal(flow_id)
+    }
+}
+
+/// Synchronous native refusal publication followed by one same-writer Close
+/// representation. Unlike permanent closure, the native flow stays Refused.
+#[derive(Debug)]
+pub(crate) struct PreparedDatagramRefusal {
+    registry: Weak<Mutex<DatagramFlowRegistry>>,
+    flow_id: DatagramFlowId,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +114,68 @@ impl IpPacketSender {
 }
 
 impl SendStream {
+    pub(crate) fn datagram_flow_view(&self) -> DatagramFlowView {
+        let changed = self
+            .known_datagram_flows
+            .lock()
+            .expect("HTTP Datagram flow lock")
+            .terminal_changed
+            .get_or_insert_with(|| Arc::new(Notify::new()))
+            .clone();
+        DatagramFlowView {
+            registry: Arc::downgrade(&self.known_datagram_flows),
+            changed,
+        }
+    }
+
+    /// The exclusive writer owns a real permanent Close. Publish local intent
+    /// before releasing Product membership or waiting for protected wire bytes.
+    /// Refused OPENs must use prepare_datagram_refusal instead.
+    pub(crate) fn retire_datagram_flow(
+        &mut self,
+        flow_id: DatagramFlowId,
+    ) -> Result<(), QuicCarrierError> {
+        mutate_datagram_flows(&self.known_datagram_flows, |flows| {
+            flows.apply_transitions(&[Frame::DatagramClose { flow_id }])
+        })
+    }
+
+    /// Capture immutable geometry from this exact H3 writer without retaining
+    /// the writer/native connection in the returned metadata. This does not
+    /// negotiate DATAGRAM support or grant authenticated flow/send authority.
+    pub(crate) fn datagram_response_source(
+        &self,
+        limits: CodecLimits,
+    ) -> Result<DatagramResponseSource, QuicCarrierError> {
+        Ok(DatagramResponseSource {
+            geometry: self.native_datagram_encoding_geometry(limits)?,
+            flows: self.datagram_flow_view(),
+        })
+    }
+
+    pub fn native_datagram_encoding_geometry(
+        &self,
+        limits: CodecLimits,
+    ) -> Result<super::NativeDatagramEncodingGeometry, QuicCarrierError> {
+        self.native.encoding_geometry(limits)
+    }
+
+    /// A reliable OPEN may already be decoded when a refusal is evicted or
+    /// the peer closes this flow. Consumers must recheck this shared native
+    /// association before publishing target ownership from queued input.
+    pub fn datagram_flow_is_terminal(&self, flow_id: DatagramFlowId) -> bool {
+        self.known_datagram_flows
+            .lock()
+            .expect("HTTP Datagram flow lock")
+            .state(flow_id)
+            == DatagramFlowState::Closed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_connection_for_test(&self) -> quinn::Connection {
+        self.connection.clone()
+    }
+
     /// Capture a registration before moving this exclusive H3 half into its actor.
     pub fn native_source_registration(&self) -> super::NativeSourceRegistration {
         super::NativeSourceRegistration::new(self.connection.clone())
@@ -156,6 +273,9 @@ pub(super) struct DatagramFlowRegistry {
     seen_ranges: Vec<(u64, u64)>,
     max_flows: usize,
     max_seen_ranges: usize,
+    // Installed only by actors needing lifecycle progress beside a busy writer.
+    terminal_changed: Option<Arc<Notify>>,
+    terminal_notification_pending: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +314,8 @@ impl DatagramFlowRegistry {
             seen_ranges: Vec::new(),
             max_flows: max_flows.max(1),
             max_seen_ranges: max_flows.max(1),
+            terminal_changed: None,
+            terminal_notification_pending: false,
         }
     }
 
@@ -327,9 +449,11 @@ impl DatagramFlowRegistry {
                     DatagramFlowState::Active | DatagramFlowState::Closed => {}
                 },
                 Frame::DatagramClose { flow_id } => {
-                    self.active.remove(flow_id);
-                    self.refused.remove(flow_id);
+                    let changed = self.active.remove(flow_id) | self.refused.remove(flow_id);
                     self.refused_lru.retain(|current| current != flow_id);
+                    if changed {
+                        self.record_terminal_change();
+                    }
                 }
                 _ => {}
             }
@@ -371,7 +495,9 @@ impl DatagramFlowRegistry {
             let Some(evicted) = self.refused_lru.pop_front() else {
                 break;
             };
-            self.refused.remove(&evicted);
+            if self.refused.remove(&evicted) {
+                self.record_terminal_change();
+            }
         }
     }
 
@@ -381,8 +507,43 @@ impl DatagramFlowRegistry {
     }
 
     fn terminalize_refusal(&mut self, flow_id: DatagramFlowId) {
-        self.refused.remove(&flow_id);
+        let changed = self.refused.remove(&flow_id);
         self.refused_lru.retain(|current| *current != flow_id);
+        if changed {
+            self.record_terminal_change();
+        }
+    }
+
+    fn record_terminal_change(&mut self) {
+        self.terminal_notification_pending = true;
+    }
+}
+
+/// Lifecycle decision and wake publication share the decision lock, but the
+/// waker callback runs after unlocking; it may schedule the owning actor.
+fn mutate_datagram_flows<T>(
+    registry: &Mutex<DatagramFlowRegistry>,
+    apply: impl FnOnce(&mut DatagramFlowRegistry) -> T,
+) -> T {
+    let mut flows = registry.lock().expect("HTTP Datagram flow lock");
+    let result = apply(&mut flows);
+    let changed = if std::mem::take(&mut flows.terminal_notification_pending) {
+        flows.terminal_changed.clone()
+    } else {
+        None
+    };
+    drop(flows);
+    if let Some(changed) = changed {
+        changed.notify_one();
+    }
+    result
+}
+
+impl Drop for DatagramFlowRegistry {
+    fn drop(&mut self) {
+        if let Some(changed) = &self.terminal_changed {
+            changed.notify_one();
+        }
     }
 }
 
@@ -467,6 +628,88 @@ impl IpTunnelRegistry {
             };
         }
         Ok(())
+    }
+}
+
+/// Non-evicting request admission. All asynchronous negotiation precedes admission;
+/// returning an error or local refusal proves this call admitted no payload.
+/// Responses use the observed variant below; IP packets retain the generic writer.
+pub async fn try_write_datagram_frame(
+    send: &mut SendStream,
+    frame: &Frame,
+    limits: CodecLimits,
+    expires_at: tokio::time::Instant,
+) -> Result<super::NativeDatagramAdmission, QuicCarrierError> {
+    try_write_datagram_frame_inner(send, frame, limits, expires_at, false)
+        .await
+        .map(|result| result.admission)
+}
+
+/// Same atomic native ownership, with exact refusal progress retained for responses.
+pub async fn try_write_datagram_frame_observed(
+    send: &mut SendStream,
+    frame: &Frame,
+    limits: CodecLimits,
+    expires_at: tokio::time::Instant,
+) -> Result<super::ObservedNativeDatagramAdmission, QuicCarrierError> {
+    try_write_datagram_frame_inner(send, frame, limits, expires_at, true).await
+}
+
+async fn try_write_datagram_frame_inner(
+    send: &mut SendStream,
+    frame: &Frame,
+    limits: CodecLimits,
+    expires_at: tokio::time::Instant,
+    observed: bool,
+) -> Result<super::ObservedNativeDatagramAdmission, QuicCarrierError> {
+    let Frame::DatagramData {
+        flow_id,
+        datagram_id,
+        payload,
+        ..
+    } = frame
+    else {
+        return Err(QuicCarrierError::InvalidNativeDatagram(
+            "expected DATAGRAM_DATA",
+        ));
+    };
+    if expires_at <= tokio::time::Instant::now() {
+        return Ok(super::ObservedNativeDatagramAdmission::plain(
+            super::NativeDatagramAdmission::Expired,
+        ));
+    }
+    if send
+        .known_datagram_flows
+        .lock()
+        .expect("HTTP Datagram flow lock")
+        .state(*flow_id)
+        != DatagramFlowState::Active
+    {
+        return Err(QuicCarrierError::InvalidNativeDatagram(
+            "DATAGRAM_DATA preceded its reliable OPEN_DATAGRAM_FLOW",
+        ));
+    }
+    send.stream.ensure_datagrams_negotiated().await?;
+    let remaining = expires_at.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Ok(super::ObservedNativeDatagramAdmission::plain(
+            super::NativeDatagramAdmission::Expired,
+        ));
+    }
+    let frame = Frame::DatagramData {
+        flow_id: *flow_id,
+        datagram_id: *datagram_id,
+        ttl_ms: remaining.as_millis().max(1).min(u128::from(u32::MAX)) as u32,
+        payload: payload.clone(),
+    };
+    // No await follows the atomic native admission operation.
+    if observed {
+        send.native
+            .try_send_frame_observed(&frame, limits, expires_at)
+    } else {
+        send.native
+            .try_send_frame(&frame, limits, expires_at)
+            .map(super::ObservedNativeDatagramAdmission::plain)
     }
 }
 
@@ -578,10 +821,9 @@ async fn write_reliable_frames(
             Frame::OpenDatagramFlow { .. } | Frame::DatagramClose { .. }
         )
     }) {
-        send.known_datagram_flows
-            .lock()
-            .expect("HTTP Datagram flow lock")
-            .apply_transitions(frames)?;
+        mutate_datagram_flows(&send.known_datagram_flows, |flows| {
+            flows.apply_transitions(frames)
+        })?;
     }
     if frames.iter().any(|frame| {
         matches!(
@@ -606,8 +848,44 @@ pub async fn write_datagram_refusal(
     max_refusals: usize,
     limits: CodecLimits,
 ) -> Result<(), QuicCarrierError> {
+    let prepared = prepare_datagram_refusal(send, flow_id, evicted, max_refusals)?;
+    write_prepared_datagram_refusal(send, prepared, limits).await
+}
+
+pub(crate) fn prepare_datagram_refusal(
+    send: &mut SendStream,
+    flow_id: DatagramFlowId,
+    evicted: Option<DatagramFlowId>,
+    max_refusals: usize,
+) -> Result<PreparedDatagramRefusal, QuicCarrierError> {
     retain_datagram_denial(send, flow_id, evicted, max_refusals)?;
-    write_reliable_frame_bytes(send, &[Frame::DatagramClose { flow_id }], limits).await
+    Ok(PreparedDatagramRefusal {
+        registry: Arc::downgrade(&send.known_datagram_flows),
+        flow_id,
+    })
+}
+
+pub(crate) async fn write_prepared_datagram_refusal(
+    send: &mut SendStream,
+    prepared: PreparedDatagramRefusal,
+    limits: CodecLimits,
+) -> Result<(), QuicCarrierError> {
+    if !Weak::ptr_eq(
+        &prepared.registry,
+        &Arc::downgrade(&send.known_datagram_flows),
+    ) {
+        return Err(QuicCarrierError::InvalidNativeDatagram(
+            "refusal belongs to another request",
+        ));
+    }
+    write_reliable_frame_bytes(
+        send,
+        &[Frame::DatagramClose {
+            flow_id: prepared.flow_id,
+        }],
+        limits,
+    )
+    .await
 }
 
 pub fn retain_datagram_denial(
@@ -616,10 +894,9 @@ pub fn retain_datagram_denial(
     evicted: Option<DatagramFlowId>,
     max_refusals: usize,
 ) -> Result<(), QuicCarrierError> {
-    send.known_datagram_flows
-        .lock()
-        .expect("HTTP Datagram flow lock")
-        .retain_refusal(flow_id, evicted, max_refusals)
+    mutate_datagram_flows(&send.known_datagram_flows, |flows| {
+        flows.retain_refusal(flow_id, evicted, max_refusals)
+    })
 }
 
 async fn write_reliable_frame_bytes(
@@ -1003,10 +1280,9 @@ impl RecvStream {
             frame,
             Frame::OpenDatagramFlow { .. } | Frame::DatagramClose { .. }
         ) {
-            self.known_datagram_flows
-                .lock()
-                .expect("HTTP Datagram flow lock")
-                .apply_received_transitions(std::slice::from_ref(&frame))?;
+            mutate_datagram_flows(&self.known_datagram_flows, |flows| {
+                flows.apply_received_transitions(std::slice::from_ref(&frame))
+            })?;
         }
         if matches!(
             frame,
@@ -1025,7 +1301,7 @@ impl RecvStream {
         Ok((!suppress).then_some(frame))
     }
 
-    fn pop_ready_native(&mut self) -> Option<Frame> {
+    fn pop_ready_native(&mut self) -> Option<NativeReceivedFrame> {
         if self.deferred_native.is_empty() {
             return None;
         }
@@ -1043,7 +1319,10 @@ impl RecvStream {
         self.deferred_native_bytes = self
             .deferred_native_bytes
             .saturating_sub(native_frame_payload_bytes(&deferred.frame));
-        Some(deferred.frame)
+        Some(NativeReceivedFrame {
+            frame: deferred.frame,
+            association_deadline: Some(deferred.deadline),
+        })
     }
 
     fn native_frame_state(&self, frame: &Frame) -> NativeFrameState {
@@ -1078,13 +1357,12 @@ impl RecvStream {
             return;
         }
         let deadline = match &received.frame {
-            Frame::DatagramData { ttl_ms, .. } if *ttl_ms > 0 => {
-                std::time::Instant::now() + std::time::Duration::from_millis(u64::from(*ttl_ms))
+            Frame::DatagramData { .. } | Frame::IpPacket { .. } => {
+                match received.association_deadline {
+                    Some(deadline) if deadline > std::time::Instant::now() => deadline,
+                    _ => return,
+                }
             }
-            Frame::IpPacket { .. } => match received.association_deadline {
-                Some(deadline) if deadline > std::time::Instant::now() => deadline,
-                _ => return,
-            },
             _ => return,
         };
         self.deferred_native_bytes = self.deferred_native_bytes.saturating_add(bytes);
@@ -1244,26 +1522,123 @@ fn decode_ready_h3_frame(
     }))
 }
 
+/// Decode-time local custody. Only DATAGRAM_DATA reads the clock and carries
+/// expiry metadata. Reliable bulk takes no new clock read or allocation.
+/// Runtime datagram mailboxes must retain this deadline instead of restamping TTL.
+#[derive(Debug)]
+pub enum ReceivedFrame {
+    Frame(Frame),
+    Datagram {
+        flow_id: DatagramFlowId,
+        datagram_id: crate::protocol::DatagramId,
+        payload: Bytes,
+        expires_at: std::time::Instant,
+    },
+}
+
+impl ReceivedFrame {
+    fn decoded(frame: Frame) -> Self {
+        match frame {
+            Frame::DatagramData {
+                flow_id,
+                datagram_id,
+                ttl_ms,
+                payload,
+            } => Self::Datagram {
+                flow_id,
+                datagram_id,
+                payload,
+                expires_at: std::time::Instant::now()
+                    + std::time::Duration::from_millis(u64::from(ttl_ms)),
+            },
+            frame => Self::Frame(frame),
+        }
+    }
+
+    fn native(received: NativeReceivedFrame) -> Option<Self> {
+        Some(match received.frame {
+            Frame::DatagramData {
+                flow_id,
+                datagram_id,
+                payload,
+                ..
+            } => Self::Datagram {
+                flow_id,
+                datagram_id,
+                payload,
+                // Native's first-fragment clock is authoritative, including
+                // time spent copying the complete payload or awaiting OPEN.
+                expires_at: received.association_deadline?,
+            },
+            frame => Self::Frame(frame),
+        })
+    }
+
+    /// Legacy direct readers receive a conservatively rounded remaining TTL.
+    /// Owner readers retain the exact absolute deadline in ReceivedFrame.
+    fn into_current_frame(self) -> Option<Frame> {
+        match self {
+            Self::Frame(frame) => Some(frame),
+            Self::Datagram {
+                flow_id,
+                datagram_id,
+                payload,
+                expires_at,
+            } => {
+                let remaining = expires_at
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_millis()
+                    .min(u128::from(u32::MAX)) as u32;
+                if remaining == 0 {
+                    return None;
+                }
+                Some(Frame::DatagramData {
+                    flow_id,
+                    datagram_id,
+                    payload,
+                    ttl_ms: remaining,
+                })
+            }
+        }
+    }
+}
+
 pub async fn read_frame(
     recv: &mut RecvStream,
     limits: CodecLimits,
 ) -> Result<Frame, QuicCarrierError> {
+    loop {
+        if let Some(frame) = read_frame_with_deadline(recv, limits)
+            .await?
+            .into_current_frame()
+        {
+            return Ok(frame);
+        }
+    }
+}
+
+pub async fn read_frame_with_deadline(
+    recv: &mut RecvStream,
+    limits: CodecLimits,
+) -> Result<ReceivedFrame, QuicCarrierError> {
     if let Err(error) = recv.stream.ensure_success_response().await {
         recv.native.retire_route();
         return Err(error);
     }
     loop {
         if let Some(frame) = recv.pop_buffered_frame(limits)? {
-            return Ok(frame);
+            return Ok(ReceivedFrame::decoded(frame));
         }
-        if let Some(frame) = recv.pop_ready_native() {
-            return Ok(frame);
+        if let Some(received) = recv.pop_ready_native()
+            && let Some(received) = ReceivedFrame::native(received)
+        {
+            return Ok(received);
         }
         if !recv.pending_h3_data.is_empty() {
             if recv.read_buffer.is_empty()
                 && let Some(frame) = recv.pop_pending_h3_frame(limits)?
             {
-                return Ok(frame);
+                return Ok(ReceivedFrame::decoded(frame));
             }
             let required = match recv.buffered_frame_len(limits)? {
                 Some(frame_len) => FRAME_LEN_BYTES
@@ -1312,7 +1687,11 @@ pub async fn read_frame(
                     }
                 };
                 match recv.native_frame_state(&received.frame) {
-                    NativeFrameState::Ready => return Ok(received.frame),
+                    NativeFrameState::Ready => {
+                        if let Some(received) = ReceivedFrame::native(received) {
+                            return Ok(received);
+                        }
+                    },
                     NativeFrameState::Closed => {
                         // RFC 9297 requires datagrams associated with a closed
                         // request direction to be silently dropped. MPP also

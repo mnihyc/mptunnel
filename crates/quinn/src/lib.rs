@@ -67,12 +67,12 @@ pub use proto::BloomTokenLog;
 pub use proto::{
     AckFrequencyConfig, ActivePathSnapshot, ActivePathSnapshotRef, ApplicationClose, Chunk,
     ClientConfig, ClosedStream, ConfigError, ConnectError, ConnectionClose, ConnectionError,
-    ConnectionId, ConnectionIdGenerator, ConnectionStats, Dir, EcnCodepoint, EndpointConfig,
-    FrameStats, FrameType, IdleTimeout, MtuDiscoveryConfig, NoneTokenLog, NoneTokenStore,
-    PathStats, SendStreamProgress, ServerConfig, Side, StdSystemTime, StreamId, TimeSource,
-    TokenLog, TokenMemoryCache, TokenReuseError, TokenStore, Transmit, TransportConfig,
+    ConnectionId, ConnectionIdGenerator, ConnectionStats, DatagramBatchCharge, Dir, EcnCodepoint,
+    EndpointConfig, FrameStats, FrameType, IdleTimeout, MtuDiscoveryConfig, NoneTokenLog,
+    NoneTokenStore, PathStats, SendStreamProgress, ServerConfig, Side, StdSystemTime, StreamId,
+    TimeSource, TokenLog, TokenMemoryCache, TokenReuseError, TokenStore, Transmit, TransportConfig,
     TransportErrorCode, UdpStats, ValidationTokenConfig, VarInt, VarIntBoundsExceeded, Written,
-    congestion, crypto,
+    congestion, crypto, timed_datagram_batch_charge,
 };
 #[cfg(feature = "qlog")]
 pub use proto::{QlogConfig, QlogStream};
@@ -81,8 +81,10 @@ pub use rustls;
 pub use udp;
 
 pub use crate::connection::{
-    AcceptBi, AcceptUni, Connecting, Connection, OpenBi, OpenUni, ReadDatagram, SendDatagram,
-    SendDatagramBatchError, SendDatagramError, ZeroRttAccepted,
+    AcceptBi, AcceptUni, Connecting, Connection, DatagramCapacityChangeError,
+    DatagramCapacityCursor, DatagramCapacityIdentity, ObservedSendDatagramBatchError, OpenBi,
+    OpenUni, ReadDatagram, SendDatagram, SendDatagramBatchError, SendDatagramError,
+    ZeroRttAccepted,
 };
 pub use crate::endpoint::{Accept, Endpoint, EndpointStats};
 pub use crate::incoming::{Incoming, IncomingFuture, RetryError};

@@ -301,3 +301,49 @@ fn native_startup_does_not_remove_peer_establishment_floor() {
     assert!(path.peer_timing().is_observed());
     assert_eq!(path_open_pto(Some(path), true), Duration::from_millis(65));
 }
+
+#[test]
+fn datagram_response_opportunity_uses_mpp_peer_not_split_tcp_near_leg() {
+    let tcp = PathTiming::tcp(
+        TransportTiming::new(10.0, 1.0),
+        PeerTiming::new(100.0, 10.0),
+    );
+    assert_eq!(
+        datagram_response_opportunity(tcp.peer()),
+        Duration::from_millis(150) + DATAGRAM_FEEDBACK_DELAY_BUDGET,
+    );
+    // Only an endpoint-coincident QUIC path can project this native pair to
+    // PeerTiming. The TCP near leg would open the opportunity much earlier.
+    let near_leg = PathTiming::quic(tcp.transport());
+    assert_eq!(
+        datagram_response_opportunity(near_leg.peer()),
+        Duration::from_millis(15) + DATAGRAM_FEEDBACK_DELAY_BUDGET,
+    );
+    assert!(
+        datagram_response_opportunity(tcp.peer()) > datagram_response_opportunity(near_leg.peer())
+    );
+}
+
+#[test]
+fn datagram_response_opportunity_preserves_startup_pair_and_existing_floors() {
+    let prior = TransportTiming::prior(80.0, 40.0);
+    let native =
+        TransportTiming::from_native_or_prior(Duration::ZERO, Duration::from_secs(9), prior);
+    let peer = PathTiming::quic(native).peer();
+    assert!(!peer.is_observed());
+    assert_eq!(peer, PeerTiming::prior(80.0, 40.0));
+    assert_eq!(
+        datagram_response_opportunity(peer),
+        Duration::from_millis(240) + DATAGRAM_FEEDBACK_DELAY_BUDGET
+    );
+    assert_eq!(
+        datagram_response_opportunity(PeerTiming::new(80.0, 0.0)),
+        Duration::from_millis(120) + DATAGRAM_FEEDBACK_DELAY_BUDGET,
+        "zero observed variation retains the existing srtt/8 floor"
+    );
+    assert_eq!(
+        datagram_response_opportunity(PeerTiming::prior(0.0, 0.0)),
+        Duration::from_millis(1) + TRANSPORT_TIMER_GRANULARITY + DATAGRAM_FEEDBACK_DELAY_BUDGET,
+        "tiny pairs retain the existing 1ms SRTT and timer granularity floors"
+    );
+}

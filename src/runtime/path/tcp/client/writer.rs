@@ -32,6 +32,7 @@ use crate::runtime::path::commands::{
 #[cfg(test)]
 use crate::runtime::path::commands::{TcpCapacityProbeCommand, reliable_path_writer_frame_queue};
 use crate::runtime::path::input::PendingMailboxFrame;
+use crate::runtime::path::received::ReceivedPathFrame;
 use crate::runtime::recent_ids::RecentIdCache;
 use crate::runtime::sender::PreparedOriginalClaim;
 #[cfg(any(test, feature = "lab-diagnostics"))]
@@ -511,7 +512,7 @@ async fn commit_client_tcp_command_frame_transaction(
     release_client_tcp_writer_transaction_charge(commands, writer_pending_bytes);
     if let Some(frame) = deferred_frame.take() {
         handle_client_tcp_path_frame(
-            frame,
+            ReceivedPathFrame::Frame(frame),
             connection,
             streams,
             closed_streams,
@@ -578,7 +579,7 @@ async fn commit_client_tcp_frame_transaction_interlocked(
                     }
                     routed_frames = routed_frames.saturating_add(1);
                 }
-                incoming = connection.carrier.frames.recv(), if deferred_frame.is_none() && mailbox.is_none() => {
+                incoming = connection.carrier.frames.recv_received(), if deferred_frame.is_none() && mailbox.is_none() => {
                     match incoming {
                         Some(Ok(frame)) => match try_route_client_tcp_frame_during_write_for_session(
                             frame,
@@ -702,7 +703,7 @@ async fn client_write_tcp_capacity_probe_interlocked(
     probe: &TcpCapacityProbeCommand,
     max_payload_bytes: usize,
     interlock: ClientTcpCapacityProbeInterlock<'_>,
-) -> Result<(ClientTcpCapacityProbeWriteOutcome, Vec<Frame>), RuntimeError> {
+) -> Result<(ClientTcpCapacityProbeWriteOutcome, Vec<ReceivedPathFrame>), RuntimeError> {
     let ClientTcpCapacityProbeInterlock {
         streams,
         closed_streams,
@@ -731,7 +732,7 @@ async fn client_write_tcp_capacity_probe_interlocked(
             biased;
             result = &mut write => {
                 if let Some((pending, _, _)) = mailbox.take() {
-                    deferred_frames.push(pending.into_frame());
+                    deferred_frames.push(ReceivedPathFrame::Frame(pending.into_frame()));
                 }
                 break result;
             }
@@ -744,7 +745,7 @@ async fn client_write_tcp_capacity_probe_interlocked(
                 }
                 routed_frames = routed_frames.saturating_add(1);
             }
-            incoming = connection.carrier.frames.recv(), if reader_open && mailbox.is_none() => {
+            incoming = connection.carrier.frames.recv_received(), if reader_open && mailbox.is_none() => {
                 let frame = match incoming {
                     Some(Ok(frame)) => frame,
                     Some(Err(error)) => {
@@ -783,7 +784,7 @@ async fn client_write_tcp_capacity_probe_interlocked(
                                 ));
                             }
                             defer_all = true;
-                            deferred_frames.push(frame);
+                            deferred_frames.push(ReceivedPathFrame::Frame(frame));
                         }
                         ClientTcpWriteFrameRoute::Mailbox { pending, stream_id, retires_attachment } => {
                             mailbox = Some((pending, stream_id, retires_attachment));
@@ -800,7 +801,7 @@ async fn client_write_tcp_capacity_probe_interlocked(
                             first_barrier_reason.unwrap_or("unknown"),
                             deferred_limit,
                             routed_frames,
-                            frame.kind_name(),
+                            match &frame { ReceivedPathFrame::Frame(frame) => frame.kind_name(), ReceivedPathFrame::Datagram(_) => "DGRAM_DATA" },
                         ),
                     );
                     // Continue draining so the peer can read the in-progress
@@ -865,18 +866,25 @@ enum ClientTcpWriteFrameRoute {
 }
 
 fn try_route_client_tcp_frame_during_write_for_session(
-    frame: Frame,
+    frame: ReceivedPathFrame,
     streams: &mut ClientTcpPathStreams,
     closed_streams: &mut RecentIdCache<StreamId>,
     datagrams: &mut ClientTcpDatagramState,
     runtime: &ClientTcpPathSessionRuntime,
     path_instance_id: crate::model::path::CarrierPathInstanceId,
 ) -> Result<ClientTcpWriteFrameRoute, RuntimeError> {
+    let frame = match frame {
+        ReceivedPathFrame::Datagram(data) => {
+            datagrams.route_inbound(ReceivedPathFrame::Datagram(data))?;
+            return Ok(ClientTcpWriteFrameRoute::Routed);
+        }
+        ReceivedPathFrame::Frame(frame) => frame,
+    };
     if matches!(
         &frame,
         Frame::DatagramData { .. } | Frame::DatagramFeedback { .. } | Frame::DatagramClose { .. }
     ) {
-        datagrams.route_inbound(frame)?;
+        datagrams.route_inbound(ReceivedPathFrame::Frame(frame))?;
         return Ok(ClientTcpWriteFrameRoute::Routed);
     }
     if matches!(
@@ -915,7 +923,7 @@ fn try_route_client_tcp_frame_during_write(
         &frame,
         Frame::DatagramData { .. } | Frame::DatagramFeedback { .. } | Frame::DatagramClose { .. }
     ) {
-        datagrams.route_inbound(frame)?;
+        datagrams.route_inbound(ReceivedPathFrame::Frame(frame))?;
         return Ok(ClientTcpWriteFrameRoute::Routed);
     }
     let stream_id = match &frame {
@@ -1058,7 +1066,12 @@ async fn handle_connected_client_tcp_command(
                 let _ = response.send(Err(RuntimeError::PathOpenTimedOut));
                 return Ok(());
             }
-            if let Err(err) = datagrams.attach(attachment_id, frames, failure) {
+            if let Err(err) = datagrams.attach(
+                attachment_id,
+                frames,
+                failure,
+                runtime.codec_limits.max_payload_bytes,
+            ) {
                 let _ = response.send(Err(err));
                 return Ok(());
             }
@@ -1160,6 +1173,9 @@ async fn handle_connected_client_tcp_command(
                 "client TCP path received an untyped capacity frame",
             ))
         }
+        ReliablePathCommand::SendServerDatagram { .. } => Err(RuntimeError::Protocol(
+            "client TCP writer received a server datagram command",
+        )),
         ReliablePathCommand::PreparedOriginal(_) => Err(RuntimeError::Protocol(
             "prepared Original requires the TCP writer claim transaction",
         )),

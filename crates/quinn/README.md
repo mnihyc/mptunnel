@@ -15,6 +15,17 @@ The project was founded by [Dirkjan Ochtman](https://github.com/djc) and
 30 releases since then. If you're using Quinn in a commercial setting, please consider
 [sponsoring](https://opencollective.com/quinn-rs) the project.
 
+## MPTUNNEL vendored additions
+
+This copy exposes timed atomic datagram batches and observed native-capacity
+cursors. Existing send, wait and untimed-batch method signatures remain, but
+`SendDatagramBatchError::Expired` is a new public enum variant: external
+exhaustive matches need updating, including callers that use only untimed
+batches. A capacity cursor reports changes on its exact connection; it reserves
+no send credit and never replaces final admission. These APIs add no QUIC wire
+fields. See the [protocol patch notes](../quinn-proto/README.md) for native
+queue accounting and expiry limits.
+
 ## Features
 
 - Simultaneous client/server operation

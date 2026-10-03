@@ -10,11 +10,14 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use frame::StreamMetaVec;
 
-use rand::{rngs::StdRng, RngExt, SeedableRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use thiserror::Error;
 use tracing::{debug, error, trace, trace_span, warn};
 
 use crate::{
+    Dir, Duration, EndpointConfig, Frame, INITIAL_MTU, Instant, MAX_CID_SIZE, MAX_STREAM_COUNT,
+    MIN_INITIAL_SIZE, Side, StreamId, TIMER_GRANULARITY, TokenStore, Transmit, TransportError,
+    TransportErrorCode, VarInt,
     cid_generator::ConnectionIdGenerator,
     cid_queue::CidQueue,
     coding::BufMutExt,
@@ -33,9 +36,6 @@ use crate::{
     },
     token::{ResetToken, Token, TokenPayload},
     transport_parameters::TransportParameters,
-    Dir, Duration, EndpointConfig, Frame, Instant, Side, StreamId, TokenStore, Transmit,
-    TransportError, TransportErrorCode, VarInt, INITIAL_MTU, MAX_CID_SIZE, MAX_STREAM_COUNT,
-    MIN_INITIAL_SIZE, TIMER_GRANULARITY,
 };
 
 mod ack_frequency;
@@ -49,7 +49,10 @@ use cid_state::CidState;
 
 mod datagrams;
 use datagrams::DatagramState;
-pub use datagrams::{Datagrams, SendDatagramBatchError, SendDatagramError};
+pub use datagrams::{
+    DatagramBatchCharge, DatagramCapacitySnapshot, Datagrams, SendDatagramBatchError,
+    SendDatagramError, timed_datagram_batch_charge,
+};
 
 mod mtud;
 mod pacing;
@@ -638,7 +641,7 @@ impl Connection {
                 segment_size.saturating_sub(self.predict_1rtt_overhead(Some(pn)));
 
             // Is there data or a close message to send in this space?
-            let can_send = self.space_can_send(space_id, frame_space_1rtt);
+            let can_send = self.space_can_send(now, space_id, frame_space_1rtt);
             if can_send.is_empty() && (!close || self.spaces[space_id].crypto.is_none()) {
                 space_idx += 1;
                 continue;
@@ -648,7 +651,7 @@ impl Connection {
                 || self.spaces[space_id].ping_pending
                 || self.spaces[space_id].immediate_ack_pending;
             if space_id == SpaceId::Data {
-                ack_eliciting |= self.can_send_1rtt(frame_space_1rtt);
+                ack_eliciting |= self.can_send_1rtt(now, frame_space_1rtt);
             }
 
             pad_datagram_to_mtu |= space_id == SpaceId::Data && self.config.pad_to_mtu;
@@ -800,7 +803,10 @@ impl Connection {
                         if space_id == SpaceId::Data {
                             let frame_space_1rtt =
                                 segment_size.saturating_sub(self.predict_1rtt_overhead(Some(pn)));
-                            if self.space_can_send(space_id, frame_space_1rtt).is_empty() {
+                            if self
+                                .space_can_send(now, space_id, frame_space_1rtt)
+                                .is_empty()
+                            {
                                 break;
                             }
                         }
@@ -1176,7 +1182,12 @@ impl Connection {
     }
 
     /// Indicate what types of frames are ready to send for the given space
-    fn space_can_send(&self, space_id: SpaceId, frame_space_1rtt: usize) -> SendableFrames {
+    fn space_can_send(
+        &self,
+        now: Instant,
+        space_id: SpaceId,
+        frame_space_1rtt: usize,
+    ) -> SendableFrames {
         if self.spaces[space_id].crypto.is_none()
             && (space_id != SpaceId::Data
                 || self.zero_rtt_crypto.is_none()
@@ -1187,7 +1198,7 @@ impl Connection {
         }
         let mut can_send = self.spaces[space_id].can_send(&self.streams);
         if space_id == SpaceId::Data {
-            can_send.other |= self.can_send_1rtt(frame_space_1rtt);
+            can_send.other |= self.can_send_1rtt(now, frame_space_1rtt);
         }
         can_send
     }
@@ -1270,6 +1281,17 @@ impl Connection {
     /// `Instant` that was output by `poll_timeout`; however spurious extra calls will simply
     /// no-op and therefore are safe.
     pub fn handle_timeout(&mut self, now: Instant) {
+        // One bounded removal step for runtimes using the original timeout API.
+        // If more are due, poll_timeout stays ready and the reactor must revisit it.
+        self.handle_timeout_with_datagram_budget(now, &mut 1);
+    }
+
+    /// Process timeouts using the caller's remaining local DATAGRAM cleanup allowance.
+    ///
+    /// The allowance counts removed queue entries, including empty payloads. Carry it across
+    /// all inline work in one reactor turn. Other protocol timers are processed at zero budget;
+    /// remaining due DATAGRAM entries keep the expiry timer ready for the next turn.
+    pub fn handle_timeout_with_datagram_budget(&mut self, now: Instant, remaining: &mut usize) {
         for &timer in &Timer::VALUES {
             if !self.timers.is_expired(timer, now) {
                 continue;
@@ -1321,6 +1343,7 @@ impl Connection {
                     self.path.challenge_pending = false;
                 }
                 Timer::Pacing => trace!("pacing timer expired"),
+                Timer::DatagramExpiry => self.expire_datagrams(now, remaining),
                 Timer::PushNewCid => {
                     // Update `retire_prior_to` field in NEW_CONNECTION_ID frame
                     let num_new_cid = self.local_cid_state.on_cid_timeout().into();
@@ -2141,8 +2164,7 @@ impl Connection {
             self.stats.path.lost_bytes += size_of_lost_packets;
             trace!(
                 "packets lost: {:?}, bytes lost: {}",
-                lost_packets,
-                size_of_lost_packets
+                lost_packets, size_of_lost_packets
             );
 
             for &packet in &lost_packets {
@@ -2190,6 +2212,7 @@ impl Connection {
                     .on_mtu_update(self.path.mtud.current_mtu());
                 if let Some(max_datagram_size) = self.datagrams().max_size() {
                     self.datagrams.drop_oversized(max_datagram_size);
+                    self.refresh_datagram_expiry_timer();
                 }
             }
 
@@ -3774,7 +3797,7 @@ impl Connection {
         // DATAGRAM
         let mut sent_datagrams = false;
         while buf.len() + Datagram::SIZE_BOUND < max_size && space_id == SpaceId::Data {
-            match self.datagrams.write(buf, max_size) {
+            match self.datagrams.write(now, buf, max_size) {
                 true => {
                     sent_datagrams = true;
                     sent.non_retransmits = true;
@@ -3782,6 +3805,16 @@ impl Connection {
                 }
                 false => break,
             }
+        }
+        // Distinct fields stay disjoint from the live packet-space borrow.
+        let datagram_expiry = if self.state.is_closed() {
+            None
+        } else {
+            self.datagrams.outgoing.next_expiry()
+        };
+        match datagram_expiry {
+            Some(deadline) => self.timers.set(Timer::DatagramExpiry, deadline),
+            None => self.timers.stop(Timer::DatagramExpiry),
         }
         if self.datagrams.send_blocked && sent_datagrams {
             self.events.push_back(Event::DatagramsUnblocked);
@@ -4122,7 +4155,7 @@ impl Connection {
     /// Whether we have 1-RTT data to send
     ///
     /// See also `self.space(SpaceId::Data).can_send()`
-    fn can_send_1rtt(&self, max_size: usize) -> bool {
+    fn can_send_1rtt(&self, now: Instant, max_size: usize) -> bool {
         self.streams.can_send_stream_data()
             || self.path.challenge_pending
             || self
@@ -4130,7 +4163,7 @@ impl Connection {
                 .as_ref()
                 .is_some_and(|(_, x)| x.challenge_pending)
             || !self.path_responses.is_empty()
-            || self.datagrams.outgoing.can_send_1rtt(max_size)
+            || self.datagrams.outgoing.can_send_1rtt(now, max_size)
     }
 
     /// Update counters to account for a packet becoming acknowledged, lost, or abandoned
@@ -5305,10 +5338,12 @@ mod tests {
                     parked.controller_epoch(),
                     transaction
                 ));
-                assert!(!active
-                    .congestion
-                    .clone_box()
-                    .on_spurious_congestion_event(transaction));
+                assert!(
+                    !active
+                        .congestion
+                        .clone_box()
+                        .on_spurious_congestion_event(transaction)
+                );
                 active
                     .replace_with_activated(parked)
                     .expect("restore parked controller");

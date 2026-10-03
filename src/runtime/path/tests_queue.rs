@@ -10,6 +10,205 @@ use crate::protocol::{
 use crate::scheduler::TrafficClass;
 use bytes::Bytes;
 
+fn push_test_prepared_wait(
+    receivers: &mut super::ReliablePathCommandReceivers,
+    wait: super::PreparedOriginalWait,
+) {
+    receivers
+        .deferred_prepared
+        .push(super::CooperativePreparedWait(wait));
+}
+
+#[tokio::test]
+async fn ready_control_precedes_prepared_maintenance_in_each_receive_path() {
+    for receive_kind in 0..3 {
+        let (commands, mut receivers) = reliable_path_command_channels(1);
+        push_test_prepared_wait(
+            &mut receivers,
+            Box::pin(std::future::poll_fn(|_| -> std::task::Poll<()> {
+                panic!("ready control must precede metadata polling");
+            })),
+        );
+        commands
+            .send_control(ReliablePathCommand::CloseStream(StreamId(800)))
+            .await
+            .unwrap();
+        let command = match receive_kind {
+            0 => recv_reliable_path_command(&mut receivers).await,
+            1 => try_recv_reliable_path_command(&mut receivers),
+            _ => super::try_recv_reliable_path_priority_command(&mut receivers),
+        };
+        assert!(matches!(
+            command,
+            Some(ReliablePathCommand::CloseStream(StreamId(800)))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn ready_control_receive_cooperates_before_draining_a_large_cohort() {
+    // Spawn: the Runtime::block_on root future need not have a task budget.
+    tokio::spawn(async {
+        const COMMANDS: usize = 4096;
+        let (commands, mut receivers) = reliable_path_command_channels(COMMANDS);
+        for index in 0..COMMANDS {
+            assert!(
+                commands
+                    .control
+                    .try_send(super::QueuedReliablePathCommand::new(
+                        ReliablePathCommand::CloseStream(StreamId(900 + index as u64)),
+                        0,
+                        commands.metrics.clone(),
+                        None,
+                    ))
+                    .is_ok()
+            );
+        }
+        let consumed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = consumed.clone();
+        let drain = async {
+            for _ in 0..COMMANDS {
+                assert!(matches!(
+                    recv_reliable_path_command(&mut receivers).await,
+                    Some(ReliablePathCommand::CloseStream(_))
+                ));
+                consumed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        tokio::pin!(drain);
+        assert!(futures::poll!(&mut drain).is_pending());
+        let first_turn = observed.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(first_turn > 0 && first_turn < COMMANDS);
+        drain.await;
+        assert_eq!(
+            observed.load(std::sync::atomic::Ordering::Relaxed),
+            COMMANDS
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn prepared_pending_polls_spend_budget_and_rearm_after_noop_poll() {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::spawn(async {
+            const WAITS: usize = 4096;
+            let (commands, mut receivers) = reliable_path_command_channels(1);
+            let receipt = receivers
+                .writer_ready_boundary(crate::model::path::CarrierPathInstanceId::from_raw(801))
+                .unwrap()
+                .receipt();
+            let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            for _ in 0..WAITS {
+                let polls = polls.clone();
+                push_test_prepared_wait(
+                    &mut receivers,
+                    Box::pin(std::future::poll_fn(move |_| {
+                        polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        std::task::Poll::Pending
+                    })),
+                );
+            }
+            super::poll_ready_prepared_waits(&mut receivers);
+            let first_turn = polls.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(first_turn > 0 && first_turn < WAITS);
+            assert!(
+                receipt.is_current(),
+                "maintenance retains exact idle authority"
+            );
+
+            // No child publishes a readiness event. Continuation must come from
+            // the exhausted cooperative polls, now using the real task waker.
+            std::future::poll_fn(|cx| {
+                let _ = super::poll_prepared_waits(
+                    &mut receivers.prepared_waits,
+                    &mut receivers.deferred_prepared,
+                    cx,
+                );
+                if polls.load(std::sync::atomic::Ordering::Relaxed) == WAITS {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+            assert_eq!(commands.writer_boundary().snapshot(), Some(receipt.clone()));
+            receivers.close_for_path_drain();
+            assert!(!receipt.is_current());
+            assert!(receivers.deferred_prepared.is_empty());
+        }),
+    )
+    .await
+    .expect("real waker must resume waits after synchronous maintenance")
+    .unwrap();
+}
+
+#[tokio::test]
+async fn queued_data_is_served_after_metadata_exhausts_the_task_budget() {
+    tokio::spawn(async {
+        const WAITS: usize = 4096;
+        let (commands, mut receivers) = reliable_path_command_channels(1);
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for _ in 0..WAITS {
+            let polls = polls.clone();
+            push_test_prepared_wait(
+                &mut receivers,
+                Box::pin(std::future::poll_fn(move |_| {
+                    polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    std::task::Poll::Ready(())
+                })),
+            );
+        }
+        commands
+            .try_enqueue_admitted_frame(stream_data_frame(802, 64), TrafficClass::Throughput)
+            .unwrap();
+        let receive = recv_reliable_path_command(&mut receivers);
+        tokio::pin!(receive);
+        let result = futures::poll!(&mut receive);
+        assert!(matches!(
+            result,
+            std::task::Poll::Ready(Some(ReliablePathCommand::SendFrame(Frame::StreamData {
+                stream_id: StreamId(802),
+                ..
+            })))
+        ));
+        let polled = polls.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(polled > 0 && polled < WAITS);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn prepared_admissions_do_not_spend_a_turn_before_existing_waits() {
+    tokio::spawn(async {
+        let (commands, mut receivers) = reliable_path_command_channels(1);
+        let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = completed.clone();
+        push_test_prepared_wait(
+            &mut receivers,
+            Box::pin(async move {
+                completed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }),
+        );
+        for _ in 0..4096 {
+            assert!(
+                commands
+                    .prepared_waits
+                    .send(Box::pin(std::future::pending()))
+                    .is_ok()
+            );
+        }
+        super::poll_ready_prepared_waits(&mut receivers);
+        assert!(observed.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!receivers.prepared_waits.is_empty());
+    })
+    .await
+    .unwrap();
+}
+
 fn stream_data_frame(stream_id: u64, bytes: usize) -> Frame {
     Frame::StreamData {
         stream_id: StreamId(stream_id),
@@ -1230,4 +1429,159 @@ fn cloned_senders_pipeline_original_data_in_the_shared_bounded_queue() {
     }
     assert!(try_recv_reliable_path_command(&mut receivers).is_none());
     assert_eq!(commands.pending_bytes(), 0);
+}
+
+#[tokio::test]
+async fn zero_budget_prepared_waits_do_not_visit_the_whole_ready_cohort() {
+    tokio::spawn(async {
+        struct CountWrapperVisits {
+            wait: super::CooperativePreparedWait,
+            visits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl std::future::Future for CountWrapperVisits {
+            type Output = ();
+
+            fn poll(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<()> {
+                self.visits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::future::Future::poll(std::pin::Pin::new(&mut self.wait), cx)
+            }
+        }
+        const WAITS: usize = 4096;
+        let visits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inner_polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut deferred = futures::stream::FuturesUnordered::new();
+        for _ in 0..WAITS {
+            let inner_polls = inner_polls.clone();
+            deferred.push(CountWrapperVisits {
+                wait: super::CooperativePreparedWait(Box::pin(std::future::poll_fn(move |_| {
+                    inner_polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    std::task::Poll::Pending
+                }))),
+                visits: visits.clone(),
+            });
+        }
+        // Count visits outside the cooperative wrapper: the original R4 test
+        // counted only inner polls and missed a zero-budget collection scan.
+        let first = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(futures::Stream::poll_next(
+                std::pin::Pin::new(&mut deferred),
+                cx,
+            ))
+        })
+        .await;
+        assert!(first.is_pending());
+        let actual = inner_polls.load(std::sync::atomic::Ordering::Relaxed);
+        let visited = visits.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(actual > 0 && actual < WAITS);
+        assert!(
+            visited < WAITS,
+            "zero-budget wrapper visits scanned the cohort"
+        );
+        // Cargo.lock's FuturesUnordered 0.3.33 yields after two synchronously
+        // self-woken Pending children; this is a dependency behavior check,
+        // not an MPP work quota or a hardcoded Tokio budget size.
+        assert!(visited <= actual + 2);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn control_published_by_prepared_maintenance_precedes_data_and_fences_stale_work() {
+    tokio::spawn(async {
+        let (commands, mut receivers) = reliable_path_command_channels(4);
+        commands
+            .try_enqueue_admitted_frame(stream_data_frame(810, 64), TrafficClass::Throughput)
+            .unwrap();
+        commands
+            .try_enqueue_admitted_frame(stream_data_frame(811, 32), TrafficClass::Throughput)
+            .unwrap();
+        let publish = commands.clone();
+        push_test_prepared_wait(
+            &mut receivers,
+            Box::pin(async move {
+                assert!(
+                    publish
+                        .control
+                        .try_send(super::QueuedReliablePathCommand::new(
+                            ReliablePathCommand::CloseStream(StreamId(810)),
+                            0,
+                            publish.metrics.clone(),
+                            None,
+                        ))
+                        .is_ok()
+                );
+            }),
+        );
+        assert!(matches!(
+            recv_reliable_path_command(&mut receivers).await,
+            Some(ReliablePathCommand::CloseStream(StreamId(810)))
+        ));
+        let live = recv_reliable_path_command(&mut receivers).await.unwrap();
+        assert!(matches!(
+            &live,
+            ReliablePathCommand::SendFrame(Frame::StreamData {
+                stream_id: StreamId(811),
+                ..
+            })
+        ));
+        assert_eq!(
+            commands.pending_bytes(),
+            32,
+            "stale data returned its charge"
+        );
+        receivers.release_pending_command_bytes(reliable_path_command_pending_bytes(&live));
+        assert_eq!(commands.pending_bytes(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn typed_server_datagram_retirement_refuses_queued_custody_and_releases_bytes() {
+    use crate::runtime::path::commands::{ServerDatagramWriteGuard, ServerDatagramWriteOutcome};
+    let (commands, mut receiver) = reliable_path_command_channels(8);
+    let flow_id = crate::protocol::DatagramFlowId(991);
+    let frame = Frame::DatagramData {
+        flow_id,
+        datagram_id: crate::protocol::DatagramId(0),
+        ttl_ms: 1_000,
+        payload: bytes::Bytes::from_static(b"queued response"),
+    };
+    let (guard, receipt) =
+        ServerDatagramWriteGuard::new(std::sync::Arc::new(tokio::sync::Notify::new()));
+    commands
+        .try_reserve_admitted_frame(frame, TrafficClass::RealtimeDatagram)
+        .unwrap()
+        .commit_server_datagram(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+            guard,
+        );
+    commands.retire_server_datagram_flow(flow_id).unwrap();
+    let close = recv_reliable_path_command(&mut receiver).await.unwrap();
+    assert!(
+        matches!(close, ReliablePathCommand::SendFrame(Frame::DatagramClose { flow_id: actual }) if actual == flow_id)
+    );
+    receiver.release_pending_command_bytes(reliable_path_command_pending_bytes(&close));
+    assert!(try_recv_reliable_path_command(&mut receiver).is_none());
+    assert_eq!(
+        receipt.outcome(),
+        Some(ServerDatagramWriteOutcome::NotAdmitted)
+    );
+    assert_eq!(commands.pending_bytes(), 0);
+    assert_eq!(commands.writer_pending_bytes(), 0);
+    commands
+        .try_enqueue_admitted_frame(Frame::Ping { nonce: 991 }, TrafficClass::Control)
+        .unwrap();
+    let ping = recv_reliable_path_command(&mut receiver).await.unwrap();
+    assert!(matches!(
+        ping,
+        ReliablePathCommand::SendFrame(Frame::Ping { nonce: 991 })
+    ));
+    receiver.release_pending_command_bytes(reliable_path_command_pending_bytes(&ping));
+    assert!(commands.terminal_signal().cause().is_none());
 }

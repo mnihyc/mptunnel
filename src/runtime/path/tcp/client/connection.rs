@@ -7,7 +7,7 @@
 use super::super::heartbeat::{TcpCarrierHeartbeat, TcpCarrierHeartbeatClaim};
 use super::super::io::{
     AuthenticatedFrameDisposition, EncryptedTcpWriter,
-    spawn_encrypted_tcp_reader_with_filtered_observer,
+    spawn_encrypted_tcp_reader_with_received_observer,
 };
 use super::super::metrics::TcpMetricPublisher;
 use crate::config::ClientSecurityConfig;
@@ -19,6 +19,7 @@ use crate::runtime::identity::{random_u64, random_u64_sample};
 use crate::runtime::path::client_session::ClientSessionLifecycle;
 use crate::runtime::path::commands::reliable_path_writer_frame_queue;
 use crate::runtime::path::peer_round_trip::{PeerRoundTrip, PeerRoundTripSource};
+use crate::runtime::path::received::PathFrameReceiver;
 use crate::runtime::path::tcp::admission::ClientTcpPathAuthentication;
 use crate::transport::encrypted::{
     EncryptedFramedStream, EncryptedFramedTransportError, TcpClientTlsConfig,
@@ -28,13 +29,12 @@ use crate::transport::tcp_write_admission::TcpWriteAdmission;
 use crate::transport::{CarrierNetworkProvider, CarrierPathIdentity, PathSpec};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
 
 pub(in crate::runtime) struct ClientTcpCarrierConnection {
     pub(in crate::runtime) path_id: PathId,
     pub(in crate::runtime) remote_port: u16,
     pub(in crate::runtime) writer: EncryptedTcpWriter,
-    pub(in crate::runtime) frames: mpsc::Receiver<Result<Frame, EncryptedFramedTransportError>>,
+    pub(in crate::runtime) frames: PathFrameReceiver<EncryptedFramedTransportError>,
     pub(in crate::runtime::path::tcp) heartbeat: Arc<TcpCarrierHeartbeat>,
     pub(in crate::runtime) tcp_metrics: Option<TcpMetricPublisher>,
     pub(super) write_admission: Option<TcpWriteAdmission>,
@@ -267,9 +267,10 @@ pub(in crate::runtime) async fn connect_client_tcp_carrier(
         );
         let observed_lifecycle = session_lifecycle.clone();
         let observed_heartbeat = heartbeat.clone();
-        let frames = spawn_encrypted_tcp_reader_with_filtered_observer(
+        let frames = spawn_encrypted_tcp_reader_with_received_observer(
             reader,
             reliable_path_writer_frame_queue(mux_limits),
+            codec_limits.max_payload_bytes,
             move |frame| {
                 #[cfg(feature = "lab-diagnostics")]
                 if let Frame::StreamData {

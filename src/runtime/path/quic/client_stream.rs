@@ -61,6 +61,10 @@ pub(super) async fn run_client_udp_stream(
             let _ = udp_path_finish_stream(&mut send).await;
             return;
         }
+        // Priority and deferred-input shortcuts can finish synchronously and
+        // continue before the asynchronous command receiver. Cooperate here,
+        // between writer runs, while every queued command retains its owner.
+        tokio::task::coop::consume_budget().await;
         if let Some(input) = deferred_input.take() {
             commands.withdraw_writer_ready();
             if input.as_ref().is_err_and(udp_path_input_finished) {

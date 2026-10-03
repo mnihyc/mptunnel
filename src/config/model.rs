@@ -1362,9 +1362,11 @@ fn route_egress_contains_mpp(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionConfig {
-    /// Absolute Product resource-lifetime ceiling for carrierless stream
-    /// retention and graceful TCP carrier retirement. Healthy idle streams do
-    /// not consume it.
+    /// Absolute lifetime ceiling for carrierless flow retention and graceful
+    /// TCP carrier retirement. Also sets each server-created reverse UDP
+    /// message's lifetime from target receive, independently of detached-flow
+    /// retention. Response lifetime continues with live carriers; retries and
+    /// reattachment do not renew a response deadline.
     pub retention_timeout: Duration,
 }
 

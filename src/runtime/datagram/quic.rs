@@ -1,26 +1,40 @@
-//! QUIC datagram path selection, pacing, and failover.
+//! QUIC datagram path selection, native admission, and failover.
 
+#[cfg(test)]
 use super::DatagramSessionEvent;
 use super::UDP_PATH_HANDSHAKE_TIMEOUT;
+#[cfg(test)]
 use super::association::DatagramPathSend;
+use super::association::DatagramRoutePurpose;
 #[cfg(test)]
 use super::association::runtime_error_is_datagram_response_timeout;
+#[cfg(test)]
 use super::policy::{DatagramPathSendError, datagram_remaining_ttl_ms};
-use super::quic_session::{UdpDatagramClientSession, open_udp_datagram_session_on_path};
+use super::quic_session::UdpDatagramClientSession;
+#[cfg(test)]
+use super::quic_session::open_udp_datagram_session_on_path;
 use crate::model::capacity::{QUIC_PERSISTENT_CONGESTION_THRESHOLD, QUIC_TIMER_GRANULARITY};
+#[cfg(test)]
 use crate::model::path::{CarrierPathInstanceId, RelayPathKey};
+#[cfg(test)]
 use crate::model::timing::default_transport_pto;
-use crate::protocol::{DatagramFlowId, DatagramId, Frame, UnderlayProtocol};
+use crate::protocol::{DatagramFlowId, DatagramId};
+#[cfg(test)]
+use crate::protocol::{Frame, UnderlayProtocol};
+#[cfg(test)]
 use crate::runtime::error::RuntimeError;
 use crate::runtime::path::model::{
     UdpPathRuntimeModel, path_is_endpoint_only, udp_observation_has_datagram_feedback,
 };
+#[cfg(test)]
 use crate::runtime::path::quic::client::{ClientUdpErrorDisposition, client_udp_error_disposition};
 use crate::runtime::path::{ClientPathContext, RelayPathLoadLease, UdpPathCandidate};
 use crate::scheduler::{PathSnapshot, path_is_backup, path_within_adaptive_lead_hysteresis};
 use crate::transport::RateHint;
 use std::collections::{HashMap, HashSet};
+#[cfg(test)]
 use std::future::Future;
+#[cfg(test)]
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
@@ -55,40 +69,20 @@ fn udp_association_candidate_order(
 
 pub(in crate::runtime) struct UdpDatagramAssociationPath {
     pub(in crate::runtime) session: UdpDatagramClientSession,
-    pub(in crate::runtime) pacer: UdpDatagramPacer,
     _load_lease: RelayPathLoadLease,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(in crate::runtime) struct UdpDatagramPacer {
-    pub(in crate::runtime) next_send_at: Instant,
-}
-
-impl UdpDatagramPacer {
-    fn new() -> Self {
-        Self {
-            next_send_at: Instant::now(),
-        }
-    }
-
-    pub(in crate::runtime) fn ready_at(self) -> Instant {
-        self.next_send_at
-    }
-
-    pub(in crate::runtime) async fn wait_for_send(
-        &mut self,
-        model: UdpPathRuntimeModel,
-        payload_bytes: usize,
-    ) {
-        let now = Instant::now();
-        if self.next_send_at > now {
-            tokio::time::sleep(self.next_send_at.duration_since(now)).await;
-        }
-        self.next_send_at = Instant::now() + model.pacing_interval(payload_bytes);
-    }
-}
-
 impl UdpDatagramClientAssociation {
+    pub(super) fn invalidate_rtt_sample(
+        &mut self,
+        flow_id: DatagramFlowId,
+        datagram_id: DatagramId,
+    ) {
+        for path in &mut self.paths {
+            path.session.invalidate_rtt_sample(flow_id, datagram_id);
+        }
+    }
+
     pub(in crate::runtime) fn new(context: ClientPathContext) -> Self {
         Self {
             context,
@@ -98,6 +92,7 @@ impl UdpDatagramClientAssociation {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn send_to_path_index(
         &mut self,
         path_index: usize,
@@ -144,6 +139,7 @@ impl UdpDatagramClientAssociation {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) fn feedback_timeout(&self, path_index: usize, ttl_ms: u32) -> Duration {
         self.context
             .udp_path_runtime_model(path_index, ttl_ms)
@@ -156,15 +152,58 @@ impl UdpDatagramClientAssociation {
         payload_bytes: usize,
         ttl_ms: u32,
     ) -> Vec<UdpPathCandidate> {
+        self.ranked_path_candidates_for_purpose(
+            payload_bytes,
+            ttl_ms,
+            DatagramRoutePurpose::Payload,
+        )
+    }
+
+    pub(super) fn ranked_path_candidates_for_purpose(
+        &mut self,
+        payload_bytes: usize,
+        ttl_ms: u32,
+        purpose: DatagramRoutePurpose,
+    ) -> Vec<UdpPathCandidate> {
         self.prune_suppressed_paths();
+        self.ranked_path_candidates_using(payload_bytes, ttl_ms, purpose, &|path_index| {
+            self.paths
+                .iter()
+                .any(|path| path.session.path_index == path_index)
+        })
+    }
+
+    pub(super) fn ranked_path_candidates_with_open(
+        &mut self,
+        payload_bytes: usize,
+        ttl_ms: u32,
+        has_open: &dyn Fn(usize) -> bool,
+        purpose: DatagramRoutePurpose,
+    ) -> Vec<UdpPathCandidate> {
+        self.prune_suppressed_paths();
+        self.ranked_path_candidates_using(payload_bytes, ttl_ms, purpose, has_open)
+    }
+
+    fn ranked_path_candidates_using(
+        &self,
+        payload_bytes: usize,
+        ttl_ms: u32,
+        purpose: DatagramRoutePurpose,
+        has_open: &dyn Fn(usize) -> bool,
+    ) -> Vec<UdpPathCandidate> {
         let candidates = self
             .context
             .ordered_udp_path_candidates_for_ttl(payload_bytes, ttl_ms);
         let mut attempted = HashSet::new();
         let mut ranked = Vec::with_capacity(candidates.len());
-        while let Some(path_index) =
-            self.select_path_candidate(&candidates, &attempted, payload_bytes, ttl_ms)
-        {
+        while let Some(path_index) = self.select_path_candidate_with_open(
+            &candidates,
+            &attempted,
+            payload_bytes,
+            ttl_ms,
+            purpose,
+            has_open,
+        ) {
             attempted.insert(path_index);
             if let Some(candidate) = candidates
                 .iter()
@@ -176,6 +215,7 @@ impl UdpDatagramClientAssociation {
         ranked
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) async fn close(&mut self) -> Result<(), RuntimeError> {
         let mut close_error = None;
         while let Some(mut path) = self.paths.pop() {
@@ -192,10 +232,12 @@ impl UdpDatagramClientAssociation {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) fn has_open_path(&self) -> bool {
         !self.paths.is_empty()
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) async fn next_frame(
         &mut self,
     ) -> Result<(usize, Result<Frame, RuntimeError>), RuntimeError> {
@@ -218,6 +260,7 @@ impl UdpDatagramClientAssociation {
         Ok(event)
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) async fn handle_frame(
         &mut self,
         path_index: usize,
@@ -250,6 +293,7 @@ impl UdpDatagramClientAssociation {
         result
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) async fn acknowledge(
         &mut self,
         path_index: usize,
@@ -268,6 +312,7 @@ impl UdpDatagramClientAssociation {
         self.paths.iter().any(|path| path.session.has_flow(flow_id))
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) async fn handle_receive_error(
         &mut self,
         path_index: usize,
@@ -287,12 +332,36 @@ impl UdpDatagramClientAssociation {
         disposition
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) fn select_path_candidate(
         &self,
         candidates: &[UdpPathCandidate],
         attempted: &HashSet<usize>,
         payload_bytes: usize,
         ttl_ms: u32,
+    ) -> Option<usize> {
+        self.select_path_candidate_with_open(
+            candidates,
+            attempted,
+            payload_bytes,
+            ttl_ms,
+            DatagramRoutePurpose::Payload,
+            &|path_index| {
+                self.paths
+                    .iter()
+                    .any(|path| path.session.path_index == path_index)
+            },
+        )
+    }
+
+    fn select_path_candidate_with_open(
+        &self,
+        candidates: &[UdpPathCandidate],
+        attempted: &HashSet<usize>,
+        payload_bytes: usize,
+        ttl_ms: u32,
+        purpose: DatagramRoutePurpose,
+        has_open: &dyn Fn(usize) -> bool,
     ) -> Option<usize> {
         let now = Instant::now();
         let freshness_budget_ms = f64::from(ttl_ms);
@@ -301,12 +370,7 @@ impl UdpDatagramClientAssociation {
             .enumerate()
             .filter(|(_, candidate)| !attempted.contains(&candidate.path_index))
             .filter_map(|(rank, candidate)| {
-                let open_ready_at = self
-                    .paths
-                    .iter()
-                    .find(|path| path.session.path_index == candidate.path_index)
-                    .map(|path| path.pacer.ready_at());
-                let has_open_session = open_ready_at.is_some();
+                let has_open_session = has_open(candidate.path_index);
                 let eta_ms = self.context.udp_path_eta_for_ttl(
                     candidate.path_index,
                     payload_bytes,
@@ -316,13 +380,14 @@ impl UdpDatagramClientAssociation {
                 let model = self
                     .context
                     .udp_path_runtime_model(candidate.path_index, ttl_ms)?;
-                if !model.accepts_payload(payload_bytes) {
+                if purpose == DatagramRoutePurpose::Payload && !model.accepts_payload(payload_bytes)
+                {
                     return None;
                 }
                 let snapshot = self.context.udp_path_snapshot(candidate.path_index)?;
-                let ready_at = open_ready_at.unwrap_or(now);
-                let ready_delay_ms = ready_at.saturating_duration_since(now).as_secs_f64() * 1000.0;
-                let completion_ms = eta_ms + ready_delay_ms;
+                // Native queue/backpressure is the admission authority. There is
+                // no independent Product pacing deadline to add to this ETA.
+                let completion_ms = eta_ms;
                 (completion_ms <= freshness_budget_ms).then_some(UdpAssociationCandidateScore {
                     path_index: candidate.path_index,
                     completion_ms,
@@ -452,6 +517,7 @@ impl UdpDatagramClientAssociation {
             || path.metadata.initial_rate != RateHint::Unknown
     }
 
+    #[cfg(test)]
     async fn send_to_path(
         &mut self,
         path_index: usize,
@@ -464,6 +530,7 @@ impl UdpDatagramClientAssociation {
             payload,
             setup_deadline: fallback_deadline,
             product_deadline,
+            allow_rtt_sample,
             has_unattempted_alternative,
         } = send;
         let ttl_ms = datagram_remaining_ttl_ms(product_deadline);
@@ -497,24 +564,16 @@ impl UdpDatagramClientAssociation {
             let path = self.paths.get_mut(position).ok_or_else(|| {
                 DatagramPathSendError::runtime(RuntimeError::NoSchedulableUdpPath)
             })?;
-            if tokio::time::timeout_at(
-                fallback_deadline,
-                path.pacer.wait_for_send(model, payload.len()),
-            )
-            .await
-            .is_err()
-            {
-                return Err(DatagramPathSendError::Timeout);
-            }
             let result = path
                 .session
-                .send_to(
+                .send_to_with_sampling(
                     target,
                     flow_id,
                     datagram_id,
                     payload,
                     fallback_deadline,
                     product_deadline,
+                    allow_rtt_sample,
                 )
                 .await;
             let observation = path.session.take_feedback_observation();
@@ -540,6 +599,7 @@ impl UdpDatagramClientAssociation {
         }
     }
 
+    #[cfg(test)]
     async fn ensure_path_session(
         &mut self,
         path_index: usize,
@@ -572,12 +632,12 @@ impl UdpDatagramClientAssociation {
         }
         self.paths.push(UdpDatagramAssociationPath {
             session,
-            pacer: UdpDatagramPacer::new(),
             _load_lease: load_lease,
         });
         Ok(self.paths.len() - 1)
     }
 
+    #[cfg(test)]
     fn remove_path(&mut self, path_index: usize) -> Option<CarrierPathInstanceId> {
         let position = self
             .paths
@@ -613,3 +673,7 @@ pub(in crate::runtime) fn udp_datagram_path_open_timeout(
         .min(UDP_PATH_HANDSHAKE_TIMEOUT)
         .min(ttl_timeout)
 }
+
+#[cfg(test)]
+#[path = "tests_quic.rs"]
+mod tests;

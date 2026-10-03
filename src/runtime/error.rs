@@ -16,6 +16,8 @@ use crate::transport::udp::UdpTransportError;
 #[derive(Debug)]
 pub enum RuntimeError {
     Io(std::io::Error),
+    /// One immutable target-establishment failure shared by admitted UDP waiters.
+    SharedDatagramTargetOpen(std::sync::Arc<RuntimeError>),
     Tcp(TcpTransportError),
     Udp(UdpTransportError),
     Encrypted(EncryptedFramedTransportError),
@@ -45,6 +47,7 @@ pub enum RuntimeError {
     PathOpenTimedOut,
     PathHeartbeatTimeout,
     DatagramResponseTimedOut,
+    DatagramAdmissionRefused(&'static str),
     SenderServiceBlocked,
     ReliablePathSessionClosed,
     ReliablePathAttachmentRefused,
@@ -213,6 +216,7 @@ impl std::fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(err) => write!(f, "{err}"),
+            Self::SharedDatagramTargetOpen(err) => write!(f, "{err}"),
             Self::Tcp(err) => write!(f, "{err}"),
             Self::Udp(err) => write!(f, "{err}"),
             Self::Encrypted(err) => write!(f, "{err}"),
@@ -262,6 +266,7 @@ impl std::fmt::Display for RuntimeError {
             Self::PathOpenTimedOut => write!(f, "path stream open timed out"),
             Self::PathHeartbeatTimeout => write!(f, "TCP path heartbeat timed out"),
             Self::DatagramResponseTimedOut => write!(f, "datagram response timed out"),
+            Self::DatagramAdmissionRefused(reason) => write!(f, "datagram not admitted: {reason}"),
             Self::SenderServiceBlocked => {
                 write!(f, "sender service has no currently admissible path")
             }
@@ -313,6 +318,7 @@ impl std::error::Error for RuntimeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
+            Self::SharedDatagramTargetOpen(err) => Some(err.as_ref()),
             Self::Tcp(err) => Some(err),
             Self::Udp(err) => Some(err),
             Self::Encrypted(err) => Some(err),
@@ -339,6 +345,7 @@ impl std::error::Error for RuntimeError {
             | Self::PathOpenTimedOut
             | Self::PathHeartbeatTimeout
             | Self::DatagramResponseTimedOut
+            | Self::DatagramAdmissionRefused(_)
             | Self::SenderServiceBlocked
             | Self::ReliablePathSessionClosed
             | Self::ReliablePathAttachmentRefused

@@ -18,7 +18,8 @@ mod writer;
 
 use self::datagram::ClientTcpDatagramOpenCancellation;
 pub(in crate::runtime) use self::datagram::{
-    ClientTcpDatagramAttachment, ClientTcpDatagramInbound,
+    ClientTcpDatagramAttachment, ClientTcpDatagramInbound, ClientTcpDatagramInboundOwner,
+    ClientTcpDatagramWriteError,
 };
 use self::session::{
     apply_authenticated_readiness_to_startup_evidence, connect_client_tcp_path,
@@ -231,6 +232,13 @@ impl ClientTcpPathSessionHandle {
                 retiring_predecessor: None,
             })),
         }
+    }
+
+    /// Exact local encoder limits for this immutable configured member. Used
+    /// by bounded datagram feedback accumulation; MuxLimits alone omits the
+    /// maximum encoded frame size and cannot reconstruct this ceiling.
+    pub(in crate::runtime) fn datagram_codec_limits(&self) -> crate::protocol::codec::CodecLimits {
+        self.runtime.codec_limits
     }
 
     async fn complete_session_operation<T>(

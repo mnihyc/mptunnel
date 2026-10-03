@@ -1,36 +1,38 @@
 //! One QUIC carrier session for product datagram request/response.
 
-use super::policy::{DatagramPathSendError, datagram_remaining_ttl_ms};
+use super::policy::{DatagramLocalRefusal, DatagramPathSendError, datagram_remaining_ttl_ms};
 use super::{
     DatagramClientFlow, DatagramSessionEvent, ReceivedDatagram, SentDatagram, SentDatagramEvidence,
     datagram_feedback_range, datagram_id_is_in_ranges,
 };
 use crate::config::ClientSecurityConfig;
-use crate::model::capacity::{PathRateSample, QUIC_TIMER_GRANULARITY};
 use crate::model::path::CarrierPathInstanceId;
 use crate::mux::MuxLimits;
 use crate::protocol::codec::CodecLimits;
 use crate::protocol::{
-    DatagramFlowId, DatagramId, Frame, OffsetRange, PathId, PathMetricDirection, PathMetrics,
-    PathUsage, SessionId, TargetAddr, UnderlayProtocol,
+    DatagramFlowId, DatagramId, Frame, OffsetRange, PathId, PathUsage, SessionId, TargetAddr,
+    UnderlayProtocol,
 };
 use crate::runtime::error::RuntimeError;
 use crate::runtime::identity::random_session_id;
 #[cfg(test)]
 use crate::runtime::identity::random_u64;
+#[cfg(test)]
+use crate::runtime::path::ClientPathContext;
 use crate::runtime::path::commands::reliable_stream_frame_queue;
 use crate::runtime::path::model::UdpDatagramPathObservation;
 use crate::runtime::path::quic::client::{
     ClientUdpDatagramStream, ClientUdpPathSessionHandle, ClientUdpPathSessionRuntime,
 };
-use crate::runtime::path::quic::io::{udp_path_finish_stream, udp_path_write_frame};
-use crate::runtime::path::{
-    ClientPathContext, ClientPathHealth, ClientPathHealthRecord, ClientPathState,
+use crate::runtime::path::quic::io::{
+    udp_path_finish_stream, udp_path_try_write_datagram_frame, udp_path_write_frame,
 };
+use crate::runtime::path::{ClientPathHealth, ClientPathHealthRecord, ClientPathState};
 use crate::runtime::peer_status::{PeerStatusBroker, PeerStatusSnapshotSource};
 #[cfg(test)]
 use crate::transport::SystemCarrierNetworkProvider;
 use crate::transport::encrypted::TcpClientTlsConfig;
+use crate::transport::quic::NativeDatagramAdmission;
 use crate::transport::{CarrierNetworkProvider, CarrierPathIdentity, PathSpec};
 use bytes::Bytes;
 use std::time::{Duration, Instant};
@@ -39,7 +41,8 @@ use std::time::{Duration, Instant};
 use crate::lab_diagnostics::lab_diagnostic;
 
 pub(in crate::runtime) struct UdpDatagramClientSession {
-    path_session: ClientUdpPathSessionHandle,
+    // Retain the exact native owner until this diagnostic stream is dropped.
+    _path_session: ClientUdpPathSessionHandle,
     stream: ClientUdpDatagramStream,
     flows: Vec<DatagramClientFlow>,
     mux_limits: MuxLimits,
@@ -51,14 +54,16 @@ pub(in crate::runtime) struct UdpDatagramClientSession {
 }
 
 impl UdpDatagramClientSession {
+    #[cfg(test)]
     pub(in crate::runtime) fn path_instance_id(&self) -> CarrierPathInstanceId {
         self.stream.path_instance_id
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) fn error_settlement_owner(
         &self,
     ) -> (ClientUdpPathSessionHandle, CarrierPathInstanceId) {
-        (self.path_session.clone(), self.stream.path_instance_id)
+        (self._path_session.clone(), self.stream.path_instance_id)
     }
 
     #[cfg(test)]
@@ -171,7 +176,7 @@ impl UdpDatagramClientSession {
         let stream = path_session.open_datagram_stream(open_deadline).await?;
         let path_id = stream.path_id;
         Ok(Self {
-            path_session,
+            _path_session: path_session,
             stream,
             flows: Vec::new(),
             mux_limits,
@@ -192,7 +197,33 @@ impl UdpDatagramClientSession {
         fallback_deadline: tokio::time::Instant,
         product_deadline: tokio::time::Instant,
     ) -> Result<(), DatagramPathSendError> {
-        // Carrier acquisition/pacing may have consumed the last local lifetime.
+        self.send_to_with_sampling(
+            target,
+            flow_id,
+            datagram_id,
+            payload,
+            fallback_deadline,
+            product_deadline,
+            true,
+        )
+        .await
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one exact request includes distinct setup and payload deadlines plus RTT eligibility"
+    )]
+    pub(in crate::runtime) async fn send_to_with_sampling(
+        &mut self,
+        target: TargetAddr,
+        flow_id: DatagramFlowId,
+        datagram_id: DatagramId,
+        payload: Bytes,
+        fallback_deadline: tokio::time::Instant,
+        product_deadline: tokio::time::Instant,
+        allow_rtt_sample: bool,
+    ) -> Result<(), DatagramPathSendError> {
+        // Carrier acquisition may have consumed the last local lifetime.
         if product_deadline <= tokio::time::Instant::now() {
             return Err(DatagramPathSendError::Timeout);
         }
@@ -230,19 +261,23 @@ impl UdpDatagramClientSession {
                 sent_at: request_started_at,
                 bytes: request_len,
                 ttl: Duration::from_millis(u64::from(ttl_ms)),
+                sample_rtt: false,
             },
         );
         match tokio::time::timeout_at(
             fallback_deadline,
-            udp_path_write_frame(
+            udp_path_try_write_datagram_frame(
                 &mut self.stream.send,
                 &frame,
                 self.stream.runtime.codec_limits,
+                product_deadline,
             ),
         )
         .await
         {
-            Ok(Ok(())) => {
+            Ok(Ok(NativeDatagramAdmission::Admitted)) => {
+                self.sent_datagrams
+                    .set_rtt_sample(&request_key, allow_rtt_sample);
                 #[cfg(feature = "lab-diagnostics")]
                 lab_diagnostic(
                     "udp_datagram_request_written",
@@ -251,6 +286,17 @@ impl UdpDatagramClientSession {
                         self.path_id.0, self.path_index, flow_id.0, datagram_id.0, request_len,
                     ),
                 );
+            }
+            Ok(Ok(outcome)) => {
+                self.sent_datagrams.remove(&request_key);
+                let reason = match outcome {
+                    NativeDatagramAdmission::Blocked => DatagramLocalRefusal::QueuePressure,
+                    NativeDatagramAdmission::QueueTooSmall => DatagramLocalRefusal::QueueTooSmall,
+                    NativeDatagramAdmission::TooLarge => DatagramLocalRefusal::PacketTooLarge,
+                    NativeDatagramAdmission::Expired => return Err(DatagramPathSendError::Timeout),
+                    NativeDatagramAdmission::Admitted => unreachable!("handled above"),
+                };
+                return Err(DatagramPathSendError::NotAdmitted(reason));
             }
             Ok(Err(err)) => {
                 self.sent_datagrams.remove(&request_key);
@@ -262,6 +308,15 @@ impl UdpDatagramClientSession {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn invalidate_rtt_sample(
+        &mut self,
+        flow_id: DatagramFlowId,
+        datagram_id: DatagramId,
+    ) {
+        self.sent_datagrams
+            .set_rtt_sample(&(flow_id, datagram_id), false);
     }
 
     pub(in crate::runtime) async fn next_frame(&mut self) -> Result<Frame, RuntimeError> {
@@ -279,7 +334,12 @@ impl UdpDatagramClientSession {
         match frame {
             Frame::DatagramFeedback { flow_id, received } => {
                 self.handle_datagram_feedback(flow_id, &received)?;
-                Ok(DatagramSessionEvent::Feedback { flow_id, received })
+                Ok(DatagramSessionEvent::Feedback {
+                    #[cfg(test)]
+                    flow_id,
+                    #[cfg(test)]
+                    received,
+                })
             }
             Frame::DatagramData {
                 flow_id,
@@ -298,13 +358,14 @@ impl UdpDatagramClientSession {
                 Ok(DatagramSessionEvent::Received(ReceivedDatagram {
                     flow_id,
                     datagram_id,
+                    #[cfg(test)]
                     expires_at: tokio::time::Instant::now()
                         + Duration::from_millis(u64::from(ttl_ms)),
                     payload,
                 }))
             }
             Frame::PathMetrics { metrics } if metrics.path_id == self.path_id => {
-                self.observe_remote_path_metrics(metrics);
+                // Detached peer diagnostics are not local request receipts.
                 Ok(DatagramSessionEvent::Control)
             }
             Frame::PathStatus {
@@ -447,6 +508,9 @@ impl UdpDatagramClientSession {
                             usage,
                         )?;
                     }
+                    frame @ Frame::DatagramFeedback { .. } => {
+                        self.handle_frame(frame).await?;
+                    }
                     Frame::SessionReady => {}
                     Frame::SessionClose { reason } => {
                         let reason = self.stream.runtime.state.session_lifecycle().retire(reason);
@@ -462,6 +526,7 @@ impl UdpDatagramClientSession {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) fn take_feedback_observation(
         &mut self,
     ) -> Option<UdpDatagramPathObservation> {
@@ -473,93 +538,70 @@ impl UdpDatagramClientSession {
         flow_id: DatagramFlowId,
         ranges: &[OffsetRange],
     ) -> Result<(), RuntimeError> {
-        let now = Instant::now();
-        let lost = self.expire_datagrams_without_feedback(now);
-        let feedback_keys = self
-            .sent_datagrams
-            .keys()
-            .copied()
-            .filter(|(pending_flow_id, datagram_id)| {
-                *pending_flow_id == flow_id && datagram_id_is_in_ranges(*datagram_id, ranges)
-            })
-            .collect::<Vec<_>>();
-
-        for key in feedback_keys {
-            if let Some(sent) = self.sent_datagrams.remove(&key) {
-                self.observe_datagram_feedback(sent, now, lost);
-            }
-        }
+        self.last_feedback_observation = retire_datagram_feedback_observation(
+            &mut self.sent_datagrams,
+            &mut self.last_datagram_rtt,
+            flow_id,
+            ranges,
+            Instant::now(),
+        );
         Ok(())
-    }
-
-    fn observe_remote_path_metrics(&mut self, metrics: PathMetrics) {
-        self.last_feedback_observation = remote_path_metrics_observation(metrics);
     }
 
     fn expire_datagrams_without_feedback(&mut self, now: Instant) -> u64 {
         self.sent_datagrams.expire(now)
     }
-
-    fn observe_datagram_feedback(&mut self, sent: SentDatagram, now: Instant, lost: u64) {
-        let rtt = now.duration_since(sent.sent_at).max(QUIC_TIMER_GRANULARITY);
-        let jitter = self
-            .last_datagram_rtt
-            .map(|previous| previous.abs_diff(rtt))
-            .unwrap_or(Duration::ZERO);
-        self.last_datagram_rtt = Some(rtt);
-        let delivered = 1_u64;
-        let total = delivered.saturating_add(lost).max(1);
-        self.last_feedback_observation = Some(UdpDatagramPathObservation {
-            rtt,
-            jitter,
-            loss_rate: Some(lost as f64 / total as f64),
-            rate_sample: PathRateSample::new(sent.bytes as u64, rtt),
-            rate_sample_expires_at: None,
-        });
-    }
 }
 
-fn remote_path_metrics_observation(metrics: PathMetrics) -> Option<UdpDatagramPathObservation> {
-    remote_path_metrics_observation_at(metrics, Instant::now())
-}
-
-fn remote_path_metrics_observation_at(
-    metrics: PathMetrics,
-    received_at: Instant,
+/// Retire every covered identity, including ambiguously attributed attempts.
+/// Timing is a separate optional observation of one uniquely attributable send.
+/// A missing Product receipt is censored evidence, not native packet loss, and
+/// one message's bytes/elapsed cannot establish available path capacity.
+pub(super) fn retire_datagram_feedback_observation(
+    sent_datagrams: &mut SentDatagramEvidence,
+    last_datagram_rtt: &mut Option<Duration>,
+    flow_id: DatagramFlowId,
+    ranges: &[OffsetRange],
+    now: Instant,
 ) -> Option<UdpDatagramPathObservation> {
-    // A peer's server-to-client sender sample describes the response
-    // direction. It cannot become local client-to-server path evidence merely
-    // because it arrived on this association. Peer diagnostics retain that
-    // independent direction; only a same-direction advisory can supplement
-    // local request feedback here.
-    if metrics.direction != PathMetricDirection::ClientToServer {
-        return None;
+    // Preserve the evidence lifetime. Expiry does not revoke the caller's
+    // independent logical ACK retirement, and is not a loss observation.
+    sent_datagrams.expire(now);
+    let feedback_keys = sent_datagrams
+        .keys()
+        .copied()
+        .filter(|(pending_flow_id, datagram_id)| {
+            *pending_flow_id == flow_id && datagram_id_is_in_ranges(*datagram_id, ranges)
+        })
+        .collect::<Vec<_>>();
+    let mut latest = None;
+    for key in feedback_keys {
+        if let Some(sent) = sent_datagrams.remove(&key)
+            && sent.sample_rtt
+            && sent.sent_at <= now
+        {
+            let order = (sent.sent_at, key.0.0, key.1.0);
+            if latest.is_none_or(|(previous_order, _)| order > previous_order) {
+                latest = Some((order, sent));
+            }
+        }
     }
-    let srtt = Duration::from_micros(u64::from(metrics.srtt_us.max(1)));
-    let rate_sample = (metrics.rate_observed
-        && metrics.has_ack_derived_data_sample
-        && metrics.data_sample_count > 0
-        && metrics.data_sample_bytes > 0
-        && metrics.rate_valid_for_us > 0)
-        .then(|| PathRateSample::new(metrics.delivery_rate_bps.max(8) / 8, Duration::from_secs(1)))
-        .flatten();
-    let rate_sample_expires_at = rate_sample.map(|_| {
-        received_at
-            .checked_add(Duration::from_micros(metrics.rate_valid_for_us))
-            .unwrap_or(received_at)
-    });
+    let (_, sent) = latest?;
+    let rtt = now.duration_since(sent.sent_at);
+    let jitter = last_datagram_rtt
+        .map(|previous| previous.abs_diff(rtt))
+        .unwrap_or(Duration::ZERO);
+    *last_datagram_rtt = Some(rtt);
     Some(UdpDatagramPathObservation {
-        rtt: srtt,
-        jitter: Duration::from_micros(u64::from(metrics.jitter_us)),
-        loss_rate: metrics
-            .loss_observed
-            .then(|| (f64::from(metrics.loss_ppm) / 1_000_000.0).clamp(0.0, 1.0)),
-        rate_sample,
-        rate_sample_expires_at,
+        rtt,
+        jitter,
+        loss_rate: None,
+        rate_sample: None,
+        rate_sample_expires_at: None,
     })
 }
 
-fn apply_client_udp_datagram_path_status(
+pub(super) fn apply_client_udp_datagram_path_status(
     state: &ClientPathState,
     path_index: usize,
     path_instance_id: CarrierPathInstanceId,
@@ -587,6 +629,7 @@ fn apply_client_udp_datagram_path_status(
 mod tests;
 
 /// Opens the QUIC path stream and records only carrier-open latency here.
+#[cfg(test)]
 pub(super) async fn open_udp_datagram_session_on_path(
     context: &ClientPathContext,
     path_index: usize,

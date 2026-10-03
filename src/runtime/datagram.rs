@@ -16,17 +16,29 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod association;
+// Retained route and payload ownership used by the active Product actor.
 mod edge;
+mod owned_evidence;
+mod owned_payload;
+mod owned_routes;
 mod policy;
 mod quic;
 mod quic_session;
 mod server;
+// Response settlement and source waits belong to the duplex flow owner.
+mod response_ledger;
+mod response_owner;
 mod tcp;
+#[cfg(test)]
 mod tcp_session;
 
 pub(super) use association::DatagramClientAssociation;
 #[cfg(test)]
 pub(super) use association::DatagramClientReceive;
+#[cfg(test)]
+pub(super) use association::DatagramClientSendOutcome as OwnedDatagramSendOutcome;
+#[cfg(test)]
+pub(super) use association::owned::{OwnedDatagramAssociation, OwnerEvent};
 pub(super) use edge::{
     UdpEdgeCompletion, UdpEdgeLane, UdpEdgeRequest, close_udp_edge_lanes,
     dispatch_udp_edge_request_with_idle_timeout, finish_udp_edge_completion,
@@ -63,6 +75,7 @@ pub(super) struct DatagramClientFlow {
 pub(super) struct ReceivedDatagram {
     pub(super) flow_id: DatagramFlowId,
     pub(super) datagram_id: DatagramId,
+    #[cfg(test)]
     pub(super) expires_at: tokio::time::Instant,
     pub(super) payload: Bytes,
 }
@@ -70,7 +83,9 @@ pub(super) struct ReceivedDatagram {
 pub(super) enum DatagramSessionEvent {
     Control,
     Feedback {
+        #[cfg(test)]
         flow_id: DatagramFlowId,
+        #[cfg(test)]
         received: Vec<OffsetRange>,
     },
     Received(ReceivedDatagram),
@@ -82,6 +97,7 @@ pub(super) struct SentDatagram {
     pub(super) sent_at: Instant,
     pub(super) bytes: usize,
     pub(super) ttl: Duration,
+    pub(super) sample_rtt: bool,
 }
 
 pub(super) struct SentDatagramEvidence {
@@ -123,6 +139,12 @@ impl SentDatagramEvidence {
                 break;
             };
             self.remove(&oldest);
+        }
+    }
+
+    pub(super) fn set_rtt_sample(&mut self, key: &(DatagramFlowId, DatagramId), sample: bool) {
+        if let Some(sent) = self.entries.get_mut(key) {
+            sent.sample_rtt = sample;
         }
     }
 
@@ -313,7 +335,12 @@ async fn client_udp_datagram_round_trip_with_limits(
         Err(_) => "send_error",
     });
     send.map_err(|err| match err {
-        policy::DatagramPathSendError::Runtime(source) => source,
+        policy::DatagramPathSendError::Runtime(source)
+        | policy::DatagramPathSendError::EmissionUncertain(source) => source,
+        policy::DatagramPathSendError::NotAdmitted(reason) => {
+            RuntimeError::DatagramAdmissionRefused(reason.description())
+        }
+        #[cfg(test)]
         policy::DatagramPathSendError::UdpPathOpen(source) => source,
         policy::DatagramPathSendError::PayloadLimitExceeded { limit } => {
             RuntimeError::Datagram(DatagramError::PayloadTooLarge {

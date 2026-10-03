@@ -4,8 +4,8 @@
 //! proof freshness, and serialized setup budgets without observing a carrier.
 
 use super::capacity::{
-    QUIC_MAX_ACK_DELAY, QUIC_PERSISTENT_CONGESTION_THRESHOLD, QUIC_TIMER_GRANULARITY,
-    RELIABLE_INITIAL_RTT,
+    DATAGRAM_FEEDBACK_DELAY_BUDGET, QUIC_MAX_ACK_DELAY, QUIC_PERSISTENT_CONGESTION_THRESHOLD,
+    QUIC_TIMER_GRANULARITY, RELIABLE_INITIAL_RTT, TRANSPORT_TIMER_GRANULARITY,
 };
 use crate::protocol::UnderlayProtocol;
 use crate::scheduler::PathSnapshot;
@@ -194,6 +194,21 @@ impl ReliableDataAckGapTiming {
         }
         Some(self.fallback_at)
     }
+}
+
+/// One peer-round-trip opportunity for an already-created datagram response.
+/// The route owner selects this paired MPP peer timing; a split TCP near-leg
+/// estimate cannot be substituted. This opens an alternate-member opportunity,
+/// not a loss/health declaration or a request-to-target processing timeout.
+/// Capture the interval once; the owner applies its actual admission timestamp
+/// and immutable response deadline. Product feedback is independent of QUIC ACK
+/// delay tuning, while retaining the existing variation and granularity floors.
+pub(crate) fn datagram_response_opportunity(peer: PeerTiming) -> Duration {
+    let srtt_ms = peer.srtt_ms().max(1.0);
+    let rttvar_ms = peer.rttvar_ms().max(srtt_ms / 8.0);
+    let srtt = Duration::from_secs_f64(srtt_ms / 1000.0);
+    let rttvar = Duration::from_secs_f64(rttvar_ms / 1000.0);
+    srtt + (rttvar * 4).max(TRANSPORT_TIMER_GRANULARITY) + DATAGRAM_FEEDBACK_DELAY_BUDGET
 }
 
 pub(crate) fn transport_pto_from_ms(srtt_ms: f64, rttvar_ms: f64) -> Duration {

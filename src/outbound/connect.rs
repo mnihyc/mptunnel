@@ -820,7 +820,95 @@ pub enum OutboundUdpSocket {
     Socks5(Socks5UdpAssociation),
 }
 
+/// Borrowed I/O directions retain one socket and, for SOCKS5, one control
+/// connection in their enclosing association. Only the control half observes
+/// control termination when this split interface is used.
+#[derive(Clone, Copy)]
+pub(crate) struct OutboundUdpSendHalf<'a> {
+    socket: &'a UdpSocket,
+    target: Option<&'a TargetAddr>,
+}
+
+pub(crate) struct OutboundUdpRecvHalf<'a> {
+    socket: &'a UdpSocket,
+    proxy: Option<(&'a TargetAddr, &'a mut Vec<u8>)>,
+}
+
+pub(crate) struct OutboundUdpControlHalf<'a> {
+    control: Option<&'a TcpStream>,
+}
+
+impl OutboundUdpSendHalf<'_> {
+    pub(crate) async fn send(self, payload: &[u8]) -> Result<usize, OutboundConnectError> {
+        match self.target {
+            None => Ok(self.socket.send(payload).await?),
+            Some(target) => {
+                let packet = socks5_udp::udp_datagram(target, payload)
+                    .map_err(OutboundConnectError::Socks5UdpPacket)?;
+                self.socket.send(&packet).await?;
+                Ok(payload.len())
+            }
+        }
+    }
+}
+
+impl OutboundUdpRecvHalf<'_> {
+    pub(crate) async fn recv(&mut self, buffer: &mut [u8]) -> Result<usize, OutboundConnectError> {
+        match &mut self.proxy {
+            None => Ok(self.socket.recv(buffer).await?),
+            Some((target, scratch)) => {
+                let len = self.socket.recv(scratch).await?;
+                decode_socks5_udp_response(target, &scratch[..len], buffer)
+            }
+        }
+    }
+}
+
+impl OutboundUdpControlHalf<'_> {
+    pub(crate) async fn closed(&self) -> OutboundConnectError {
+        match self.control {
+            Some(control) => socks5_udp_control_error(control).await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
 impl OutboundUdpSocket {
+    pub(crate) fn split_io(
+        &mut self,
+    ) -> (
+        OutboundUdpSendHalf<'_>,
+        OutboundUdpRecvHalf<'_>,
+        OutboundUdpControlHalf<'_>,
+    ) {
+        match self {
+            Self::Direct(socket) => (
+                OutboundUdpSendHalf {
+                    socket,
+                    target: None,
+                },
+                OutboundUdpRecvHalf {
+                    socket,
+                    proxy: None,
+                },
+                OutboundUdpControlHalf { control: None },
+            ),
+            Self::Socks5(association) => (
+                OutboundUdpSendHalf {
+                    socket: &association.relay,
+                    target: Some(&association.target),
+                },
+                OutboundUdpRecvHalf {
+                    socket: &association.relay,
+                    proxy: Some((&association.target, &mut association.recv_buffer)),
+                },
+                OutboundUdpControlHalf {
+                    control: Some(&association._control),
+                },
+            ),
+        }
+    }
+
     pub async fn send(&mut self, payload: &[u8]) -> Result<usize, OutboundConnectError> {
         match self {
             Self::Direct(socket) => Ok(socket.send(payload).await?),
@@ -862,27 +950,35 @@ impl Socks5UdpAssociation {
             error = socks5_udp_control_error(&self._control) => return Err(error),
             received = self.relay.recv(&mut self.recv_buffer) => received?,
         };
-        let datagram = socks5_udp::parse_udp_datagram_parts(&self.recv_buffer[..len])
-            .map_err(OutboundConnectError::Socks5UdpPacket)?;
-        if datagram.consumed != len {
-            return Err(OutboundConnectError::InvalidProxyResponse);
-        }
-        if !socks5_udp_response_target_allowed(&self.target, &datagram.target) {
-            return Err(OutboundConnectError::UdpRelayTargetMismatch {
-                expected: self.target.clone(),
-                actual: datagram.target,
-            });
-        }
-        let payload = &self.recv_buffer[datagram.payload_offset..len];
-        if payload.len() > buffer.len() {
-            return Err(OutboundConnectError::UdpReceiveBufferTooSmall {
-                actual: payload.len(),
-                limit: buffer.len(),
-            });
-        }
-        buffer[..payload.len()].copy_from_slice(payload);
-        Ok(payload.len())
+        decode_socks5_udp_response(&self.target, &self.recv_buffer[..len], buffer)
     }
+}
+
+fn decode_socks5_udp_response(
+    target: &TargetAddr,
+    packet: &[u8],
+    buffer: &mut [u8],
+) -> Result<usize, OutboundConnectError> {
+    let datagram = socks5_udp::parse_udp_datagram_parts(packet)
+        .map_err(OutboundConnectError::Socks5UdpPacket)?;
+    if datagram.consumed != packet.len() {
+        return Err(OutboundConnectError::InvalidProxyResponse);
+    }
+    if !socks5_udp_response_target_allowed(target, &datagram.target) {
+        return Err(OutboundConnectError::UdpRelayTargetMismatch {
+            expected: target.clone(),
+            actual: datagram.target,
+        });
+    }
+    let payload = &packet[datagram.payload_offset..];
+    if payload.len() > buffer.len() {
+        return Err(OutboundConnectError::UdpReceiveBufferTooSmall {
+            actual: payload.len(),
+            limit: buffer.len(),
+        });
+    }
+    buffer[..payload.len()].copy_from_slice(payload);
+    Ok(payload.len())
 }
 
 async fn socks5_udp_control_error(control: &TcpStream) -> OutboundConnectError {

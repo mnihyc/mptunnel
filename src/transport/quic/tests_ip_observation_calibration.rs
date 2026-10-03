@@ -29,7 +29,8 @@ impl IpCalibration {
             max_buffered_bytes: 4 * (NATIVE_IP_FRAGMENT_HEADER_BYTES + 1),
             max_routes: 1,
             max_pending_packets_per_route: 4,
-            active_reassemblies: AtomicUsize::new(0),
+            reassemblies: Mutex::new(ReassemblyPool::default()),
+            max_payload_bytes: CodecLimits::default().max_payload_bytes,
             max_active_reassemblies: 2,
             dropped_packets: AtomicU64::new(0),
             ip_observation: Arc::new(std::sync::OnceLock::new()),
@@ -51,11 +52,10 @@ impl IpCalibration {
             receiver: NativeDatagramReceiver {
                 request_stream_id: REQUEST,
                 generation: 1,
+                retired: Arc::new(AtomicBool::new(false)),
                 state: state.clone(),
                 rx,
                 ip_rx: None,
-                reassemblies: HashMap::new(),
-                ip_reassemblies: HashMap::new(),
             },
             state,
             tx: Some(tx),
@@ -98,31 +98,37 @@ impl IpCalibration {
             .expect("decode actual version2 envelope");
         assert!(self.receiver.insert_ip_fragment(fragment).is_none());
         assert!(
-            self.receiver
-                .ip_reassemblies
-                .contains_key(&(TUNNEL, packet_id))
+            self.state
+                .reassemblies
+                .lock()
+                .unwrap()
+                .ip
+                .contains_key(&(REQUEST, 1, TUNNEL, packet_id))
         );
     }
 
     fn expire_inserted(&mut self, packet_id: IpPacketId) {
-        let entry = self
-            .receiver
-            .ip_reassemblies
-            .get_mut(&(TUNNEL, packet_id))
-            .expect("real insertion precedes deadline calibration");
-        entry.deadline = Instant::now() - Duration::from_secs(1);
-        self.receiver.expire_reassemblies();
+        let mut pool = self.state.reassemblies.lock().unwrap();
+        pool.shorten_deadline(
+            AssemblyKey::Ip((REQUEST, 1, TUNNEL, packet_id)),
+            Instant::now() - Duration::from_secs(1),
+        );
+        drop(pool);
+        let _ = self.receiver.expire_reassemblies();
         assert!(
             !self
-                .receiver
-                .ip_reassemblies
-                .contains_key(&(TUNNEL, packet_id))
+                .state
+                .reassemblies
+                .lock()
+                .unwrap()
+                .ip
+                .contains_key(&(REQUEST, 1, TUNNEL, packet_id))
         );
     }
 
     fn assert_released(&self) {
-        assert!(self.receiver.ip_reassemblies.is_empty());
-        assert_eq!(self.state.active_reassemblies.load(Ordering::Acquire), 0);
+        assert!(self.state.reassemblies.lock().unwrap().ip.is_empty());
+        assert_eq!(self.state.reassemblies.lock().unwrap().age.len(), 0);
         assert_eq!(self.state.buffered_bytes.load(Ordering::Acquire), 0);
     }
 }
@@ -202,7 +208,7 @@ async fn native_ip_observation_calibrates_all_arrived_but_expired() {
 fn native_ip_observation_calibrates_missing_fragment_and_assembly_expiry() {
     let mut fixture = IpCalibration::new();
     fixture.insert_live(PARTIAL_PACKET, 0);
-    assert_eq!(fixture.state.active_reassemblies.load(Ordering::Acquire), 1);
+    assert_eq!(fixture.state.reassemblies.lock().unwrap().age.len(), 1);
     assert_eq!(
         fixture.state.buffered_bytes.load(Ordering::Acquire),
         NATIVE_IP_FRAGMENT_HEADER_BYTES + 1
@@ -246,14 +252,13 @@ async fn native_ip_observation_keeps_late_cycles_separate_and_fresh_packet_indep
     // The other fragment arrives after the old assembly is gone. It creates a
     // new incomplete cycle; masks from both cycles must not imply completion.
     fixture.insert_live(PARTIAL_PACKET, 1);
-    let late = fixture
-        .receiver
-        .ip_reassemblies
-        .get(&(TUNNEL, PARTIAL_PACKET))
-        .unwrap();
-    assert!(late.parts[0].is_none());
-    assert!(late.parts[1].is_some());
-    assert_eq!(late.received_len, 1);
+    {
+        let pool = fixture.state.reassemblies.lock().unwrap();
+        let late = pool.ip.get(&(REQUEST, 1, TUNNEL, PARTIAL_PACKET)).unwrap();
+        assert!(late.parts[0].is_none());
+        assert!(late.parts[1].is_some());
+        assert_eq!(late.received_len, 1);
+    }
 
     let received_at = Instant::now();
     let deadline = received_at + Duration::from_secs(3_600);
@@ -274,7 +279,7 @@ async fn native_ip_observation_keeps_late_cycles_separate_and_fresh_packet_indep
             payload: Bytes::from_static(b"ab"),
         }
     );
-    assert_eq!(fixture.receiver.ip_reassemblies.len(), 1);
+    assert_eq!(fixture.state.reassemblies.lock().unwrap().ip.len(), 1);
     fixture.expire_inserted(PARTIAL_PACKET);
     fixture.assert_released();
 

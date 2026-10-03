@@ -13,8 +13,8 @@ use std::{
     pin::pin,
     str,
     sync::{
-        Arc,
         atomic::{AtomicUsize, Ordering},
+        Arc,
     },
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
@@ -22,11 +22,11 @@ use std::{
 use crate::runtime::TokioRuntime;
 use crate::{Duration, Instant};
 use bytes::Bytes;
-use proto::{RandomConnectionIdGenerator, crypto::rustls::QuicClientConfig};
-use rand::{RngCore, SeedableRng, rngs::StdRng};
+use proto::{crypto::rustls::QuicClientConfig, RandomConnectionIdGenerator};
+use rand::{rngs::StdRng, RngCore, SeedableRng};
 use rustls::{
-    RootCertStore,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    RootCertStore,
 };
 use tokio::time::{sleep, timeout};
 use tokio::{
@@ -1148,3 +1148,13 @@ unsafe fn wake_by_ref_waker(data: *const ()) {
 unsafe fn drop_waker(data: *const ()) {
     drop(Arc::<WakeCounter>::from_raw(data as *const WakeCounter));
 }
+
+#[cfg(feature = "runtime-tokio")]
+#[path = "tests_quinn_expiry.rs"]
+mod datagram_expiry_driver;
+
+#[path = "tests_datagram_capacity.rs"]
+mod datagram_capacity;
+
+#[path = "tests_datagram_capacity_capability.rs"]
+mod datagram_capacity_capability;

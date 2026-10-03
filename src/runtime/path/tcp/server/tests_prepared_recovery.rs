@@ -292,7 +292,7 @@ async fn prepared_tcp_recovery_serves_two_due_ranges_before_fresh_original_witho
         offset: 0,
         payload: Bytes::from_static(b"retained inbound probe"),
     };
-    fixture.a.0.deferred_input = Some(deferred.clone());
+    fixture.a.0.deferred_input = Some(ReceivedPathFrame::Frame(deferred.clone()));
     fixture.publish(fresh_payload.clone());
     fixture.assert_source(4 * bytes, 3 * bytes, 0);
     let attempted = try_recv_reliable_path_command(&mut fixture.a.0.commands_rx).unwrap();
@@ -308,7 +308,9 @@ async fn prepared_tcp_recovery_serves_two_due_ranges_before_fresh_original_witho
     ));
     assert_eq!(fixture.a.2.pending_bytes(), owned_charge as u64);
     assert_eq!(fixture.a.2.writer_pending_bytes(), owned_charge as u64);
-    assert_eq!(fixture.a.0.deferred_input, Some(deferred.clone()));
+    assert!(
+        matches!(fixture.a.0.deferred_input.as_ref(), Some(ReceivedPathFrame::Frame(frame)) if frame == &deferred)
+    );
     fixture.assert_source(4 * bytes, 3 * bytes, 0);
     assert!(matches!(
         tokio::time::timeout(
@@ -327,10 +329,12 @@ async fn prepared_tcp_recovery_serves_two_due_ranges_before_fresh_original_witho
     assert_eq!(receive_one(&mut fixture.a).await, young);
     assert_eq!(fixture.a.2.pending_bytes(), 0);
     assert_eq!(fixture.a.2.writer_pending_bytes(), 0);
-    assert_eq!(fixture.a.0.deferred_input, Some(deferred.clone()));
+    assert!(
+        matches!(fixture.a.0.deferred_input.as_ref(), Some(ReceivedPathFrame::Frame(frame)) if frame == &deferred)
+    );
 
     fixture.attach_b();
-    fixture.b.0.deferred_input = Some(deferred.clone());
+    fixture.b.0.deferred_input = Some(ReceivedPathFrame::Frame(deferred.clone()));
     let target = fixture
         .owner
         .binding()
@@ -486,7 +490,9 @@ async fn prepared_tcp_recovery_serves_two_due_ranges_before_fresh_original_witho
             0,
             "RecoveryQueued owns a normal queue command, not an uncharged native frame"
         );
-        assert_eq!(fixture.b.0.deferred_input, Some(deferred.clone()));
+        assert!(
+            matches!(fixture.b.0.deferred_input.as_ref(), Some(ReceivedPathFrame::Frame(frame)) if frame == &deferred)
+        );
         let command = try_recv_reliable_path_command(&mut fixture.b.0.commands_rx).unwrap();
         assert!(
             matches!(&command, ReliablePathCommand::SendFrame(frame) if frame == expected),
@@ -512,7 +518,9 @@ async fn prepared_tcp_recovery_serves_two_due_ranges_before_fresh_original_witho
         );
         assert_eq!(fixture.b.2.pending_bytes(), 0);
         assert_eq!(fixture.b.2.writer_pending_bytes(), 0);
-        assert_eq!(fixture.b.0.deferred_input, Some(deferred.clone()));
+        assert!(
+            matches!(fixture.b.0.deferred_input.as_ref(), Some(ReceivedPathFrame::Frame(frame)) if frame == &deferred)
+        );
     }
 
     // Independently young coverage cannot borrow the older ranges' age. The
@@ -528,7 +536,9 @@ async fn prepared_tcp_recovery_serves_two_due_ranges_before_fresh_original_witho
     assert_eq!(fixture.original_bytes(PathId(0)), (3 * bytes) as u64);
     assert_eq!(fixture.original_bytes(PathId(1)), bytes as u64);
     fixture.assert_source(4 * bytes, 4 * bytes, 0);
-    assert_eq!(fixture.b.0.deferred_input, Some(deferred));
+    assert!(
+        matches!(fixture.b.0.deferred_input.as_ref(), Some(ReceivedPathFrame::Frame(frame)) if frame == &deferred)
+    );
     assert!(
         receiver
             .receive_data((3 * bytes) as u64, fresh_payload.clone())

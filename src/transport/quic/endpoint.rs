@@ -297,6 +297,7 @@ impl Connection {
             mux_limits.max_datagram_queue_bytes,
             concurrent_carrier_streams,
             native_route_queue,
+            mux_limits.max_payload_bytes,
         );
         let presentation = match role {
             EndpointRole::Client {

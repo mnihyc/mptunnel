@@ -1,26 +1,52 @@
 //! TCP carrier attachments for one product datagram association.
 
+#[cfg(test)]
 use super::DatagramSessionEvent;
+#[cfg(test)]
 use super::association::DatagramPathSend;
+#[cfg(test)]
 use super::policy::DatagramPathSendError;
+#[cfg(test)]
 use super::tcp_session::TcpDatagramClientSession;
 use crate::model::capacity::{DATAGRAM_FEEDBACK_DELAY_BUDGET, TRANSPORT_TIMER_GRANULARITY};
 use crate::model::timing::{
     path_open_pto, path_open_pto_multiplier, path_open_serialized_exchanges,
 };
+#[cfg(test)]
 use crate::protocol::{DatagramFlowId, DatagramId};
+#[cfg(test)]
 use crate::runtime::error::RuntimeError;
+#[cfg(test)]
 use crate::runtime::path::ClientPathContext;
+#[cfg(test)]
 use crate::runtime::path::tcp::client::ClientTcpDatagramInbound;
-use crate::scheduler::{PathSnapshot, TrafficClass};
-use std::time::{Duration, Instant};
+use crate::scheduler::PathSnapshot;
+#[cfg(test)]
+use crate::scheduler::TrafficClass;
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
+// Direct borrowing path retained for existing transport/authority regressions.
+// Production sends use the retained owner in owned_routes.
+#[cfg(test)]
 pub(in crate::runtime) struct TcpDatagramClientAssociation {
     context: ClientPathContext,
     paths: Vec<TcpDatagramClientSession>,
 }
 
+#[cfg(test)]
 impl TcpDatagramClientAssociation {
+    pub(super) fn invalidate_rtt_sample(
+        &mut self,
+        flow_id: DatagramFlowId,
+        datagram_id: DatagramId,
+    ) {
+        for path in &mut self.paths {
+            path.invalidate_rtt_sample(flow_id, datagram_id);
+        }
+    }
+
     pub(in crate::runtime) fn new(context: ClientPathContext) -> Self {
         Self {
             context,
@@ -40,6 +66,7 @@ impl TcpDatagramClientAssociation {
             payload,
             setup_deadline,
             product_deadline,
+            allow_rtt_sample,
             ..
         } = send;
         let position = self
@@ -47,13 +74,14 @@ impl TcpDatagramClientAssociation {
             .await
             .map_err(DatagramPathSendError::runtime)?;
         let result = self.paths[position]
-            .send_to(
+            .send_to_with_sampling(
                 target,
                 flow_id,
                 datagram_id,
                 payload,
                 setup_deadline,
                 product_deadline,
+                allow_rtt_sample,
             )
             .await;
         if result.is_err() && !self.paths[position].connection_usable {

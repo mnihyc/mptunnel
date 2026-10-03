@@ -4220,7 +4220,9 @@ async fn socks5_udp_associate_relays_datagram_over_udp_path() {
         assert_eq!(health.udp[0].state, SchedulerPathState::Active);
         assert!(health.udp[0].measured_srtt_ms.is_some());
         assert!(health.udp[0].measured_jitter_ms.is_some());
-        assert_eq!(health.udp[0].measured_loss_rate, Some(0.0));
+        // Positive MPP receipts establish timing/liveness, not the loss rate
+        // of all datagrams (including unobserved or censored work).
+        assert_eq!(health.udp[0].measured_loss_rate, None);
     }
     server.abort();
     let _ = server.await;
@@ -5094,3 +5096,6 @@ async fn webhook_posts_body_and_reads_status_over_an_mpp_outbound() {
         .expect("MPP server task join")
         .expect("MPP server session cleanup");
 }
+
+#[path = "tests_standby_live.rs"]
+mod standby_live;

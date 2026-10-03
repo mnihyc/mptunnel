@@ -18,7 +18,7 @@ use super::admission::authenticate_prelude;
 use super::heartbeat::{TcpCarrierHeartbeat, TcpCarrierHeartbeatFrameDisposition};
 use super::io::{
     AuthenticatedFrameDisposition, encrypted_framed_peer_closed,
-    spawn_encrypted_tcp_reader_with_filtered_terminal_result,
+    spawn_encrypted_tcp_reader_with_received_terminal_result,
 };
 use super::metrics::TcpMetricPublisher;
 use crate::protocol::{Frame, PeerPathState, UnderlayProtocol};
@@ -301,9 +301,10 @@ pub(in crate::runtime) async fn handle_server_path_with_authentication_slot(
     let observed_context = context.clone();
     let observed_heartbeat = heartbeat.clone();
     let terminal_commands = commands_tx.clone();
-    let (path_frames, native_terminal) = spawn_encrypted_tcp_reader_with_filtered_terminal_result(
+    let (path_frames, native_terminal) = spawn_encrypted_tcp_reader_with_received_terminal_result(
         reader,
         reliable_path_writer_frame_queue(context.mux_limits),
+        context.codec_limits.max_payload_bytes,
         move |frame| {
             observe_authenticated_server_tcp_frame(
                 frame,

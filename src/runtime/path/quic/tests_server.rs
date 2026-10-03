@@ -17,9 +17,9 @@ use crate::runtime::path::quic::io::{
     udp_path_finish_stream, udp_path_read_frame, udp_path_write_frame,
 };
 use crate::runtime::path::{
-    ClientPathHealth, ClientPathState, ServerCarrierPeer, ServerDatagramOpenRequest,
-    ServerDatagramRequest, ServerDatagramSendOutcome, ServerLocalPathProperties, ServerMppIngress,
-    ServerStreamOpenOutcome, ServerStreamOpenRequest, ServerStreamPathAttachment,
+    ClientPathHealth, ClientPathState, ServerCarrierPeer, ServerDatagramRequest,
+    ServerDatagramSendOutcome, ServerLocalPathProperties, ServerStreamOpenOutcome,
+    ServerStreamOpenRequest, ServerStreamPathAttachment,
 };
 use crate::runtime::peer_status::{PeerStatusBroker, PeerStatusSnapshotSource};
 use crate::runtime::tun_l3::ServerIpTunnelService;
@@ -224,11 +224,22 @@ impl ServerControlFixture {
                 Some(Arc::from("test-tcp")),
             )
             .expect("register mixed-underlay sibling carrier");
+        self.context.reliable_streams.record_peer_path_usage(
+            &control,
+            0,
+            crate::protocol::PathUsage::Available,
+        );
+        self.context.reliable_streams.record_peer_path_usage(
+            &sibling,
+            0,
+            crate::protocol::PathUsage::Available,
+        );
         (control, sibling)
     }
 
     async fn open_datagram_flow(
         &self,
+        registration: &ServerCarrierPathRegistration,
         target: SocketAddr,
     ) -> crate::runtime::path::AcceptedServerDatagramFlow {
         let (commands, _commands_rx) = reliable_path_command_channels(8);
@@ -236,23 +247,13 @@ impl ServerControlFixture {
             .datagrams
             .as_ref()
             .expect("L4 server datagram service")
-            .open(ServerDatagramOpenRequest {
-                session_id: SessionId(980),
-                principal_permit: crate::product::PrincipalPermit::for_test("test-peer"),
-                flow_id: DatagramFlowId(981),
-                target: TargetAddr::Ip(target),
-                commands,
-                ingress: ServerMppIngress::for_test(
-                    SessionId(980),
-                    "203.0.113.8:52000"
-                        .parse()
-                        .expect("authenticated test carrier peer"),
-                    UnderlayProtocol::Udp,
-                    Some("test-quic"),
-                    PathId(0),
-                    crate::model::path::CarrierPathInstanceId::from_raw(980),
-                ),
-            })
+            .open(
+                self.context
+                    .reliable_streams
+                    .datagram_carrier_for_test(registration, commands)
+                    .open_request(DatagramFlowId(981), TargetAddr::Ip(target))
+                    .expect("authenticated datagram open request"),
+            )
             .await
             .expect("open retained server datagram flow")
     }
@@ -463,7 +464,9 @@ async fn server_quic_clean_legacy_control_eof_does_not_retire_the_session() {
         .await
         .expect("bind UDP target");
     let target_addr = target.local_addr().expect("UDP target address");
-    let flow = fixture.open_datagram_flow(target_addr).await;
+    let flow = fixture
+        .open_datagram_flow(&_control_registration, target_addr)
+        .await;
     let peer_status = fixture.peer_status();
     let actor = tokio::spawn(run_server_udp_control_stream(
         fixture.server_send,
@@ -533,7 +536,9 @@ async fn server_quic_session_close_retires_sibling_carrier_and_retained_datagram
         .await
         .expect("bind UDP target");
     let target_addr = target.local_addr().expect("UDP target address");
-    let flow = fixture.open_datagram_flow(target_addr).await;
+    let flow = fixture
+        .open_datagram_flow(&control_registration, target_addr)
+        .await;
     let reliable_target = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind reliable target");

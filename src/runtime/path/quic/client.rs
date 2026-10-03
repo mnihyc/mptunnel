@@ -4,9 +4,9 @@ use super::client_stream::{apply_client_udp_path_status, run_client_udp_stream};
 use super::estimator::UdpPathMetricTracker;
 use super::io::{
     UdpPathConnection, UdpPathEndpoint, UdpPathRecvStream, UdpPathSendStream,
-    spawn_quic_path_reader, udp_path_command_queue, udp_path_max_stream_payload_bytes,
-    udp_path_read_frame, udp_path_write_frame, udp_reliable_stream_frame_queue,
-    usable_udp_path_socket_addrs, warn_unexpected_udp_runtime_error,
+    udp_path_command_queue, udp_path_max_stream_payload_bytes, udp_path_read_frame,
+    udp_path_write_frame, udp_reliable_stream_frame_queue, usable_udp_path_socket_addrs,
+    warn_unexpected_udp_runtime_error,
 };
 use super::ip_tunnel::open_client_udp_ip_tunnel;
 #[cfg(feature = "lab-diagnostics")]
@@ -1480,7 +1480,7 @@ fn spawn_client_udp_path_metrics(
 
 pub(in crate::runtime) struct ClientUdpDatagramStream {
     pub(in crate::runtime) send: UdpPathSendStream,
-    pub(in crate::runtime) frames: mpsc::Receiver<Result<Frame, RuntimeError>>,
+    pub(in crate::runtime) frames: crate::runtime::path::received::PathFrameReceiver<RuntimeError>,
     pub(in crate::runtime) runtime: ClientUdpPathSessionRuntime,
     pub(in crate::runtime) path_id: PathId,
     pub(in crate::runtime) path_instance_id: CarrierPathInstanceId,
@@ -2288,7 +2288,11 @@ async fn open_client_udp_datagram_stream(
 ) -> Result<ClientUdpDatagramStream, RuntimeError> {
     let (mut send, recv) = carrier.connection.open_bi().await?;
     send.set_traffic_class(TrafficClass::RealtimeDatagram)?;
-    let frames = spawn_quic_path_reader(recv, runtime.codec_limits, runtime.stream_frame_queue);
+    let frames = super::io::spawn_quic_path_reader_with_received(
+        recv,
+        runtime.codec_limits,
+        runtime.stream_frame_queue,
+    );
     Ok(ClientUdpDatagramStream {
         send,
         frames,

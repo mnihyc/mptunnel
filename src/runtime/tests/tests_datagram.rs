@@ -781,7 +781,6 @@ fn fresh_tcp_datagram_carrier_keeps_initial_pto_floor_after_live_probe() {
 #[test]
 fn udp_path_open_timeout_uses_adaptive_multipath_startup_budget() {
     let mut model = UdpPathRuntimeModel {
-        pacing_rate_bps: 1.0,
         response_timeout: Duration::from_millis(300),
         max_payload_bytes: MAX_PRODUCT_DATAGRAM_PAYLOAD_BYTES,
     };
@@ -847,7 +846,6 @@ fn udp_runtime_model_backs_off_response_timeout_after_loss() {
     assert!(
         lossy_model.response_timeout <= Duration::from_millis(DEFAULT_SOCKS5_UDP_TTL_MS.into())
     );
-    assert!(lossy_model.pacing_rate_bps < stable_model.pacing_rate_bps);
 }
 
 #[test]

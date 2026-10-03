@@ -4,8 +4,8 @@ use std::{
     mem,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
     },
 };
 
@@ -22,14 +22,15 @@ use rustls::crypto::aws_lc_rs::default_provider;
 #[cfg(feature = "rustls-ring")]
 use rustls::crypto::ring::default_provider;
 use rustls::{
+    AlertDescription, RootCertStore,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
     server::WebPkiClientVerifier,
-    AlertDescription, RootCertStore,
 };
 use tracing::info;
 
 use super::*;
 use crate::{
+    Duration, Instant,
     cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
     congestion::{
         Controller, ControllerActivation, ControllerActivationFence, ControllerFactory,
@@ -38,7 +39,6 @@ use crate::{
     crypto::rustls::QuicServerConfig,
     frame::FrameStruct,
     transport_parameters::TransportParameters,
-    Duration, Instant,
 };
 mod util;
 use util::*;
@@ -2292,8 +2292,8 @@ fn cid_rotation() {
     let mut stop = pair.time;
     let end = pair.time + 5 * CID_TIMEOUT;
 
-    use crate::cid_queue::CidQueue;
     use crate::LOC_CID_COUNT;
+    use crate::cid_queue::CidQueue;
     let mut active_cid_num = CidQueue::LEN as u64 + 1;
     active_cid_num = active_cid_num.min(LOC_CID_COUNT);
     let mut left_bound = 0;
@@ -2340,8 +2340,8 @@ fn cid_retirement() {
     assert!(!pair.server_conn_mut(server_ch).is_closed());
     assert_matches!(pair.client_conn_mut(client_ch).active_rem_cid_seq(), 1);
 
-    use crate::cid_queue::CidQueue;
     use crate::LOC_CID_COUNT;
+    use crate::cid_queue::CidQueue;
     let mut active_cid_num = CidQueue::LEN as u64;
     active_cid_num = active_cid_num.min(LOC_CID_COUNT);
 
@@ -2694,7 +2694,7 @@ fn datagram_send_buffer_space_includes_queued_entry_metadata() {
         };
         let remaining_payload = 17;
         let queue_budget = older.iter().map(Bytes::len).sum::<usize>()
-            + (older.len() + 1) * size_of::<Datagram>()
+            + (older.len() + 1) * Connection::test_outgoing_datagram_overhead(false)
             + remaining_payload;
         let mut pair = Pair::default();
         let mut client_config = client_config();
@@ -2737,7 +2737,11 @@ fn datagram_send_buffer_space_includes_queued_entry_metadata() {
 #[test]
 fn datagram_send_buffer_space_saturates_below_entry_metadata() {
     let _guard = subscribe();
-    for queue_budget in [0, size_of::<Datagram>() - 1, size_of::<Datagram>()] {
+    for queue_budget in [
+        0,
+        Connection::test_outgoing_datagram_overhead(false) - 1,
+        Connection::test_outgoing_datagram_overhead(false),
+    ] {
         let mut pair = Pair::default();
         let mut client_config = client_config();
         let mut transport_config = TransportConfig::default();
@@ -2746,7 +2750,7 @@ fn datagram_send_buffer_space_saturates_below_entry_metadata() {
         let (client_ch, _) = pair.connect_with(client_config);
         assert_eq!(pair.client_datagrams(client_ch).send_buffer_space(), 0);
         let result = pair.client_datagrams(client_ch).send(Bytes::new(), false);
-        if queue_budget < size_of::<Datagram>() {
+        if queue_budget < Connection::test_outgoing_datagram_overhead(false) {
             assert_matches!(result, Err(SendDatagramError::TooLarge));
         } else {
             result.expect("one empty datagram fits its exact entry metadata budget");
@@ -2761,8 +2765,11 @@ fn datagram_batch_exact_fit_and_blocked_preserve_old_entries() {
         let old = Bytes::from_static(b"older");
         let first = Bytes::from_static(b"first-1");
         let second = Bytes::from_static(b"second-last");
-        let queue_budget =
-            old.len() + first.len() + second.len() + 3 * size_of::<Datagram>() - missing_bytes;
+        let queue_budget = old.len()
+            + first.len()
+            + second.len()
+            + 3 * Connection::test_outgoing_datagram_overhead(false)
+            - missing_bytes;
         let mut pair = Pair::default();
         let mut config = client_config();
         let mut transport = TransportConfig::default();
@@ -2820,7 +2827,10 @@ fn datagram_batch_rejects_invalid_last_fragment_before_any_append() {
 #[test]
 fn datagram_batch_charges_metadata_for_every_empty_entry() {
     let _guard = subscribe();
-    for queue_budget in [2 * size_of::<Datagram>() - 1, 2 * size_of::<Datagram>()] {
+    for queue_budget in [
+        2 * Connection::test_outgoing_datagram_overhead(false) - 1,
+        2 * Connection::test_outgoing_datagram_overhead(false),
+    ] {
         let mut pair = Pair::default();
         let mut config = client_config();
         let mut transport = TransportConfig::default();
@@ -2834,7 +2844,7 @@ fn datagram_batch_charges_metadata_for_every_empty_entry() {
         let result = pair
             .client_datagrams(client)
             .try_send_batch(vec![Bytes::new(), Bytes::new()]);
-        let expected = if queue_budget < 2 * size_of::<Datagram>() {
+        let expected = if queue_budget < 2 * Connection::test_outgoing_datagram_overhead(false) {
             SendDatagramBatchError::BufferTooSmall
         } else {
             SendDatagramBatchError::Blocked
@@ -2844,7 +2854,7 @@ fn datagram_batch_charges_metadata_for_every_empty_entry() {
         pair.drive();
         assert_eq!(pair.server_datagrams(server).recv(), Some(Bytes::new()));
         assert_eq!(pair.server_datagrams(server).recv(), None);
-        if queue_budget == 2 * size_of::<Datagram>() {
+        if queue_budget == 2 * Connection::test_outgoing_datagram_overhead(false) {
             pair.client_datagrams(client)
                 .try_send_batch(vec![Bytes::new(), Bytes::new()])
                 .unwrap();
@@ -2880,13 +2890,13 @@ fn datagram_batch_refuses_whole_message_that_evicting_sends_truncate() {
             Bytes::from(vec![index as u8; payload + envelope])
         })
         .collect::<Vec<_>>();
-    assert!(fragments
-        .iter()
-        .all(|fragment| fragment.len() + size_of::<Datagram>() <= 2048));
+    assert!(fragments.iter().all(|fragment| fragment.len()
+        + Connection::test_outgoing_datagram_overhead(false)
+        <= 2048));
     assert!(
         fragments
             .iter()
-            .map(|fragment| fragment.len() + size_of::<Datagram>())
+            .map(|fragment| fragment.len() + Connection::test_outgoing_datagram_overhead(false))
             .sum::<usize>()
             > 2048
     );
@@ -2939,7 +2949,8 @@ fn datagram_drop_pruning_preserves_accounting() {
     let mut pair = Pair::default();
     let mut client_config = client_config();
     let mut transport_config = TransportConfig::default();
-    transport_config.datagram_send_buffer_size(100);
+    transport_config
+        .datagram_send_buffer_size(50 + Connection::test_outgoing_datagram_overhead(false));
     client_config.transport_config(transport_config.into());
     let (client_ch, _) = pair.connect_with(client_config);
 
@@ -4938,3 +4949,15 @@ fn timely_original_beyond_receive_history_wide_number() {
 fn timely_original_beyond_receive_history_short_number() {
     check_timely_original_beyond_receive_history(0);
 }
+
+#[path = "tests_datagram_freshness.rs"]
+mod datagram_freshness_diagnostic;
+
+#[path = "tests_datagram_expiry.rs"]
+mod datagram_expiry;
+
+mod tests_datagram_capacity;
+
+mod tests_datagram_charge;
+
+mod tests_datagram_geometry_cost;

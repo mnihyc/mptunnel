@@ -1005,8 +1005,9 @@ fn expire_udp_forward_associations(
             continue;
         }
 
-        associations.remove(&peer);
+        // Fence the exact lane generation before external membership disappears.
         remove_udp_edge_lane(lanes, &UdpForwardLaneKey { peer, generation });
+        associations.remove(&peer);
     }
 }
 

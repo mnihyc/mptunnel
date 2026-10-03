@@ -747,18 +747,16 @@ async fn handle_server_udp_bidi_stream_inner(
             flow_id, target, ..
         } => {
             send.set_traffic_class(TrafficClass::RealtimeDatagram)?;
+            let carrier_authority = context
+                .reliable_streams
+                .datagram_carrier_authority(&path_registration)?;
             handle_server_udp_datagram_stream(
                 send,
                 recv,
                 context,
                 ServerUdpDatagramStreamContext {
                     session_id,
-                    principal_permit: path_registration.principal_permit().clone(),
-                    ingress: path_registration.mpp_ingress_observer().ok_or(
-                        RuntimeError::Protocol(
-                            "active QUIC carrier is missing its authenticated socket peer",
-                        ),
-                    )?,
+                    carrier_authority,
                     flow_id,
                     target,
                 },

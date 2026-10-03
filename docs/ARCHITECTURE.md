@@ -338,10 +338,45 @@ by the request. The carrier-neutral association allocates one
 `(session_id, flow_id, direction, datagram_id)` request identity before
 selection and preserves it for every carrier attempt. The server target worker
 owns an independent response-ID space and replay state. The server registry
-attaches attempts to one target socket and actor, suppresses duplicate target
-execution, and keeps a bounded response replay for the retry carrier. Matching
-datagram feedback moves the request to admitted state, extends response waiting
-to the absolute product TTL, and makes further cross-carrier replay terminal.
+attaches attempts to one target socket and actor and suppresses duplicate target
+execution. Matching request feedback ends request replay. Each target response
+has its own reverse identity and creation deadline; it does not inherit a
+request TTL or assume a request-response pairing.
+
+The server response owner retains authenticated attachment inventory separately
+from current eligibility. It considers regular sources before backups, keeps
+the established usable source preference, and offers a distinct member after a
+peer-timing opportunity while the original response deadline remains. At most
+two possible emissions are reserved before writer publication; exact no-emission
+settlement refunds a reservation. A still-Queued original survives alternative
+publication. A client flow can prepare one OPEN-only standby after its first
+payload handoff without replaying an acknowledged request or limiting later
+demand to two attachments.
+
+Response rows keep constant copy state; negative native admission and Product
+slot waits are shared by exact source. Ready metadata retains no payload or
+native operation. A select-facing turn advances one response, source or
+maintenance item; one response visit reaps at most its two attempt receipts.
+Full candidate passes and response fanout retain cursors across turns. Total
+selection can still require response-by-attachment work. Logical attachments
+can outnumber physical connections.
+
+Structural observers follow the exact attachment group, including intervals
+without retained responses; they own only wake metadata. Response readiness
+remains queued while feedback gates publication. Between feedback items, fair
+service advances actual response readiness or a pending source-change fanout,
+including retired-row cleanup. A receipt alone does not invalidate other
+responses' routing decisions. Cancelling a shared capacity witness does require
+rediscovery because other blocked responses may depend on that same source.
+
+Exact lifetime retirement publications and a fixed-prefix Attach fence bound
+historical route debt. Storage follows peak outstanding attachment-publication
+custody plus bounded response rows, not the instantaneous eligible-route count.
+Custody includes a final destructor before its terminal wake is published and
+temporary publication/registration upgrades; one original pending Attach is
+retained while its prefix drains. The existing weak close inventory still
+requires attachment-wide work on creation/cleanup. Index capacity and native
+transport storage are separate from cached payload-byte limits.
 
 The initiator chooses the wire `path_id`; the receiver treats it as opaque.
 Node composition retains the accepting listener's endpoint-local configuration
@@ -415,8 +450,17 @@ diagnostic transport or convert remote observations into local path evidence.
 
 The H3 request queue, QUIC concurrent bidirectional-stream credit, native
 datagram routes, active inner flow IDs, pending pre-route packets, reassembly
-count, and all retained native bytes are configured bounds. The server H3
-driver resolves requests in one task and applies bounded-channel backpressure;
+count, and all retained native bytes are configured bounds. Each native
+connection owns incomplete fragment buffers and their receipt-age and
+per-registration deadline order. Receiver actors transfer fragments into that
+pool and take completed payloads out; exact registration retirement removes
+only that owner's remaining partials. Pressure can release the oldest partial
+without waiting for an idle receiver to run. Complete single-fragment traffic
+does not need partial-message credit, while actual packet owners retain their
+byte charges through queueing and assembly. This prevents one receiver's lost
+fragments from indefinitely monopolizing the shared partial-message limit.
+
+The server H3 driver resolves requests in one task and applies bounded-channel backpressure;
 it does not spawn one pre-admission task per request. At runtime, the
 connection authentication permit is acquired before its connection task is
 spawned. After authentication, concurrent product stream actors cannot exceed

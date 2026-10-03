@@ -12,6 +12,7 @@ use super::stream::{
 use crate::protocol::{Frame, StreamId, UnderlayProtocol};
 use crate::runtime::error::RuntimeError;
 use crate::runtime::path::proof::path_proof_ack_frame;
+use crate::runtime::path::received::ReceivedPathFrame;
 use crate::runtime::recent_ids::RecentIdCache;
 
 fn client_tcp_inbound_frame_is_product_stream(frame: &Frame) -> bool {
@@ -31,14 +32,23 @@ fn client_tcp_inbound_frame_is_product_stream(frame: &Frame) -> bool {
 }
 
 pub(in crate::runtime::path::tcp) async fn handle_client_tcp_path_frame(
-    frame: Frame,
+    frame: ReceivedPathFrame,
     connection: &mut ClientTcpPathConnection,
     streams: &mut ClientTcpPathStreams,
     closed_streams: &mut RecentIdCache<StreamId>,
     datagrams: &mut ClientTcpDatagramState,
     runtime: &ClientTcpPathSessionRuntime,
 ) -> Result<(), RuntimeError> {
+    // Keep absolute decode expiry and physical credit across this possible await.
     expire_client_tcp_pending_opens(connection, streams, closed_streams).await?;
+    let frame = match frame {
+        ReceivedPathFrame::Datagram(data) => {
+            runtime.observe_sender_transport_state(connection, false);
+            // route_inbound checks the original deadline again after the await.
+            return datagrams.route_inbound(ReceivedPathFrame::Datagram(data));
+        }
+        ReceivedPathFrame::Frame(frame) => frame,
+    };
     let path_id = runtime.path_id();
     match &frame {
         Frame::PathCapacityData { .. }
@@ -59,7 +69,7 @@ pub(in crate::runtime::path::tcp) async fn handle_client_tcp_path_frame(
         }
         frame @ (Frame::DatagramData { .. }
         | Frame::DatagramFeedback { .. }
-        | Frame::DatagramClose { .. }) => datagrams.route_inbound(frame),
+        | Frame::DatagramClose { .. }) => datagrams.route_inbound(ReceivedPathFrame::Frame(frame)),
         frame @ (Frame::IpTunnelReady { .. }
         | Frame::IpPacket { .. }
         | Frame::IpTunnelClose { .. }) => {

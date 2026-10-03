@@ -4,7 +4,10 @@ use super::policy::{
     DatagramPathSendError, datagram_feedback_retry_budget, datagram_remaining_ttl_ms,
 };
 use super::quic::UdpDatagramClientAssociation;
-use super::tcp::{TcpDatagramClientAssociation, tcp_datagram_path_open_timeout};
+#[cfg(test)]
+use super::tcp::TcpDatagramClientAssociation;
+use super::tcp::tcp_datagram_path_open_timeout;
+#[cfg(test)]
 use super::{DatagramSessionEvent, ReceivedDatagram};
 use crate::model::datagram::{DatagramAdmission, DatagramPayloadIdentity, DatagramReceiveWindow};
 use crate::model::path::RelayPathKey;
@@ -12,28 +15,44 @@ use crate::mux::datagram::DatagramError;
 use crate::protocol::{DatagramFlowId, DatagramId, Frame, TargetAddr, UnderlayProtocol};
 use crate::runtime::error::RuntimeError;
 use crate::runtime::path::quic::client::{ClientUdpErrorDisposition, client_udp_error_disposition};
+#[cfg(test)]
 use crate::runtime::path::tcp::client::ClientTcpDatagramInbound;
 use crate::runtime::path::{ClientPathContext, ClientSessionProductFlowLease};
 use crate::runtime::telemetry::{ProductFlowCounter, ProductFlowLease};
 use crate::scheduler::{TrafficClass, path_is_backup};
 use bytes::Bytes;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 const MAX_DATAGRAM_EMISSIONS: usize = 2;
 
+#[path = "owned_association.rs"]
+pub(super) mod owned;
+
 pub(in crate::runtime) struct DatagramClientAssociation {
     context: ClientPathContext,
     udp: Option<Box<UdpDatagramClientAssociation>>,
+    #[cfg(test)]
     tcp: Option<Box<TcpDatagramClientAssociation>>,
     product_flows: Vec<DatagramClientProductFlow>,
     pending: BTreeMap<(u64, u64), PendingProductDatagram>,
+    // Eager indexes: exactly one expiry and retry key per retained identity.
+    // The identity suffix preserves the existing BTreeMap tie order.
+    pending_expirations: BTreeSet<(tokio::time::Instant, (u64, u64))>,
+    pending_retries: BTreeSet<(tokio::time::Instant, (u64, u64))>,
     pending_bytes: usize,
+    #[cfg(test)]
+    scripted_sends: std::collections::VecDeque<Option<Result<(), DatagramPathSendError>>>,
+    #[cfg(test)]
+    observed_sends: Vec<(DatagramFlowId, DatagramId, tokio::time::Instant)>,
+    #[cfg(test)]
+    scripted_timeout_at_original_deadline: bool,
 }
 
 /// Transport-only terminal owner produced before a Product datagram lifetime
 /// releases admission or telemetry. Dropping this owner still drops QUIC
 /// request streams and invokes the TCP attachment's carrier retirement lane.
+#[cfg(test)]
 pub(in crate::runtime) struct RetiringDatagramClientAssociation {
     association: DatagramClientAssociation,
 }
@@ -44,7 +63,7 @@ struct DatagramClientProductFlow {
     next_datagram_id: u64,
     received_responses: DatagramReceiveWindow,
     detached_since: Option<tokio::time::Instant>,
-    _session_product_flow: ClientSessionProductFlowLease,
+    _session_product_flow: Option<ClientSessionProductFlowLease>,
     telemetry_flow: ProductFlowLease,
     telemetry_counter: ProductFlowCounter,
 }
@@ -57,6 +76,17 @@ struct PendingProductDatagram {
     retry_at: tokio::time::Instant,
     attempted_paths: Vec<RelayPathKey>,
     emissions: usize,
+    // Retained actor only: map and native job share one original charge.
+    // Direct calls retain their existing map-only accounting.
+    custody: Option<std::sync::Arc<super::owned_payload::DatagramPayloadLease>>,
+}
+
+/// Work offered by the selector. Bind uses reliable OPEN bytes, so a path's
+/// DATAGRAM payload limit is not its control-frame admission limit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DatagramRoutePurpose {
+    Payload,
+    BindControl,
 }
 
 #[derive(Clone)]
@@ -68,6 +98,7 @@ pub(super) struct DatagramPathSend {
     pub(super) setup_deadline: tokio::time::Instant,
     pub(super) product_deadline: tokio::time::Instant,
     pub(super) has_unattempted_alternative: bool,
+    pub(super) allow_rtt_sample: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -79,6 +110,7 @@ struct DatagramUnderlayCandidate {
     stable_order: (u16, usize, usize, UnderlayProtocol),
 }
 
+#[cfg(test)]
 pub(in crate::runtime) enum DatagramClientCarrierFrame {
     Tcp {
         path_index: usize,
@@ -91,6 +123,7 @@ pub(in crate::runtime) enum DatagramClientCarrierFrame {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[cfg(test)]
 pub(in crate::runtime) enum DatagramClientReceipt {
     Tcp {
         path_index: usize,
@@ -106,6 +139,7 @@ pub(in crate::runtime) enum DatagramClientReceipt {
     },
 }
 
+#[cfg(test)]
 pub(in crate::runtime) enum DatagramClientReceive {
     Control,
     Duplicate(DatagramClientReceipt),
@@ -117,10 +151,14 @@ pub(in crate::runtime) enum DatagramClientReceive {
 }
 
 pub(in crate::runtime) enum DatagramClientSendOutcome {
-    /// Preserves the existing carrier send-success meaning, not peer delivery.
+    /// At least one payload attempt was admitted; not peer delivery.
     Submitted,
-    /// The local deadline elapsed before starting a Product datagram attempt.
+    /// Custody crossed a writer, but no successful payload admission was confirmed.
+    EmissionUncertain,
+    /// The local deadline elapsed without payload admission or possible emission.
     Expired,
+    /// All payload attempts were definitely refused locally; no emission is charged.
+    Discarded,
 }
 
 impl DatagramClientAssociation {
@@ -132,10 +170,19 @@ impl DatagramClientAssociation {
         Ok(Self {
             context,
             udp: None,
+            #[cfg(test)]
             tcp: None,
             product_flows: Vec::new(),
             pending: BTreeMap::new(),
+            pending_expirations: BTreeSet::new(),
+            pending_retries: BTreeSet::new(),
             pending_bytes: 0,
+            #[cfg(test)]
+            scripted_sends: std::collections::VecDeque::new(),
+            #[cfg(test)]
+            observed_sends: Vec::new(),
+            #[cfg(test)]
+            scripted_timeout_at_original_deadline: false,
         })
     }
 
@@ -174,7 +221,7 @@ impl DatagramClientAssociation {
                         self.context.mux_limits.max_datagram_replay_entries,
                     ),
                     detached_since: None,
-                    _session_product_flow: session_product_flow,
+                    _session_product_flow: Some(session_product_flow),
                     telemetry_flow,
                     telemetry_counter,
                 });
@@ -280,11 +327,17 @@ impl DatagramClientAssociation {
             .send_to_fresh_datagram_until(target, payload, expires_at, route_hint, traffic_class)
             .await?
         {
-            DatagramClientSendOutcome::Submitted => Ok(()),
+            DatagramClientSendOutcome::Submitted | DatagramClientSendOutcome::EmissionUncertain => {
+                Ok(())
+            }
             DatagramClientSendOutcome::Expired => Err(RuntimeError::DatagramResponseTimedOut),
+            DatagramClientSendOutcome::Discarded => Err(RuntimeError::DatagramAdmissionRefused(
+                "local admission refused",
+            )),
         }
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) async fn send_to_fresh_datagram_until(
         &mut self,
         target: TargetAddr,
@@ -304,12 +357,12 @@ impl DatagramClientAssociation {
             ))
             .await;
         if matches!(&result, Err(RuntimeError::RemoteClosed(_))) {
-            self.pending.clear();
-            self.pending_bytes = 0;
+            self.clear_pending();
         }
         result
     }
 
+    #[cfg(test)]
     async fn send_to_fresh_datagram_with_policy_active(
         &mut self,
         target: TargetAddr,
@@ -327,8 +380,6 @@ impl DatagramClientAssociation {
             self.allocate_product_datagram(target.clone())?;
         telemetry_counter.record_datagram_to_peer(payload.len() as u64);
         let mut candidates = self.ranked_underlay_candidates(payload.len(), ttl_ms, traffic_class);
-        #[cfg(feature = "lab-diagnostics")]
-        let requested_route_hint = route_hint;
         if let Some(route_hint) = route_hint
             && let Some(position) = candidates
                 .iter()
@@ -337,17 +388,35 @@ impl DatagramClientAssociation {
             let hinted = candidates.remove(position);
             candidates.insert(0, hinted);
         }
-
-        let mut attempted_paths = Vec::new();
+        let payload_len = payload.len();
+        let pending_key = (flow_id.0, datagram_id.0);
+        // Retain custody before awaiting any payload handoff. A cancelled borrowing
+        // future leaves its conservative reservation here, under the original deadline.
+        self.retain_pending(
+            flow_id,
+            datagram_id,
+            PendingProductDatagram {
+                target,
+                payload,
+                traffic_class,
+                expires_at,
+                retry_at: expires_at,
+                attempted_paths: Vec::new(),
+                emissions: 0,
+                custody: None,
+            },
+        );
+        if !self.pending.contains_key(&pending_key) {
+            return Ok(DatagramClientSendOutcome::Discarded);
+        }
         let mut last_error = None;
+        let mut local_refusal = false;
         for (position, candidate) in candidates.iter().copied().enumerate() {
             let remaining_ttl_ms = datagram_remaining_ttl_ms(expires_at);
             if remaining_ttl_ms == 0 {
                 break;
             }
             let has_alternative = position + 1 < candidates.len();
-            let setup_deadline =
-                self.path_setup_deadline(candidate.key, has_alternative, expires_at);
             #[cfg(feature = "lab-diagnostics")]
             crate::lab_diagnostics::lab_diagnostic(
                 "datagram_path_selected",
@@ -356,69 +425,162 @@ impl DatagramClientAssociation {
                     candidate.key.underlay,
                     candidate.key.index,
                     candidate.eta_ms,
-                    payload.len(),
+                    payload_len,
                     remaining_ttl_ms,
                     position,
                     candidates.len(),
-                    requested_route_hint,
+                    route_hint,
                 ),
             );
-            attempted_paths.push(candidate.key);
-            #[cfg(test)]
-            self.context.record_datagram_candidate_attempt_for_test();
-            match self
-                .send_on_path(
-                    candidate.key,
-                    DatagramPathSend {
-                        target: target.clone(),
-                        flow_id,
-                        datagram_id,
-                        payload: payload.clone(),
-                        setup_deadline,
-                        product_deadline: expires_at,
-                        has_unattempted_alternative: has_alternative,
-                    },
-                )
+            let Some(result) = self
+                .send_reserved_datagram(pending_key, candidate.key, has_alternative)
                 .await
-            {
+            else {
+                break;
+            };
+            match result {
                 Ok(()) => {
                     let feedback_timeout = self.feedback_timeout(candidate.key, remaining_ttl_ms);
                     let retry_budget =
                         datagram_feedback_retry_budget(feedback_timeout, remaining_ttl_ms, true);
-                    self.retain_pending(
-                        flow_id,
-                        datagram_id,
-                        PendingProductDatagram {
-                            target,
-                            payload,
-                            traffic_class,
-                            expires_at,
-                            retry_at: (tokio::time::Instant::now() + retry_budget).min(expires_at),
-                            attempted_paths,
-                            emissions: 1,
-                        },
-                    );
+                    self.schedule_pending_feedback(pending_key, retry_budget);
                     self.mark_flow_attached(flow_id);
                     return Ok(DatagramClientSendOutcome::Submitted);
                 }
+                Err(DatagramPathSendError::NotAdmitted(_)) => {
+                    local_refusal = true;
+                }
                 Err(error) => {
                     self.refresh_detached_flows(tokio::time::Instant::now());
-                    let source = datagram_path_send_error_into_runtime(error, payload.len());
+                    let source = datagram_path_send_error_into_runtime(error, payload_len);
                     if !datagram_underlay_error_is_retryable(&source)
                         && !matches!(
                             source,
                             RuntimeError::Datagram(DatagramError::PayloadTooLarge { .. })
                         )
                     {
+                        self.remove_pending_if_unemitted(pending_key);
                         return Err(source);
                     }
                     last_error = Some(source);
                 }
             }
         }
-        Err(last_error.unwrap_or(RuntimeError::NoDatagramPath))
+        if self
+            .pending
+            .get(&pending_key)
+            .is_some_and(|pending| pending.emissions > 0)
+        {
+            return Ok(DatagramClientSendOutcome::EmissionUncertain);
+        }
+        self.remove_pending(pending_key);
+        if expires_at <= tokio::time::Instant::now() {
+            Ok(DatagramClientSendOutcome::Expired)
+        } else if local_refusal {
+            Ok(DatagramClientSendOutcome::Discarded)
+        } else {
+            Err(last_error.unwrap_or(RuntimeError::NoDatagramPath))
+        }
     }
 
+    fn remove_pending_if_unemitted(&mut self, key: (u64, u64)) {
+        if self
+            .pending
+            .get(&key)
+            .is_some_and(|pending| pending.emissions == 0)
+        {
+            self.remove_pending(key);
+        }
+    }
+
+    fn schedule_pending_feedback(&mut self, key: (u64, u64), wait: Duration) {
+        if let Some(pending) = self.pending.get(&key) {
+            let retry_at = if pending.emissions < MAX_DATAGRAM_EMISSIONS {
+                (tokio::time::Instant::now() + wait).min(pending.expires_at)
+            } else {
+                pending.expires_at
+            };
+            self.set_pending_retry_at(key, retry_at);
+        }
+    }
+
+    #[cfg(test)]
+    async fn send_reserved_datagram(
+        &mut self,
+        pending_key: (u64, u64),
+        path: RelayPathKey,
+        has_alternative: bool,
+    ) -> Option<Result<(), DatagramPathSendError>> {
+        let send = self.reserve_datagram_attempt(pending_key, path, has_alternative)?;
+        let result = self.send_on_path(path, send).await;
+        self.settle_datagram_attempt(pending_key, &result);
+        Some(result)
+    }
+
+    /// One synchronous reservation shared by direct and retained native owners.
+    /// A borrowing waiter cannot take pending-map custody across native I/O.
+    fn reserve_datagram_attempt(
+        &mut self,
+        pending_key: (u64, u64),
+        path: RelayPathKey,
+        has_alternative: bool,
+    ) -> Option<DatagramPathSend> {
+        let pending = self.pending.get_mut(&pending_key)?;
+        if pending.emissions >= MAX_DATAGRAM_EMISSIONS
+            || pending.expires_at <= tokio::time::Instant::now()
+            || pending.attempted_paths.contains(&path)
+        {
+            return None;
+        }
+        pending.emissions += 1;
+        pending.attempted_paths.push(path);
+        // Never schedule another timer-driven attempt while the current call's
+        // result is unknown. Cancellation keeps the charge until expiry or feedback.
+        let mut send = DatagramPathSend {
+            target: pending.target.clone(),
+            flow_id: DatagramFlowId(pending_key.0),
+            datagram_id: DatagramId(pending_key.1),
+            payload: pending.payload.clone(),
+            setup_deadline: pending.expires_at,
+            product_deadline: pending.expires_at,
+            has_unattempted_alternative: has_alternative,
+            allow_rtt_sample: pending.emissions == 1,
+        };
+        self.set_pending_retry_at(pending_key, send.product_deadline);
+        if !send.allow_rtt_sample {
+            #[cfg(test)]
+            if let Some(tcp) = &mut self.tcp {
+                tcp.invalidate_rtt_sample(send.flow_id, send.datagram_id);
+            }
+            if let Some(udp) = &mut self.udp {
+                udp.invalidate_rtt_sample(send.flow_id, send.datagram_id);
+            }
+        }
+        send.setup_deadline =
+            self.path_setup_deadline(path, has_alternative, send.product_deadline);
+        #[cfg(test)]
+        self.context.record_datagram_candidate_attempt_for_test();
+        Some(send)
+    }
+
+    fn settle_datagram_attempt(
+        &mut self,
+        pending_key: (u64, u64),
+        result: &Result<(), DatagramPathSendError>,
+    ) {
+        if result
+            .as_ref()
+            .is_err_and(|error| !error.may_have_emitted())
+            && let Some(pending) = self.pending.get_mut(&pending_key)
+        {
+            pending.emissions = pending
+                .emissions
+                .checked_sub(1)
+                .expect("definite no-emission refunds one reserved attempt");
+        }
+    }
+
+    #[cfg(test)]
     async fn send_on_path(
         &mut self,
         key: RelayPathKey,
@@ -426,6 +588,24 @@ impl DatagramClientAssociation {
     ) -> Result<(), DatagramPathSendError> {
         if send.product_deadline <= tokio::time::Instant::now() {
             return Err(DatagramPathSendError::Timeout);
+        }
+        #[cfg(test)]
+        if let Some(scripted) = self.scripted_sends.pop_front() {
+            self.observed_sends
+                .push((send.flow_id, send.datagram_id, send.product_deadline));
+            assert!(send.setup_deadline <= send.product_deadline);
+            if self.scripted_timeout_at_original_deadline
+                && matches!(&scripted, Some(Err(DatagramPathSendError::Timeout)))
+            {
+                // This fixture models a last candidate whose existing setup budget
+                // is capped by the original lifetime, not an overlong setup attempt.
+                assert_eq!(send.setup_deadline, send.product_deadline);
+                tokio::time::sleep_until(send.setup_deadline).await;
+            }
+            return match scripted {
+                Some(result) => result,
+                None => std::future::pending().await,
+            };
         }
         match key.underlay {
             UnderlayProtocol::Tcp => {
@@ -477,11 +657,40 @@ impl DatagramClientAssociation {
         (now + budget).min(product_deadline)
     }
 
+    #[cfg(test)]
     fn ranked_underlay_candidates(
         &mut self,
         payload_bytes: usize,
         ttl_ms: u32,
         traffic_class: TrafficClass,
+    ) -> Vec<DatagramUnderlayCandidate> {
+        self.ranked_underlay_candidates_with_open(payload_bytes, ttl_ms, traffic_class, None)
+    }
+
+    #[cfg(test)]
+    fn ranked_underlay_candidates_with_open(
+        &mut self,
+        payload_bytes: usize,
+        ttl_ms: u32,
+        traffic_class: TrafficClass,
+        has_udp_open: Option<&dyn Fn(usize) -> bool>,
+    ) -> Vec<DatagramUnderlayCandidate> {
+        self.ranked_underlay_candidates_for_purpose(
+            payload_bytes,
+            ttl_ms,
+            traffic_class,
+            has_udp_open,
+            DatagramRoutePurpose::Payload,
+        )
+    }
+
+    fn ranked_underlay_candidates_for_purpose(
+        &mut self,
+        payload_bytes: usize,
+        ttl_ms: u32,
+        traffic_class: TrafficClass,
+        has_udp_open: Option<&dyn Fn(usize) -> bool>,
+        purpose: DatagramRoutePurpose,
     ) -> Vec<DatagramUnderlayCandidate> {
         let mut candidates =
             datagram_underlay_candidates(&self.context, payload_bytes, ttl_ms, traffic_class);
@@ -496,11 +705,19 @@ impl DatagramClientAssociation {
                 self.context.clone(),
             )));
         }
-        let ranked_udp = self
+        let udp = self
             .udp
             .as_mut()
-            .expect("UDP datagram association initialized")
-            .ranked_path_candidates(payload_bytes, ttl_ms);
+            .expect("UDP datagram association initialized");
+        let ranked_udp = match has_udp_open {
+            Some(has_open) => {
+                udp.ranked_path_candidates_with_open(payload_bytes, ttl_ms, has_open, purpose)
+            }
+            None if purpose == DatagramRoutePurpose::Payload => {
+                udp.ranked_path_candidates(payload_bytes, ttl_ms)
+            }
+            None => udp.ranked_path_candidates_for_purpose(payload_bytes, ttl_ms, purpose),
+        };
         candidates.retain_mut(|candidate| {
             if candidate.key.underlay != UnderlayProtocol::Udp {
                 return true;
@@ -518,6 +735,7 @@ impl DatagramClientAssociation {
         candidates
     }
 
+    #[cfg(test)]
     fn feedback_timeout(&self, key: RelayPathKey, ttl_ms: u32) -> Duration {
         match key.underlay {
             UnderlayProtocol::Tcp => self
@@ -555,134 +773,174 @@ impl DatagramClientAssociation {
             return;
         }
         let key = (flow_id.0, datagram_id.0);
-        if let Some(previous) = self.pending.insert(key, pending) {
-            self.pending_bytes = self.pending_bytes.saturating_sub(previous.payload.len());
-        }
-        self.pending_bytes = self
-            .pending_bytes
-            .saturating_add(self.pending[&key].payload.len());
+        self.remove_pending(key);
+        self.pending_expirations.insert((pending.expires_at, key));
+        self.pending_retries.insert((pending.retry_at, key));
+        self.pending_bytes = self.pending_bytes.saturating_add(pending.payload.len());
+        self.pending.insert(key, pending);
         while self.pending.len() > self.pending_entry_limit()
             || self.pending_bytes > self.context.mux_limits.max_datagram_queue_bytes
         {
-            let Some(oldest_key) = self
-                .pending
-                .iter()
-                .min_by_key(|(_, pending)| pending.expires_at)
-                .map(|(key, _)| *key)
-            else {
+            let Some((_, oldest_key)) = self.pending_expirations.first().copied() else {
                 break;
             };
             self.remove_pending(oldest_key);
         }
     }
 
+    fn retain_owned_pending(
+        &mut self,
+        flow_id: DatagramFlowId,
+        datagram_id: DatagramId,
+        mut pending: PendingProductDatagram,
+        budget: &super::owned_payload::DatagramPayloadBudget,
+    ) -> bool {
+        let key = (flow_id.0, datagram_id.0);
+        let new_order = (pending.expires_at, key);
+        self.prune_pending(tokio::time::Instant::now());
+        if pending.payload.len() > self.context.mux_limits.max_datagram_queue_bytes {
+            return false;
+        }
+        loop {
+            if let Some(custody) = budget.try_acquire(flow_id, datagram_id, pending.payload.len()) {
+                pending.custody = Some(custody);
+                self.retain_pending(flow_id, datagram_id, pending);
+                return self.pending.contains_key(&key);
+            }
+            let Some(oldest) = self.pending_expirations.first().copied() else {
+                return false;
+            };
+            // Equivalent to insert-then-evict-oldest: the fresh request may
+            // itself be oldest. Do not evict fresher state to make it fit.
+            if new_order <= oldest {
+                return false;
+            }
+            self.remove_pending(oldest.1);
+            // Removing map custody cannot refund a retained native holder.
+            // Try the same original budget again; finite eager map removal.
+        }
+    }
+
     fn remove_pending(&mut self, key: (u64, u64)) -> Option<PendingProductDatagram> {
         let pending = self.pending.remove(&key)?;
+        if let Some(custody) = &pending.custody {
+            custody.retire_interest();
+        }
+        self.pending_expirations.remove(&(pending.expires_at, key));
+        self.pending_retries.remove(&(pending.retry_at, key));
         self.pending_bytes = self.pending_bytes.saturating_sub(pending.payload.len());
         Some(pending)
     }
 
+    fn clear_pending(&mut self) {
+        for pending in self.pending.values() {
+            if let Some(custody) = &pending.custody {
+                custody.retire_interest();
+            }
+        }
+        self.pending.clear();
+        self.pending_expirations.clear();
+        self.pending_retries.clear();
+        self.pending_bytes = 0;
+    }
+
+    fn set_pending_retry_at(&mut self, key: (u64, u64), retry_at: tokio::time::Instant) {
+        let Some(pending) = self.pending.get_mut(&key) else {
+            return;
+        };
+        Self::set_pending_retry_entry(&mut self.pending_retries, key, pending, retry_at);
+    }
+
+    fn set_pending_retry_entry(
+        retries: &mut BTreeSet<(tokio::time::Instant, (u64, u64))>,
+        key: (u64, u64),
+        pending: &mut PendingProductDatagram,
+        retry_at: tokio::time::Instant,
+    ) {
+        if pending.retry_at != retry_at {
+            retries.remove(&(pending.retry_at, key));
+            pending.retry_at = retry_at;
+            retries.insert((retry_at, key));
+        }
+    }
+
     fn prune_pending(&mut self, now: tokio::time::Instant) {
-        let expired = self
-            .pending
-            .iter()
-            .filter_map(|(key, pending)| (pending.expires_at <= now).then_some(*key))
-            .collect::<Vec<_>>();
-        for key in expired {
+        while let Some((expires_at, key)) = self.pending_expirations.first().copied() {
+            if expires_at > now {
+                break;
+            }
             self.remove_pending(key);
         }
     }
 
     pub(in crate::runtime) fn next_retry_deadline(&self) -> Option<tokio::time::Instant> {
-        self.pending
-            .values()
-            .map(|pending| pending.retry_at.min(pending.expires_at))
+        self.pending_retries
+            .first()
+            .into_iter()
+            .chain(self.pending_expirations.first())
+            .map(|(deadline, _)| *deadline)
             .min()
     }
 
+    fn next_due_pending_key(&self, now: tokio::time::Instant) -> Option<(u64, u64)> {
+        self.pending_retries
+            .first()
+            .filter(|(retry_at, _)| *retry_at <= now)
+            .map(|(_, key)| *key)
+    }
+
+    #[cfg(test)]
     pub(in crate::runtime) async fn retry_due_datagram(&mut self) -> Result<(), RuntimeError> {
         let now = tokio::time::Instant::now();
         self.prune_pending(now);
-        let Some(key) = self
-            .pending
-            .iter()
-            .filter(|(_, pending)| pending.retry_at <= now)
-            .min_by_key(|(_, pending)| pending.retry_at)
-            .map(|(key, _)| *key)
-        else {
+        let Some(key) = self.next_due_pending_key(now) else {
             return Ok(());
         };
-        let Some(mut pending) = self.remove_pending(key) else {
-            return Ok(());
-        };
+        // The retained entry is never removed across a payload handoff await.
+        let expires_at = self.pending[&key].expires_at;
+        self.set_pending_retry_at(key, expires_at);
+        let pending = self.pending.get(&key).expect("selected pending datagram");
         if pending.emissions >= MAX_DATAGRAM_EMISSIONS || pending.expires_at <= now {
-            pending.retry_at = pending.expires_at;
-            if pending.expires_at > now {
-                self.retain_pending(DatagramFlowId(key.0), DatagramId(key.1), pending);
-            }
             return Ok(());
         }
-
         let ttl_ms = datagram_remaining_ttl_ms(pending.expires_at);
+        let payload_len = pending.payload.len();
+        let traffic_class = pending.traffic_class;
+        let attempted = pending.attempted_paths.clone();
         let candidates = self
-            .ranked_underlay_candidates(pending.payload.len(), ttl_ms, pending.traffic_class)
+            .ranked_underlay_candidates(payload_len, ttl_ms, traffic_class)
             .into_iter()
-            .filter(|candidate| !pending.attempted_paths.contains(&candidate.key))
+            .filter(|candidate| !attempted.contains(&candidate.key))
             .collect::<Vec<_>>();
         for (position, candidate) in candidates.iter().copied().enumerate() {
-            if pending.expires_at <= tokio::time::Instant::now() {
-                break;
-            }
-            let has_alternative = position + 1 < candidates.len();
-            pending.attempted_paths.push(candidate.key);
-            let setup_deadline =
-                self.path_setup_deadline(candidate.key, has_alternative, pending.expires_at);
-            match self
-                .send_on_path(
-                    candidate.key,
-                    DatagramPathSend {
-                        target: pending.target.clone(),
-                        flow_id: DatagramFlowId(key.0),
-                        datagram_id: DatagramId(key.1),
-                        payload: pending.payload.clone(),
-                        setup_deadline,
-                        product_deadline: pending.expires_at,
-                        has_unattempted_alternative: has_alternative,
-                    },
-                )
+            let Some(result) = self
+                .send_reserved_datagram(key, candidate.key, position + 1 < candidates.len())
                 .await
-            {
+            else {
+                break;
+            };
+            match result {
                 Ok(()) => {
-                    pending.emissions = pending.emissions.saturating_add(1);
                     let feedback_timeout = self.feedback_timeout(candidate.key, ttl_ms);
-                    pending.retry_at = if pending.emissions < MAX_DATAGRAM_EMISSIONS {
-                        (tokio::time::Instant::now() + feedback_timeout).min(pending.expires_at)
-                    } else {
-                        pending.expires_at
-                    };
+                    self.schedule_pending_feedback(key, feedback_timeout);
                     self.mark_flow_attached(DatagramFlowId(key.0));
-                    self.retain_pending(DatagramFlowId(key.0), DatagramId(key.1), pending);
                     return Ok(());
                 }
+                Err(DatagramPathSendError::NotAdmitted(_)) => {}
                 Err(error) => {
                     self.refresh_detached_flows(tokio::time::Instant::now());
-                    let source =
-                        datagram_path_send_error_into_runtime(error, pending.payload.len());
+                    let source = datagram_path_send_error_into_runtime(error, payload_len);
                     if !datagram_underlay_error_is_retryable(&source)
                         && !matches!(
                             source,
                             RuntimeError::Datagram(DatagramError::PayloadTooLarge { .. })
                         )
                     {
-                        pending.retry_at = pending.expires_at;
-                        self.retain_pending(DatagramFlowId(key.0), DatagramId(key.1), pending);
                         return Err(source);
                     }
                 }
             }
         }
-        pending.retry_at = pending.expires_at;
-        self.retain_pending(DatagramFlowId(key.0), DatagramId(key.1), pending);
         Ok(())
     }
 
@@ -709,10 +967,31 @@ impl DatagramClientAssociation {
 
     fn schedule_reinjection_after_path_failure(&mut self, key: RelayPathKey) {
         let now = tokio::time::Instant::now();
-        for pending in self.pending.values_mut() {
-            if pending.emissions < MAX_DATAGRAM_EMISSIONS && pending.attempted_paths.contains(&key)
-            {
+        let eligible = |pending: &PendingProductDatagram| {
+            pending.emissions < MAX_DATAGRAM_EMISSIONS && pending.attempted_paths.contains(&key)
+        };
+        if !self.pending.is_empty() && self.pending.values().all(eligible) {
+            // An outage of the sole attempted route moves the entire cohort
+            // to one deadline. Rebuild from identity order instead of doing
+            // N separate remove/insert operations. This is an exact all-entry
+            // case, not a tuned cardinality cutoff. Drop old nodes first.
+            self.pending_retries.clear();
+            for pending in self.pending.values_mut() {
                 pending.retry_at = now;
+            }
+            self.pending_retries = self.pending.keys().map(|key| (now, *key)).collect();
+        } else {
+            // Disjoint field borrowing avoids a temporary list of affected
+            // identities and a second map lookup for every changed entry.
+            for (pending_key, pending) in &mut self.pending {
+                if eligible(pending) {
+                    Self::set_pending_retry_entry(
+                        &mut self.pending_retries,
+                        *pending_key,
+                        pending,
+                        now,
+                    );
+                }
             }
         }
         self.refresh_detached_flows(now);
@@ -730,10 +1009,12 @@ impl DatagramClientAssociation {
 
     fn refresh_detached_flows(&mut self, now: tokio::time::Instant) {
         let udp = self.udp.as_deref();
+        #[cfg(test)]
         let tcp = self.tcp.as_deref();
         for flow in &mut self.product_flows {
-            let attached = udp.is_some_and(|udp| udp.has_flow(flow.flow_id))
-                || tcp.is_some_and(|tcp| tcp.has_flow(flow.flow_id));
+            let attached = udp.is_some_and(|udp| udp.has_flow(flow.flow_id));
+            #[cfg(test)]
+            let attached = attached || tcp.is_some_and(|tcp| tcp.has_flow(flow.flow_id));
             if attached {
                 flow.detached_since = None;
             } else {
@@ -742,6 +1023,7 @@ impl DatagramClientAssociation {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) fn can_receive(&self) -> bool {
         self.udp
             .as_ref()
@@ -752,6 +1034,7 @@ impl DatagramClientAssociation {
                 .is_some_and(|association| association.has_open_path())
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) async fn next_carrier_frame(
         &mut self,
     ) -> Result<DatagramClientCarrierFrame, RuntimeError> {
@@ -800,6 +1083,7 @@ impl DatagramClientAssociation {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) async fn handle_carrier_frame(
         &mut self,
         event: DatagramClientCarrierFrame,
@@ -909,6 +1193,7 @@ impl DatagramClientAssociation {
         }
     }
 
+    #[cfg(test)]
     fn admit_received_datagram(
         &mut self,
         received: ReceivedDatagram,
@@ -970,6 +1255,7 @@ impl DatagramClientAssociation {
         })
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) async fn acknowledge_received(
         &mut self,
         receipt: DatagramClientReceipt,
@@ -1017,8 +1303,7 @@ impl DatagramClientAssociation {
     /// underlay-local flow identities remain available to `close()` long
     /// enough to publish the close when capacity permits.
     pub(in crate::runtime) fn complete_product_lifetime(&mut self) {
-        self.pending.clear();
-        self.pending_bytes = 0;
+        self.clear_pending();
         for flow in self.product_flows.drain(..) {
             flow.telemetry_flow.complete();
         }
@@ -1027,6 +1312,7 @@ impl DatagramClientAssociation {
     /// Converts the live association into one typed terminal intent. No
     /// Product owner remains inside the returned value, while every exact
     /// transport attachment remains owned until close or Drop settles it.
+    #[cfg(test)]
     pub(in crate::runtime) fn begin_product_retirement(
         mut self,
     ) -> RetiringDatagramClientAssociation {
@@ -1034,27 +1320,7 @@ impl DatagramClientAssociation {
         RetiringDatagramClientAssociation { association: self }
     }
 
-    /// One carrier-liveness horizon bounds best-effort close publication after
-    /// authoritative Product idle expiry. Ordinary (non-idle) close keeps its
-    /// existing transport-specific settlement and error semantics.
-    pub(in crate::runtime) fn idle_close_publication_timeout(&self) -> Option<Duration> {
-        let tcp = self
-            .tcp
-            .as_ref()
-            .is_some_and(|tcp| tcp.has_open_path())
-            .then_some(self.context.mux_limits.tcp_path_heartbeat_timeout);
-        let udp = self
-            .udp
-            .as_ref()
-            .is_some_and(|udp| udp.has_open_path())
-            .then_some(self.context.mux_limits.quic_path_idle_timeout);
-        match (tcp, udp) {
-            (Some(tcp), Some(udp)) => Some(tcp.max(udp)),
-            (Some(timeout), None) | (None, Some(timeout)) => Some(timeout),
-            (None, None) => None,
-        }
-    }
-
+    #[cfg(test)]
     pub(in crate::runtime) async fn close(&mut self) -> Result<(), RuntimeError> {
         let udp_result = if let Some(udp) = &mut self.udp {
             udp.close().await
@@ -1071,16 +1337,6 @@ impl DatagramClientAssociation {
             self.complete_product_lifetime();
         }
         result
-    }
-}
-
-impl RetiringDatagramClientAssociation {
-    pub(in crate::runtime) fn publication_timeout(&self) -> Option<Duration> {
-        self.association.idle_close_publication_timeout()
-    }
-
-    pub(in crate::runtime) async fn close(&mut self) -> Result<(), RuntimeError> {
-        self.association.close().await
     }
 }
 
@@ -1213,8 +1469,13 @@ fn datagram_path_send_error_into_runtime(
             })
         }
         DatagramPathSendError::Timeout => RuntimeError::PathOpenTimedOut,
+        #[cfg(test)]
         DatagramPathSendError::UdpPathOpen(source) => source,
-        DatagramPathSendError::Runtime(source) => source,
+        DatagramPathSendError::Runtime(source)
+        | DatagramPathSendError::EmissionUncertain(source) => source,
+        DatagramPathSendError::NotAdmitted(reason) => {
+            RuntimeError::DatagramAdmissionRefused(reason.description())
+        }
     }
 }
 
@@ -1284,6 +1545,7 @@ mod tests {
         assert!(association.product_flows.is_empty());
         assert!(association.pending.is_empty());
         assert_eq!(association.pending_bytes, 0);
+        super::pending_index_tests::assert_pending_indexes(&association);
         assert_eq!(telemetry.snapshot().datagram.flows.opened, 0);
     }
 
@@ -1307,6 +1569,7 @@ mod tests {
                         setup_deadline: deadline,
                         product_deadline: deadline,
                         has_unattempted_alternative: true,
+                        allow_rtt_sample: true,
                     },
                 )
                 .await;
@@ -1316,6 +1579,412 @@ mod tests {
         assert!(association.udp.is_none());
         assert!(association.pending.is_empty());
         assert_eq!(context.datagram_candidate_attempts_for_test(), 0);
+    }
+
+    fn owned_pending(
+        id: u64,
+        expires_at: tokio::time::Instant,
+    ) -> (DatagramId, PendingProductDatagram) {
+        (
+            DatagramId(id),
+            PendingProductDatagram {
+                target: TargetAddr::Ip("203.0.113.9:53".parse().unwrap()),
+                payload: Bytes::from_static(b"request"),
+                traffic_class: TrafficClass::RealtimeDatagram,
+                expires_at,
+                retry_at: expires_at,
+                attempted_paths: Vec::new(),
+                emissions: 0,
+                custody: None,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn owned_pending_preserves_oldest_policy_and_cannot_steal_started_native_custody() {
+        let mut context = request_paths(1);
+        // Existing per-entry quantum is64: this makes the original count bound1.
+        context.mux_limits.max_datagram_queue_bytes = 64;
+        context.mux_limits.max_streams = 1;
+        let budget = super::super::owned_payload::DatagramPayloadBudget::new(context.mux_limits);
+        let mut association = DatagramClientAssociation::new(context).await.unwrap();
+        let now = tokio::time::Instant::now();
+        let (id, pending) = owned_pending(1, now + Duration::from_secs(60));
+        assert!(association.retain_owned_pending(DatagramFlowId(1), id, pending, &budget));
+        let native = association.pending[&(1, 1)]
+            .custody
+            .as_ref()
+            .unwrap()
+            .clone();
+        let (id, older) = owned_pending(2, now + Duration::from_secs(30));
+        assert!(!association.retain_owned_pending(DatagramFlowId(1), id, older, &budget));
+        assert!(
+            association.pending.contains_key(&(1, 1)),
+            "a new oldest message cannot evict fresher state"
+        );
+        let (id, newer) = owned_pending(3, now + Duration::from_secs(90));
+        assert!(!association.retain_owned_pending(DatagramFlowId(1), id, newer, &budget));
+        assert!(association.pending.is_empty());
+        assert!(
+            association.pending_expirations.is_empty() && association.pending_retries.is_empty()
+        );
+        assert!(
+            budget
+                .try_acquire(DatagramFlowId(1), DatagramId(4), 1)
+                .is_none(),
+            "native job still owns original count/bytes"
+        );
+        drop(native);
+        let (id, newer) = owned_pending(4, now + Duration::from_secs(90));
+        assert!(association.retain_owned_pending(DatagramFlowId(1), id, newer, &budget));
+        assert_eq!(association.pending_expirations.len(), 1);
+        assert_eq!(association.pending_retries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn synchronous_reservation_uses_same_two_possible_write_bound_and_late_settlement_cannot_recreate_ack()
+     {
+        let context = request_paths(4);
+        let budget = super::super::owned_payload::DatagramPayloadBudget::new(context.mux_limits);
+        let mut association = DatagramClientAssociation::new(context).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let (id, pending) = owned_pending(1, deadline);
+        assert!(association.retain_owned_pending(DatagramFlowId(1), id, pending, &budget));
+        let path = |index| RelayPathKey {
+            underlay: UnderlayProtocol::Tcp,
+            index,
+        };
+        assert!(
+            association
+                .reserve_datagram_attempt((1, 1), path(0), true)
+                .is_some()
+        );
+        association.settle_datagram_attempt((1, 1), &Err(DatagramPathSendError::Timeout));
+        assert_eq!(association.pending[&(1, 1)].emissions, 0);
+        assert!(
+            association
+                .reserve_datagram_attempt((1, 1), path(0), true)
+                .is_none(),
+            "definite refusal does not repeat the same candidate"
+        );
+        assert!(
+            association
+                .reserve_datagram_attempt((1, 1), path(1), true)
+                .is_some()
+        );
+        association.settle_datagram_attempt(
+            (1, 1),
+            &Err(DatagramPathSendError::EmissionUncertain(
+                RuntimeError::ReliablePathRetired,
+            )),
+        );
+        assert!(
+            association
+                .reserve_datagram_attempt((1, 1), path(2), true)
+                .is_some()
+        );
+        assert_eq!(association.pending[&(1, 1)].emissions, 2);
+        assert!(
+            association
+                .reserve_datagram_attempt((1, 1), path(3), false)
+                .is_none()
+        );
+        assert_eq!(association.next_retry_deadline(), Some(deadline));
+        let native = association.pending[&(1, 1)]
+            .custody
+            .as_ref()
+            .unwrap()
+            .clone();
+        association.acknowledge_pending(
+            DatagramFlowId(1),
+            &[crate::protocol::OffsetRange { start: 1, end: 2 }],
+        );
+        association.settle_datagram_attempt((1, 1), &Err(DatagramPathSendError::Timeout));
+        assert!(association.pending.is_empty());
+        assert!(
+            association.pending_expirations.is_empty() && association.pending_retries.is_empty()
+        );
+        assert!(native.covers(DatagramFlowId(1), DatagramId(1), b"request".len()));
+    }
+
+    fn request_paths(count: usize) -> ClientPathContext {
+        candidate_context((0..count).map(|index| {
+            format!("tcp://127.0.0.1:{}?max-tcp-carriers=1&initial-srtt-s=0.02&initial-rate-mbps=100", 16220 + index)
+                .parse().expect("request accounting path")
+        }).collect())
+    }
+
+    fn three_request_paths() -> ClientPathContext {
+        request_paths(3)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acquisition_consuming_original_lifetime_is_local_expiry_without_emission() {
+        let context = request_paths(1);
+        let mut association = DatagramClientAssociation::new(context.clone())
+            .await
+            .unwrap();
+        association
+            .scripted_sends
+            .push_back(Some(Err(DatagramPathSendError::Timeout)));
+        association.scripted_timeout_at_original_deadline = true;
+        // Above the configured 20 ms initial RTT, below the fresh carrier PTO.
+        let lifetime = Duration::from_millis(50);
+        let deadline = tokio::time::Instant::now() + lifetime;
+        let mut send = Box::pin(association.send_to_fresh_datagram_until(
+            TargetAddr::Ip("203.0.113.36:53".parse().unwrap()),
+            Bytes::from_static(b"request"),
+            deadline,
+            None,
+            TrafficClass::RealtimeDatagram,
+        ));
+        assert!(futures::poll!(&mut send).is_pending());
+        tokio::time::advance(lifetime).await;
+        assert!(matches!(send.await, Ok(DatagramClientSendOutcome::Expired)));
+        assert_eq!(association.observed_sends.len(), 1);
+        assert_eq!(association.observed_sends[0].2, deadline);
+        assert_eq!(context.datagram_candidate_attempts_for_test(), 1);
+        assert!(association.pending.is_empty());
+        assert_eq!(association.pending_bytes, 0);
+        super::pending_index_tests::assert_pending_indexes(&association);
+        assert_eq!(association.next_retry_deadline(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acquisition_expiry_preserves_earlier_possible_emission() {
+        let context = request_paths(2);
+        let mut association = DatagramClientAssociation::new(context.clone())
+            .await
+            .unwrap();
+        association.scripted_sends = [
+            Some(Err(DatagramPathSendError::EmissionUncertain(
+                RuntimeError::ReliablePathSessionClosed,
+            ))),
+            Some(Err(DatagramPathSendError::Timeout)),
+        ]
+        .into_iter()
+        .collect();
+        association.scripted_timeout_at_original_deadline = true;
+        let lifetime = Duration::from_millis(50);
+        let deadline = tokio::time::Instant::now() + lifetime;
+        let mut send = Box::pin(association.send_to_fresh_datagram_until(
+            TargetAddr::Ip("203.0.113.37:53".parse().unwrap()),
+            Bytes::from_static(b"request"),
+            deadline,
+            None,
+            TrafficClass::RealtimeDatagram,
+        ));
+        assert!(futures::poll!(&mut send).is_pending());
+        tokio::time::advance(lifetime).await;
+        assert!(matches!(
+            send.await,
+            Ok(DatagramClientSendOutcome::EmissionUncertain)
+        ));
+        assert_eq!(association.observed_sends.len(), 2);
+        assert_eq!(association.observed_sends[0], association.observed_sends[1]);
+        assert_eq!(context.datagram_candidate_attempts_for_test(), 2);
+        let pending = association.pending.values().next().unwrap();
+        assert_eq!(
+            pending.emissions, 1,
+            "refund only the definite no-emission timeout"
+        );
+        assert_eq!(pending.expires_at, deadline);
+        assert_eq!(pending.retry_at, deadline);
+        association.retry_due_datagram().await.unwrap();
+        assert!(association.pending.is_empty());
+        assert_eq!(association.pending_bytes, 0);
+        super::pending_index_tests::assert_pending_indexes(&association);
+        assert_eq!(context.datagram_candidate_attempts_for_test(), 2);
+    }
+
+    #[tokio::test]
+    async fn possible_request_writes_exhaust_existing_two_attempt_bound() {
+        let context = three_request_paths();
+        let mut association = DatagramClientAssociation::new(context.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            association
+                .ranked_underlay_candidates(8, 30_000, TrafficClass::RealtimeDatagram)
+                .len(),
+            3
+        );
+        association.scripted_sends = (0..3)
+            .map(|_| {
+                Some(Err(DatagramPathSendError::EmissionUncertain(
+                    RuntimeError::ReliablePathSessionClosed,
+                )))
+            })
+            .collect();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let result = association
+            .send_to_fresh_datagram_until(
+                TargetAddr::Ip("203.0.113.31:53".parse().unwrap()),
+                Bytes::from_static(b"request"),
+                deadline,
+                None,
+                TrafficClass::RealtimeDatagram,
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Ok(DatagramClientSendOutcome::EmissionUncertain)
+        ));
+        assert_eq!(association.observed_sends.len(), MAX_DATAGRAM_EMISSIONS);
+        assert_eq!(
+            association.scripted_sends.len(),
+            1,
+            "third possible copy must never be attempted"
+        );
+        assert_eq!(context.datagram_candidate_attempts_for_test(), 2);
+        let pending = association.pending.values().next().unwrap();
+        assert_eq!(pending.emissions, 2);
+        assert_eq!(pending.expires_at, deadline);
+        assert_eq!(pending.retry_at, deadline);
+        assert!(
+            association
+                .observed_sends
+                .iter()
+                .all(|attempt| *attempt == association.observed_sends[0])
+        );
+    }
+
+    #[tokio::test]
+    async fn definite_request_refusal_refunds_but_possible_write_does_not() {
+        let mut association = DatagramClientAssociation::new(three_request_paths())
+            .await
+            .unwrap();
+        association.scripted_sends = [
+            Some(Err(DatagramPathSendError::NotAdmitted(
+                super::super::policy::DatagramLocalRefusal::QueuePressure,
+            ))),
+            Some(Err(DatagramPathSendError::EmissionUncertain(
+                RuntimeError::PathOpenTimedOut,
+            ))),
+            Some(Ok(())),
+        ]
+        .into_iter()
+        .collect();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let result = association
+            .send_to_fresh_datagram_until(
+                TargetAddr::Ip("203.0.113.32:53".parse().unwrap()),
+                Bytes::from_static(b"request"),
+                deadline,
+                None,
+                TrafficClass::RealtimeDatagram,
+            )
+            .await;
+        assert!(matches!(result, Ok(DatagramClientSendOutcome::Submitted)));
+        assert_eq!(association.observed_sends.len(), 3);
+        assert_eq!(association.pending.values().next().unwrap().emissions, 2);
+        assert!(
+            association
+                .observed_sends
+                .iter()
+                .all(|attempt| *attempt == association.observed_sends[0])
+        );
+    }
+
+    #[tokio::test]
+    async fn request_pressure_is_explicit_discard_without_retained_retry_or_spin() {
+        let context = three_request_paths();
+        let mut association = DatagramClientAssociation::new(context.clone())
+            .await
+            .unwrap();
+        association.scripted_sends = (0..3)
+            .map(|_| {
+                Some(Err(DatagramPathSendError::NotAdmitted(
+                    super::super::policy::DatagramLocalRefusal::QueuePressure,
+                )))
+            })
+            .collect();
+        let result = association
+            .send_to_fresh_datagram_until(
+                TargetAddr::Ip("203.0.113.33:53".parse().unwrap()),
+                Bytes::from_static(b"request"),
+                tokio::time::Instant::now() + Duration::from_secs(30),
+                None,
+                TrafficClass::RealtimeDatagram,
+            )
+            .await;
+        assert!(matches!(result, Ok(DatagramClientSendOutcome::Discarded)));
+        assert_eq!(association.observed_sends.len(), 3);
+        assert!(association.pending.is_empty());
+        assert_eq!(association.pending_bytes, 0);
+        super::pending_index_tests::assert_pending_indexes(&association);
+        assert_eq!(association.next_retry_deadline(), None);
+        association.retry_due_datagram().await.unwrap();
+        assert_eq!(context.datagram_candidate_attempts_for_test(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_initial_request_keeps_reservation_until_original_expiry() {
+        let mut association = DatagramClientAssociation::new(three_request_paths())
+            .await
+            .unwrap();
+        association.scripted_sends.push_back(None);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut send = Box::pin(association.send_to_fresh_datagram_until(
+            TargetAddr::Ip("203.0.113.34:53".parse().unwrap()),
+            Bytes::from_static(b"request"),
+            deadline,
+            None,
+            TrafficClass::RealtimeDatagram,
+        ));
+        assert!(futures::poll!(&mut send).is_pending());
+        drop(send);
+        super::pending_index_tests::assert_pending_indexes(&association);
+        assert_eq!(association.observed_sends.len(), 1);
+        let pending = association.pending.values().next().unwrap();
+        assert_eq!(pending.emissions, 1);
+        assert_eq!(pending.retry_at, deadline);
+        assert_eq!(association.pending_bytes, b"request".len());
+        tokio::time::advance(Duration::from_secs(30)).await;
+        association.retry_due_datagram().await.unwrap();
+        assert!(association.pending.is_empty());
+        assert_eq!(association.pending_bytes, 0);
+        super::pending_index_tests::assert_pending_indexes(&association);
+        assert_eq!(association.observed_sends.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_retry_does_not_remove_pending_identity_or_previous_charge() {
+        let mut association = DatagramClientAssociation::new(three_request_paths())
+            .await
+            .unwrap();
+        association.scripted_sends.push_back(Some(Ok(())));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        association
+            .send_to_fresh_datagram_until(
+                TargetAddr::Ip("203.0.113.35:53".parse().unwrap()),
+                Bytes::from_static(b"request"),
+                deadline,
+                None,
+                TrafficClass::RealtimeDatagram,
+            )
+            .await
+            .unwrap();
+        let key = *association.pending.keys().next().unwrap();
+        association.set_pending_retry_at(key, tokio::time::Instant::now());
+        association.scripted_sends.push_back(None);
+        let mut retry = Box::pin(association.retry_due_datagram());
+        assert!(futures::poll!(&mut retry).is_pending());
+        drop(retry);
+        super::pending_index_tests::assert_pending_indexes(&association);
+        let pending = association
+            .pending
+            .get(&key)
+            .expect("cancelled retry keeps original entry");
+        assert_eq!(pending.emissions, 2);
+        assert_eq!(pending.expires_at, deadline);
+        assert_eq!(pending.retry_at, deadline);
+        assert_eq!(association.observed_sends.len(), 2);
+        assert_eq!(association.observed_sends[0], association.observed_sends[1]);
+        let retirement = association.begin_product_retirement();
+        assert!(retirement.association.pending.is_empty());
+        assert_eq!(retirement.association.pending_bytes, 0);
+        super::pending_index_tests::assert_pending_indexes(&retirement.association);
     }
 
     fn candidate_context(paths: Vec<crate::transport::PathSpec>) -> ClientPathContext {
@@ -1581,6 +2250,7 @@ mod tests {
         assert!(retirement.association.product_flows.is_empty());
         assert!(retirement.association.pending.is_empty());
         assert_eq!(retirement.association.pending_bytes, 0);
+        super::pending_index_tests::assert_pending_indexes(&retirement.association);
     }
 
     #[tokio::test]
@@ -1668,3 +2338,11 @@ mod tests {
         assert_eq!(snapshot.datagram.io.from_peer_bytes, 35);
     }
 }
+
+#[cfg(test)]
+#[path = "tests_pending_index.rs"]
+mod pending_index_tests;
+
+#[cfg(test)]
+#[path = "tests_pending_cost.rs"]
+mod pending_cost_tests;

@@ -116,6 +116,13 @@ pub(in crate::runtime) enum DatagramClientReceive {
     },
 }
 
+pub(in crate::runtime) enum DatagramClientSendOutcome {
+    /// Preserves the existing carrier send-success meaning, not peer delivery.
+    Submitted,
+    /// The local deadline elapsed before starting a Product datagram attempt.
+    Expired,
+}
+
 impl DatagramClientAssociation {
     pub(in crate::runtime) async fn new(context: ClientPathContext) -> Result<Self, RuntimeError> {
         context.ensure_session_active()?;
@@ -259,6 +266,7 @@ impl DatagramClientAssociation {
         .await
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) async fn send_to_fresh_datagram_with_policy(
         &mut self,
         target: TargetAddr,
@@ -267,12 +275,30 @@ impl DatagramClientAssociation {
         route_hint: Option<RelayPathKey>,
         traffic_class: TrafficClass,
     ) -> Result<(), RuntimeError> {
+        let expires_at = tokio::time::Instant::now() + Duration::from_millis(u64::from(ttl_ms));
+        match self
+            .send_to_fresh_datagram_until(target, payload, expires_at, route_hint, traffic_class)
+            .await?
+        {
+            DatagramClientSendOutcome::Submitted => Ok(()),
+            DatagramClientSendOutcome::Expired => Err(RuntimeError::DatagramResponseTimedOut),
+        }
+    }
+
+    pub(in crate::runtime) async fn send_to_fresh_datagram_until(
+        &mut self,
+        target: TargetAddr,
+        payload: Bytes,
+        expires_at: tokio::time::Instant,
+        route_hint: Option<RelayPathKey>,
+        traffic_class: TrafficClass,
+    ) -> Result<DatagramClientSendOutcome, RuntimeError> {
         let context = self.context.clone();
         let result = context
             .complete_session_operation(self.send_to_fresh_datagram_with_policy_active(
                 target,
                 payload,
-                ttl_ms,
+                expires_at,
                 route_hint,
                 traffic_class,
             ))
@@ -288,15 +314,18 @@ impl DatagramClientAssociation {
         &mut self,
         target: TargetAddr,
         payload: Bytes,
-        ttl_ms: u32,
+        expires_at: tokio::time::Instant,
         route_hint: Option<RelayPathKey>,
         traffic_class: TrafficClass,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<DatagramClientSendOutcome, RuntimeError> {
         self.prune_pending(tokio::time::Instant::now());
+        let ttl_ms = datagram_remaining_ttl_ms(expires_at);
+        if ttl_ms == 0 {
+            return Ok(DatagramClientSendOutcome::Expired);
+        }
         let (flow_id, datagram_id, telemetry_counter) =
             self.allocate_product_datagram(target.clone())?;
         telemetry_counter.record_datagram_to_peer(payload.len() as u64);
-        let expires_at = tokio::time::Instant::now() + Duration::from_millis(u64::from(ttl_ms));
         let mut candidates = self.ranked_underlay_candidates(payload.len(), ttl_ms, traffic_class);
         #[cfg(feature = "lab-diagnostics")]
         let requested_route_hint = route_hint;
@@ -370,7 +399,7 @@ impl DatagramClientAssociation {
                         },
                     );
                     self.mark_flow_attached(flow_id);
-                    return Ok(());
+                    return Ok(DatagramClientSendOutcome::Submitted);
                 }
                 Err(error) => {
                     self.refresh_detached_flows(tokio::time::Instant::now());
@@ -395,6 +424,9 @@ impl DatagramClientAssociation {
         key: RelayPathKey,
         send: DatagramPathSend,
     ) -> Result<(), DatagramPathSendError> {
+        if send.product_deadline <= tokio::time::Instant::now() {
+            return Err(DatagramPathSendError::Timeout);
+        }
         match key.underlay {
             UnderlayProtocol::Tcp => {
                 if self.tcp.is_none() {
@@ -598,6 +630,9 @@ impl DatagramClientAssociation {
             .filter(|candidate| !pending.attempted_paths.contains(&candidate.key))
             .collect::<Vec<_>>();
         for (position, candidate) in candidates.iter().copied().enumerate() {
+            if pending.expires_at <= tokio::time::Instant::now() {
+                break;
+            }
             let has_alternative = position + 1 < candidates.len();
             pending.attempted_paths.push(candidate.key);
             let setup_deadline =
@@ -1219,6 +1254,69 @@ mod tests {
     use super::*;
     use crate::config::{ClientSecurityConfig, SharedSecret};
     use crate::performance::ResourceLimits;
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_absolute_deadline_starts_no_product_or_path_work() {
+        let context = mixed_capability_context(false, false);
+        let telemetry = context.telemetry.clone();
+        let mut association = DatagramClientAssociation::new(context.clone())
+            .await
+            .expect("deadline association");
+        let target = TargetAddr::Ip("203.0.113.16:53".parse().expect("deadline target"));
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1);
+        // Construct the operation while half a millisecond remains, then hold
+        // it until the original deadline. Converting the remainder to a new
+        // millisecond lifetime at poll time would start forbidden work.
+        tokio::time::advance(Duration::from_micros(500)).await;
+        let send = association.send_to_fresh_datagram_until(
+            target,
+            Bytes::from_static(b"expired"),
+            deadline,
+            None,
+            TrafficClass::Latency,
+        );
+        tokio::time::advance(Duration::from_micros(500)).await;
+        assert!(matches!(
+            send.await.expect("local expiry is not a carrier error"),
+            DatagramClientSendOutcome::Expired,
+        ));
+        assert_eq!(context.datagram_candidate_attempts_for_test(), 0);
+        assert!(association.product_flows.is_empty());
+        assert!(association.pending.is_empty());
+        assert_eq!(association.pending_bytes, 0);
+        assert_eq!(telemetry.snapshot().datagram.flows.opened, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_carrier_handoff_does_not_acquire_another_transport() {
+        let context = mixed_capability_context(false, false);
+        let mut association = DatagramClientAssociation::new(context.clone())
+            .await
+            .expect("deadline association");
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        for underlay in [UnderlayProtocol::Tcp, UnderlayProtocol::Udp] {
+            let result = association
+                .send_on_path(
+                    RelayPathKey { underlay, index: 0 },
+                    DatagramPathSend {
+                        target: TargetAddr::Ip("203.0.113.16:53".parse().expect("deadline target")),
+                        flow_id: DatagramFlowId(0),
+                        datagram_id: DatagramId(0),
+                        payload: Bytes::from_static(b"expired after earlier work"),
+                        setup_deadline: deadline,
+                        product_deadline: deadline,
+                        has_unattempted_alternative: true,
+                    },
+                )
+                .await;
+            assert!(matches!(result, Err(DatagramPathSendError::Timeout)));
+        }
+        assert!(association.tcp.is_none());
+        assert!(association.udp.is_none());
+        assert!(association.pending.is_empty());
+        assert_eq!(context.datagram_candidate_attempts_for_test(), 0);
+    }
 
     fn candidate_context(paths: Vec<crate::transport::PathSpec>) -> ClientPathContext {
         let security = ClientSecurityConfig::for_test(

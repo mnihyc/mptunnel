@@ -5,7 +5,7 @@
 //! entering its payload loop.
 
 use super::DatagramClientAssociation;
-use super::association::DatagramClientReceive;
+use super::association::{DatagramClientReceive, DatagramClientSendOutcome};
 use crate::mux::MuxLimits;
 use crate::outbound::Socks5UdpAssociation;
 use crate::protocol::TargetAddr;
@@ -47,8 +47,29 @@ where
 pub(in crate::runtime) struct UdpEdgeRequest<M> {
     pub(in crate::runtime) target: TargetAddr,
     pub(in crate::runtime) payload: Bytes,
-    pub(in crate::runtime) ttl_ms: u32,
+    pub(in crate::runtime) expires_at: tokio::time::Instant,
     pub(in crate::runtime) metadata: M,
+}
+
+impl<M> UdpEdgeRequest<M> {
+    pub(in crate::runtime) fn new(
+        target: TargetAddr,
+        payload: Bytes,
+        ttl_ms: u32,
+        metadata: M,
+    ) -> Self {
+        Self {
+            target,
+            payload,
+            expires_at: tokio::time::Instant::now()
+                + std::time::Duration::from_millis(u64::from(ttl_ms)),
+            metadata,
+        }
+    }
+
+    fn is_expired(&self) -> bool {
+        self.expires_at <= tokio::time::Instant::now()
+    }
 }
 
 pub(in crate::runtime) enum UdpEdgeCompletion<M> {
@@ -238,21 +259,76 @@ async fn run_udp_edge_lane<M>(
 ) where
     M: Clone + Eq + Send + Sync + 'static,
 {
-    let initial = tokio::select! {
-        request = requests.recv() => request,
-        result = cancelled.changed() => {
-            if result.is_err() || *cancelled.borrow() {
-                None
-            } else {
-                requests.recv().await
+    let mut idle = Box::pin(activity.wait_until_idle_candidate(idle_timeout));
+    let (initial, opened) = loop {
+        let initial = tokio::select! {
+            request = requests.recv() => request,
+            result = cancelled.changed() => {
+                if result.is_err() || *cancelled.borrow() {
+                    None
+                } else {
+                    requests.recv().await
+                }
             }
+            () = &mut idle => {
+                match fence_udp_edge_idle(idle_timeout, &mut requests, &retirement) {
+                    UdpEdgeIdleFence::Active => {
+                        idle = Box::pin(activity.wait_until_idle_candidate(idle_timeout));
+                        continue;
+                    }
+                    UdpEdgeIdleFence::Retired => {
+                        report_terminal_udp_edge_requests(
+                            lane_id,
+                            &mut requests,
+                            &completions,
+                            &mut cancelled,
+                            None,
+                            RuntimeError::ProductIdleTimeout,
+                        ).await;
+                        return;
+                    }
+                }
+            }
+        };
+        let Some(initial) = initial else {
+            return;
+        };
+        debug_assert!(initial.metadata == local_metadata);
+        if initial.is_expired() {
+            if !send_udp_edge_completion(
+                &completions,
+                &mut cancelled,
+                UdpEdgeCompletion::Discarded { lane_id },
+            )
+            .await
+            {
+                return;
+            }
+            continue;
         }
+        // Acquisition has not submitted this UDP payload. Cancelling it at the
+        // original deadline releases its pending leases without sending data.
+        let opened =
+            match tokio::time::timeout_at(initial.expires_at, plan.open_udp(&initial.target)).await
+            {
+                Ok(opened) => opened,
+                Err(_) => {
+                    if !send_udp_edge_completion(
+                        &completions,
+                        &mut cancelled,
+                        UdpEdgeCompletion::Discarded { lane_id },
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                    continue;
+                }
+            };
+        break (initial, opened);
     };
-    let Some(initial) = initial else {
-        return;
-    };
-    debug_assert!(initial.metadata == local_metadata);
-    let opened = match plan.open_udp(&initial.target).await {
+    drop(idle);
+    let opened = match opened {
         Ok(opened) => opened,
         Err(RuntimeError::RouteRejected | RuntimeError::RouteDropped) => {
             run_silent_udp_denial_lane(
@@ -796,23 +872,47 @@ async fn send_mpp_request<M>(
 where
     M: Clone + Eq + Send + Sync + 'static,
 {
+    if request.is_expired() {
+        return send_udp_edge_completion(
+            context.completions,
+            context.cancelled,
+            UdpEdgeCompletion::Discarded {
+                lane_id: context.lane_id,
+            },
+        )
+        .await;
+    }
     let UdpEdgeRequest {
         target,
         payload,
-        ttl_ms,
+        expires_at,
         metadata,
         ..
     } = request;
     debug_assert!(metadata == *context.local_metadata);
-    let result = association
-        .send_to_fresh_datagram_with_policy(
+    let result = match association
+        .send_to_fresh_datagram_until(
             context.routed_target.clone(),
             payload,
-            ttl_ms,
+            expires_at,
             None,
             context.routed_traffic_class,
         )
-        .await;
+        .await
+    {
+        Ok(DatagramClientSendOutcome::Submitted) => Ok(()),
+        Ok(DatagramClientSendOutcome::Expired) => {
+            return send_udp_edge_completion(
+                context.completions,
+                context.cancelled,
+                UdpEdgeCompletion::Discarded {
+                    lane_id: context.lane_id,
+                },
+            )
+            .await;
+        }
+        Err(error) => Err(error),
+    };
     if let Some(lease) = context.gateway_lease.as_mut()
         && lease.is_pending()
     {
@@ -1089,6 +1189,14 @@ where
     M: Clone + Eq + Send + Sync + 'static,
     S: NativeUdpIo,
 {
+    if request.is_expired() {
+        return send_udp_edge_completion(
+            completions,
+            cancelled,
+            UdpEdgeCompletion::Discarded { lane_id },
+        )
+        .await;
+    }
     let UdpEdgeRequest {
         target,
         payload,
@@ -1097,6 +1205,8 @@ where
     } = request;
     debug_assert!(target == *lane_target);
     debug_assert!(metadata == *local_metadata);
+    // Once the native send has started, preserve its existing ownership and
+    // outcome. Expiry cannot relabel an accepted write as a local discard.
     let result = socket.send_payload(&payload).await;
     if let Ok(bytes) = result {
         counter.record_datagram_to_peer(bytes as u64);

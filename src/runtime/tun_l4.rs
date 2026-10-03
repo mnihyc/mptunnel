@@ -591,12 +591,12 @@ async fn handle_tun_udp_flow(
                     mux_limits,
                     idle_timeout,
                     &completion_tx,
-                    UdpEdgeRequest {
-                        target: target.clone(),
-                        payload: Bytes::from(payload),
+                    UdpEdgeRequest::new(
+                        target.clone(),
+                        Bytes::from(payload),
                         ttl_ms,
-                        metadata: key,
-                    },
+                        key,
+                    ),
                 )
                 .is_err()
                 {

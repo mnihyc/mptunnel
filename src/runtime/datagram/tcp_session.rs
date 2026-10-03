@@ -88,6 +88,11 @@ impl TcpDatagramClientSession {
         fallback_deadline: tokio::time::Instant,
         product_deadline: tokio::time::Instant,
     ) -> Result<(), DatagramPathSendError> {
+        // Carrier acquisition may have consumed the last local lifetime. Do
+        // not open a new Product binding for work already expired at handoff.
+        if product_deadline <= tokio::time::Instant::now() {
+            return Err(DatagramPathSendError::Timeout);
+        }
         if payload.len() > self.mux_limits.max_payload_bytes {
             return Err(DatagramPathSendError::PayloadLimitExceeded {
                 limit: self.mux_limits.max_payload_bytes,

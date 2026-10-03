@@ -888,12 +888,12 @@ pub(super) async fn run_udp_forward_client_socket(
                     mux_limits,
                     flow_idle_timeout,
                     &completion_tx,
-                    UdpEdgeRequest {
-                        target: target.as_ref().clone(),
-                        payload: bytes::Bytes::copy_from_slice(&packet[..length]),
-                        ttl_ms: datagram_ttl_ms,
-                        metadata: lane_key,
-                    },
+                    UdpEdgeRequest::new(
+                        target.as_ref().clone(),
+                        bytes::Bytes::copy_from_slice(&packet[..length]),
+                        datagram_ttl_ms,
+                        lane_key,
+                    ),
                 );
             }
             completion = completion_rx.recv() => {
@@ -1545,12 +1545,12 @@ where
                     mux_limits,
                     policy.idle_timeout,
                     &completion_tx,
-                    UdpEdgeRequest {
+                    UdpEdgeRequest::new(
                         target,
                         payload,
-                        ttl_ms: DEFAULT_SOCKS5_UDP_TTL_MS,
-                        metadata: lane_key,
-                    },
+                        DEFAULT_SOCKS5_UDP_TTL_MS,
+                        lane_key,
+                    ),
                 )
                 .is_err()
                 {

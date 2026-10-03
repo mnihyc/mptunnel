@@ -2008,6 +2008,14 @@ A datagram is dropped when its remaining TTL cannot cover the selected carrier
 estimate. Forwarding and any retry consume the original absolute TTL; a carrier
 change does not restart it.
 
+At local UDP edge admission, the configured lifetime becomes one absolute
+local deadline. Edge queue residence and outbound acquisition consume that
+deadline; Product admission and retries MUST NOT recreate it from a remaining
+relative duration. An expired request that has not begun a payload send is a
+local discard and releases its accepted-request accounting exactly once.
+This does not retract a native write already accepted by its transport or
+change the relative-TTL wire representation.
+
 `DGRAM_FEEDBACK` reports directional MPP admission, not target execution or
 end-to-end delivery. Request feedback stops request replay because target
 processing may have begun. Response feedback permits cached response state to

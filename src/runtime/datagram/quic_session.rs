@@ -192,6 +192,10 @@ impl UdpDatagramClientSession {
         fallback_deadline: tokio::time::Instant,
         product_deadline: tokio::time::Instant,
     ) -> Result<(), DatagramPathSendError> {
+        // Carrier acquisition/pacing may have consumed the last local lifetime.
+        if product_deadline <= tokio::time::Instant::now() {
+            return Err(DatagramPathSendError::Timeout);
+        }
         if payload.len() > self.mux_limits.max_payload_bytes {
             return Err(DatagramPathSendError::PayloadLimitExceeded {
                 limit: self.mux_limits.max_payload_bytes,

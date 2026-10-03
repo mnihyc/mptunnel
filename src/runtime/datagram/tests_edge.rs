@@ -95,12 +95,7 @@ fn edge_test_mux_limits(queue_slots: usize) -> MuxLimits {
 }
 
 fn edge_test_request(target: &TargetAddr, payload: &'static [u8]) -> UdpEdgeRequest<u8> {
-    UdpEdgeRequest {
-        target: target.clone(),
-        payload: Bytes::from_static(payload),
-        ttl_ms: 1_000,
-        metadata: 9,
-    }
+    UdpEdgeRequest::new(target.clone(), Bytes::from_static(payload), 1_000, 9)
 }
 
 fn edge_test_retirement_gate() -> Arc<std::sync::Mutex<UdpEdgeRetirementGate>> {
@@ -108,6 +103,60 @@ fn edge_test_retirement_gate() -> Arc<std::sync::Mutex<UdpEdgeRetirementGate>> {
         accepting: true,
         activity: ProductFlowActivity::new(),
     }))
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_initial_request_does_not_attempt_outbound_admission() {
+    let target = TargetAddr::Ip("203.0.113.16:443".parse().expect("TTL test target"));
+    // Product admission is exhausted. If expired work opens an outbound, its
+    // result is ProductAdmission rather than the required local discard.
+    let (plan, _held_product_flows) = offline_edge_test_plan(&target).await;
+    let limits = edge_test_mux_limits(2);
+    let (completion_tx, mut completion_rx) = mpsc::channel(2);
+    let mut lanes = Vec::new();
+    let mut next_lane_id = 0;
+    assert!(
+        dispatch_udp_edge_request(
+            &mut lanes,
+            &mut next_lane_id,
+            &plan,
+            limits,
+            &completion_tx,
+            UdpEdgeRequest::new(target.clone(), Bytes::from_static(b"expired"), 0, 9),
+        )
+        .is_ok()
+    );
+    let discarded = completion_rx
+        .recv()
+        .await
+        .expect("expired request completion");
+    assert!(matches!(
+        &discarded,
+        UdpEdgeCompletion::Discarded { lane_id: 0 }
+    ));
+    finish_udp_edge_completion(&mut lanes, &discarded);
+    assert_eq!(lanes[0].pending, 0);
+
+    assert!(
+        dispatch_udp_edge_request(
+            &mut lanes,
+            &mut next_lane_id,
+            &plan,
+            limits,
+            &completion_tx,
+            edge_test_request(&target, b"fresh admission control"),
+        )
+        .is_ok()
+    );
+    let fresh = completion_rx.recv().await.expect("fresh admission outcome");
+    assert!(matches!(
+        &fresh,
+        UdpEdgeCompletion::Sent { result: Err(error), .. }
+            if matches!(error.as_ref(), RuntimeError::ProductAdmission(_))
+    ));
+    finish_udp_edge_completion(&mut lanes, &fresh);
+    assert_eq!(lanes[0].pending, 0);
+    close_udp_edge_lanes(lanes).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -305,12 +354,12 @@ async fn socks5_udp_control_eof_releases_lane_and_reopens() {
                     &plan,
                     limits,
                     &completion_tx,
-                    UdpEdgeRequest {
-                        target: target.clone(),
-                        payload: Bytes::copy_from_slice(payload),
-                        ttl_ms: 1_000,
-                        metadata: 9_u8,
-                    },
+                    UdpEdgeRequest::new(
+                        target.clone(),
+                        Bytes::copy_from_slice(payload),
+                        1_000,
+                        9_u8,
+                    ),
                 )
                 .is_ok(),
                 "fresh datagram must open/reuse available lane"
@@ -373,9 +422,205 @@ async fn socks5_udp_control_eof_releases_lane_and_reopens() {
     .expect("bounded control retirement/reopen scenario");
 }
 
+#[tokio::test]
+async fn original_datagram_deadline_cancels_blocked_outbound_acquisition() {
+    use crate::config::ProductPolicyConfig;
+    use crate::outbound::{OutboundConfig, ProxyConfig};
+    use crate::product::{
+        EgressAction, InitialDemand, RouteAction, RouteMatchSpec, RouteRuleSpec, RuleId,
+    };
+    use crate::runtime::outbound_registry::{RuntimeOutboundLeaf, RuntimeOutboundRegistry};
+    use tokio::io::AsyncReadExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("blocked proxy listener");
+    let outbound = OutboundId::parse("blocked-proxy").expect("outbound");
+    let registry = RuntimeOutboundRegistry::compile(
+        [RuntimeOutboundLeaf::Local {
+            id: outbound.clone(),
+            config: OutboundConfig::Socks5(ProxyConfig::new(
+                listener
+                    .local_addr()
+                    .expect("proxy address")
+                    .to_string()
+                    .parse()
+                    .expect("endpoint"),
+                None,
+            )),
+            connect_timeout: Duration::from_secs(60),
+            native_sockets: Arc::new(crate::transport::SystemNativeSocketConfigurator),
+        }],
+        &[],
+        crate::runtime::outbound_registry::test_dns_generation(),
+    )
+    .expect("blocked proxy registry");
+    let admission = registry.product_admission().clone();
+    let policy = ProductPolicyConfig {
+        generation: 1,
+        routes: vec![RouteRuleSpec::new(
+            RuleId::parse("blocked-proxy-route").expect("route ID"),
+            RouteMatchSpec::default(),
+            RouteAction::allow(
+                EgressAction::Outbound(outbound),
+                None,
+                InitialDemand::Automatic,
+            ),
+        )],
+    };
+    let router = ClientIngressRouter::new(&policy, registry).expect("router");
+    let target = TargetAddr::Ip("203.0.113.20:53".parse().expect("UDP target"));
+    let ClientRoute::Open(plan) = router
+        .route_udp(
+            &target,
+            "127.0.0.1:41000".parse().expect("local peer"),
+            PrincipalId::parse("anonymous").expect("principal"),
+            InboundId::parse("socks-local").expect("inbound"),
+        )
+        .expect("UDP route")
+    else {
+        panic!("UDP route must open");
+    };
+    let limits = edge_test_mux_limits(1);
+    let (completion_tx, mut completion_rx) = mpsc::channel(1);
+    let mut lanes = Vec::new();
+    let mut next_lane_id = 0;
+    let request = UdpEdgeRequest::new(target, Bytes::from_static(b"never sent"), 30_000, 9);
+    let deadline = request.expires_at;
+    assert!(
+        dispatch_udp_edge_request(
+            &mut lanes,
+            &mut next_lane_id,
+            &plan,
+            limits,
+            &completion_tx,
+            request,
+        )
+        .is_ok()
+    );
+    // Keep real I/O on the running clock until the disputed pending phase is
+    // observed; paused-time auto-advance must not race connection establishment.
+    let mut control = tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut control, _) = listener.accept().await.expect("proxy control connected");
+        let mut greeting = [0; 3];
+        control
+            .read_exact(&mut greeting)
+            .await
+            .expect("proxy greeting proves acquisition started");
+        assert_eq!(greeting, crate::outbound::socks5::no_auth_greeting());
+        control
+    })
+    .await
+    .expect("observe actual acquisition before its TTL expires");
+    assert!(admission.snapshot().concurrent_work > 0);
+    assert!(deadline > tokio::time::Instant::now());
+    tokio::time::pause();
+    tokio::time::advance(deadline - tokio::time::Instant::now()).await;
+    let completion = completion_rx
+        .recv()
+        .await
+        .expect("acquisition expiry completion");
+    assert!(matches!(
+        &completion,
+        UdpEdgeCompletion::Discarded { lane_id: 0 }
+    ));
+    finish_udp_edge_completion(&mut lanes, &completion);
+    assert_eq!(lanes[0].pending, 0);
+    let snapshot = admission.snapshot();
+    assert_eq!(snapshot.live_flows, 0);
+    assert_eq!(snapshot.concurrent_work, 0);
+    let mut eof = [0; 1];
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), control.read(&mut eof))
+            .await
+            .expect("bounded cancelled control cleanup")
+            .expect("cancelled control EOF"),
+        0,
+    );
+    assert!(matches!(
+        completion_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    close_udp_edge_lanes(lanes).await;
+}
+
 struct BlockingTerminalNativeUdpIo {
     recv_entered: Option<oneshot::Sender<()>>,
     recv_release: Arc<(Mutex<bool>, Condvar)>,
+}
+
+struct DelayedNativeUdpIo {
+    entered: Option<oneshot::Sender<()>>,
+    complete: Option<oneshot::Receiver<()>>,
+}
+
+impl NativeUdpIo for DelayedNativeUdpIo {
+    async fn send_payload(&mut self, payload: &[u8]) -> Result<usize, RuntimeError> {
+        self.entered
+            .take()
+            .expect("one native send")
+            .send(())
+            .expect("send observer");
+        self.complete
+            .take()
+            .expect("native completion owner")
+            .await
+            .expect("native completion");
+        Ok(payload.len())
+    }
+
+    async fn recv_payload(&mut self, _buffer: &mut [u8]) -> Result<usize, RuntimeError> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn started_native_write_keeps_its_result_when_deadline_passes() {
+    let target = TargetAddr::Ip("203.0.113.16:443".parse().expect("TTL test target"));
+    let (entered, observed) = oneshot::channel();
+    let (complete, completion) = oneshot::channel();
+    let (completion_tx, mut completion_rx) = mpsc::channel(1);
+    let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
+    let request = UdpEdgeRequest::new(target.clone(), Bytes::from_static(b"started"), 10, 9);
+    let task = tokio::spawn(async move {
+        let mut socket = DelayedNativeUdpIo {
+            entered: Some(entered),
+            complete: Some(completion),
+        };
+        let product_flow = native_udp_edge_test_product_flow(&target);
+        let counter = product_flow.runtime_counter().expect("native test counter");
+        send_native_request(
+            47,
+            &target,
+            &9,
+            &mut socket,
+            &completion_tx,
+            &mut cancelled,
+            request,
+            &mut None,
+            &counter,
+        )
+        .await
+    });
+    observed.await.expect("native send started before expiry");
+    tokio::time::advance(Duration::from_millis(10)).await;
+    assert!(
+        !task.is_finished(),
+        "local expiry must not cancel an owned native write"
+    );
+    complete
+        .send(())
+        .expect("native write completes after expiry");
+    assert!(matches!(
+        completion_rx.recv().await,
+        Some(UdpEdgeCompletion::Sent {
+            lane_id: 47,
+            result: Ok(()),
+            ..
+        })
+    ));
+    assert!(task.await.expect("native sender"));
+    drop(cancel);
 }
 
 struct CountingNativeUdpIo {
@@ -397,6 +642,142 @@ impl NativeUdpIo for CountingNativeUdpIo {
     async fn recv_payload(&mut self, _buffer: &mut [u8]) -> Result<usize, RuntimeError> {
         std::future::pending().await
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_native_datagram_expiry_discards_once_and_keeps_the_lane_usable() {
+    let target = TargetAddr::Ip("203.0.113.16:443".parse().expect("TTL test target"));
+    let limits = edge_test_mux_limits(2);
+    let (completion_tx, mut completion_rx) = mpsc::channel(1);
+    completion_tx
+        .try_send(UdpEdgeCompletion::Discarded { lane_id: 90 })
+        .expect("hold the first send's completion publication");
+    let (request_tx, request_rx) = mpsc::channel(2);
+    let (cancel, cancelled) = tokio::sync::watch::channel(false);
+    let (first_send_entered, first_send_observed) = oneshot::channel();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let retirement = edge_test_retirement_gate();
+    let activity = retirement.lock().expect("retirement gate").activity.clone();
+    let handle = tokio::spawn(run_native_udp_edge_lane(
+        46,
+        9,
+        CountingNativeUdpIo {
+            first_send_entered: Some(first_send_entered),
+            sends: sends.clone(),
+        },
+        limits,
+        request_rx,
+        completion_tx,
+        cancelled,
+        edge_test_request(&target, b"initial"),
+        None,
+        native_udp_edge_test_product_flow(&target),
+        None, // Product idle expiry must not make this per-datagram test pass.
+        activity,
+        retirement.clone(),
+    ));
+    let mut lanes = vec![UdpEdgeLane {
+        lane_id: 46,
+        metadata: 9,
+        pending: 1,
+        requests: request_tx,
+        retirement,
+        cancel,
+        handle: Some(handle),
+    }];
+    first_send_observed
+        .await
+        .expect("first native write was accepted");
+    let stale = UdpEdgeRequest::new(target.clone(), Bytes::from_static(b"stale"), 10, 9);
+    let original_deadline = stale.expires_at;
+    try_send_udp_edge_request(&lanes[0].requests, &lanes[0].retirement, stale)
+        .expect("real lane queue admits the stale request");
+    lanes[0].pending += 1;
+    assert_eq!(
+        lanes[0].requests.capacity(),
+        1,
+        "request remains queued behind publication"
+    );
+    tokio::time::advance(Duration::from_millis(10)).await;
+    assert_eq!(tokio::time::Instant::now(), original_deadline);
+
+    assert!(matches!(
+        completion_rx.recv().await,
+        Some(UdpEdgeCompletion::Discarded { lane_id: 90 })
+    ));
+    let sent = completion_rx.recv().await.expect("initial completion");
+    assert!(matches!(
+        &sent,
+        UdpEdgeCompletion::Sent {
+            lane_id: 46,
+            result: Ok(()),
+            ..
+        }
+    ));
+    finish_udp_edge_completion(&mut lanes, &sent);
+    let discarded = completion_rx
+        .recv()
+        .await
+        .expect("expired request completion");
+    assert!(matches!(
+        &discarded,
+        UdpEdgeCompletion::Discarded { lane_id: 46 }
+    ));
+    finish_udp_edge_completion(&mut lanes, &discarded);
+    assert_eq!(lanes[0].pending, 0);
+    assert_eq!(sends.load(Ordering::Acquire), 1);
+    assert!(matches!(
+        completion_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+
+    try_send_udp_edge_request(
+        &lanes[0].requests,
+        &lanes[0].retirement,
+        edge_test_request(&target, b"fresh"),
+    )
+    .expect("the same lane admits a fresh request");
+    lanes[0].pending += 1;
+    let sent = completion_rx
+        .recv()
+        .await
+        .expect("fresh request completion");
+    assert!(matches!(
+        &sent,
+        UdpEdgeCompletion::Sent {
+            lane_id: 46,
+            result: Ok(()),
+            ..
+        }
+    ));
+    finish_udp_edge_completion(&mut lanes, &sent);
+    assert_eq!(lanes[0].pending, 0);
+    assert_eq!(sends.load(Ordering::Acquire), 2);
+    close_udp_edge_lanes(lanes).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejected_edge_admission_does_not_renew_the_original_deadline() {
+    let target = TargetAddr::Ip("203.0.113.16:443".parse().expect("TTL test target"));
+    let (closed, receiver) = mpsc::channel(1);
+    drop(receiver);
+    let retirement = edge_test_retirement_gate();
+    let request = edge_test_request(&target, b"retry admission");
+    let deadline = request.expires_at;
+    tokio::time::advance(Duration::from_micros(999_500)).await;
+    let rejected = match try_send_udp_edge_request(&closed, &retirement, request) {
+        Err(mpsc::error::TrySendError::Closed(request)) => request,
+        _ => panic!("closed lane must reject the request intact"),
+    };
+    let (successor, mut receiver) = mpsc::channel(1);
+    try_send_udp_edge_request(&successor, &retirement, rejected)
+        .expect("successor admits the remaining half millisecond");
+    let queued = receiver.recv().await.expect("successor request");
+    assert_eq!(queued.expires_at, deadline);
+    assert!(!queued.is_expired());
+    tokio::time::advance(Duration::from_micros(500)).await;
+    assert!(queued.is_expired());
+    assert_eq!(queued.expires_at, deadline);
 }
 
 impl NativeUdpIo for BlockingTerminalNativeUdpIo {
@@ -1075,12 +1456,7 @@ async fn terminal_udp_denial_remains_silent_for_the_association_lifetime() {
         host: "denied.example".to_string(),
         port: 443,
     };
-    let initial = UdpEdgeRequest {
-        target: target.clone(),
-        payload: Bytes::from_static(b"first"),
-        ttl_ms: 1_000,
-        metadata: 9_u8,
-    };
+    let initial = UdpEdgeRequest::new(target.clone(), Bytes::from_static(b"first"), 1_000, 9_u8);
     let retirement = edge_test_retirement_gate();
     let activity = retirement.lock().expect("retirement gate").activity.clone();
     let lane = tokio::spawn(run_silent_udp_denial_lane(
@@ -1095,12 +1471,12 @@ async fn terminal_udp_denial_remains_silent_for_the_association_lifetime() {
         retirement,
     ));
     request_tx
-        .send(UdpEdgeRequest {
-            target: target.clone(),
-            payload: Bytes::from_static(b"second"),
-            ttl_ms: 1_000,
-            metadata: 9_u8,
-        })
+        .send(UdpEdgeRequest::new(
+            target.clone(),
+            Bytes::from_static(b"second"),
+            1_000,
+            9_u8,
+        ))
         .await
         .expect("second datagram");
 

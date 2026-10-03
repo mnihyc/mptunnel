@@ -2331,6 +2331,8 @@ fn reliable_relay_sender_queue_budget_is_resource_gated() {
     let mut mux_limits = MuxLimits {
         max_payload_bytes: 64 * 1024,
         max_ack_ranges: 256,
+        max_datagram_replay_entries: 256,
+        max_datagram_response_cache_entries: 256,
         max_streams: 1024,
         max_quic_concurrent_bidi_streams: 1024,
         max_quic_loss_journal_bytes: crate::config::DEFAULT_MAX_QUIC_LOSS_JOURNAL_BYTES,
@@ -3605,6 +3607,8 @@ fn reliable_stream_frame_queue_tracks_relay_chunk_byte_budget() {
     let mux_limits = MuxLimits {
         max_payload_bytes: 1024 * 1024,
         max_ack_ranges: 256,
+        max_datagram_replay_entries: 256,
+        max_datagram_response_cache_entries: 256,
         max_streams: 1024,
         max_quic_concurrent_bidi_streams: 1024,
         max_quic_loss_journal_bytes: crate::config::DEFAULT_MAX_QUIC_LOSS_JOURNAL_BYTES,
@@ -3635,6 +3639,8 @@ fn reliable_stream_frame_queue_tracks_actual_attachment_payload() {
     let mux_limits = MuxLimits {
         max_payload_bytes: 1024 * 1024,
         max_ack_ranges: 256,
+        max_datagram_replay_entries: 256,
+        max_datagram_response_cache_entries: 256,
         max_streams: 1024,
         max_quic_concurrent_bidi_streams: 1024,
         max_quic_loss_journal_bytes: crate::config::DEFAULT_MAX_QUIC_LOSS_JOURNAL_BYTES,
@@ -3668,6 +3674,8 @@ fn reliable_path_and_tcp_command_queues_follow_carrier_backpressure_models() {
     let mux_limits = MuxLimits {
         max_payload_bytes: 1024 * 1024,
         max_ack_ranges: 256,
+        max_datagram_replay_entries: 256,
+        max_datagram_response_cache_entries: 256,
         max_streams: 1024,
         max_quic_concurrent_bidi_streams: 1024,
         max_quic_loss_journal_bytes: crate::config::DEFAULT_MAX_QUIC_LOSS_JOURNAL_BYTES,
@@ -3713,6 +3721,8 @@ fn reliable_path_command_queue_tracks_actual_payload_quantum() {
     let mux_limits = MuxLimits {
         max_payload_bytes: 1024 * 1024,
         max_ack_ranges: 256,
+        max_datagram_replay_entries: 256,
+        max_datagram_response_cache_entries: 256,
         max_streams: 1024,
         max_quic_concurrent_bidi_streams: 1024,
         max_quic_loss_journal_bytes: crate::config::DEFAULT_MAX_QUIC_LOSS_JOURNAL_BYTES,

@@ -5,6 +5,8 @@ fn limits() -> MuxLimits {
     MuxLimits {
         max_payload_bytes: 1024,
         max_ack_ranges: 8,
+        max_datagram_replay_entries: 8,
+        max_datagram_response_cache_entries: 8,
         max_streams: 1024,
         max_quic_concurrent_bidi_streams: 1024,
         max_quic_loss_journal_bytes: crate::config::DEFAULT_MAX_QUIC_LOSS_JOURNAL_BYTES,

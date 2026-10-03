@@ -2002,6 +2002,21 @@ of a retained identity with another payload is a protocol violation. A
 receiver MUST forward an admitted request identity to the target at most once
 within retained state.
 
+Each directional receipt history retains a finite count of the largest
+admitted IDs and a permanent, monotonically increasing retirement watermark.
+Sparse forward ID gaps alone MUST NOT advance this watermark. When admission
+would exceed the history count, the smallest identity among the retained set
+and incoming identity is retired. An incoming identity can therefore be
+admitted once and immediately retired.
+
+An ID at or below the watermark is discarded without positive admission
+feedback: the excluded prefix can contain IDs never received. A matching
+retained identity is duplicate evidence; a conflicting payload is a protocol
+violation. An evicted identity MUST NOT become fresh again within the retained
+flow and direction. Payload expiry or a new carrier attachment MUST NOT reset
+that history. This finite resource policy allows bounded reordering; it does
+not promise to admit every first arrival within its TTL.
+
 ### 9.2 TTL, feedback, and retry
 
 A datagram is dropped when its remaining TTL cannot cover the selected carrier

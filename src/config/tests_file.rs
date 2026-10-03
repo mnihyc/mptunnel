@@ -2434,7 +2434,20 @@ fn shipped_configuration_documents_match_the_runtime_schema() {
 
     let reference = load(&reference_profile);
     assert_eq!(reference.session, SessionConfig::default());
-    assert_eq!(reference.resources, ResourceLimits::default());
+    assert_eq!(
+        reference.resources,
+        ResourceLimits {
+            max_datagram_replay_entries: Some(256),
+            max_datagram_response_cache_entries: Some(256),
+            ..ResourceLimits::default()
+        },
+        "reference counts are explicit while omitted old settings retain their fallback",
+    );
+    assert_eq!(
+        crate::mux::MuxLimits::from(reference.resources),
+        crate::mux::MuxLimits::from(ResourceLimits::default()),
+        "explicit reference defaults preserve effective runtime envelopes",
+    );
     let CommandConfig::Node(reference) = reference.command;
     assert_eq!(reference.forwarding_mode, ForwardingMode::L4);
     assert!(reference.servers.is_empty());
@@ -5278,4 +5291,66 @@ outbound = "notify-direct"
         load_config_toml_str(&rejected),
         Err(ConfigFileError::Webhook(_))
     ));
+}
+
+#[test]
+fn datagram_entry_resources_preserve_legacy_limits_and_explicit_independence() {
+    for ack in [1, 17, ResourceLimits::default().max_ack_ranges] {
+        let legacy: ResourceFileConfig =
+            toml::from_str(&format!("max_ack_ranges = {ack}")).unwrap();
+        let legacy = legacy.into_limits();
+        legacy.validate().unwrap();
+        assert_eq!(legacy.max_datagram_replay_entries, None);
+        assert_eq!(legacy.max_datagram_response_cache_entries, None);
+        let mux = crate::mux::MuxLimits::from(legacy);
+        assert_eq!(mux.max_datagram_replay_entries, ack);
+        assert_eq!(mux.max_datagram_response_cache_entries, ack);
+        let explicit: ResourceFileConfig = toml::from_str(&format!(
+            "max_ack_ranges = {ack}\nmax_datagram_replay_entries = 3\nmax_datagram_response_cache_entries = 5"
+        )).unwrap();
+        let explicit = explicit.into_limits();
+        explicit.validate().unwrap();
+        let mux = crate::mux::MuxLimits::from(explicit);
+        assert_eq!(mux.max_datagram_replay_entries, 3);
+        assert_eq!(mux.max_datagram_response_cache_entries, 5);
+        assert_eq!(
+            crate::protocol::codec::CodecLimits::from(explicit).max_ack_ranges,
+            ack
+        );
+    }
+}
+
+#[test]
+fn datagram_entry_resources_reject_zero_and_resolve_overrides_separately() {
+    use crate::performance::ResourceLimitError;
+    for (name, expected) in [
+        (
+            "max_datagram_replay_entries",
+            ResourceLimitError::DatagramReplayEntryLimitZero,
+        ),
+        (
+            "max_datagram_response_cache_entries",
+            ResourceLimitError::DatagramResponseCacheEntryLimitZero,
+        ),
+    ] {
+        let zero: ResourceFileConfig = toml::from_str(&format!("{name} = 0")).unwrap();
+        assert_eq!(zero.into_limits().validate(), Err(expected));
+        let config_error = crate::config::ConfigError::from(expected);
+        assert!(config_error.to_string().contains("greater than zero"));
+    }
+    let limits = ResourceLimits {
+        max_ack_ranges: 7,
+        max_datagram_replay_entries: Some(2),
+        ..ResourceLimits::default()
+    };
+    let mux = crate::mux::MuxLimits::from(limits);
+    assert_eq!(mux.max_datagram_replay_entries, 2);
+    assert_eq!(mux.max_datagram_response_cache_entries, 7);
+    let mux = crate::mux::MuxLimits::from(ResourceLimits {
+        max_datagram_replay_entries: None,
+        max_datagram_response_cache_entries: Some(4),
+        ..limits
+    });
+    assert_eq!(mux.max_datagram_replay_entries, 7);
+    assert_eq!(mux.max_datagram_response_cache_entries, 4);
 }

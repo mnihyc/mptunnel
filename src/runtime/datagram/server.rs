@@ -425,7 +425,7 @@ struct ServerDatagramFlowState {
 impl ServerDatagramFlowState {
     fn new(mux_limits: MuxLimits) -> Self {
         Self {
-            received_requests: DatagramReceiveWindow::new(mux_limits.max_ack_ranges),
+            received_requests: DatagramReceiveWindow::new(mux_limits.max_datagram_replay_entries),
             next_response_id: 0,
             routes: VecDeque::new(),
             cached_responses: VecDeque::new(),
@@ -749,7 +749,7 @@ fn prune_server_datagram_state(
         }
     }
     state.cached_responses = retained;
-    while state.cached_responses.len() > mux_limits.max_ack_ranges.max(1)
+    while state.cached_responses.len() > mux_limits.max_datagram_response_cache_entries.max(1)
         || state.cached_response_bytes > mux_limits.max_datagram_queue_bytes
     {
         let Some(expired) = state.cached_responses.pop_front() else {

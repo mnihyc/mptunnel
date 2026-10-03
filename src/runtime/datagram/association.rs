@@ -171,7 +171,7 @@ impl DatagramClientAssociation {
                     flow_id,
                     next_datagram_id: 0,
                     received_responses: DatagramReceiveWindow::new(
-                        self.context.mux_limits.max_ack_ranges,
+                        self.context.mux_limits.max_datagram_replay_entries,
                     ),
                     detached_since: None,
                     _session_product_flow: session_product_flow,
@@ -226,7 +226,7 @@ impl DatagramClientAssociation {
         flow.flow_id = flow_id;
         flow.next_datagram_id = 0;
         flow.received_responses =
-            DatagramReceiveWindow::new(self.context.mux_limits.max_ack_ranges);
+            DatagramReceiveWindow::new(self.context.mux_limits.max_datagram_replay_entries);
         flow.detached_since = None;
         flow.telemetry_counter = telemetry_counter;
         Ok(())
@@ -1592,10 +1592,13 @@ mod tests {
         let context = ClientPathContext::new(
             vec!["quic://127.0.0.1:16191".parse().expect("test path")],
             security,
-            ResourceLimits::default(),
+            ResourceLimits {
+                max_ack_ranges: 2,
+                ..ResourceLimits::default()
+            },
         )
         .expect("association test context");
-        let width = context.mux_limits.max_ack_ranges as u64;
+        let newest = 1000; // A sparse jump larger than the two-entry bound.
         let telemetry = context.telemetry.clone();
         let mut association = DatagramClientAssociation::new(context)
             .await
@@ -1613,35 +1616,55 @@ mod tests {
             expires_at: tokio::time::Instant::now() + Duration::from_secs(1),
             payload: Bytes::from_static(payload),
         };
-        assert!(matches!(
-            association
-                .admit_received_datagram(received(width, b"newest"), path)
-                .unwrap(),
-            DatagramClientReceive::Deliver { .. },
-        ));
-        assert!(
-            matches!(
+        // Sparse first arrival must not retire the unseen lower ID while history
+        // has space. Then real count pressure retires both admitted and unseen IDs.
+        for (id, payload) in [
+            (newest, b"newest".as_slice()),
+            (0, b"earlier"),
+            (1, b"filler"),
+            (3, b"filler"),
+            (4, b"filler"),
+        ] {
+            assert!(matches!(
                 association
-                    .admit_received_datagram(received(0, b"first late arrival"), path)
+                    .admit_received_datagram(received(id, payload), path)
                     .unwrap(),
-                DatagramClientReceive::Control,
-            ),
-            "retired responses must not create the receipt that the edge acknowledges"
-        );
+                DatagramClientReceive::Deliver { .. }
+            ));
+            if id == 0 {
+                assert!(matches!(
+                    association
+                        .admit_received_datagram(received(id, payload), path)
+                        .unwrap(),
+                    DatagramClientReceive::Duplicate(_)
+                ));
+            }
+        }
+        for (id, payload) in [(0, b"earlier".as_slice()), (2, b"unseen")] {
+            assert!(
+                matches!(
+                    association
+                        .admit_received_datagram(received(id, payload), path)
+                        .unwrap(),
+                    DatagramClientReceive::Control
+                ),
+                "retirement cannot authorize an edge receipt"
+            );
+        }
         assert!(matches!(
             association
-                .admit_received_datagram(received(width, b"newest"), path)
+                .admit_received_datagram(received(newest, b"newest"), path)
                 .unwrap(),
-            DatagramClientReceive::Duplicate(_),
+            DatagramClientReceive::Duplicate(_)
         ));
         assert!(matches!(
             association
-                .admit_received_datagram(received(width + 1, b"next"), path)
+                .admit_received_datagram(received(newest + 1, b"next"), path)
                 .unwrap(),
-            DatagramClientReceive::Deliver { .. },
+            DatagramClientReceive::Deliver { .. }
         ));
         let snapshot = telemetry.snapshot();
-        assert_eq!(snapshot.datagram.io.from_peer_packets, 2);
-        assert_eq!(snapshot.datagram.io.from_peer_bytes, 10);
+        assert_eq!(snapshot.datagram.io.from_peer_packets, 6);
+        assert_eq!(snapshot.datagram.io.from_peer_bytes, 35);
     }
 }

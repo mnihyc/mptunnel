@@ -23,6 +23,8 @@ pub struct MuxLimits {
     pub max_reorder_buffer_chunks: usize,
     pub max_retained_receive_ranges: usize,
     pub max_datagram_queue_bytes: usize,
+    pub max_datagram_replay_entries: usize,
+    pub max_datagram_response_cache_entries: usize,
     pub max_path_flight_bytes: usize,
     pub max_reliable_relay_chunk_bytes: usize,
     pub tcp_path_heartbeat_interval: Duration,
@@ -46,6 +48,8 @@ impl Default for MuxLimits {
             max_reorder_buffer_chunks: DEFAULT_MAX_REORDER_BUFFER_CHUNKS,
             max_retained_receive_ranges: DEFAULT_MAX_RETAINED_RECEIVE_RANGES,
             max_datagram_queue_bytes: DEFAULT_DATAGRAM_QUEUE_BYTES,
+            max_datagram_replay_entries: ResourceLimits::default().max_ack_ranges,
+            max_datagram_response_cache_entries: ResourceLimits::default().max_ack_ranges,
             max_path_flight_bytes: DEFAULT_PATH_FLIGHT_BYTES,
             max_reliable_relay_chunk_bytes: DEFAULT_MAX_RELIABLE_RELAY_CHUNK_BYTES,
             tcp_path_heartbeat_interval: DEFAULT_TCP_PATH_HEARTBEAT_INTERVAL,
@@ -71,6 +75,12 @@ impl From<ResourceLimits> for MuxLimits {
             max_reorder_buffer_chunks: value.max_reorder_buffer_chunks,
             max_retained_receive_ranges: value.max_retained_receive_ranges,
             max_datagram_queue_bytes: value.max_datagram_queue_bytes,
+            max_datagram_replay_entries: value
+                .max_datagram_replay_entries
+                .unwrap_or(value.max_ack_ranges),
+            max_datagram_response_cache_entries: value
+                .max_datagram_response_cache_entries
+                .unwrap_or(value.max_ack_ranges),
             max_path_flight_bytes: value.max_path_flight_bytes,
             max_reliable_relay_chunk_bytes: value.max_reliable_relay_chunk_bytes,
             tcp_path_heartbeat_interval: value.tcp_path_heartbeat_interval,

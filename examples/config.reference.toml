@@ -222,6 +222,10 @@
 #| max_reorder_buffer_chunks = 65536
 #| max_retained_receive_ranges = 65536
 #| max_datagram_queue_bytes = 16777216
+# Explicit per-flow counts decouple UDP histories/cache from ACK encoding.
+# Omitted fields inherit max_ack_ranges for existing-configuration compatibility.
+#| max_datagram_replay_entries = 256
+#| max_datagram_response_cache_entries = 256
 #| max_path_flight_bytes = 67108864
 #| max_reliable_relay_chunk_bytes = 524288
 # Optional per-stream ceiling for unassigned Throughput responses read from

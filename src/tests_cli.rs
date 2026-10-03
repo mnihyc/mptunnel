@@ -234,6 +234,10 @@ fn client_cli_exposes_sparse_node_limits() {
         "102",
         "--max-retained-receive-ranges",
         "103",
+        "--max-datagram-replay-entries",
+        "3",
+        "--max-datagram-response-cache-entries",
+        "5",
         "client",
         "--path",
         "quic://127.0.0.1:443",
@@ -244,6 +248,11 @@ fn client_cli_exposes_sparse_node_limits() {
     assert_eq!(config.resources.max_reinjection_cache_chunks, 101);
     assert_eq!(config.resources.max_reorder_buffer_chunks, 102);
     assert_eq!(config.resources.max_retained_receive_ranges, 103);
+    assert_eq!(config.resources.max_datagram_replay_entries, Some(3));
+    assert_eq!(
+        config.resources.max_datagram_response_cache_entries,
+        Some(5)
+    );
 }
 
 #[test]
@@ -1645,4 +1654,31 @@ fn path_probe_timing_is_validated() {
             crate::config::ConfigError::PathProbeTimeoutZero
         ))
     ));
+}
+
+#[test]
+fn cli_datagram_entry_overrides_reject_zero() {
+    for (flag, expected) in [
+        (
+            "--max-datagram-replay-entries",
+            crate::config::ConfigError::DatagramReplayEntryLimitZero,
+        ),
+        (
+            "--max-datagram-response-cache-entries",
+            crate::config::ConfigError::DatagramResponseCacheEntryLimitZero,
+        ),
+    ] {
+        let cli = parse_cli([
+            "mptunnel",
+            flag,
+            "0",
+            "client",
+            "--path",
+            "tcp://127.0.0.1:443",
+        ])
+        .unwrap();
+        assert!(
+            matches!(cli.into_config(), Err(CliConfigError::Config(error)) if error == expected)
+        );
+    }
 }

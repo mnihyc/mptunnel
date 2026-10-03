@@ -1089,6 +1089,8 @@ transmission modes and not desired memory occupancy.
 | `max_reorder_buffer_chunks` | 65,536 |
 | `max_retained_receive_ranges` | 65,536 |
 | `max_datagram_queue_bytes` | 16 MiB |
+| `max_datagram_replay_entries` | Unset (inherits `max_ack_ranges`) |
+| `max_datagram_response_cache_entries` | Unset (inherits `max_ack_ranges`) |
 | `max_path_flight_bytes` | 64 MiB |
 | `max_reliable_relay_chunk_bytes` | 512 KiB |
 | `max_response_prefetch_bytes` | Unset (no additional cap) |
@@ -1096,6 +1098,19 @@ transmission modes and not desired memory occupancy.
 | `tcp_path_heartbeat_timeout_s` | 30 s |
 | `quic_path_keep_alive_interval_s` | 10 s |
 | `quic_path_idle_timeout_s` | 30 s |
+
+The two datagram entry controls are positive per-flow counts. Replay history
+retains exact admitted identities per direction; the response cache retains
+server reverse payloads, also subject to `max_datagram_queue_bytes`. Explicit
+values are independent of ACK encoding. Omission preserves the previous
+configured `max_ack_ranges` count (256 with default settings).
+
+Replay history advances its permanent retirement boundary only under entry
+pressure; a sparse ID jump alone does not discard unseen earlier messages.
+Retired IDs are dropped without claiming receipt. Finite history can still
+reject a valid first arrival after sufficiently many newer admissions, even
+within its TTL. These entry caps bound local state; they do not guarantee an
+arbitrary reordering delay or constitute one aggregate process memory budget.
 
 Each heartbeat/keep-alive interval is a maximum idle delay, renewed within
 80%--100% of that interval. TCP also uses that cadence for an authenticated peer

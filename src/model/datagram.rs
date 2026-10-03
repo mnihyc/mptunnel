@@ -1,8 +1,9 @@
 //! Direction-local datagram replay protection.
 //!
 //! Datagram IDs are monotonic within one sender direction. A bounded sliding
-//! window accepts limited reordering while preventing a replayed ID from being
-//! delivered twice after its retained payload identity is evicted.
+//! history retains the largest admitted IDs, with a permanent retired prefix.
+//! Sparse forward jumps do not themselves retire unseen lower IDs. Evicted IDs
+//! cannot be delivered again after their payload identities are forgotten.
 
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -33,16 +34,16 @@ pub(crate) enum DatagramAdmission {
 
 #[derive(Debug)]
 pub(crate) struct DatagramReceiveWindow {
-    width: u64,
-    largest: Option<u64>,
+    max_entries: usize,
+    retired_through: Option<u64>,
     retained: BTreeMap<u64, DatagramPayloadIdentity>,
 }
 
 impl DatagramReceiveWindow {
-    pub(crate) fn new(width: usize) -> Self {
+    pub(crate) fn new(max_entries: usize) -> Self {
         Self {
-            width: u64::try_from(width.max(1)).unwrap_or(u64::MAX),
-            largest: None,
+            max_entries: max_entries.max(1),
+            retired_through: None,
             retained: BTreeMap::new(),
         }
     }
@@ -64,8 +65,10 @@ impl DatagramReceiveWindow {
         datagram_id: u64,
         payload: DatagramPayloadIdentity,
     ) -> Result<DatagramAdmission, ()> {
-        let lower_bound = self.lower_bound();
-        if self.largest.is_some() && datagram_id < lower_bound {
+        if self
+            .retired_through
+            .is_some_and(|retired| datagram_id <= retired)
+        {
             return Ok(DatagramAdmission::Retired);
         }
         if let Some(retained) = self.retained.get(&datagram_id) {
@@ -84,18 +87,27 @@ impl DatagramReceiveWindow {
             self.classify(datagram_id, payload),
             Ok(DatagramAdmission::Fresh)
         );
-        if self.largest.is_none_or(|largest| datagram_id > largest) {
-            self.largest = Some(datagram_id);
-            let lower_bound = self.lower_bound();
-            self.retained.retain(|id, _| *id >= lower_bound);
+        if self.retained.len() == self.max_entries {
+            let (&oldest, _) = self.retained.first_key_value().expect("history is full");
+            let retired = if datagram_id < oldest {
+                datagram_id
+            } else {
+                self.retained.pop_first().expect("history is full").0
+            };
+            // Classification never admits an ID at or below this watermark.
+            // An inclusive watermark needs no successor arithmetic at u64::MAX.
+            debug_assert!(
+                self.retired_through
+                    .is_none_or(|previous| previous < retired)
+            );
+            self.retired_through = Some(retired);
+            if retired == datagram_id {
+                // This fresh admission itself falls outside the K largest
+                // identities. Exclude its replay without allocating an entry.
+                return;
+            }
         }
         self.retained.insert(datagram_id, payload);
-    }
-
-    fn lower_bound(&self) -> u64 {
-        self.largest
-            .map(|largest| largest.saturating_sub(self.width.saturating_sub(1)))
-            .unwrap_or(0)
     }
 }
 

@@ -608,6 +608,18 @@ pub struct ResourceArgs {
     )]
     pub max_datagram_queue_bytes: usize,
 
+    /// Retained UDP identities per flow/direction; omitted uses max-ack-ranges.
+    #[arg(long, global = true, env = "MPTUNNEL_MAX_DATAGRAM_REPLAY_ENTRIES")]
+    pub max_datagram_replay_entries: Option<usize>,
+
+    /// Cached reverse UDP payloads per flow; omitted uses max-ack-ranges.
+    #[arg(
+        long,
+        global = true,
+        env = "MPTUNNEL_MAX_DATAGRAM_RESPONSE_CACHE_ENTRIES"
+    )]
+    pub max_datagram_response_cache_entries: Option<usize>,
+
     #[arg(
         long,
         global = true,
@@ -683,6 +695,8 @@ impl ResourceArgs {
             max_reorder_buffer_chunks: self.max_reorder_buffer_chunks,
             max_retained_receive_ranges: self.max_retained_receive_ranges,
             max_datagram_queue_bytes: self.max_datagram_queue_bytes,
+            max_datagram_replay_entries: self.max_datagram_replay_entries,
+            max_datagram_response_cache_entries: self.max_datagram_response_cache_entries,
             max_path_flight_bytes: self.max_path_flight_bytes,
             max_reliable_relay_chunk_bytes: self.max_reliable_relay_chunk_bytes,
             max_response_prefetch_bytes: None,

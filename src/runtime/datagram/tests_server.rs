@@ -1507,7 +1507,15 @@ async fn datagram_close_queue_full_is_realtime_backpressure() {
 async fn retired_request_is_not_admitted_or_forwarded_and_flow_remains_live() {
     let target = UdpSocket::bind("127.0.0.1:0").await.expect("UDP target");
     let telemetry = RuntimeTelemetry::new(8);
-    let datagrams = test_server_datagram_port(telemetry.clone());
+    let datagrams = test_server_datagram_port_with_lifetimes(
+        telemetry.clone(),
+        Duration::from_secs(60),
+        None,
+        MuxLimits {
+            max_datagram_replay_entries: 2,
+            ..MuxLimits::default()
+        },
+    );
     let (commands, _receivers) = reliable_path_command_channels(8);
     let session_id = SessionId(851);
     let flow = datagrams
@@ -1521,41 +1529,66 @@ async fn retired_request_is_not_admitted_or_forwarded_and_flow_remains_live() {
         })
         .await
         .expect("open datagram flow");
-    let width = MuxLimits::default().max_ack_ranges as u64;
+    let newest = 1000; // Larger than the two-entry history, without count pressure.
     let request = |id, payload| ServerDatagramRequest {
         datagram_id: DatagramId(id),
         ttl_ms: 1_000,
         payload: Bytes::from_static(payload),
     };
-    assert_eq!(
-        flow.send(request(width, b"newest")).await.unwrap(),
-        ServerDatagramSendOutcome::Accepted
-    );
     let mut payload = [0_u8; 64];
-    let (len, _) = tokio::time::timeout(Duration::from_secs(1), target.recv_from(&mut payload))
-        .await
-        .expect("newest target handoff timeout")
-        .expect("newest target handoff");
-    assert_eq!(&payload[..len], b"newest");
-    assert_ne!(
-        flow.send(request(0, b"first late arrival")).await.unwrap(),
-        ServerDatagramSendOutcome::Accepted,
-        "an unseen retired ID must not authorize admission feedback",
-    );
+    for (id, bytes) in [
+        (newest, b"newest".as_slice()),
+        (0, b"earlier"),
+        (1, b"filler"),
+        (3, b"filler"),
+        (4, b"filler"),
+    ] {
+        assert_eq!(
+            flow.send(request(id, bytes)).await.unwrap(),
+            ServerDatagramSendOutcome::Accepted
+        );
+        let (len, _) = tokio::time::timeout(Duration::from_secs(1), target.recv_from(&mut payload))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&payload[..len], bytes);
+        if id == 0 {
+            assert_eq!(
+                flow.send(request(id, bytes)).await.unwrap(),
+                ServerDatagramSendOutcome::Accepted
+            );
+            assert_eq!(
+                target.try_recv_from(&mut payload).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+    // Actual eviction retires an admitted ID and an unseen hole; neither may
+    // assert a new receipt or execute at the target. A retained duplicate can ACK.
+    for (id, bytes) in [(0, b"earlier".as_slice()), (2, b"unseen")] {
+        assert_eq!(
+            flow.send(request(id, bytes)).await.unwrap(),
+            ServerDatagramSendOutcome::Retired
+        );
+    }
     assert_eq!(
-        flow.send(request(width, b"newest")).await.unwrap(),
+        flow.send(request(newest, b"newest")).await.unwrap(),
         ServerDatagramSendOutcome::Accepted
     );
     assert_eq!(
-        flow.send(request(width + 1, b"next")).await.unwrap(),
+        target.try_recv_from(&mut payload).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        flow.send(request(newest + 1, b"next")).await.unwrap(),
         ServerDatagramSendOutcome::Accepted
     );
     let (len, _) = tokio::time::timeout(Duration::from_secs(1), target.recv_from(&mut payload))
         .await
-        .expect("later target handoff timeout")
-        .expect("later target handoff");
+        .unwrap()
+        .unwrap();
     assert_eq!(&payload[..len], b"next");
     let snapshot = telemetry.snapshot();
-    assert_eq!(snapshot.datagram.io.from_peer_packets, 2);
-    assert_eq!(snapshot.datagram.io.from_peer_bytes, 10);
+    assert_eq!(snapshot.datagram.io.from_peer_packets, 6);
+    assert_eq!(snapshot.datagram.io.from_peer_bytes, 35);
 }

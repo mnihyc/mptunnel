@@ -766,6 +766,8 @@ struct ResourceFileConfig {
     max_reorder_buffer_chunks: Option<usize>,
     max_retained_receive_ranges: Option<usize>,
     max_datagram_queue_bytes: Option<usize>,
+    max_datagram_replay_entries: Option<usize>,
+    max_datagram_response_cache_entries: Option<usize>,
     max_path_flight_bytes: Option<usize>,
     max_reliable_relay_chunk_bytes: Option<usize>,
     max_response_prefetch_bytes: Option<usize>,
@@ -923,6 +925,8 @@ impl ResourceFileConfig {
                 .max_retained_receive_ranges
                 .unwrap_or(defaults.max_retained_receive_ranges),
             max_datagram_queue_bytes,
+            max_datagram_replay_entries: self.max_datagram_replay_entries,
+            max_datagram_response_cache_entries: self.max_datagram_response_cache_entries,
             max_path_flight_bytes,
             max_reliable_relay_chunk_bytes,
             max_response_prefetch_bytes: self.max_response_prefetch_bytes,

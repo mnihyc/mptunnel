@@ -78,6 +78,12 @@ pub struct ResourceLimits {
     pub max_reorder_buffer_chunks: usize,
     pub max_retained_receive_ranges: usize,
     pub max_datagram_queue_bytes: usize,
+    /// Exact admitted identities per flow/direction; None preserves the legacy
+    /// max_ack_ranges resource for existing configurations.
+    pub max_datagram_replay_entries: Option<usize>,
+    /// Reverse payload cache count per server flow, independent of ACK encoding
+    /// when explicit. None preserves the legacy max_ack_ranges resource.
+    pub max_datagram_response_cache_entries: Option<usize>,
     pub max_path_flight_bytes: usize,
     pub max_reliable_relay_chunk_bytes: usize,
     /// Optional server-side ceiling for original response bytes staged before
@@ -107,6 +113,8 @@ impl Default for ResourceLimits {
             max_reorder_buffer_chunks: DEFAULT_MAX_REORDER_BUFFER_CHUNKS,
             max_retained_receive_ranges: DEFAULT_MAX_RETAINED_RECEIVE_RANGES,
             max_datagram_queue_bytes: DEFAULT_DATAGRAM_QUEUE_BYTES,
+            max_datagram_replay_entries: None,
+            max_datagram_response_cache_entries: None,
             max_path_flight_bytes: DEFAULT_PATH_FLIGHT_BYTES,
             max_reliable_relay_chunk_bytes: DEFAULT_MAX_RELIABLE_RELAY_CHUNK_BYTES,
             max_response_prefetch_bytes: None,
@@ -158,6 +166,12 @@ impl ResourceLimits {
         }
         if self.max_retained_receive_ranges == 0 {
             return Err(ResourceLimitError::RetainedReceiveRangeLimitZero);
+        }
+        if self.max_datagram_replay_entries == Some(0) {
+            return Err(ResourceLimitError::DatagramReplayEntryLimitZero);
+        }
+        if self.max_datagram_response_cache_entries == Some(0) {
+            return Err(ResourceLimitError::DatagramResponseCacheEntryLimitZero);
         }
         if self.max_datagram_queue_bytes < self.max_payload_bytes {
             return Err(ResourceLimitError::DatagramQueueLimitTooSmall);
@@ -230,6 +244,8 @@ pub enum ResourceLimitError {
     ReorderBufferChunkLimitZero,
     RetainedReceiveRangeLimitZero,
     DatagramQueueLimitTooSmall,
+    DatagramReplayEntryLimitZero,
+    DatagramResponseCacheEntryLimitZero,
     MaxReliableRelayChunkBytesZero,
     MaxReliableRelayChunkExceedsPayloadLimit,
     MaxResponsePrefetchBytesZero,
@@ -277,6 +293,14 @@ impl std::fmt::Display for ResourceLimitError {
             Self::RetainedReceiveRangeLimitZero => {
                 write!(f, "max retained receive ranges must be greater than zero")
             }
+            Self::DatagramReplayEntryLimitZero => write!(
+                f,
+                "max datagram replay entries must be greater than zero when configured"
+            ),
+            Self::DatagramResponseCacheEntryLimitZero => write!(
+                f,
+                "max datagram response cache entries must be greater than zero when configured"
+            ),
             Self::DatagramQueueLimitTooSmall => write!(
                 f,
                 "max datagram queue bytes must be at least max payload bytes"

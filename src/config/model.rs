@@ -2370,6 +2370,8 @@ pub enum ConfigError {
     ReorderBufferChunkLimitZero,
     RetainedReceiveRangeLimitZero,
     DatagramQueueLimitTooSmall,
+    DatagramReplayEntryLimitZero,
+    DatagramResponseCacheEntryLimitZero,
     MaxReliableRelayChunkBytesZero,
     MaxReliableRelayChunkExceedsPayloadLimit,
     MaxResponsePrefetchBytesZero,
@@ -2459,6 +2461,10 @@ impl From<ResourceLimitError> for ConfigError {
                 Self::RetainedReceiveRangeLimitZero
             }
             ResourceLimitError::DatagramQueueLimitTooSmall => Self::DatagramQueueLimitTooSmall,
+            ResourceLimitError::DatagramReplayEntryLimitZero => Self::DatagramReplayEntryLimitZero,
+            ResourceLimitError::DatagramResponseCacheEntryLimitZero => {
+                Self::DatagramResponseCacheEntryLimitZero
+            }
             ResourceLimitError::MaxReliableRelayChunkBytesZero => {
                 Self::MaxReliableRelayChunkBytesZero
             }
@@ -2558,6 +2564,14 @@ impl std::fmt::Display for ConfigError {
             Self::RetainedReceiveRangeLimitZero => {
                 write!(f, "max retained receive ranges must be greater than zero")
             }
+            Self::DatagramReplayEntryLimitZero => write!(
+                f,
+                "max datagram replay entries must be greater than zero when configured"
+            ),
+            Self::DatagramResponseCacheEntryLimitZero => write!(
+                f,
+                "max datagram response cache entries must be greater than zero when configured"
+            ),
             Self::DatagramQueueLimitTooSmall => {
                 write!(
                     f,

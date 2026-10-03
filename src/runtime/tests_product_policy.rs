@@ -1376,6 +1376,7 @@ async fn socks5_post_resolution_reject_returns_connection_not_allowed() {
         inbound(),
         source(),
         ProxyAuthConfig::disabled(),
+        true,
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         local_admission_permit_for_test(IpAddr::V4(Ipv4Addr::LOCALHOST)),
     ));
@@ -1408,6 +1409,7 @@ async fn socks5_post_resolution_reject_returns_connection_not_allowed() {
         inbound(),
         source(),
         ProxyAuthConfig::disabled(),
+        true,
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         local_admission_permit_for_test(IpAddr::V4(Ipv4Addr::LOCALHOST)),
     ));

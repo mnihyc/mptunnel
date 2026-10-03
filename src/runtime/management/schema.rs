@@ -118,6 +118,8 @@ pub(super) struct ManagementIngressStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) target: Option<String>,
     pub(super) auth_required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) udp_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

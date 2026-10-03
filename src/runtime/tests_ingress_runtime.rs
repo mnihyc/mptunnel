@@ -1,5 +1,98 @@
 use super::*;
 
+#[tokio::test]
+async fn disabled_socks_udp_authenticates_then_rejects_without_a_relay_or_outbound() {
+    use crate::config::ProductPolicyConfig;
+    use crate::ingress::LocalProxyUser;
+    use crate::product::{RouteAction, RouteMatchSpec, RouteRuleSpec, RuleId};
+    use crate::runtime::outbound_registry::{RuntimeOutboundRegistry, test_dns_generation};
+
+    for mode in ["anonymous", "valid", "invalid"] {
+        let product = ProductPolicyConfig {
+            generation: 1,
+            routes: vec![RouteRuleSpec::new(
+                RuleId::parse("reject").unwrap(),
+                RouteMatchSpec::default(),
+                RouteAction::reject(),
+            )],
+        };
+        let registry = RuntimeOutboundRegistry::compile([], &[], test_dns_generation()).unwrap();
+        let router = ClientIngressRouter::new(&product, registry).unwrap();
+        let auth = if mode == "anonymous" {
+            ProxyAuthConfig::disabled()
+        } else {
+            ProxyAuthConfig::required([LocalProxyUser::new(
+                "test-user".to_string(),
+                PrincipalId::parse("test-principal").unwrap(),
+                "u".to_string(),
+                "p".to_string(),
+            )
+            .unwrap()])
+            .unwrap()
+        };
+        let admission = LocalIngressAdmission::new(LocalIngressAdmissionConfig::default(), None);
+        let permit = admission
+            .try_admit_source("127.0.0.1".parse().unwrap())
+            .unwrap();
+        let (mut client, server) = tokio::io::duplex(256);
+        let handler = tokio::spawn(handle_socks5_client_stream_with_auth(
+            server,
+            MuxLimits::default(),
+            router,
+            InboundId::parse("local-test").unwrap(),
+            "127.0.0.1:40000".parse().unwrap(),
+            auth,
+            false,
+            // The rejection must not attempt a bind to this nonlocal address.
+            "2001:db8::1".parse().unwrap(),
+            permit,
+        ));
+        let mut request = if mode == "anonymous" {
+            vec![5, 1, 0]
+        } else {
+            vec![
+                5,
+                1,
+                2,
+                1,
+                1,
+                b'u',
+                1,
+                if mode == "valid" { b'p' } else { b'x' },
+            ]
+        };
+        request.extend_from_slice(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+        client.write_all(&request).await.unwrap();
+        let mut reply = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        let result = handler.await.unwrap();
+        if mode == "invalid" {
+            assert!(result.is_err());
+            assert_eq!(
+                reply,
+                [5, 2, 1, 1],
+                "failed auth does not receive a command reply"
+            );
+        } else {
+            result.unwrap();
+            let mut expected = if mode == "anonymous" {
+                vec![5, 0]
+            } else {
+                vec![5, 2, 1, 0]
+            };
+            expected.extend_from_slice(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(reply, expected);
+        }
+        let state = admission.state.lock().unwrap();
+        assert_eq!(state.connections, 0);
+        assert!(state.sources.is_empty());
+        assert!(state.principals.is_empty());
+    }
+}
+
 #[test]
 fn default_local_admission_accepts_4096_rejects_4097_and_reuses_release() {
     let admission = LocalIngressAdmission::new(LocalIngressAdmissionConfig::default(), None);

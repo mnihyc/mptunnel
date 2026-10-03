@@ -1340,6 +1340,7 @@ impl MppPerformanceFileConfig {
 enum InboundFileConfig {
     Socks5 {
         name: String,
+        udp: Option<bool>,
         #[serde(default)]
         listen: Vec<SocketAddr>,
         #[serde(default)]
@@ -1358,6 +1359,7 @@ enum InboundFileConfig {
     },
     Mixed {
         name: String,
+        udp: Option<bool>,
         #[serde(default)]
         listen: Vec<SocketAddr>,
         #[serde(default)]
@@ -3712,6 +3714,7 @@ fn build_node_services(
         match inbound {
             InboundFileConfig::Socks5 {
                 name,
+                udp,
                 listen,
                 local_users,
                 admission,
@@ -3721,6 +3724,7 @@ fn build_node_services(
                 local_ingresses.push(LocalIngressConfig {
                     name,
                     config: IngressConfig::Socks5 {
+                        udp: udp.unwrap_or(true),
                         listen: listen_or_default(listen, 1080),
                         proxy_auth: local_user_catalog.auth_for(local_users)?,
                         admission: admission.into_config()?,
@@ -3746,6 +3750,7 @@ fn build_node_services(
             }
             InboundFileConfig::Mixed {
                 name,
+                udp,
                 listen,
                 local_users,
                 admission,
@@ -3755,6 +3760,7 @@ fn build_node_services(
                 local_ingresses.push(LocalIngressConfig {
                     name,
                     config: IngressConfig::Mixed {
+                        udp: udp.unwrap_or(true),
                         listen: listen_or_default(listen, 1080),
                         proxy_auth: local_user_catalog.auth_for(local_users)?,
                         admission: admission.into_config()?,

@@ -163,6 +163,7 @@ fn client_cli_builds_default_socks_config() {
     assert_eq!(
         ingress_configs(&node.local_ingresses),
         vec![IngressConfig::Socks5 {
+            udp: true,
             listen: vec!["127.0.0.1:1080".parse().expect("listen")],
             proxy_auth: ProxyAuthConfig::disabled(),
             admission: crate::ingress::LocalIngressAdmissionConfig::default(),
@@ -324,6 +325,7 @@ fn client_cli_accepts_multiple_proxy_ingresses() {
         ingress_configs(&node.local_ingresses),
         vec![
             IngressConfig::Socks5 {
+                udp: true,
                 listen: vec!["127.0.0.1:1080".parse().expect("socks listen")],
                 proxy_auth: ProxyAuthConfig::disabled(),
                 admission: crate::ingress::LocalIngressAdmissionConfig::default(),
@@ -469,6 +471,7 @@ fn client_cli_treats_listen_as_socks5_shorthand_with_http_ingress() {
         ingress_configs(&node.local_ingresses),
         vec![
             IngressConfig::Socks5 {
+                udp: true,
                 listen: vec!["127.0.0.1:1080".parse().expect("socks listen")],
                 proxy_auth: ProxyAuthConfig::disabled(),
                 admission: crate::ingress::LocalIngressAdmissionConfig::default(),

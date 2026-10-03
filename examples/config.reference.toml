@@ -433,12 +433,17 @@
 # [[inbounds]]
 # name = "local-mixed"
 # protocol = "mixed"
+# udp = true # false disables SOCKS5 UDP ASSOCIATE; TCP CONNECT is unchanged
 # listen = ["127.0.0.1:1080"]
 # local_users = ["phone-login"]
 #
 #| [[inbounds]]
 #| name = "local-socks"
 #| protocol = "socks5"
+# SOCKS5 and mixed proxy inbounds enable UDP ASSOCIATE by default.
+# Set udp = false to reject it after authentication with SOCKS5 reply 0x07.
+# This controls application UDP, independently of the chosen tunnel carriers.
+# udp = true
 # Repeat addresses for explicit IPv4/IPv6 listeners, for example
 # listen = ["127.0.0.1:1080", "[::1]:1080"]. An empty list defaults to IPv4
 # loopback port 1080.

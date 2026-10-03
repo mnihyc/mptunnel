@@ -222,6 +222,7 @@ pub(super) fn collect_snapshot(
             interface_name: inbound.interface_name.clone(),
             target: inbound.target.clone(),
             auth_required: inbound.auth_required,
+            udp_enabled: inbound.udp_enabled,
         })
         .collect();
     let outbounds = target

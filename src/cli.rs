@@ -1151,6 +1151,7 @@ impl ClientArgs {
             ingresses.push(LocalIngressConfig {
                 name: "socks5".to_string(),
                 config: IngressConfig::Socks5 {
+                    udp: true,
                     listen: listen_or_default(socks5_listen, 1080),
                     proxy_auth: proxy_auth.clone(),
                     admission: LocalIngressAdmissionConfig::default(),

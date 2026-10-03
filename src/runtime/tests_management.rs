@@ -27,6 +27,38 @@ fn local_proxy_auth() -> ProxyAuthConfig {
 }
 
 #[test]
+fn proxy_inventory_reports_effective_udp_capability_for_both_proxy_protocols() {
+    for udp in [false, true] {
+        let proxy_auth = ProxyAuthConfig::disabled();
+        let admission = crate::ingress::LocalIngressAdmissionConfig::default();
+        let listen = vec!["127.0.0.1:1080".parse().unwrap()];
+        for config in [
+            IngressConfig::Socks5 {
+                listen: listen.clone(),
+                proxy_auth: proxy_auth.clone(),
+                udp,
+                admission,
+            },
+            IngressConfig::Mixed {
+                listen: listen.clone(),
+                proxy_auth: proxy_auth.clone(),
+                udp,
+                admission,
+            },
+        ] {
+            let inventory = ProductRuntimeInventory::from_config(
+                &[LocalIngressConfig {
+                    name: "local".to_string(),
+                    config,
+                }],
+                &[],
+            );
+            assert_eq!(inventory.local_inbounds[0].udp_enabled, Some(udp));
+        }
+    }
+}
+
+#[test]
 fn auth_accepts_bearer_and_rejects_wrong_token() {
     let request = ManagementRequest {
         method: "GET".to_string(),
@@ -367,6 +399,7 @@ fn client_status_exposes_named_inventory_without_credentials() {
         LocalIngressConfig {
             name: "local-socks".to_string(),
             config: IngressConfig::Socks5 {
+                udp: false,
                 listen: vec!["127.0.0.1:1080".parse().expect("listen")],
                 proxy_auth: local_proxy_auth(),
                 admission: crate::ingress::LocalIngressAdmissionConfig::default(),
@@ -482,6 +515,7 @@ fn client_status_exposes_named_inventory_without_credentials() {
     assert_eq!(status.local_inbounds[0].protocol, "socks5");
     assert!(status.local_inbounds[0].target.is_none());
     assert!(status.local_inbounds[0].auth_required);
+    assert_eq!(status.local_inbounds[0].udp_enabled, Some(false));
     assert_eq!(status.local_inbounds[1].protocol, "tcp-forward");
     assert_eq!(
         status.local_inbounds[1].target.as_deref(),
@@ -489,6 +523,7 @@ fn client_status_exposes_named_inventory_without_credentials() {
     );
     assert!(status.local_inbounds[1].interface_name.is_none());
     assert!(!status.local_inbounds[1].auth_required);
+    assert_eq!(status.local_inbounds[1].udp_enabled, None);
     assert_eq!(status.local_inbounds[2].name, "local-mixed-forward");
     assert_eq!(status.local_inbounds[2].protocol, "mixed-forward");
     assert_eq!(

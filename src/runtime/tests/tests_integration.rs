@@ -1635,8 +1635,21 @@ async fn path_probe_skips_udp_path_with_active_session() {
 
 #[tokio::test]
 async fn mixed_ingress_dispatches_socks5_tcp_udp_and_http_connect_on_one_listener() {
+    check_mixed_ingress_udp_capability(true).await;
+}
+
+#[tokio::test]
+async fn mixed_ingress_udp_disabled_preserves_socks5_tcp_and_http_connect() {
+    check_mixed_ingress_udp_capability(false).await;
+}
+
+async fn check_mixed_ingress_udp_capability(udp: bool) {
     let (target_addr, target) = spawn_echo_target_count(2).await;
-    let (udp_target_addr, udp_target) = spawn_udp_echo_target().await;
+    let udp_target = if udp {
+        Some(spawn_udp_echo_target().await)
+    } else {
+        None
+    };
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind mixed ingress");
@@ -1647,6 +1660,7 @@ async fn mixed_ingress_dispatches_socks5_tcp_udp_and_http_connect_on_one_listene
         local_port_forward_router(),
         crate::product::InboundId::parse("local-mixed").expect("mixed inbound ID"),
         crate::ingress::ProxyAuthConfig::disabled(),
+        udp,
         crate::ingress::LocalIngressAdmissionConfig::default(),
     ));
 
@@ -1704,16 +1718,31 @@ async fn mixed_ingress_dispatches_socks5_tcp_udp_and_http_connect_on_one_listene
     let mut udp_control = TcpStream::connect(listen_addr)
         .await
         .expect("connect SOCKS5 UDP client to mixed ingress");
-    let udp_relay = open_socks5_udp_associate(&mut udp_control).await;
-    let udp_client = UdpSocket::bind("127.0.0.1:0")
-        .await
-        .expect("bind SOCKS5 UDP client");
-    send_socks5_udp_ping(&udp_client, udp_relay, udp_target_addr).await;
-    drop(udp_client);
+    if let Some((udp_target_addr, udp_target)) = udp_target {
+        let udp_relay = open_socks5_udp_associate(&mut udp_control).await;
+        let udp_client = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind SOCKS5 UDP client");
+        send_socks5_udp_ping(&udp_client, udp_relay, udp_target_addr).await;
+        udp_target.await.expect("UDP target join");
+    } else {
+        udp_control
+            .write_all(&[
+                5, 1, 0, // no-auth negotiation
+                5, 3, 0, 1, 0, 0, 0, 0, 0, 0, // UDP ASSOCIATE
+            ])
+            .await
+            .expect("UDP associate request");
+        let mut reply = [0; 12];
+        udp_control
+            .read_exact(&mut reply)
+            .await
+            .expect("unsupported UDP command reply");
+        assert_eq!(reply, [5, 0, 5, 7, 0, 1, 0, 0, 0, 0, 0, 0]);
+    }
     drop(udp_control);
 
     target.await.expect("target join");
-    udp_target.await.expect("UDP target join");
     mixed.abort();
     let _ = mixed.await;
 }

@@ -1227,9 +1227,19 @@ fn l4_inbound_reachability(node: &NodeConfig) -> Result<Vec<L4InboundReachabilit
     let mut inbounds = Vec::with_capacity(node.local_ingresses.len() + node.servers.len());
     for ingress in &node.local_ingresses {
         let (networks, proxy_auth) = match &ingress.config {
-            IngressConfig::Socks5 { proxy_auth, .. } | IngressConfig::Mixed { proxy_auth, .. } => {
-                (NetworkSet::TCP_UDP, Some(proxy_auth))
+            IngressConfig::Socks5 {
+                proxy_auth, udp, ..
             }
+            | IngressConfig::Mixed {
+                proxy_auth, udp, ..
+            } => (
+                if *udp {
+                    NetworkSet::TCP_UDP
+                } else {
+                    NetworkSet::TCP
+                },
+                Some(proxy_auth),
+            ),
             IngressConfig::HttpConnect { proxy_auth, .. } => (NetworkSet::TCP, Some(proxy_auth)),
             IngressConfig::TcpForward(_) => (NetworkSet::TCP, None),
             IngressConfig::UdpForward(_) => (NetworkSet::UDP, None),

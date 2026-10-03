@@ -1443,6 +1443,14 @@ passwords use the same material-source shape as MPP credentials and the
 management token.
 An inbound with `protocol = "mixed"` accepts SOCKS5 and HTTP CONNECT on one TCP
 listener while retaining the same local-user and admission policy.
+SOCKS5 and mixed inbounds accept `udp = false` to disable SOCKS5 UDP ASSOCIATE;
+the default is `true`. Disabled UDP requests receive reply `0x07` (command not
+supported) after the configured authentication succeeds, before a UDP relay is
+created. SOCKS5 TCP CONNECT and mixed-listener HTTP CONNECT continue to work.
+This setting controls application UDP ingress independently of TCP/QUIC tunnel
+carriers. It does not affect other inbounds such as TUN or UDP forwarding, and
+application fallback to TCP depends on the application. Management status lists
+the effective setting as `local_inbounds[].udp_enabled` for these two protocols.
 Local proxy inbounds separately bound total connections, connections per
 source IP, connections per principal, and their authentication/header deadline
 under `[inbounds.admission]`; the defaults are 4,096 for every count and 10

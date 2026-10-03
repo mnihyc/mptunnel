@@ -158,6 +158,7 @@ struct ProductInboundInventory {
     interface_name: Option<String>,
     target: Option<String>,
     auth_required: bool,
+    udp_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -236,6 +237,12 @@ impl ProductRuntimeInventory {
                     interface_name,
                     target,
                     auth_required,
+                    udp_enabled: match &inbound.config {
+                        IngressConfig::Socks5 { udp, .. } | IngressConfig::Mixed { udp, .. } => {
+                            Some(*udp)
+                        }
+                        _ => None,
+                    },
                 }
             })
             .collect();

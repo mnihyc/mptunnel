@@ -3080,6 +3080,7 @@ outbound = "mpp-main"
     assert_eq!(
         ingress_configs(&node.local_ingresses),
         vec![IngressConfig::Socks5 {
+            udp: true,
             listen: vec!["127.0.0.1:1080".parse().expect("listen")],
             proxy_auth: ProxyAuthConfig::disabled(),
             admission: LocalIngressAdmissionConfig::default(),
@@ -3126,11 +3127,13 @@ outbound = "direct"
     let IngressConfig::Mixed {
         listen,
         proxy_auth,
+        udp,
         admission,
     } = &node.local_ingresses[0].config
     else {
         panic!("expected mixed inbound");
     };
+    assert!(*udp, "mixed proxy keeps UDP enabled by default");
     assert_eq!(
         listen,
         &["127.0.0.1:1080".parse().expect("default mixed listen")]
@@ -3146,6 +3149,100 @@ outbound = "direct"
     assert_eq!(admission.max_connections_per_source(), 20);
     assert_eq!(admission.max_connections_per_principal(), 10);
     assert_eq!(admission.handshake_timeout(), Duration::from_secs(5));
+}
+
+#[test]
+fn proxy_udp_capability_defaults_true_and_accepts_explicit_boolean() {
+    for protocol in ["socks5", "mixed"] {
+        for (field, expected) in [("", true), ("udp = true", true), ("udp = false", false)] {
+            let document = format!(
+                r#"
+[[inbounds]]
+name = "local"
+protocol = "{protocol}"
+{field}
+
+[[outbounds]]
+name = "direct"
+protocol = "direct"
+
+[[routing.rules]]
+name = "default"
+decision = "allow"
+outbound = "direct"
+"#
+            );
+            let config = load_config_toml_str(&document).expect("proxy UDP capability");
+            let CommandConfig::Node(node) = config.command;
+            let (IngressConfig::Socks5 { udp, .. } | IngressConfig::Mixed { udp, .. }) =
+                &node.local_ingresses[0].config
+            else {
+                panic!("proxy inbound");
+            };
+            assert_eq!(*udp, expected);
+        }
+    }
+}
+
+#[test]
+fn disabled_proxy_udp_is_excluded_from_concrete_route_reachability() {
+    for protocol in ["socks5", "mixed"] {
+        let document = format!(
+            r#"
+[[inbounds]]
+name = "local"
+protocol = "{protocol}"
+udp = false
+
+[[outbounds]]
+name = "direct"
+protocol = "direct"
+
+[[routing.rules]]
+name = "udp-only"
+inbounds = ["local"]
+networks = ["udp"]
+decision = "allow"
+outbound = "direct"
+
+[[routing.rules]]
+name = "default-reject"
+decision = "reject"
+"#
+        );
+        let error = load_config_toml_str(&document).expect_err("disabled UDP is unreachable");
+        assert!(matches!(error,
+            ConfigFileError::Config(ConfigError::ProductPolicy(message))
+                if message.contains("udp-only") && message.contains("cannot match any configured L4 inbound")
+        ));
+        load_config_toml_str(&document.replace("udp = false", "udp = true"))
+            .expect("enabled UDP route remains reachable");
+        load_config_toml_str(&document.replace("networks = [\"udp\"]", "networks = [\"tcp\"]"))
+            .expect("disabled UDP leaves TCP reachable");
+    }
+}
+
+#[test]
+fn proxy_udp_setting_is_boolean_and_rejected_on_http_only_inbounds() {
+    for (protocol, field) in [
+        ("socks5", "udp = \"false\""),
+        ("mixed", "udp = 0"),
+        ("http-connect", "udp = false"),
+    ] {
+        let document = format!(
+            r#"
+[[inbounds]]
+name = "local"
+protocol = "{protocol}"
+{field}
+
+[[routing.rules]]
+name = "default-reject"
+decision = "reject"
+"#
+        );
+        assert!(load_config_toml_str(&document).is_err());
+    }
 }
 
 #[test]

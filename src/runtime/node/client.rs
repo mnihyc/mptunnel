@@ -58,6 +58,7 @@ pub(super) async fn spawn_ingresses(
             IngressConfig::Socks5 {
                 listen,
                 proxy_auth,
+                udp,
                 admission,
             } => {
                 let ingress_readiness = readiness.require("SOCKS5 ingress listeners");
@@ -67,6 +68,7 @@ pub(super) async fn spawn_ingresses(
                     router,
                     inbound,
                     proxy_auth,
+                    udp,
                     admission,
                     flow.idle_timeout,
                     ingress_readiness,
@@ -95,6 +97,7 @@ pub(super) async fn spawn_ingresses(
             IngressConfig::Mixed {
                 listen,
                 proxy_auth,
+                udp,
                 admission,
             } => {
                 let ingress_readiness = readiness.require("mixed proxy ingress listeners");
@@ -104,6 +107,7 @@ pub(super) async fn spawn_ingresses(
                     router,
                     inbound,
                     proxy_auth,
+                    udp,
                     admission,
                     flow.idle_timeout,
                     ingress_readiness,

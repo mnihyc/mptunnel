@@ -371,6 +371,8 @@ pub enum IngressConfig {
     Socks5 {
         listen: Vec<SocketAddr>,
         proxy_auth: ProxyAuthConfig,
+        /// Allow SOCKS5 UDP ASSOCIATE independently of tunnel carrier protocol.
+        udp: bool,
         admission: LocalIngressAdmissionConfig,
     },
     HttpConnect {
@@ -382,6 +384,8 @@ pub enum IngressConfig {
     Mixed {
         listen: Vec<SocketAddr>,
         proxy_auth: ProxyAuthConfig,
+        /// Allow SOCKS5 UDP ASSOCIATE; HTTP CONNECT is unaffected.
+        udp: bool,
         admission: LocalIngressAdmissionConfig,
     },
     TcpForward(TcpForwardConfig),

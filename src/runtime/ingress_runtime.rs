@@ -155,6 +155,7 @@ pub(super) async fn spawn_socks5_client_ingress(
     router: ClientIngressRouter,
     inbound: InboundId,
     proxy_auth: ProxyAuthConfig,
+    udp: bool,
     admission: LocalIngressAdmissionConfig,
     flow_idle_timeout: Option<Duration>,
     readiness: RequiredServiceReadiness,
@@ -183,8 +184,10 @@ pub(super) async fn spawn_socks5_client_ingress(
         let proxy_auth = proxy_auth.clone();
         let admission = admission.clone();
         services.spawn(async move {
-            run_socks5_client_listener(listener, mux_limits, router, inbound, proxy_auth, admission)
-                .await
+            run_socks5_client_listener(
+                listener, mux_limits, router, inbound, proxy_auth, udp, admission,
+            )
+            .await
         });
     }
     readiness.ready();
@@ -197,6 +200,7 @@ async fn run_socks5_client_listener(
     router: ClientIngressRouter,
     inbound: InboundId,
     proxy_auth: ProxyAuthConfig,
+    udp: bool,
     admission: LocalIngressAdmission,
 ) -> Result<(), RuntimeError> {
     let mut connections = tokio::task::JoinSet::new();
@@ -225,6 +229,7 @@ async fn run_socks5_client_listener(
                             inbound,
                             source,
                             proxy_auth,
+                            udp,
                             udp_relay_ip,
                             permit,
                         )
@@ -263,6 +268,7 @@ pub(super) async fn spawn_mixed_client_ingress(
     router: ClientIngressRouter,
     inbound: InboundId,
     proxy_auth: ProxyAuthConfig,
+    udp: bool,
     admission: LocalIngressAdmissionConfig,
     flow_idle_timeout: Option<Duration>,
     readiness: RequiredServiceReadiness,
@@ -291,8 +297,10 @@ pub(super) async fn spawn_mixed_client_ingress(
         let proxy_auth = proxy_auth.clone();
         let admission = admission.clone();
         services.spawn(async move {
-            run_mixed_client_listener(listener, mux_limits, router, inbound, proxy_auth, admission)
-                .await
+            run_mixed_client_listener(
+                listener, mux_limits, router, inbound, proxy_auth, udp, admission,
+            )
+            .await
         });
     }
     readiness.ready();
@@ -337,6 +345,7 @@ async fn run_mixed_client_listener(
     router: ClientIngressRouter,
     inbound: InboundId,
     proxy_auth: ProxyAuthConfig,
+    udp: bool,
     admission: LocalIngressAdmission,
 ) -> Result<(), RuntimeError> {
     let mut connections = tokio::task::JoinSet::new();
@@ -363,6 +372,7 @@ async fn run_mixed_client_listener(
                         inbound,
                         source,
                         proxy_auth,
+                        udp,
                         permit,
                     )
                     .await
@@ -397,6 +407,7 @@ pub(in crate::runtime) async fn run_mixed_client_listener_for_test(
     router: ClientIngressRouter,
     inbound: InboundId,
     proxy_auth: ProxyAuthConfig,
+    udp: bool,
     admission: LocalIngressAdmissionConfig,
 ) -> Result<(), RuntimeError> {
     run_mixed_client_listener(
@@ -405,6 +416,7 @@ pub(in crate::runtime) async fn run_mixed_client_listener_for_test(
         router,
         inbound,
         proxy_auth,
+        udp,
         LocalIngressAdmission::new(
             admission,
             crate::config::ProductFlowConfig::default().idle_timeout,
@@ -413,6 +425,10 @@ pub(in crate::runtime) async fn run_mixed_client_listener_for_test(
     .await
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the mixed dispatcher preserves ingress capability, identity and admission ownership"
+)]
 async fn handle_mixed_client_stream(
     stream: TcpStream,
     mux_limits: MuxLimits,
@@ -420,6 +436,7 @@ async fn handle_mixed_client_stream(
     inbound: InboundId,
     source: SocketAddr,
     proxy_auth: ProxyAuthConfig,
+    udp: bool,
     permit: LocalIngressAdmissionPermit,
 ) -> Result<(), RuntimeError> {
     let handshake_deadline =
@@ -435,6 +452,7 @@ async fn handle_mixed_client_stream(
                 inbound,
                 source,
                 proxy_auth,
+                udp,
                 udp_relay_ip,
                 permit,
                 handshake_deadline,
@@ -1011,6 +1029,7 @@ where
             .map_err(|_| RuntimeError::Protocol("invalid test inbound"))?,
         SocketAddr::from(([127, 0, 0, 1], 40_000)),
         proxy_auth,
+        true,
         IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
         local_admission_permit_for_test(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
     )
@@ -1028,6 +1047,7 @@ pub(super) async fn handle_socks5_client_stream_with_auth<S>(
     inbound: InboundId,
     source: SocketAddr,
     proxy_auth: ProxyAuthConfig,
+    udp: bool,
     udp_relay_ip: IpAddr,
     admission_permit: LocalIngressAdmissionPermit,
 ) -> Result<(), RuntimeError>
@@ -1043,6 +1063,7 @@ where
         inbound,
         source,
         proxy_auth,
+        udp,
         udp_relay_ip,
         admission_permit,
         handshake_deadline,
@@ -1061,6 +1082,7 @@ async fn handle_socks5_client_stream_until<S>(
     inbound: InboundId,
     source: SocketAddr,
     proxy_auth: ProxyAuthConfig,
+    udp: bool,
     udp_relay_ip: IpAddr,
     mut admission_permit: LocalIngressAdmissionPermit,
     handshake_deadline: tokio::time::Instant,
@@ -1139,6 +1161,18 @@ where
             result.map(|_| ())
         }
         socks5::Socks5Command::UdpAssociate => {
+            if !udp {
+                // Authentication and principal admission already succeeded.
+                // Refuse before binding the relay or constructing UDP work.
+                stream
+                    .write_all(&socks5::connect_reply(
+                        Socks5Reply::CommandNotSupported,
+                        SocketAddr::from(([0, 0, 0, 0], 0)),
+                    ))
+                    .await?;
+                stream.flush().await?;
+                return Ok(());
+            }
             let policy = SocksUdpAssociationPolicy {
                 router,
                 inbound,

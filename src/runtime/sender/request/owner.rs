@@ -307,6 +307,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unpolled_claim_capture_retains_unlock_before_a_replacement_owner() {
+        let (owner, _, _) = shared_product();
+        let first = owner.lock();
+        let attempt = owner.arm_claim();
+        drop(first);
+        let replacement = owner.lock();
+        let wait = match attempt.try_lock() {
+            Ok(_) => panic!("replacement still holds the owner"),
+            Err(wait) => wait,
+        };
+        // The earlier broadcast happened before the failed try_lock as well
+        // as before first poll. A late subscription would lose it.
+        assert_eq!(wait.now_or_never(), Some(()));
+        let mut fresh = match owner.arm_claim().try_lock() {
+            Ok(_) => panic!("replacement still holds the owner"),
+            Err(wait) => wait,
+        };
+        assert!(fresh.as_mut().now_or_never().is_none());
+        drop(replacement);
+        assert_eq!(fresh.now_or_never(), Some(()));
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_polled_busy_request_claim_preserves_other_unlock_wakes() {
+        let (owner, _, _) = shared_product();
+        let guard = owner.lock();
+        let mut cancelled = match owner.arm_claim().try_lock() {
+            Ok(_) => panic!("guard retains ownership"),
+            Err(wait) => wait,
+        };
+        let mut retained = match owner.arm_claim().try_lock() {
+            Ok(_) => panic!("guard retains ownership"),
+            Err(wait) => wait,
+        };
+        assert!(cancelled.as_mut().now_or_never().is_none());
+        assert!(retained.as_mut().now_or_never().is_none());
+        drop(cancelled);
+        drop(guard);
+        assert_eq!(retained.now_or_never(), Some(()));
+        assert!(owner.arm_claim().try_lock().is_ok());
+    }
+
+    #[tokio::test]
     async fn poisoned_product_is_not_reported_as_a_busy_claim() {
         let (owner, _native, _scope) = shared_product();
         let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

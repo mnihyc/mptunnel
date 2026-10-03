@@ -822,6 +822,45 @@ async fn two_datagram_readers() {
 }
 
 #[tokio::test]
+async fn datagram_batch_connection_wrapper_preserves_atomic_refusal() {
+    let _guard = subscribe();
+    let endpoint = endpoint();
+    let (client, server) = tokio::join!(
+        endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { endpoint.accept().await.unwrap().await }
+    );
+    let client = client.unwrap();
+    let server = server.unwrap();
+    let maximum = client.max_datagram_size().unwrap();
+    assert_eq!(
+        client.try_send_datagram_batch(vec![
+            bytes::Bytes::from_static(b"must-not-escape"),
+            bytes::Bytes::from(vec![0; maximum + 1]),
+        ]),
+        Err(crate::SendDatagramBatchError::TooLarge)
+    );
+    client
+        .try_send_datagram_batch(vec![
+            bytes::Bytes::from_static(b"one"),
+            bytes::Bytes::from_static(b"two"),
+        ])
+        .unwrap();
+    let first = server.read_datagram().await.unwrap();
+    let second = server.read_datagram().await.unwrap();
+    assert!(
+        (first == b"one"[..] && second == b"two"[..])
+            || (first == b"two"[..] && second == b"one"[..])
+    );
+    client.close(0u32.into(), b"done");
+    assert!(matches!(
+        client.try_send_datagram_batch(vec![bytes::Bytes::from_static(b"closed")]),
+        Err(crate::SendDatagramBatchError::ConnectionLost(_))
+    ));
+}
+
+#[tokio::test]
 async fn multiple_conns_with_zero_length_cids() {
     let _guard = subscribe();
     let mut factory = EndpointFactory::new();

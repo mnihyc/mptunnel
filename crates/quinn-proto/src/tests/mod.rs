@@ -2755,6 +2755,185 @@ fn datagram_send_buffer_space_saturates_below_entry_metadata() {
 }
 
 #[test]
+fn datagram_batch_exact_fit_and_blocked_preserve_old_entries() {
+    let _guard = subscribe();
+    for missing_bytes in [0, 1] {
+        let old = Bytes::from_static(b"older");
+        let first = Bytes::from_static(b"first-1");
+        let second = Bytes::from_static(b"second-last");
+        let queue_budget =
+            old.len() + first.len() + second.len() + 3 * size_of::<Datagram>() - missing_bytes;
+        let mut pair = Pair::default();
+        let mut config = client_config();
+        let mut transport = TransportConfig::default();
+        transport.datagram_send_buffer_size(queue_budget);
+        config.transport_config(transport.into());
+        let (client, server) = pair.connect_with(config);
+        pair.client_datagrams(client)
+            .send(old.clone(), false)
+            .unwrap();
+        let before = pair.client_datagrams(client).send_buffer_space();
+        let result = pair
+            .client_datagrams(client)
+            .try_send_batch(vec![first.clone(), second.clone()]);
+        if missing_bytes == 0 {
+            result.expect("complete batch exactly fits alongside the older entry");
+            assert_eq!(pair.client_datagrams(client).send_buffer_space(), 0);
+        } else {
+            assert_eq!(result, Err(SendDatagramBatchError::Blocked));
+            assert_eq!(pair.client_datagrams(client).send_buffer_space(), before);
+        }
+        pair.drive();
+        assert_eq!(pair.server_datagrams(server).recv(), Some(old));
+        if missing_bytes == 0 {
+            assert_eq!(pair.server_datagrams(server).recv(), Some(first));
+            assert_eq!(pair.server_datagrams(server).recv(), Some(second));
+        }
+        assert_eq!(pair.server_datagrams(server).recv(), None);
+    }
+}
+
+#[test]
+fn datagram_batch_rejects_invalid_last_fragment_before_any_append() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client, server) = pair.connect();
+    let old = Bytes::from_static(b"older");
+    pair.client_datagrams(client)
+        .send(old.clone(), false)
+        .unwrap();
+    let before = pair.client_datagrams(client).send_buffer_space();
+    let maximum = pair.client_datagrams(client).max_size().unwrap();
+    assert_eq!(
+        pair.client_datagrams(client).try_send_batch(vec![
+            Bytes::from_static(b"valid-prefix"),
+            Bytes::from(vec![0x44; maximum + 1]),
+        ]),
+        Err(SendDatagramBatchError::TooLarge)
+    );
+    assert_eq!(pair.client_datagrams(client).send_buffer_space(), before);
+    pair.drive();
+    assert_eq!(pair.server_datagrams(server).recv(), Some(old));
+    assert_eq!(pair.server_datagrams(server).recv(), None);
+}
+
+#[test]
+fn datagram_batch_charges_metadata_for_every_empty_entry() {
+    let _guard = subscribe();
+    for queue_budget in [2 * size_of::<Datagram>() - 1, 2 * size_of::<Datagram>()] {
+        let mut pair = Pair::default();
+        let mut config = client_config();
+        let mut transport = TransportConfig::default();
+        transport.datagram_send_buffer_size(queue_budget);
+        config.transport_config(transport.into());
+        let (client, server) = pair.connect_with(config);
+        pair.client_datagrams(client)
+            .send(Bytes::new(), false)
+            .unwrap();
+        let before = pair.client_datagrams(client).send_buffer_space();
+        let result = pair
+            .client_datagrams(client)
+            .try_send_batch(vec![Bytes::new(), Bytes::new()]);
+        let expected = if queue_budget < 2 * size_of::<Datagram>() {
+            SendDatagramBatchError::BufferTooSmall
+        } else {
+            SendDatagramBatchError::Blocked
+        };
+        assert_eq!(result, Err(expected));
+        assert_eq!(pair.client_datagrams(client).send_buffer_space(), before);
+        pair.drive();
+        assert_eq!(pair.server_datagrams(server).recv(), Some(Bytes::new()));
+        assert_eq!(pair.server_datagrams(server).recv(), None);
+        if queue_budget == 2 * size_of::<Datagram>() {
+            pair.client_datagrams(client)
+                .try_send_batch(vec![Bytes::new(), Bytes::new()])
+                .unwrap();
+            pair.drive();
+            assert_eq!(pair.server_datagrams(server).recv(), Some(Bytes::new()));
+            assert_eq!(pair.server_datagrams(server).recv(), Some(Bytes::new()));
+            assert_eq!(pair.server_datagrams(server).recv(), None);
+        }
+    }
+}
+
+#[test]
+fn datagram_batch_refuses_whole_message_that_evicting_sends_truncate() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let mut config = client_config();
+    let mut transport = TransportConfig::default();
+    transport.datagram_send_buffer_size(2048);
+    transport.initial_mtu(1200).mtu_discovery_config(None);
+    config.transport_config(transport.into());
+    let (client, server) = pair.connect_with(config);
+    let maximum = pair.client_datagrams(client).max_size().unwrap();
+    let envelope = 1 + 29; // MPP version-1 envelope with a one-byte quarter stream ID.
+    let fragment_payload = maximum - envelope;
+    let count = 2048usize.div_ceil(fragment_payload);
+    assert_eq!(
+        count, 2,
+        "fixture must exercise a fragmented logical datagram"
+    );
+    let fragments = (0..count)
+        .map(|index| {
+            let payload = (2048 - index * fragment_payload).min(fragment_payload);
+            Bytes::from(vec![index as u8; payload + envelope])
+        })
+        .collect::<Vec<_>>();
+    assert!(fragments
+        .iter()
+        .all(|fragment| fragment.len() + size_of::<Datagram>() <= 2048));
+    assert!(
+        fragments
+            .iter()
+            .map(|fragment| fragment.len() + size_of::<Datagram>())
+            .sum::<usize>()
+            > 2048
+    );
+    for fragment in &fragments {
+        pair.client_datagrams(client)
+            .send(fragment.clone(), true)
+            .unwrap();
+    }
+    pair.drive();
+    assert_eq!(
+        pair.server_datagrams(server).recv(),
+        Some(fragments[1].clone())
+    );
+    assert_eq!(pair.server_datagrams(server).recv(), None);
+    assert_eq!(
+        pair.client_datagrams(client).try_send_batch(fragments),
+        Err(SendDatagramBatchError::BufferTooSmall)
+    );
+    pair.drive();
+    assert_eq!(pair.server_datagrams(server).recv(), None);
+}
+
+#[test]
+fn datagram_batch_rejects_unsupported_and_disabled_connections() {
+    let _guard = subscribe();
+    let server = ServerConfig {
+        transport: Arc::new(TransportConfig {
+            datagram_receive_buffer_size: None,
+            ..TransportConfig::default()
+        }),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (client, server) = pair.connect();
+    assert_eq!(
+        pair.client_datagrams(client)
+            .try_send_batch(vec![Bytes::new()]),
+        Err(SendDatagramBatchError::UnsupportedByPeer)
+    );
+    assert_eq!(
+        pair.server_datagrams(server)
+            .try_send_batch(vec![Bytes::new()]),
+        Err(SendDatagramBatchError::Disabled)
+    );
+}
+
+#[test]
 fn datagram_drop_pruning_preserves_accounting() {
     let _guard = subscribe();
     let mut pair = Pair::default();

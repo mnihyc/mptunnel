@@ -589,6 +589,35 @@ impl Connection {
         }
     }
 
+    /// Atomically admit a batch of unreliable datagrams without evicting queued data.
+    ///
+    /// Validation and admission share the connection state lock. An error guarantees that
+    /// none of this batch was queued. `Blocked` is a bounded refusal, not a waiter or a
+    /// connection failure. Existing queued messages take precedence over newer batches.
+    ///
+    /// Admission is not transmission or delivery. Later calls to the evicting
+    /// [`send_datagram`](Self::send_datagram) API can still discard an admitted batch.
+    /// Other native loss and path-MTU rules remain unchanged. Callers must bound batch size.
+    pub fn try_send_datagram_batch(&self, data: Vec<Bytes>) -> Result<(), SendDatagramBatchError> {
+        let conn = &mut *self.0.state.lock("try_send_datagram_batch");
+        if let Some(ref error) = conn.error {
+            return Err(SendDatagramBatchError::ConnectionLost(error.clone()));
+        }
+        use proto::SendDatagramBatchError as ProtoError;
+        conn.inner
+            .datagrams()
+            .try_send_batch(data)
+            .map_err(|error| match error {
+                ProtoError::UnsupportedByPeer => SendDatagramBatchError::UnsupportedByPeer,
+                ProtoError::Disabled => SendDatagramBatchError::Disabled,
+                ProtoError::TooLarge => SendDatagramBatchError::TooLarge,
+                ProtoError::BufferTooSmall => SendDatagramBatchError::BufferTooSmall,
+                ProtoError::Blocked => SendDatagramBatchError::Blocked,
+            })?;
+        conn.wake();
+        Ok(())
+    }
+
     /// Transmit `data` as an unreliable, unordered application datagram
     ///
     /// Unlike [`send_datagram()`], this method will wait for buffer space during congestion
@@ -1603,6 +1632,29 @@ pub enum SendDatagramError {
     #[error("datagram too large")]
     TooLarge,
     /// The connection was lost
+    #[error("connection lost")]
+    ConnectionLost(#[from] ConnectionError),
+}
+
+/// A batch was refused without admitting any of its datagrams.
+#[derive(Debug, Error, Clone, Eq, PartialEq)]
+pub enum SendDatagramBatchError {
+    /// The peer does not support receiving datagram frames.
+    #[error("datagrams not supported by peer")]
+    UnsupportedByPeer,
+    /// Datagram support is disabled locally.
+    #[error("datagram support disabled")]
+    Disabled,
+    /// A fragment exceeds the current peer or path payload maximum.
+    #[error("datagram fragment too large")]
+    TooLarge,
+    /// The complete batch, including entry metadata, cannot fit the configured queue.
+    #[error("datagram batch exceeds send buffer")]
+    BufferTooSmall,
+    /// The batch fits the configured queue, but not its currently available space.
+    #[error("datagram batch send blocked")]
+    Blocked,
+    /// The connection was already lost when this batch attempted admission.
     #[error("connection lost")]
     ConnectionLost(#[from] ConnectionError),
 }

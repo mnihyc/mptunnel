@@ -46,8 +46,9 @@ mod connection;
 pub use crate::connection::{
     ActivePathSnapshot, ActivePathSnapshotRef, Chunk, Chunks, ClosedStream, Connection,
     ConnectionError, ConnectionStats, Datagrams, Event, FinishError, FrameStats, PathStats,
-    ReadError, ReadableError, RecvStream, RttEstimator, SendDatagramError, SendStream,
-    SendStreamProgress, ShouldTransmit, StreamEvent, Streams, UdpStats, WriteError, Written,
+    ReadError, ReadableError, RecvStream, RttEstimator, SendDatagramBatchError, SendDatagramError,
+    SendStream, SendStreamProgress, ShouldTransmit, StreamEvent, Streams, UdpStats, WriteError,
+    Written,
 };
 #[cfg(feature = "qlog")]
 pub use connection::qlog::QlogStream;

@@ -57,6 +57,56 @@ impl Datagrams<'_> {
         Ok(())
     }
 
+    /// Atomically queue a batch without evicting any previously queued datagrams.
+    ///
+    /// Every fragment and the total accounted queue footprint are validated before any
+    /// fragment is appended. A returned error means this call queued none of the batch.
+    /// `Blocked` is a current-capacity refusal; `BufferTooSmall` means the complete batch
+    /// cannot fit even in an empty configured buffer. This method does not register a waiter.
+    ///
+    /// Admission does not imply transmission or delivery. Later evicting sends, path MTU
+    /// changes, connection loss and network loss may still discard admitted datagrams.
+    /// Callers must bound the input batch; this operation validates and appends it synchronously.
+    pub fn try_send_batch(&mut self, data: Vec<Bytes>) -> Result<(), SendDatagramBatchError> {
+        if self.conn.config.datagram_receive_buffer_size.is_none() {
+            return Err(SendDatagramBatchError::Disabled);
+        }
+        let max = self
+            .max_size()
+            .ok_or(SendDatagramBatchError::UnsupportedByPeer)?;
+        let send_buffer_size = self.conn.config.datagram_send_buffer_size;
+        let mut required = 0usize;
+        for datagram in &data {
+            if datagram.len() > max {
+                return Err(SendDatagramBatchError::TooLarge);
+            }
+            required = required
+                .checked_add(size_of::<Datagram>())
+                .and_then(|used| used.checked_add(datagram.len()))
+                .ok_or(SendDatagramBatchError::BufferTooSmall)?;
+        }
+        if required > send_buffer_size {
+            return Err(SendDatagramBatchError::BufferTooSmall);
+        }
+        let after = self
+            .conn
+            .datagrams
+            .outgoing
+            .memory_used()
+            .checked_add(required)
+            .ok_or(SendDatagramBatchError::Blocked)?;
+        if after > send_buffer_size {
+            return Err(SendDatagramBatchError::Blocked);
+        }
+        // Reserve before appending so no allocation is needed midway through the commit.
+        // As elsewhere in this queue, allocation failure is not a recoverable send error.
+        self.conn.datagrams.outgoing.queue.reserve(data.len());
+        for data in data {
+            self.conn.datagrams.outgoing.push_back(Datagram { data });
+        }
+        Ok(())
+    }
+
     /// Compute the maximum size of datagrams that may passed to `send_datagram`
     ///
     /// Returns `None` if datagrams are unsupported by the peer or disabled locally.
@@ -314,4 +364,24 @@ pub enum SendDatagramError {
     /// Send would block
     #[error("datagram send blocked")]
     Blocked(Bytes),
+}
+
+/// A batch was refused without admitting any of its datagrams.
+#[derive(Debug, Error, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum SendDatagramBatchError {
+    /// The peer does not support receiving datagram frames.
+    #[error("datagrams not supported by peer")]
+    UnsupportedByPeer,
+    /// Datagram support is disabled locally.
+    #[error("datagram support disabled")]
+    Disabled,
+    /// A fragment exceeds the current peer or path payload maximum.
+    #[error("datagram fragment too large")]
+    TooLarge,
+    /// The complete batch, including entry metadata, cannot fit the configured queue.
+    #[error("datagram batch exceeds send buffer")]
+    BufferTooSmall,
+    /// The batch fits the configured queue, but not its currently available space.
+    #[error("datagram batch send blocked")]
+    Blocked,
 }

@@ -746,6 +746,174 @@ fn tracked_tail_recovery_candidate(
 }
 
 #[tokio::test]
+async fn response_binding_update_does_not_republish_unchanged_source_work() {
+    use crate::runtime::path::prepared::PreparedOriginalClaim;
+    use futures::FutureExt;
+
+    let limits = MuxLimits::default();
+    let session_id = SessionId(718);
+    let stream_id = StreamId(718);
+    let lane = TrafficClass::Latency;
+    let key = CarrierPathKey {
+        underlay: UnderlayProtocol::Tcp,
+        path_id: PathId(0),
+    };
+    let (commands, mut receivers) = reliable_path_command_channels(8);
+    let binding = ResponseStreamBinding::new_with_limits(
+        session_id,
+        key.underlay,
+        key.path_id,
+        commands,
+        lane,
+        limits,
+    );
+    let (_frames_tx, frames_rx) = mpsc::channel(8);
+    let mut path_stream = ReliablePathStream {
+        stream_id,
+        max_offset: limits.max_stream_window_bytes,
+        lane,
+        underlay: key.underlay,
+        max_frame_payload_bytes: limits.max_payload_bytes,
+        output: ReliablePathStreamOutput::Switchable(binding.clone()),
+        frames: frames_rx.into(),
+    };
+    let outbound_id = crate::product::OutboundId::parse("test-direct").expect("outbound ID");
+    let outbound_registry = RuntimeOutboundRegistry::compile(
+        [RuntimeOutboundLeaf::Local {
+            id: outbound_id.clone(),
+            config: OutboundConfig::Direct,
+            connect_timeout: Duration::from_secs(1),
+            native_sockets: Arc::new(crate::transport::SystemNativeSocketConfigurator),
+        }],
+        &[],
+        crate::runtime::outbound_registry::test_dns_generation(),
+    )
+    .expect("outbound registry");
+    let router = ClientIngressRouter::new(
+        &ProductPolicyConfig {
+            generation: 1,
+            routes: vec![RouteRuleSpec::new(
+                RuleId::parse("default").expect("route ID"),
+                RouteMatchSpec::default(),
+                RouteAction::allow_restricted(
+                    EgressAction::Outbound(outbound_id),
+                    None,
+                    InitialDemand::Automatic,
+                ),
+            )],
+        },
+        outbound_registry,
+    )
+    .expect("router");
+    let context = ServerReliableRelayContext {
+        router,
+        inbound: InboundId::parse("test-inbound").expect("inbound ID"),
+        performance: MppPerformanceConfig::default(),
+        mux_limits: limits,
+        max_response_prefetch_bytes: None,
+        max_paths_per_session: ResourceLimits::default().max_paths,
+        session_retention_timeout: Duration::from_secs(60),
+        flow_idle_timeout: None,
+        telemetry: RuntimeTelemetry::new(1),
+    };
+    let (mut application, relay_side) = tokio::io::duplex(4096);
+    application.write_all(b"retained response").await.unwrap();
+    let mut close = ServerRelayClose { sent: false, lane };
+    let mut relay = Box::pin(relay_reliable_stream_body(
+        relay_side,
+        &mut path_stream,
+        &context,
+        session_id,
+        crate::runtime::stream::SessionSendBuffer::from_limits(limits),
+        &mut close,
+    ));
+    let work = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let command = tokio::select! {
+                result = relay.as_mut() => panic!("live response actor ended: {result:?}"),
+                command = recv_reliable_path_command(&mut receivers) => command.unwrap(),
+            };
+            if let ReliablePathCommand::PreparedOriginal(work) = command {
+                break work;
+            }
+            receivers.release_pending_command_bytes(reliable_path_command_pending_bytes(&command));
+        }
+    })
+    .await
+    .expect("actual actor publishes source notice");
+    let ready = receivers
+        .writer_ready_boundary(work.path_instance_id())
+        .unwrap();
+    let PreparedOriginalClaim::Claimed { frame, .. } = work.try_claim(ready) else {
+        panic!("claim the actual source");
+    };
+    let bytes = receivers.register_claimed_writer_frame(&frame);
+    receivers.release_pending_command_bytes(bytes);
+
+    // Settle the actor's genuine source commit and queue publication. These
+    // bounded scheduler turns are test driving, not a runtime polling policy.
+    for _ in 0..8 {
+        assert!(relay.as_mut().now_or_never().is_none());
+        tokio::task::yield_now().await;
+    }
+    let ready = receivers
+        .writer_ready_boundary(work.path_instance_id())
+        .unwrap();
+    let PreparedOriginalClaim::Blocked(old_wait) = work.try_claim(ready) else {
+        panic!("quiet source retains unACKed Original");
+    };
+    record_server_delivery_and_peer_timing(&binding, key, 1_000_000);
+    assert!(
+        old_wait.now_or_never().is_some(),
+        "binding publication wakes the writer directly"
+    );
+
+    // The writer consumes the new path observation before the actor handles
+    // that same publication. The later actor turn must not manufacture a
+    // second source event when no queue/credit/registration has changed.
+    let ready = receivers
+        .writer_ready_boundary(work.path_instance_id())
+        .unwrap();
+    let PreparedOriginalClaim::Blocked(wait) = work.try_claim(ready) else {
+        panic!("path timing alone cannot release or replace retained bytes");
+    };
+    while let Some(command) = try_recv_reliable_path_command(&mut receivers) {
+        assert!(!matches!(command, ReliablePathCommand::PreparedOriginal(_)));
+        receivers.release_pending_command_bytes(reliable_path_command_pending_bytes(&command));
+    }
+    receivers.defer_prepared_work(work, wait);
+    assert!(
+        recv_reliable_path_command(&mut receivers)
+            .now_or_never()
+            .is_none()
+    );
+    for _ in 0..8 {
+        assert!(relay.as_mut().now_or_never().is_none());
+        tokio::task::yield_now().await;
+        assert!(
+            recv_reliable_path_command(&mut receivers)
+                .now_or_never()
+                .is_none(),
+            "an already observed binding event must not be republished as source work"
+        );
+    }
+
+    // Actual source arrival must still wake the retained notice, without a
+    // timer, new path metric, or unrelated carrier event.
+    application.write_all(b"next response").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::select! {
+            result = relay.as_mut() => panic!("source actor ended: {result:?}"),
+            command = recv_reliable_path_command(&mut receivers) => {
+                assert!(matches!(command, Some(ReliablePathCommand::PreparedOriginal(_))));
+            }
+        }
+    })
+    .await
+    .expect("new source wakes its existing notice");
+}
+
+#[tokio::test]
 async fn response_actor_eof_waits_for_prepared_original_and_retains_post_fin_recovery() {
     use crate::runtime::path::prepared::PreparedOriginalClaim;
     use std::pin::Pin;

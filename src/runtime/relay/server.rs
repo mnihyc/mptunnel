@@ -3917,8 +3917,14 @@ where
                     response_sender_retry_at = None;
                 }
             }
+                // Writers already subscribe to this binding publication before
+                // observing its paths. Republish only a Product queue change:
+                // reflecting unchanged path evidence as source work wakes every
+                // registration again after it may have consumed the same update.
+                // The helper independently reconciles membership and policy.
                 publish_prepared_response_work(
-                    &mut product, &response_product, response_lane, adaptive_chunk, true,
+                    &mut product, &response_product, response_lane, adaptive_chunk,
+                    retained_frontier_outcome.queued > 0,
                 );
             }
             let queued_nondata_ready = response_product.lock().sender.queued_nondata_ready();

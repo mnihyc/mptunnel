@@ -245,6 +245,12 @@ Failure or cancellation leaves no partial flight, load, or queue reservation.
 RAII claims and explicit rollback balance every enqueue, dequeue, receiver
 drop, timeout, and task exit.
 
+Response writers subscribe to binding path evidence directly. The relay
+reconciles membership and policy when that evidence changes, and publishes any
+resulting Product queue change. It does not republish the same unchanged source
+as a second wake. Native observations, recovery clocks and the writers' existing
+retry dependencies remain owned by their original producers.
+
 Latency-sensitive demand prefers completion time and low queue/reorder cost.
 Sustained throughput demand may use several available paths when measured
 delivery opportunity exceeds the ordering and queue cost. A backup path is not

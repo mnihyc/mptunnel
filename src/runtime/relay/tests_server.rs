@@ -945,7 +945,7 @@ async fn response_actor_eof_waits_for_prepared_original_and_retains_post_fin_rec
         .writer_ready_boundary(notice.path_instance_id())
         .expect("actual idle writer");
     let original = match notice.try_claim(ready) {
-        PreparedOriginalClaim::Claimed(frame) => frame,
+        PreparedOriginalClaim::Claimed { frame, .. } => frame,
         _ => panic!("unchanged initial writer may claim the retained source after EOF"),
     };
     assert!(
@@ -1458,7 +1458,7 @@ async fn exact_requalification_capacity_release_wakes_an_open_idle_source() {
                     .writer_ready_boundary(work.path_instance_id())
                     .expect("healthy TCP reaches an actual idle writer boundary");
                 match work.try_claim(ready) {
-                    PreparedOriginalClaim::Claimed(frame) => {
+                    PreparedOriginalClaim::Claimed { frame, .. } => {
                         assert!(matches!(
                             &frame,
                             Frame::StreamData { stream_id: id, offset: 0, payload }
@@ -8426,7 +8426,7 @@ async fn server_target_backpressure_services_ack_and_detach_before_target_delive
             if let ReliablePathCommand::PreparedOriginal(work) = command {
                 let ready = receiver.writer_ready_boundary(work.path_instance_id()).expect("idle writer boundary");
                 match work.try_claim(ready) {
-                    PreparedOriginalClaim::Claimed(frame) => {
+                    PreparedOriginalClaim::Claimed { frame, .. } => {
                         let bytes = receiver.register_claimed_writer_frame(&frame);
                         receiver.release_pending_command_bytes(bytes);
                         // The real writer requeues the coalesced source notice
@@ -8475,7 +8475,7 @@ async fn server_target_backpressure_services_ack_and_detach_before_target_delive
             if let ReliablePathCommand::PreparedOriginal(work) = command {
                 let ready = receiver.writer_ready_boundary(work.path_instance_id()).expect("idle writer boundary");
                 match work.try_claim(ready) {
-                    PreparedOriginalClaim::Claimed(frame) => {
+                    PreparedOriginalClaim::Claimed { frame, .. } => {
                         let bytes = receiver.register_claimed_writer_frame(&frame);
                         receiver.release_pending_command_bytes(bytes);
                         work.requeue();

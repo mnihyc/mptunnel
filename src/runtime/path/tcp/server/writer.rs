@@ -13,6 +13,7 @@ use crate::transport::tcp_write_admission::TcpWriteAdmission;
 
 pub(in crate::runtime::path::tcp) struct ServerTcpWriter {
     pending_frames: Vec<Frame>,
+    pub(super) peer_path_id: Option<crate::protocol::PathId>,
     framed: EncryptedTcpWriter,
     write_admission: Option<TcpWriteAdmission>,
     #[cfg(test)]
@@ -28,6 +29,7 @@ impl ServerTcpWriter {
     pub(in crate::runtime::path::tcp) fn new(framed: EncryptedTcpWriter) -> Self {
         Self {
             pending_frames: Vec::new(),
+            peer_path_id: None,
             framed,
             write_admission: None,
             #[cfg(test)]
@@ -130,6 +132,14 @@ impl ServerTcpWriter {
                 }
                 for frame in &self.pending_frames {
                     evidence.record_sent_frame(frame);
+                }
+                if let Some(path_id) = self.peer_path_id
+                    && let Some(marker) = evidence
+                        .peer_service
+                        .take_marker(path_id, std::time::Instant::now())
+                    && !self.write_frame(&marker).await?
+                {
+                    return Ok(false);
                 }
                 self.pending_frames.clear();
                 Ok(true)

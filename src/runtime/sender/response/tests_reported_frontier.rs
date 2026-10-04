@@ -64,6 +64,79 @@ fn report_response_ack(
 }
 
 #[test]
+fn later_reported_gap_can_use_faster_alternate_at_loss_boundary_before_fallback() {
+    let mut fixture = credit_frontier_fixture(8193, Duration::ZERO);
+    qualify_reported_target(&mut fixture);
+    let mut ack = AuthoritativeStreamAckSnapshot::default();
+    // Scope starts after the head: it proves only the second extent missing,
+    // without authorizing the exceptional covered-head rescue.
+    let end = fixture.stream.next_offset();
+    report_response_ack(
+        &mut fixture,
+        &mut ack,
+        Some(4096),
+        OffsetRange { start: 8192, end },
+    );
+    assert!(!ack.reports_frontier(&fixture.stream));
+    let lane = TrafficClass::Throughput;
+    let targets = fixture.binding.sender_path_targets(lane, 4096);
+    let target = credit_frontier_target(&fixture.binding, 2);
+    let (timing, _) = fixture
+        .binding
+        .observe_prepared_recovery_timing(
+            OffsetRange {
+                start: 4096,
+                end: 8192,
+            },
+            |owner| {
+                targets
+                    .iter()
+                    .find(|t| {
+                        t.observation.key == owner.key
+                            && t.observation.incarnation == owner.incarnation
+                    })
+                    .map(response_completion_snapshot)
+            },
+        )
+        .unwrap();
+    let loss_at = timing.loss_at.unwrap();
+    assert!(loss_at < timing.fallback_at);
+    let observe = |ack: &AuthoritativeStreamAckSnapshot, now| {
+        fixture.sender.next_prepared_recovery(
+            &fixture.binding,
+            &fixture.stream,
+            ack,
+            lane,
+            &targets,
+            &[target],
+            now,
+        )
+    };
+    assert!(
+        observe(&ack, loss_at - Duration::from_nanos(1))
+            .candidate
+            .is_none()
+    );
+    assert!(
+        observe(&AuthoritativeStreamAckSnapshot::default(), loss_at)
+            .candidate
+            .is_none()
+    );
+    let due = observe(&ack, loss_at)
+        .candidate
+        .expect("scoped loss and a faster qualified target allow pipelined repair");
+    assert_eq!(due.frame, fixture.frames[1]);
+    assert!(!due.early_completion_copy);
+    assert!(due.credit_frontier.is_none());
+    assert_eq!(fixture.stream.data_ack_frontier(), 0);
+    assert!(
+        targets
+            .iter()
+            .all(|t| !t.observation.stale_for_original_data)
+    );
+}
+
+#[test]
 fn model_trial_reported_frontier_response_partial_ack_and_stale_identity_revoke_apply() {
     for change in [
         "interior_ack",

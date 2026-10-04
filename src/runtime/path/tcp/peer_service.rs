@@ -1,0 +1,436 @@
+//! Receiver-confirmed work on one ordered TCP carrier. Product ACKs never
+//! release this count: an accepted copy still consumes downstream service.
+
+use crate::model::capacity::{
+    MAX_RELIABLE_SERVICE_QUANTUM_BYTES, RELIABLE_STREAM_STARTUP_PRODUCT_WINDOW_BYTES,
+};
+use crate::mux::MuxLimits;
+use crate::protocol::{Frame, PathId};
+use crate::runtime::path::proof::allocated_path_proof_data_frame;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::runtime) struct TcpPeerServiceSnapshot {
+    pub(in crate::runtime) rate_bps: f64,
+    pub(in crate::runtime) outstanding_bytes: u64,
+}
+
+#[cfg(test)]
+#[path = "tests_peer_service.rs"]
+mod tests;
+
+struct Marker {
+    id: u64,
+    path: PathId,
+    payload_bytes: u32,
+    start: u64,
+    end: u64,
+    sent_at: Instant,
+    delivered: u64,
+    delivered_at: Instant,
+    first_sent_at: Instant,
+    app_limited: bool,
+    unloaded: bool,
+}
+
+// Peer-prefix supply model: preserve recent flight peaks and observed receipt
+// batching. Compare BBR's ten-round bandwidth/extra-ACKed filters; native TCP
+// remains the congestion controller. These are scalar observations, not custody.
+const SERVICE_HISTORY_ROUNDS: usize = 10;
+
+// The BBR min-RTT memory horizon, not its native ProbeRTT algorithm. A higher
+// sample needs an owned drain; elapsed time alone cannot promote queued RTT.
+const MIN_RTT_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RttRefresh {
+    Draining { end: u64 },
+    Sampling { after: u64 },
+}
+
+#[derive(Default)]
+struct ServiceRound {
+    extra_acked: u64,
+}
+
+pub(in crate::runtime) struct TcpPeerService {
+    limits: MuxLimits,
+    sent: u64,
+    delivered: u64,
+    marked: u64,
+    first_sent_at: Option<Instant>,
+    delivered_at: Option<Instant>,
+    min_rtt: Option<Duration>,
+    min_rtt_at: Option<Instant>,
+    rtt_refresh_attempted_at: Option<Instant>,
+    rtt_refresh: Option<RttRefresh>,
+    unloaded_start: Option<u64>,
+    round_end: u64,
+    rate_bps: f64,
+    rounds: VecDeque<ServiceRound>,
+    round_count: u64,
+    rate_rounds: VecDeque<(u64, f64)>,
+    source_backlogged: bool,
+    aggregation_start: Option<Instant>,
+    aggregation_bytes: u64,
+    window: u64,
+    floor: u64,
+    ceiling: u64,
+    quantum: u64,
+    markers: VecDeque<Marker>,
+}
+
+impl TcpPeerService {
+    pub(in crate::runtime) fn new(limits: MuxLimits) -> Self {
+        // This owner covers all streams on the carrier. A single stream's
+        // receive/repair window must not cap their aggregate supply.
+        let ceiling = (limits.max_path_flight_bytes as u64).max(1);
+        let floor = RELIABLE_STREAM_STARTUP_PRODUCT_WINDOW_BYTES.min(ceiling);
+        let quantum = (MAX_RELIABLE_SERVICE_QUANTUM_BYTES.min(limits.max_payload_bytes) as u64)
+            .min(ceiling)
+            .max(1);
+        Self {
+            limits,
+            sent: 0,
+            delivered: 0,
+            marked: 0,
+            first_sent_at: None,
+            delivered_at: None,
+            min_rtt: None,
+            min_rtt_at: None,
+            rtt_refresh_attempted_at: None,
+            rtt_refresh: None,
+            unloaded_start: None,
+            round_end: 0,
+            rate_bps: 0.0,
+            rounds: VecDeque::new(),
+            round_count: 0,
+            rate_rounds: VecDeque::new(),
+            source_backlogged: false,
+            aggregation_start: None,
+            aggregation_bytes: 0,
+            window: floor,
+            floor,
+            ceiling,
+            quantum,
+            markers: VecDeque::new(),
+        }
+    }
+
+    pub(in crate::runtime) fn allows_handoff(&self) -> bool {
+        let probe_allows = match self.rtt_refresh {
+            None => true,
+            Some(RttRefresh::Draining { .. }) => false,
+            Some(RttRefresh::Sampling { after }) => {
+                // Keep the first transaction unloaded. Once its marker is in
+                // the ordered transaction, later payload cannot precede it.
+                // Two correlation slots preserve that probe and the latest
+                // tail; with one slot, wait rather than evict the clean probe.
+                self.sent == after || (self.marked > after && self.limits.max_ack_ranges > 1)
+            }
+        };
+        probe_allows
+            && self
+                .sent
+                .saturating_sub(self.delivered)
+                .saturating_add(self.quantum)
+                <= self.window
+    }
+
+    pub(in crate::runtime) fn record_written(&mut self, frame: &Frame, now: Instant) {
+        if let Frame::StreamData { payload, .. } = frame {
+            if self.sent == self.delivered {
+                self.unloaded_start = Some(self.sent);
+                self.first_sent_at = Some(now);
+                self.delivered_at = Some(now);
+                self.aggregation_start = None;
+                self.aggregation_bytes = 0;
+            }
+            self.first_sent_at.get_or_insert(now);
+            self.delivered_at.get_or_insert(now);
+            self.sent = self
+                .sent
+                .checked_add(payload.len() as u64)
+                .expect("TCP peer service lifetime byte counter exhausted");
+        }
+    }
+
+    /// The prepared source owner supplies this with the exact claimed frame.
+    /// It affects sample provenance only, never resource or native admission.
+    pub(in crate::runtime) fn record_original_source_backlog(&mut self, backlogged: bool) {
+        self.source_backlogged |= backlogged;
+    }
+
+    pub(in crate::runtime) fn take_marker(&mut self, path: PathId, now: Instant) -> Option<Frame> {
+        if self.sent == self.marked {
+            return None;
+        }
+        // Keep a receipt for the final prefix even when the correlation queue
+        // fills. Eviction discards only a sample, never physical byte custody.
+        // Early markers retain prompt credit; the newest guarantees tail drain.
+        if self.markers.len() >= self.limits.max_ack_ranges.max(1) {
+            self.markers.pop_back();
+        }
+        let (id, frame) = allocated_path_proof_data_frame(path, self.limits);
+        let Frame::PathProofData { ref payload, .. } = frame else {
+            unreachable!()
+        };
+        self.markers.push_back(Marker {
+            id,
+            path,
+            payload_bytes: payload.len() as u32,
+            start: self.marked,
+            end: self.sent,
+            sent_at: now,
+            delivered: self.delivered,
+            delivered_at: self.delivered_at.unwrap_or(now),
+            first_sent_at: self.first_sent_at.unwrap_or(now),
+            app_limited: self.rtt_refresh.is_some()
+                || (!self.source_backlogged && self.allows_handoff()),
+            unloaded: self
+                .unloaded_start
+                .take()
+                .is_some_and(|start| self.sent - start <= self.quantum),
+        });
+        self.marked = self.sent;
+        self.source_backlogged = false;
+        Some(frame)
+    }
+
+    pub(in crate::runtime) fn acknowledge(
+        &mut self,
+        path: PathId,
+        id: u64,
+        payload_bytes: u32,
+        now: Instant,
+    ) -> bool {
+        let Some(index) = self
+            .markers
+            .iter()
+            .position(|m| m.path == path && m.id == id && m.payload_bytes == payload_bytes)
+        else {
+            return false;
+        };
+        let marker = self.markers.remove(index).expect("indexed marker");
+        // A later ordered marker confirms every earlier write, independently
+        // of which copy satisfied a logical Data ACK.
+        self.markers.retain(|m| m.end > marker.end);
+        if marker.end <= self.delivered {
+            return true;
+        }
+        if now <= marker.sent_at {
+            // Timing validity cannot revoke an authenticated prefix receipt.
+            // Keep the last valid estimator anchors; this arrival supplies no
+            // new rate, RTT or aggregation evidence. A valid later receipt or
+            // an empty restart re-establishes the normal sampling anchors.
+            self.delivered = marker.end;
+            self.aggregation_start = None;
+            self.aggregation_bytes = 0;
+            if self.rtt_refresh.take().is_some() {
+                self.rtt_refresh_attempted_at = Some(
+                    self.rtt_refresh_attempted_at
+                        .map_or(marker.sent_at, |at| at.max(marker.sent_at)),
+                );
+            }
+            return true;
+        }
+        let rtt = now.duration_since(marker.sent_at);
+        #[cfg(feature = "lab-diagnostics")]
+        let previous_rtt = (self.min_rtt, self.rtt_refresh);
+        self.update_min_rtt(&marker, rtt, now);
+        #[cfg(feature = "lab-diagnostics")]
+        if previous_rtt != (self.min_rtt, self.rtt_refresh) {
+            crate::lab_diagnostics::lab_diagnostic(
+                "tcp_peer_rtt_refresh",
+                format_args!(
+                    "path_id={} marker={} sent={} delivered={} prior_delivered={} rtt_us={} old_min_rtt_us={} min_rtt_us={} unloaded={} app_limited={} previous={:?} next={:?}",
+                    path.0,
+                    id,
+                    self.sent,
+                    marker.end,
+                    self.delivered,
+                    rtt.as_micros(),
+                    previous_rtt.0.map_or(0, |rtt| rtt.as_micros()),
+                    self.min_rtt.unwrap().as_micros(),
+                    marker.unloaded,
+                    marker.app_limited,
+                    previous_rtt.1,
+                    self.rtt_refresh,
+                ),
+            );
+        }
+        let elapsed = now.saturating_duration_since(marker.delivered_at).max(
+            marker
+                .sent_at
+                .saturating_duration_since(marker.first_sent_at),
+        );
+        let sample = (marker.end - marker.delivered) as f64 * 8.0
+            / elapsed.max(Duration::from_micros(1)).as_secs_f64();
+        if self.rounds.is_empty() || marker.end >= self.round_end {
+            self.round_count = self.round_count.saturating_add(1);
+            self.rounds.push_back(ServiceRound::default());
+            if self.rounds.len() > SERVICE_HISTORY_ROUNDS {
+                self.rounds.pop_front();
+            }
+            self.round_end = self.sent;
+        }
+        // A low demand-limited observation is not a capacity decrease. Do not
+        // expire the last capacity merely because many small exchanges finish.
+        // A later backlogged observation applies the finite flight horizon.
+        if !marker.app_limited || sample >= self.rate_bps {
+            while self.rate_rounds.front().is_some_and(|(round, _)| {
+                self.round_count.saturating_sub(*round) >= SERVICE_HISTORY_ROUNDS as u64
+            }) {
+                self.rate_rounds.pop_front();
+            }
+            if let Some((round, rate)) = self.rate_rounds.back_mut()
+                && *round == self.round_count
+            {
+                *rate = rate.max(sample);
+            } else {
+                self.rate_rounds.push_back((self.round_count, sample));
+            }
+            self.rate_bps = self
+                .rate_rounds
+                .iter()
+                .map(|(_, rate)| *rate)
+                .fold(0.0, f64::max);
+        }
+        let rate = self.rate_bps;
+        let contiguous = marker.start == self.delivered;
+        if !contiguous {
+            // A cumulative receipt still releases the whole physical prefix,
+            // but missing correlations lost its arrival timing. Do not treat
+            // that bookkeeping jump as a newly observed delivery burst.
+            self.aggregation_start = Some(now);
+            self.aggregation_bytes = 0;
+        }
+        let start = *self.aggregation_start.get_or_insert(now);
+        let mut expected = (rate * now.saturating_duration_since(start).as_secs_f64() / 8.0) as u64;
+        if self.aggregation_bytes <= expected {
+            self.aggregation_start = Some(now);
+            self.aggregation_bytes = 0;
+            expected = 0;
+        }
+        self.aggregation_bytes = self
+            .aggregation_bytes
+            .saturating_add(marker.end - marker.start);
+        let extra = self
+            .aggregation_bytes
+            .saturating_sub(expected)
+            .min(self.window);
+        let round = self.rounds.back_mut().expect("current receipt round");
+        round.extra_acked = round.extra_acked.max(extra);
+        let extra = self
+            .rounds
+            .iter()
+            .map(|round| round.extra_acked)
+            .max()
+            .unwrap_or(0);
+        let pipe = (rate * self.min_rtt.unwrap().as_secs_f64() / 8.0 * 2.0).ceil() as u64;
+        self.window = pipe.saturating_add(extra).clamp(self.floor, self.ceiling);
+        #[cfg(feature = "lab-diagnostics")]
+        crate::lab_diagnostics::lab_diagnostic(
+            "tcp_peer_service",
+            format_args!(
+                "path_id={} marker={} marker_start={} sent={} delivered={} prior_delivered={} outstanding={} window={} sample_bps={:.0} rate_bps={:.0} rtt_us={} min_rtt_us={} interval_us={} send_interval_us={} ack_interval_us={} markers={} aggregation_bytes={} extra_acked={} rounds={} app_limited={} unloaded={} contiguous={} rtt_refresh={}",
+                path.0,
+                id,
+                marker.start,
+                self.sent,
+                marker.end,
+                marker.delivered,
+                self.sent - marker.end,
+                self.window,
+                sample,
+                rate,
+                rtt.as_micros(),
+                self.min_rtt.unwrap().as_micros(),
+                elapsed.as_micros(),
+                marker
+                    .sent_at
+                    .saturating_duration_since(marker.first_sent_at)
+                    .as_micros(),
+                now.saturating_duration_since(marker.delivered_at)
+                    .as_micros(),
+                self.markers.len(),
+                self.aggregation_bytes,
+                extra,
+                self.rounds.len(),
+                marker.app_limited,
+                marker.unloaded,
+                contiguous,
+                match self.rtt_refresh {
+                    None => "none",
+                    Some(RttRefresh::Draining { .. }) => "draining",
+                    Some(RttRefresh::Sampling { .. }) => "sampling",
+                },
+            ),
+        );
+        self.delivered = marker.end;
+        self.delivered_at = Some(now);
+        self.first_sent_at = Some(marker.sent_at);
+        true
+    }
+
+    fn update_min_rtt(&mut self, marker: &Marker, rtt: Duration, now: Instant) {
+        if self.min_rtt.is_none_or(|old| rtt <= old) {
+            self.min_rtt = Some(rtt);
+            self.min_rtt_at = Some(now);
+            self.rtt_refresh = None;
+            return;
+        }
+        let expired = self
+            .min_rtt_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= MIN_RTT_REFRESH_INTERVAL);
+        match self.rtt_refresh {
+            Some(RttRefresh::Draining { end }) if marker.end >= end => {
+                self.rtt_refresh =
+                    (self.sent == marker.end).then_some(RttRefresh::Sampling { after: self.sent });
+                // Recovery can keep the pipe occupied. End this attempt at
+                // its exact prefix rather than starving Originals indefinitely.
+                self.rtt_refresh_attempted_at = Some(now);
+            }
+            Some(RttRefresh::Sampling { after }) if marker.end > after => {
+                if marker.unloaded && expired {
+                    self.min_rtt = Some(rtt);
+                    self.min_rtt_at = Some(now);
+                }
+                // Correlation eviction/oversized recovery can lose a clean
+                // sample. Its later prefix still ends the attempt, not custody.
+                self.rtt_refresh = None;
+                self.rtt_refresh_attempted_at = Some(now);
+            }
+            None if expired && marker.unloaded => {
+                self.min_rtt = Some(rtt);
+                self.min_rtt_at = Some(now);
+            }
+            None if expired
+                && self.rtt_refresh_attempted_at.is_none_or(|at| {
+                    now.saturating_duration_since(at) >= MIN_RTT_REFRESH_INTERVAL
+                }) =>
+            {
+                self.rtt_refresh_attempted_at = Some(now);
+                self.rtt_refresh = Some(if self.sent == marker.end {
+                    RttRefresh::Sampling { after: self.sent }
+                } else {
+                    RttRefresh::Draining { end: self.sent }
+                });
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::runtime) fn owns_marker(&self, frame: &Frame) -> bool {
+        matches!(frame, Frame::PathProofData { path_id, proof_id, .. }
+            if self.markers.iter().any(|m| m.path == *path_id && m.id == *proof_id))
+    }
+
+    pub(in crate::runtime) fn snapshot(&self) -> Option<TcpPeerServiceSnapshot> {
+        (self.rate_bps > 0.0).then_some(TcpPeerServiceSnapshot {
+            rate_bps: self.rate_bps,
+            outstanding_bytes: self.sent - self.delivered,
+        })
+    }
+}

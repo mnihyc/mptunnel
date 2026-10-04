@@ -64,6 +64,8 @@ pub(super) enum ObservedOrdinaryPathChoice {
 /// proof authority, load, and carrier enqueue while applying it.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RequestRelayPathObservation {
+    pub(super) tcp_peer_service:
+        Option<crate::runtime::path::tcp::peer_service::TcpPeerServiceSnapshot>,
     pub(super) instance: RelayPathInstance,
     pub(super) can_enqueue_frame: bool,
     pub(super) can_enqueue_stream_lane: bool,
@@ -2230,6 +2232,15 @@ pub(super) fn request_original_data_authority_snapshot(
             snapshot.pacing_rate_bps = snapshot.delivery_rate_bps;
             snapshot.rate_scope = PathRateScope::PerFlowGoodput;
         }
+    }
+    if let Some(service) = path.tcp_peer_service {
+        snapshot.tcp_peer_unconfirmed_bytes = Some(
+            service
+                .outstanding_bytes
+                .saturating_add(path.carrier_pending_bytes.unwrap_or(0)),
+        );
+        snapshot.delivery_rate_bps = service.rate_bps;
+        snapshot.rate_scope = PathRateScope::PathCapacity;
     }
     // Product authority is the configured exact-output resource envelope.
     // Native C/R evidence remains available for ranking and acquisition, but

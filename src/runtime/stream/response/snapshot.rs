@@ -478,11 +478,20 @@ pub(super) fn server_bulk_output_snapshot_at(
     let scalar_baseline_rate = legacy_local_rate
         .or(legacy_peer_rate)
         .unwrap_or_else(|| startup_rate_prediction_bps(entry.startup_rate_prior));
-    let (rate_bps, rate_scope) = match qualified_product_completion_rate
-        .filter(|product_rate| *product_rate > scalar_baseline_rate)
-    {
-        Some(product_rate) => (product_rate, PathRateScope::PerFlowGoodput),
-        None => (scalar_baseline_rate, PathRateScope::PathCapacity),
+    // QUIC has no publisher for this account; do not read its empty watch on
+    // every completion projection.
+    let peer_service = (entry.key.underlay == crate::protocol::UnderlayProtocol::Tcp)
+        .then(|| entry.commands.tcp_peer_service(entry.path_instance_id))
+        .flatten();
+    let (rate_bps, rate_scope) = if let Some(service) = peer_service {
+        (service.rate_bps, PathRateScope::PathCapacity)
+    } else {
+        match qualified_product_completion_rate
+            .filter(|product_rate| *product_rate > scalar_baseline_rate)
+        {
+            Some(product_rate) => (product_rate, PathRateScope::PerFlowGoodput),
+            None => (scalar_baseline_rate, PathRateScope::PathCapacity),
+        }
     };
 
     let mut snapshot = PathSnapshot::new(
@@ -567,6 +576,11 @@ pub(super) fn server_bulk_output_snapshot_at(
     snapshot.queue_bytes = snapshot
         .queue_bytes
         .saturating_add(entry.commands.pending_bytes());
+    snapshot.tcp_peer_unconfirmed_bytes = peer_service.map(|service| {
+        service
+            .outstanding_bytes
+            .saturating_add(entry.commands.pending_bytes())
+    });
     snapshot.data_level_queue_bytes = data_level_queue_bytes;
     snapshot.data_level_bytes_in_flight = entry.original_data_in_flight_bytes;
     snapshot.confidence = server_output_confidence_at(entry, now);

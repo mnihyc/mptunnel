@@ -200,6 +200,12 @@ fn arm_work_change(
                 output.commands.writer_boundary().change_notify(),
             ));
         }
+        if output.identity.key.underlay == UnderlayProtocol::Tcp {
+            let mut changes = output.commands.tcp_peer_service_changes();
+            waits.push(Box::pin(async move {
+                let _ = changes.changed().await;
+            }));
+        }
         if let Some(authority) = output.commands.native_rate_authority() {
             let mut updates = authority.accepted_change_cursor();
             waits.push(Box::pin(async move {
@@ -725,7 +731,10 @@ pub(in crate::runtime) fn claim_prepared_response_data(
                         payload.len(),
                     );
                 }
-                Some(PreparedOriginalClaim::Claimed(frame.clone()))
+                Some(PreparedOriginalClaim::Claimed {
+                    frame: frame.clone(),
+                    source_backlogged: state.sender.data_bytes() > 0,
+                })
             }
             Err(ResponsePreparedCommitError::Blocked) => None,
             Err(ResponsePreparedCommitError::Source(error)) => {

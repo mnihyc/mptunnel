@@ -227,6 +227,15 @@ async fn tcp_accepted_slot_reset_survives_real_carrier_replacement() {
                     payload,
                 }),
                 Frame::Ping { nonce } => Some(Frame::Pong { nonce }),
+                Frame::PathProofData {
+                    path_id,
+                    proof_id,
+                    payload,
+                } => Some(crate::runtime::path::proof::path_proof_ack_frame(
+                    path_id,
+                    proof_id,
+                    payload.len(),
+                )),
                 Frame::PathMetrics { .. }
                 | Frame::StreamMaxData { .. }
                 | Frame::StreamDetach { .. } => None,
@@ -517,6 +526,25 @@ async fn tcp_accepted_stream_detach_reopens_same_id_on_live_carrier() {
             .expect("replacement peer remains readable"),
         replacement_data
     );
+    let Frame::PathProofData {
+        path_id,
+        proof_id,
+        payload,
+    } = tokio::time::timeout(PEER_GUARD, peer.read_frame())
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("replacement data transaction must confirm its final prefix");
+    };
+    peer.write_frame(&crate::runtime::path::proof::path_proof_ack_frame(
+        path_id,
+        proof_id,
+        payload.len(),
+    ))
+    .await
+    .unwrap();
+    peer.flush().await.unwrap();
     let sibling_data = Frame::StreamData {
         stream_id: sibling_id,
         offset: 0,

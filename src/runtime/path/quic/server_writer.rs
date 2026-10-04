@@ -220,7 +220,7 @@ pub(super) async fn drain_server_udp_reliable_commands(
                     && let Some(ready) = commands.writer_ready_boundary(instance)
                 {
                     match work.try_claim(ready) {
-                        PreparedOriginalClaim::Claimed(frame) => {
+                        PreparedOriginalClaim::Claimed { frame, .. } => {
                             let bytes = commands.register_claimed_writer_frame(&frame);
                             pending_frame_command_bytes = pending_frame_command_bytes
                                 .checked_add(bytes)

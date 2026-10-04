@@ -116,14 +116,18 @@ pub(in crate::runtime::path::tcp) async fn handle_connected_client_tcp_command_r
                 {
                     break;
                 }
-                if !connection.carrier.allows_original_handoff()? {
+                if !connection.peer_service.allows_handoff()
+                    || !connection.carrier.allows_original_handoff()?
+                {
                     // Withdraw before arming: our own boundary change must not
                     // immediately wake this unchanged weak source notice.
                     commands.withdraw_writer_ready();
                     let wait = work.writer_change_wait();
                     // Arm before the fresh native check so recovery cannot be
                     // lost between deciding to defer and parking the notice.
-                    if !connection.carrier.allows_original_handoff()? {
+                    if !connection.peer_service.allows_handoff()
+                        || !connection.carrier.allows_original_handoff()?
+                    {
                         if let Some(wait) = wait {
                             commands.defer_prepared_work(work, wait);
                         }
@@ -135,7 +139,13 @@ pub(in crate::runtime::path::tcp) async fn handle_connected_client_tcp_command_r
                     break;
                 };
                 match work.try_claim(ready) {
-                    PreparedOriginalClaim::Claimed(frame) => {
+                    PreparedOriginalClaim::Claimed {
+                        frame,
+                        source_backlogged,
+                    } => {
+                        connection
+                            .peer_service
+                            .record_original_source_backlog(source_backlogged);
                         let bytes = commands.register_claimed_writer_frame(&frame);
                         #[cfg(feature = "lab-diagnostics")]
                         let encoded_bytes =
@@ -551,6 +561,19 @@ async fn commit_client_tcp_frame_transaction_interlocked(
     deferred_frame: &mut Option<Frame>,
 ) -> Result<(), RuntimeError> {
     let mut routed_frames = 0usize;
+    // These committed frames either finish on this exact carrier or retire
+    // with it. The marker is in the same cancellation-safe write transaction.
+    for frame in frames.iter() {
+        connection
+            .peer_service
+            .record_written(frame, std::time::Instant::now());
+    }
+    if let Some(marker) = connection
+        .peer_service
+        .take_marker(runtime.path_id(), std::time::Instant::now())
+    {
+        frames.push(marker);
+    }
     if deferred_frame.is_some() {
         connection.carrier.writer.write_frames(frames).await?;
         connection.carrier.writer.flush().await?;
@@ -683,7 +706,9 @@ fn publish_client_tcp_frame_transaction(
         }
     }
     for frame in frames.iter() {
-        connection.path_proofs.record_sent_frame(frame);
+        if !connection.peer_service.owns_marker(frame) {
+            connection.path_proofs.record_sent_frame(frame);
+        }
     }
     frames.clear();
 }

@@ -185,7 +185,7 @@ pub(super) async fn drain_client_udp_stream_commands(
                     false
                 } else if let Some(ready) = commands.writer_ready_boundary(path_instance_id) {
                     match work.try_claim(ready) {
-                        PreparedOriginalClaim::Claimed(frame) => {
+                        PreparedOriginalClaim::Claimed { frame, .. } => {
                             let bytes = commands.register_claimed_writer_frame(&frame);
                             let encoded_bytes =
                                 crate::protocol::codec::encoded_frame_capacity_hint(&frame).max(1);

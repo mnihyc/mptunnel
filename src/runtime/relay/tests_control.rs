@@ -3093,7 +3093,7 @@ async fn ready_ack_gap_is_filled_before_intermediate_recovery_discovery() {
                         .writer_ready_boundary(work.path_instance_id())
                         .expect("actual native writer opportunity");
                     match work.try_claim(ready) {
-                        PreparedOriginalClaim::Claimed(frame) => {
+                        PreparedOriginalClaim::Claimed { frame, .. } => {
                             let charged = owner_receivers.register_claimed_writer_frame(&frame);
                             let Frame::StreamData {
                                 stream_id: actual,
@@ -3434,7 +3434,7 @@ async fn prepared_request_actor_keeps_eof_source_claimable_until_final_offset() 
                         .writer_ready_boundary(work.path_instance_id())
                         .expect("actual fixture writer enters its next native transaction");
                     match work.try_claim(ready) {
-                        PreparedOriginalClaim::Claimed(frame) => {
+                        PreparedOriginalClaim::Claimed { frame, .. } => {
                             let charged = receivers.register_claimed_writer_frame(&frame);
                             let Frame::StreamData {
                                 stream_id: actual,
@@ -3882,7 +3882,7 @@ async fn first_product_stall_acquisition_fixture(application_holds_reply: bool) 
                         ReliablePathCommand::PreparedOriginal(work) => {
                             let ready = receivers.writer_ready_boundary(work.path_instance_id()).unwrap();
                             match work.try_claim(ready) {
-                                PreparedOriginalClaim::Claimed(frame) => {
+                                PreparedOriginalClaim::Claimed { frame, .. } => {
                                     let charged = receivers.register_claimed_writer_frame(&frame);
                                     receivers.release_pending_command_bytes(charged);
                                     work.requeue();

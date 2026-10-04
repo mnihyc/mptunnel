@@ -57,6 +57,7 @@ fn observed_path(
 ) -> RequestRelayPathObservation {
     let snapshot = snapshot(instance, srtt_ms, rate_bps);
     RequestRelayPathObservation {
+        tcp_peer_service: None,
         instance,
         can_enqueue_frame: true,
         can_enqueue_stream_lane: true,

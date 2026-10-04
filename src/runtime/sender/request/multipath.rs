@@ -501,6 +501,11 @@ fn project_request_relay_scheduling_observation(
             let exact_instance_live = evidence.shared_snapshot.is_some();
             let original_data_eligible = original_data_eligible(instance);
             RequestRelayPathObservation {
+                // Only TCP actors publish this account. Avoid acquiring its
+                // empty watch borrow on every QUIC scheduling observation.
+                tcp_peer_service: (instance.key.underlay == UnderlayProtocol::Tcp)
+                    .then(|| path.stream.tcp_peer_service(instance.path_instance_id))
+                    .flatten(),
                 instance,
                 can_enqueue_frame: exact_instance_live
                     && original_data_eligible
@@ -638,6 +643,10 @@ enum RequestPathEligibility {
 struct RequestPathEligibilityExpectation {
     instance: RelayPathInstance,
     eligibility: RequestPathEligibility,
+    // Absence in this decision's detached Native view is not healthy cached
+    // evidence. Retain that negative input when rechecking structural policy;
+    // the selected target still needs its current Native stamp at commit.
+    native_authority_unavailable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -685,6 +694,7 @@ fn request_path_eligibility_expectation(
         .map(|path| RequestPathEligibilityExpectation {
             instance: path.instance,
             eligibility: request_path_eligibility(path.shared_snapshot, lane),
+            native_authority_unavailable: path.native_authority_unavailable,
         })
         .collect()
 }
@@ -952,7 +962,11 @@ impl RequestMultipathPlan {
                 (
                     expectation.instance,
                     None,
-                    ReliableRequestNativeShape::NotApplicable,
+                    if expectation.native_authority_unavailable {
+                        ReliableRequestNativeShape::Unavailable
+                    } else {
+                        ReliableRequestNativeShape::NotApplicable
+                    },
                 )
             }),
             0,
@@ -964,6 +978,7 @@ impl RequestMultipathPlan {
             .map(|path| RequestPathEligibilityExpectation {
                 instance: path.instance,
                 eligibility: request_path_eligibility(path.shared_snapshot, lane),
+                native_authority_unavailable: path.native_authority_unavailable,
             })
             .collect::<SmallVec<[_; 4]>>();
         current_expectation == self.path_eligibility_expectation
@@ -1850,6 +1865,28 @@ impl RequestMultipathController {
             cause if cause.is_reinjection() => self.request.flights.sent_instances_for_frame(frame),
             _ => Vec::new(),
         }
+    }
+
+    /// Publish tail work only if dispatch has an output to wait for. Expiring
+    /// suppression permits a different exact output; it does not release an
+    /// unresolved reliable copy. Recreating a definitively impossible proposal
+    /// after its deferred removal would turn every actor poll into a retry.
+    pub(super) fn tail_reinjection_output_available(
+        &self,
+        context: &ClientPathContext,
+        remotes: &ReliableRelayRemoteSet,
+        frame: &Frame,
+        lane: TrafficClass,
+    ) -> bool {
+        let cause = RelaySendCause::TailReinjection;
+        let avoid = self.reinjection_avoid_instances(frame, cause, remotes);
+        !matches!(
+            self.choose_lowest_eta_relay_path(context, remotes, frame, lane, cause, &avoid),
+            Err(RequestMultipathPlanError::OutputUnavailable)
+        )
+        // ServiceBlocked and OrderedTerminalPending retain queued work and
+        // the actor's existing capacity/terminal wakes. This observation owns
+        // no reservation: final Apply still checks current authority.
     }
 
     pub(super) fn owner_capable_instances(

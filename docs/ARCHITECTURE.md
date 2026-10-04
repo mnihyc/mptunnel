@@ -125,9 +125,10 @@ For each direction:
    close.
 4. `STREAM_ACK` acknowledges MPP ranges independently of the transport path that
    delivered the ACK.
-5. The sender releases every recorded copy of an acknowledged range and updates
+5. The sender releases the Product records for every acknowledged copy and updates
    local ACK-clock/admission evidence without changing advertised flow-control
-   credit.
+   credit. A copy already committed to a native carrier may still be in transit;
+   logical acknowledgment cannot withdraw that physical work.
 6. When data-level progress stalls and another path is eligible, the sender may
    reinject only the missing range under the configured flight and reorder
    envelopes.
@@ -200,6 +201,11 @@ and its `D` is in the future, the range is suppressed globally across all
 current Product slots. After expiry, another eligible vacant slot may be
 evaluated, but expiry never releases the accepted publication debt or makes its
 own slot vacant.
+The unbound request-tail producer checks the same output availability and
+exact-copy exclusions as dispatch. Otherwise, expiry can create a no-progress
+loop: enqueue an impossible duplicate, remove it as deferred, and immediately
+enqueue it again. Capacity-blocked work retains its normal wait; a fresh
+attachment or newly coherent Native model can enable a new observation.
 Product Data ACK or serialized removal of the exact attachment remains the
 publication transition. Sparse suffix ACK release does not extend `G_s`, and no
 ACK or metric observation moves `D`. A request
@@ -227,6 +233,14 @@ Scheduling follows observe, decide, apply:
 3. **Apply** revalidates the exact path instance, data frontier, evidence,
    generations, window, and queue credit before committing and enqueueing.
 
+Request eligibility validation retains the decision's explicit absence of a
+QUIC Native observation. Replacing that absence with cached healthy telemetry
+would manufacture a changed eligibility set and reject an unchanged survivor.
+This negative input lasts for one decision; the next observation resamples
+Native. Current structural policy and the selected target's Native commit stamp
+still fence publication. Rollback capacity notifications remain necessary for
+other contenders and cannot substitute for a state-changing recovery decision.
+
 Failure or cancellation leaves no partial flight, load, or queue reservation.
 RAII claims and explicit rollback balance every enqueue, dequeue, receiver
 drop, timeout, and task exit.
@@ -243,16 +257,55 @@ maximum rather than their sum. Response ranking removes the connection-wide MPP
 queue shared by every candidate and keeps only exact unique data on the selected
 output as its data-level completion debt.
 
-Loss, ECN, jitter, and queue evidence can change ranking and reordering cost.
-It never shrinks an MPP service quantum, creates a congestion window, or paces
-a carrier; native TCP and QUIC remain the only congestion controllers.
+Loss, ECN and jitter evidence can change advisory ranking and reordering cost.
+Native TCP and QUIC own packet pacing, retransmission and their congestion
+windows. TCP prepared supply additionally observes the peer-prefix condition
+below; it can defer work that native backpressure would admit.
 
 Portable TCP follows the same boundary. Before exact product progress, one
 bounded startup flight limits exploration. Once original Data ACK coverage is
 durable, the shared receive/reorder windows and configured resource envelope
-bound MPP work while writer/socket backpressure bounds carrier acceptance. The
-measured Data ACK rate ranks completion but is not fed back as a replacement
-TCP congestion window.
+bound MPP work while writer/socket backpressure bounds native acceptance. Core
+Profile 9 also bounds prepared TCP supply using the exact carrier's confirmed
+MPP payload prefix. This matters when a nearby terminating proxy can accept
+bytes much faster than the rest of the path can deliver them. It is an explicit
+MPP admission restriction; native TCP still owns congestion control, pacing and
+loss recovery.
+
+The TCP actor counts committed `STREAM_DATA` payload, including copies, and
+appends a small existing path-proof token to each data transaction. Its matching
+ordered receipt confirms all preceding payload on that exact carrier. Data ACK
+cannot refund this physical obligation, and correlation eviction cannot erase
+it. The bounded correlation table preserves early receipts and the newest tail.
+It stores metadata without another payload inventory. Confirmation proves peer
+ingress, not ordered application delivery or stream qualification.
+
+Prepared acquisition reserves one maximum writer quantum against twice the
+recent payload service rate times the minimum receipt RTT, plus measured receipt
+aggregation. The target is bounded by the existing startup floor and configured
+aggregate carrier flight limit. Product and native bounds still apply. Recovery
+selected inside that acquisition shares the supply condition; independently
+admitted actor recovery may exceed the target and remains physically charged.
+
+Rate and aggregation use finite completed-flight histories. Low source-limited
+samples cannot masquerade as a capacity decrease. Missing correlations still
+confirm bytes but cannot turn lost arrival timing into an artificial receipt
+burst. A higher RTT baseline requires a naturally unloaded exchange or a drain
+followed by one measured quantum; expiry alone cannot enlarge the same queue
+that caused a loaded RTT. Later transactions can follow its committed marker
+under the old supply target if separate correlation slots preserve both that
+probe and the newest tail. Their bytes cannot overtake the probe in the TCP
+FIFO. A one-slot table retains the receipt wait. The prior drain still costs
+service time. Other traffic, native retransmission and return queues can still
+affect the sample.
+
+The actor publishes changed service observations with its exact instance and
+an event subscribed before reading state. The legacy rank projects aggregate
+physical work at aggregate rate, per-flow work at its share, and compares
+overlapping drain durations instead of double counting them. This private
+evidence does not become dashboard native telemetry, typed native rate authority
+or Product qualification. Proof frames, bounded metadata, publication wakes and
+delayed adaptation are real costs; the model is not native TCP BBR.
 
 ## IP-packet data flow
 

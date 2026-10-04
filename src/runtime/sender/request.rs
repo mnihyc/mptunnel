@@ -2451,6 +2451,12 @@ impl RequestSenderService {
             if sender_queue.has_queued_reinjection_overlap(&frame) {
                 break;
             }
+            if !self
+                .multipath
+                .tail_reinjection_output_available(context, remotes, &frame, lane)
+            {
+                break;
+            }
             let attempt_recovery_interval = first_reinjection_after;
             let payload_bytes = reliable_stream_frame_accounted_bytes(&frame);
             let cause = RelaySendCause::TailReinjection;

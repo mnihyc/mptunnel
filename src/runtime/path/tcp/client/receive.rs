@@ -116,6 +116,14 @@ pub(in crate::runtime::path::tcp) async fn handle_client_tcp_path_frame(
             proof_id,
             payload_bytes,
         } if proof_path_id == path_id => {
+            if connection.peer_service.acknowledge(
+                path_id,
+                proof_id,
+                payload_bytes,
+                std::time::Instant::now(),
+            ) {
+                return Ok(());
+            }
             if let Some(observation) =
                 connection
                     .path_proofs

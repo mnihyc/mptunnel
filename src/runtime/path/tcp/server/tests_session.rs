@@ -1254,6 +1254,22 @@ async fn late_startup_after_final_refuses_only_the_tcp_attachment() {
                 payload: Bytes::from_static(b"sibling"),
             }
         );
+        let Frame::PathProofData {
+            path_id,
+            proof_id,
+            payload,
+        } = client.read_frame().await.unwrap()
+        else {
+            panic!("sibling transaction includes an ordered-prefix marker");
+        };
+        path_frames
+            .send(Ok(crate::runtime::path::proof::path_proof_ack_frame(
+                path_id,
+                proof_id,
+                payload.len(),
+            )))
+            .await
+            .unwrap();
         path_frames
             .send(Ok(Frame::OpenStream {
                 stream_id,
@@ -2042,6 +2058,22 @@ async fn server_tcp_one_head_transaction_returns_to_priority_arbitration() {
         ServerTcpSessionDisposition::Continue
     ));
     assert_eq!(client.read_frame().await.expect("read bulk head"), bulk);
+    let Frame::PathProofData {
+        path_id,
+        proof_id,
+        payload,
+    } = client.read_frame().await.unwrap()
+    else {
+        panic!("bulk transaction includes an ordered-prefix marker");
+    };
+    session
+        .handle_frame(crate::runtime::path::proof::path_proof_ack_frame(
+            path_id,
+            proof_id,
+            payload.len(),
+        ))
+        .await
+        .unwrap();
 
     let control_command = try_recv_reliable_path_command(&mut session.commands_rx)
         .expect("control remains queued after the first transaction");

@@ -27,7 +27,12 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 #[cfg(feature = "lab-diagnostics")]
 use std::time::Instant;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
+
+type TcpPeerServiceValue = Option<(
+    CarrierPathInstanceId,
+    super::tcp::peer_service::TcpPeerServiceSnapshot,
+)>;
 
 // Bounded, traffic-class-separated transfer from carrier-neutral scheduling to TCP or
 // QUIC writers. Control keeps independent capacity; a typed carrier probe remains
@@ -51,9 +56,11 @@ pub(in crate::runtime) struct ReliablePathCommandSender {
     native_rate_authority: Option<Arc<NativeCarrierRateAuthorityHandle>>,
     attachment: Option<Arc<ReliablePathAttachmentFence>>,
     peer_timing: Option<super::peer_round_trip::PeerRoundTripReader>,
+    tcp_peer_service: watch::Sender<TcpPeerServiceValue>,
 }
 
 pub(in crate::runtime) struct ReliablePathCommandReceivers {
+    tcp_peer_service: watch::Sender<TcpPeerServiceValue>,
     // These Send-only waits belong to the exclusive physical writer. Async
     // writer helpers retain &mut Self, not a shared receiver across await.
     prepared_waits: mpsc::UnboundedReceiver<PreparedOriginalWait>,
@@ -967,6 +974,21 @@ impl ReliablePathCommandQueueMetrics {
 }
 
 impl ReliablePathCommandReceivers {
+    pub(in crate::runtime) fn publish_tcp_peer_service(
+        &self,
+        instance: CarrierPathInstanceId,
+        snapshot: Option<super::tcp::peer_service::TcpPeerServiceSnapshot>,
+    ) {
+        let next = snapshot.map(|snapshot| (instance, snapshot));
+        self.tcp_peer_service.send_if_modified(|current| {
+            if *current == next {
+                return false;
+            }
+            *current = next;
+            true
+        });
+    }
+
     pub(in crate::runtime) fn bind_native_commitment(
         &mut self,
         commitment: NativeOperationCommitment,
@@ -1293,6 +1315,36 @@ impl Drop for ReliablePathCommandReceivers {
 }
 
 impl ReliablePathCommandSender {
+    pub(in crate::runtime) fn publish_tcp_peer_service(
+        &self,
+        instance: CarrierPathInstanceId,
+        snapshot: Option<super::tcp::peer_service::TcpPeerServiceSnapshot>,
+    ) {
+        let next = snapshot.map(|snapshot| (instance, snapshot));
+        self.tcp_peer_service.send_if_modified(|current| {
+            if *current == next {
+                return false;
+            }
+            *current = next;
+            true
+        });
+    }
+    pub(in crate::runtime) fn tcp_peer_service_changes(
+        &self,
+    ) -> watch::Receiver<TcpPeerServiceValue> {
+        self.tcp_peer_service.subscribe()
+    }
+
+    pub(in crate::runtime) fn tcp_peer_service(
+        &self,
+        instance: CarrierPathInstanceId,
+    ) -> Option<super::tcp::peer_service::TcpPeerServiceSnapshot> {
+        self.tcp_peer_service
+            .borrow()
+            .filter(|(id, _)| *id == instance)
+            .map(|(_, snapshot)| snapshot)
+    }
+
     pub(in crate::runtime) fn with_peer_timing(
         mut self,
         timing: super::peer_round_trip::PeerRoundTripReader,
@@ -2308,6 +2360,7 @@ pub(in crate::runtime) fn reliable_path_command_channels(
     queue: usize,
 ) -> (ReliablePathCommandSender, ReliablePathCommandReceivers) {
     let queue = queue.max(1);
+    let (tcp_peer_service, _) = watch::channel(None);
     let (retirement_tx, retirement_rx) = mpsc::unbounded_channel();
     let (control_tx, control_rx) = mpsc::channel(queue);
     let (priority_tx, priority_rx) = mpsc::channel(queue);
@@ -2328,8 +2381,10 @@ pub(in crate::runtime) fn reliable_path_command_channels(
             native_rate_authority: None,
             attachment: None,
             peer_timing: None,
+            tcp_peer_service: tcp_peer_service.clone(),
         },
         ReliablePathCommandReceivers {
+            tcp_peer_service,
             prepared_waits: prepared_waits_rx,
             deferred_prepared: FuturesUnordered::new(),
             writer_ready: None,

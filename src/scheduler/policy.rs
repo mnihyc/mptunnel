@@ -82,7 +82,10 @@ pub(super) fn score_path(
     }
 
     let rate = effective_path_rate_bps(path, lane);
-    let carrier_work = path.queue_bytes().saturating_add(path.bytes_in_flight());
+    let carrier_work = path
+        .queue_bytes()
+        .saturating_add(path.bytes_in_flight())
+        .max(path.tcp_peer_unconfirmed_bytes().unwrap_or(0));
     let data_level_work = path
         .data_level_queue_bytes()
         .saturating_add(path.data_level_bytes_in_flight());
@@ -96,11 +99,23 @@ pub(super) fn score_path(
             path.data_level_queue_bytes().saturating_add(carrier_work)
         }
     };
-    let queued_bits = path_work as f64 * 8.0;
+    let queued_seconds = if path.tcp_peer_unconfirmed_bytes().is_some()
+        && path.rate_scope() == PathRateScope::PathCapacity
+    {
+        // The physical counter belongs to the entire carrier. Sharing its
+        // rate again by this flow's competitors multiplies the same drain.
+        let carrier_seconds = carrier_work as f64 * 8.0 / path.delivery_rate_bps().max(1.0);
+        match lane {
+            TrafficClass::Throughput => carrier_seconds.max(data_level_work as f64 * 8.0 / rate),
+            _ => carrier_seconds + path.data_level_queue_bytes() as f64 * 8.0 / rate,
+        }
+    } else {
+        path_work as f64 * 8.0 / rate
+    };
     let payload_bits = payload_bytes as f64 * 8.0;
 
     let mut eta_ms = path.timing().srtt_ms() / 2.0;
-    eta_ms += queued_bits / rate * 1000.0;
+    eta_ms += queued_seconds * 1000.0;
     eta_ms += payload_bits / rate * 1000.0;
     eta_ms += path.timing().rttvar_ms();
     eta_ms += adaptive_loss_reinjection_penalty_ms(path);

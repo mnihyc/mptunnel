@@ -66,7 +66,7 @@ install routes, DNS policy, firewall rules, or NAT state for them.
 MPP does not:
 
 - replace native TCP or QUIC recovery;
-- impose a second congestion window or pacer above a carrier;
+- set or replace a carrier's native congestion window or pacer;
 - derive peer, session, carrier, or bottleneck identity from an IP address or
   port;
 - merge transport state belonging to different carrier instances;
@@ -1192,7 +1192,7 @@ Section 7.3 and may leave a redundant member idle. Pool membership never
 forces payload duplication and introduces no group-specific pacing or
 congestion controller.
 
-Core Profile 8 does not define a cross-group configured-order coordinate for
+Core Profile 9 does not define a cross-group configured-order coordinate for
 otherwise equal evidence. The current placement owner retains its existing
 deterministic tie and retention behavior. A future sustained allocator may
 define a stable configured coordinate, but that coordinate would be neither
@@ -2280,7 +2280,7 @@ flow count, or relabelled as one exact physical backlog. Product ownership,
 bounded MPP queues, native flight, and native send capacity retain their own
 owners and terminal rules.
 
-This section defines a typed score for one exact action. Core Profile 8 does
+This section defines a typed score for one exact action. Core Profile 9 does
 not require the live candidate-order owner to consume this component, and this
 component alone is not a sustained allocator. An implementation or future
 profile that consumes it computes, at the Core millisecond service resolution:
@@ -2635,25 +2635,31 @@ an output. Data ACK coverage of duplicated bytes MUST NOT be attributed to
 either copy. A locator, interface, address, route, carrier family, or configured
 path count establishes neither capacity nor bottleneck identity.
 
-### 10.3 No second congestion controller
+### 10.3 Native congestion control and MPP supply
 
-RTT, loss, ECN, jitter, queue, flight, pacing, and delivery observations MAY
-affect advisory ranking, typed-evidence validity, diagnostics, and application
-record or batch size. They MUST NOT shape an independent Product congestion
-window. Native admission remains the bounded writer reservation and native
-backpressure. MPP MUST NOT use those observations to:
+Native TCP and QUIC own their congestion windows, native packet pacing and
+retransmission. RTT, loss, ECN, jitter, queue, flight, pacing and delivery
+observations MAY affect advisory ranking, typed-evidence validity, diagnostics,
+and application record or batch size. MPP MUST NOT use those observations to:
 
-- maintain an independent loss- or ECN-driven congestion window;
+- maintain an independent loss- or ECN-driven native congestion window;
 - install a native-packet pacer;
-- throttle below native enqueue/backpressure as a substitute congestion
-  controller;
 - replace native retransmission; or
 - make a native controller's packet-loss decision.
 
+Core Profile 9 additionally restricts prepared TCP supply using the exact
+ordered MPP peer-prefix account in Section 15.1.2. This adaptive payload-flight
+limit can defer a prepared acquisition that native admission would otherwise
+accept. It is an additional MPP feedback restriction, with its own measurement,
+adaptation and pause costs; it is not equivalent to native backpressure and
+cannot infer congestion or a shared bottleneck from a terminating proxy's ACK.
+Its evidence, custody, exceptional recovery and bounds are explicitly defined
+there. No other controller or implicit rate-derived admission is authorized.
+
 The output carrying the contiguous stream frontier remains bounded by shared
-MPP credit, enqueue capacity, configured Product resources, and its native
-controller. Additional-output placement and repair retain their exact Product
-identity and bounds from Section 15.
+MPP credit, enqueue capacity, configured Product resources, the applicable
+peer-prefix supply condition, and its native controller. Additional-output
+placement and repair retain their exact Product identity and Section 15 bounds.
 
 ### 10.4 Bounded work and fairness
 
@@ -2953,11 +2959,21 @@ They grant no stream offset, flight ownership, usage, health, or capacity.
 exchange MPP frames. Proof identity is scoped to that carrier instance.
 Initiator proof IDs are nonzero and strictly increase in local allocation
 order; after `u64::MAX`, that initiator sends no further proof on the instance.
-The initiator retains only its bounded unexpired pending proofs.
+The initiator retains bounded pending proof correlations. Reachability proof
+correlations expire under their existing liveness policy. A TCP sender MAY also
+use an ordered proof receipt to confirm its preceding reliable-payload prefix,
+as specified in Section 15.1.2. Those correlations remain bounded, but silence or
+correlation eviction MUST NOT release the physical payload obligation.
 `PATH_PROOF_ACK` echoes the initiator's ID without consuming the responder's
 own sequence. A receiver MUST NOT infer arrival order from proof IDs because
 QUIC request streams can reorder. Every proof-frame `path_id` equals the
 carrying carrier's authenticated `PathId`.
+
+TCP prefix confirmation matches the exact instance, proof ID, path and payload
+length against the sender's own ordered write record; it does not infer order
+from the numeric ID. It proves preceding MPP ingress on that carrier, not
+contiguous application delivery, Data ACK, Product qualification or typed native
+rate authority. It uses the existing proof frames without new wire fields.
 
 `PATH_CAPACITY_DATA`, `PATH_CAPACITY_FINISH`, and
 `PATH_CAPACITY_RECEIPT` form a bounded TCP-only measurement transaction.
@@ -2975,7 +2991,7 @@ carrier's authenticated `PathId`. One transaction may span multiple ordered
 receipt confirms it.
 
 The transaction is an optional diagnostic extension, not a Core Product
-acquisition phase. Core Profile 8 MUST NOT automatically initiate it as a
+acquisition phase. Core Profile 9 MUST NOT automatically initiate it as a
 prerequisite for ordinary placement, qualification, carrier readiness, or
 pool reconciliation. A receipt proves only ordered ingress of the declared
 measurement payload on that exact carrier and direction. It establishes no
@@ -3342,7 +3358,7 @@ carrier presentation defeats a source-aware classifier. Fixed private
 cleartext protocol markers are avoided, but authenticated tunneling—not
 traffic impersonation—is the security objective.
 
-## 15. MPTunnel Core Profile 8
+## 15. MPTunnel Core Profile 9
 
 This section specifies the transport-neutral Core policy used with the wire
 semantics above. It defines Core conformance, not peer interoperability.
@@ -3355,24 +3371,24 @@ native TCP, QUIC, MPTCP, or HTTP/3 timers.
 Within the regular or backup set selected by Section 7, ordinary original-data
 placement uses the implementation's existing advisory candidate order subject
 to shared receive credit, configured Product resources, current attachment/
-output lifecycle, reorder bounds, and an imminent exact writer claim. Core Profile 8
+output lifecycle, reorder bounds, and an imminent exact writer claim. Core Profile 9
 does not require that candidate order to consume the Section 10.2 action-score
 component. That component has no sustained allocation owner in this revision
 and therefore cannot replace the existing order merely by repeatedly selecting
 its static minimum. The advisory order likewise cannot deny the only action
 whose authoritative owners admit the command, including the native commitment
-condition below. Profile 8 makes no fairness or
+condition below. Profile 9 makes no fairness or
 aggregate-capacity conformance claim for a sustained sequence; a future profile
 making either claim must supply the allocation owner required by Section 10.2.
 
-Profile 8 adds independently due recovery service at the writer acquisition
-boundary and ties new Original opportunities to native first packetization. It retains
-Profile 7's configured Product resources, qualification, wire semantics and
-native congestion/reliability. These additions make no universal allocation or
-physical-optimality claim.
+Profile 9 adds TCP peer-prefix supply. It retains Profile 8's independently due
+recovery service and native first-packetization boundary, and Profile 7's configured Product
+resources, qualification, wire semantics and native congestion/reliability.
+These additions make no universal allocation or physical-optimality claim.
 
-The output carrying the contiguous frontier is governed by shared MPP credit
-and its native carrier. Before an additional output in either stream direction
+The output carrying the contiguous frontier is governed by shared MPP credit,
+its native carrier and the applicable TCP peer-prefix supply. Before an
+additional output in either stream direction
 has durable, unambiguous Data ACK coverage for original transmissions, it may
 own at most one bounded startup flight. Native TCP ACK or QUIC packet-ACK
 evidence alone does not unlock mature additional-output placement.
@@ -3476,7 +3492,7 @@ cache and exact Original ownership before the native transaction can expose
 bytes. Failed revalidation changes no Product range or source frontier. Data ACK or
 terminal Product cleanup releases O and O_i exactly once; native ACK does not.
 
-Core Profile 8 ordinary placement retains the implementation's existing legacy
+Core Profile 9 ordinary placement retains the implementation's existing legacy
 projected-path rank. That rank may use sampled native queue, flight, loss,
 confidence, application-limited state, active-flow count, Suspect state, and a
 compatibility scalar rate; it remains advisory and neither shrinks nor enlarges
@@ -3486,10 +3502,12 @@ component; it is not a claim that the current legacy rank already disappeared.
 
 The selected TCP or QUIC writer, its bounded command admission, native socket
 or stream backpressure, pacing, congestion control, and recovery remain final
-native transport authority. An advisory score MUST NOT install another Product
-congestion gate above that writer. A native ACK may reopen native admission but
-cannot release Product debt. Recovery authority remains separately bounded and
-cannot mint fresh OriginalData.
+native transport authority. TCP prepared acquisition additionally obeys the
+carrier-owned MPP payload-supply condition in Section 15.1.2; this is an explicit
+local policy restriction above native admission. Advisory rank alone MUST NOT
+create or release that allowance. A native ACK may reopen native admission but
+cannot release Product debt or the peer-prefix obligation. Recovery authority
+remains separately bounded and cannot mint fresh OriginalData.
 
 Attachment membership is not active path demand. A carrier-open transaction
 may publish one prospective load claim while asynchronous I/O is outstanding,
@@ -3520,6 +3538,11 @@ Readiness is separate from membership, qualification and native capacity. Keep
 the full attachment set when deriving first/frontier/additional authority, and
 try the existing eligible preference tiers using current Ready opportunities.
 An occupied preferred writer must not mask the sole eligible Ready survivor.
+Within one request decision, structural revalidation MUST preserve an explicitly
+unavailable Native input rather than substitute cached healthy telemetry for
+it. This negative observation cannot authorize the selected target: its current
+exact Native commit authority and structural policy remain independently
+required. The next decision obtains new Native observations.
 Temporary writer occupancy or exhausted queue, flight, credit or pacing capacity
 MUST NOT remove a non-stale structural alternative under Section 15.2. A stale
 writer therefore cannot claim fresh OriginalData merely because it is the only
@@ -3845,7 +3868,7 @@ Data ACK or terminal cleanup restores current E_i headroom.
 Every ordinary positive quantum freezes the current owner's implementation-
 defined finite candidate order. The owner tries candidates until one real
 writer reservation and every Product authority succeed, then ends after that
-one commitment. It does not allocate equal shares. Core Profile 8 does not
+one commitment. It does not allocate equal shares. Core Profile 9 does not
 claim the Section 10.2 canonical key, `Unrankable` order, or incumbent-
 uncertainty comparator as live placement behavior. A future T08b-style
 sustained allocator that consumes the component must define and prove those
@@ -3905,7 +3928,89 @@ planned changes follow Section 7.2.
 Core does not infer a common bottleneck from path membership or transient
 comparative throughput. It makes no claim that more carriers aggregate
 capacity, that two carriers are independent, or that one scalar group can model
-overlapping shared resources. Such inference is outside Core Profile 8.
+overlapping shared resources. Such inference is outside Core Profile 9.
+
+#### 15.1.2 TCP peer-prefix supply
+
+Each exact TCP carrier actor owns one physical reliable-payload account per
+original-sender direction. Every committed `STREAM_DATA` payload byte, including
+recovery copies, increases that account. A matching authenticated ordered proof
+receipt confirms its cumulative prefix. Logical Data ACK, cancelled source,
+silence, discarded correlation and successor installation MUST NOT refund it.
+Actor termination retires the account without transferring it to a successor.
+Native retransmission, framing, datagrams, receiver reorder storage and
+per-stream Product debt remain distinct units and owners.
+
+After each data transaction, including a small final tail, the sender appends
+an existing `PATH_PROOF_DATA` token, at most eight bytes within the payload limit,
+in the same ordered write transaction. Retained correlations are bounded by
+`max_ack_ranges`; saturation
+preserves early receipt opportunities and the newest cumulative prefix. A
+correlation retains its preceding emitted prefix and its original sending and
+receipt interval provenance. Eviction discards measurement detail, never byte
+custody. An authenticated receipt with unusable timing still confirms bytes;
+it MUST NOT fabricate a timing sample.
+
+The actor estimates payload service as sampled bytes divided by the larger of
+the sending and receipt intervals. It retains the maximum eligible rate over
+ten completed-flight rounds. Lower source-limited or intentional probe-limited
+samples do not reduce or expire capacity; higher ones may raise it. Subsequent
+backlogged observations age previous maxima. Source limitation comes from the
+exact Product claim and local supply state, not a later unrelated queue poll.
+
+Receipt aggregation contributes the maximum observed excess volume over
+predicted service across ten completed-flight rounds. Each observation is
+bounded by the current supply target. A gap in retained correlations loses
+arrival timing: the actor restarts the aggregation episode and counts only the
+current transaction's volume, even though the receipt confirms the entire
+cumulative prefix. Cumulative accounting jumps MUST NOT be treated as an
+instantaneous observed delivery burst.
+
+Before a prepared acquisition, reserve its maximum writer quantum against:
+
+    clamp(2 * rate_bytes_per_second * minimum_rtt_seconds + extra_receipt_bytes,
+          startup_floor_bytes, path_flight_ceiling_bytes)
+
+The startup floor is 512 KiB capped by the configured aggregate carrier
+`max_path_flight_bytes`. The reserved quantum is at most 64 KiB, the configured
+maximum payload and that ceiling. The ceiling is not one stream's `W`; each
+actual claim still obeys its Product bounds. This condition also constrains
+recovery selected inside prepared acquisition. Control and separately admitted
+actor recovery retain their existing admission, and their `STREAM_DATA` copies
+remain physically charged. The target is therefore not a hard bound on all
+accepted physical work. It changes neither native TCP congestion windows,
+pacing, loss recovery nor advertised MPP receive credit.
+
+A lower or equal observed RTT refreshes the baseline immediately. Promoting a
+higher baseline requires an observation after ten seconds without refresh,
+starting with no prior unconfirmed `STREAM_DATA` and sending at most one writer
+quantum. A natural idle exchange may supply it. Otherwise, the actor withholds
+prepared acquisition while a captured prefix drains, then permits one clean
+quantum. After its proof token is appended to the ordered transaction, later
+prepared transactions MAY follow under the existing supply target: they cannot
+precede that marker or revoke its issuance provenance. This requires at least
+two correlation slots to retain the first probe and the newest tail; a single
+slot retains the wait for the probe receipt. Higher RTT promotion still waits
+for that exact unloaded receipt. Existing receipt events own these transitions; no
+timer grants credit. If separate recovery keeps the pipe occupied at the
+captured prefix, or correlation loss prevents a clean sample, the attempt ends
+without promoting loaded RTT. Forced attempts are separated by at least ten seconds.
+Probe-limited service cannot lower the capacity estimate.
+
+This drain proves absence of prior owned reliable payload, not absence of
+datagrams, other traffic, native retransmission or reverse-path queues. It
+costs service time and can cause periodic pauses. Native loss detection and
+existing path failure/requalification remain authoritative; neither an expired
+minimum nor a silent receipt can declare delivery or manufacture healthy state.
+
+Changed physical service snapshots publish with exact carrier identity and a
+notification subscribed before observation. Advisory rank evaluates aggregate
+physical debt at aggregate rate and per-flow logical debt and next quantum at
+that flow's share. Overlapping native, physical and logical drain durations
+are compared for Throughput; independently queued source retains its lane's
+existing treatment. This private legacy-rank evidence
+grants no Product qualification or typed Section 10.2 native-rate authority and
+does not change the meaning of `PATH_METRICS` or dashboard native observations.
 
 ### 15.2 Reinjection authority, accounting, and timing
 
@@ -4457,6 +4562,16 @@ accepted copy's own slot vacant, or satisfy any other term of `A(s,r,t)`. Native
 queue drain, packet ACK, stream write completion, deadline expiry, and another
 timer MUST NOT release `J_d(t)`; Product Data ACK or serialized exact-attachment
 removal remains necessary for that publication transition.
+
+The request's unbound tail-work producer MUST apply the same exact-output
+exclusions and current target availability as dispatch before publishing work.
+If no distinct eligible output exists, it MUST NOT repeatedly recreate a tail
+proposal that dispatch removes without sending. An expired suppression clock
+alone cannot change that result. Temporary carrier-capacity blockage or a
+registered attachment awaiting its ordered terminal retains the existing
+queued wait; final Apply still revalidates the selected output. New membership,
+model publication and retained feedback may enable a later observation without
+an additional retry timer or a release of accepted-copy custody.
 
 Exact attachment removal closes further Product publication through that
 attachment and transfers the configured-slot publication key to a successor.
@@ -5076,7 +5191,7 @@ A conforming implementation preserves all of the following:
     jointly bounded by shared receive credit, reorder, queue, native-transport,
     and ordinary recovery authority; no output owns a direction-global
     acquisition token.
-34. The PATH_CAPACITY transaction is diagnostic in Core Profile 8. It
+34. The PATH_CAPACITY transaction is diagnostic in Core Profile 9. It
     creates no Product, lifecycle, usage, health, congestion-control, or typed
     Section 10.2 scheduling-rate authority and cannot gate unrelated Product
     work. A qualified result may temporarily feed the historical legacy rank
@@ -5088,7 +5203,7 @@ A conforming implementation preserves all of the following:
     positive C uses `ceil(8000*(A_bytes+M_bytes)/C_bps)`; declared
     `UnlimitedStartup` contributes zero service duration. Both use checked
     arithmetic and never divide capacity by active-flow count. This does not
-    make the component Core Profile 8's live candidate order.
+    make the component Core Profile 9's live candidate order.
 36. Rank is not admission. Every current finite candidate order is revalidated
     against Product, lifecycle, queue, and native authorities. If a future
     owner consumes Section 10.2, an unrankable action sorts last but remains
@@ -5098,7 +5213,7 @@ A conforming implementation preserves all of the following:
     command-kind, and Product/command identity for equal-score and all-
     unrankable ties. Its incumbent hysteresis is one same-tier comparison
     against the base-best challenger, never a sort relation, and uses duration-
-    valued uncertainty separate from the score. Core Profile 8 does not claim
+    valued uncertainty separate from the score. Core Profile 9 does not claim
     these as current placement behavior. A percentage hint is not a hidden
     eligibility gate in either policy.
 38. Every active native PathData or controller installation and restoration is
@@ -5151,6 +5266,14 @@ A conforming implementation preserves all of the following:
 50. Every new stream and attachment uses checked non-reused identity. The v11
     return-plan transaction, Product ACK, lifecycle, and cleanup rules remain
     bounded by configured frame, path, stream, queue, and retention limits.
+51. TCP physical reliable-payload custody includes accepted copies and retires
+    only on exact ordered peer-prefix confirmation or actor termination. Lost
+    correlations and unusable timing cannot refund bytes or revoke valid receipt.
+    Correlation gaps cannot fabricate instantaneous aggregation evidence.
+52. TCP prepared acquisition observes both native admission and its separately
+    owned peer-prefix supply. A higher RTT baseline needs unloaded provenance;
+    expiry alone grants neither delivery nor a larger target. Separate recovery
+    remains bounded and physically charged.
 
 ## 17. Relationship to Existing Standards
 
@@ -5172,6 +5295,22 @@ per direction of each MPP stream rather than one connection-level DSN space
 per direction.
 `STREAM_ACK` uses independently scoped ranges and positive-only updates rather than a
 cumulative DSS Data ACK. MPP carriers are not MPTCP subflows.
+
+Native TCP ACK through a terminating proxy does not confirm the far MPP
+receiver. The separate TCP peer-prefix account therefore supplements Product
+Data ACK rather than treating either local native ACK or an ambiguous copied
+range as proof of the other's progress. Recovery retains MPP's existing scoped
+loss timing, target comparison, copy slots and independent actor routes.
+
+The peer-prefix supply model borrows the BBR draft's use of a two-pipe allowance,
+recent flight-rate maxima, extra receipt volume and unloaded minimum-RTT
+measurement. These are starting model choices, not a claim that native BBR
+guarantees MPP performance. MPP uses ordered application-frame receipts and a
+full owned-prefix drain; it does not inherit native packet ACK timing, pacing,
+loss bounds or BBR's partial-drain cost. The finite histories allow adaptation
+without interpreting each stalled receipt round as a new capacity. The existing
+startup floor, writer quantum and carrier ceiling retain explicit resource
+owners. No parameter is inferred from one link's configured rate or delay.
 
 RFC 6356 documents why independently controlled subflows sharing a bottleneck
 can be less fair than one TCP flow. MPP cannot install coupled control above

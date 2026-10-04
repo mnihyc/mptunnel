@@ -262,7 +262,7 @@ fn prepared_credit_frontier_revalidates_max_ack_and_exact_target_before_publicat
 }
 
 #[test]
-fn prepared_credit_frontier_preserves_fallback_wake_and_normal_later_recovery() {
+fn prepared_credit_frontier_preserves_wake_and_later_mature_owner_recovery() {
     let young = credit_frontier_fixture(8192, Duration::ZERO);
     let identity = credit_frontier_target(&young.binding, 2);
     let now = Instant::now();
@@ -311,7 +311,9 @@ fn prepared_credit_frontier_preserves_fallback_wake_and_normal_later_recovery() 
                 Instant::now(),
             )
             .candidate
-            .expect("normal pipeline can still repair the uncovered second range");
+            .expect(
+                "full recovery maturity opens later repair without a head ACK or stale transition",
+            );
         assert_eq!(candidate.frame, fixture.frames[1]);
         assert!(candidate.credit_frontier.is_none());
         let ready = fixture.receivers[target as usize]
@@ -328,6 +330,74 @@ fn prepared_credit_frontier_preserves_fallback_wake_and_normal_later_recovery() 
         };
         assert_eq!(sent, fixture.frames[1]);
     }
+}
+
+#[test]
+fn prepared_unproven_later_recovery_obeys_exact_assignment_fallback() {
+    // One spare byte disables exceptional credit-frontier rescue. The accepted
+    // head stays outstanding throughout; only the later extent's clock advances.
+    let fixture = credit_frontier_fixture(8193, Duration::ZERO);
+    let lane = TrafficClass::Throughput;
+    let targets = fixture.binding.sender_path_targets(lane, 4096);
+    let identity = credit_frontier_target(&fixture.binding, 2);
+    let (timing, _) = fixture
+        .binding
+        .observe_prepared_recovery_timing(
+            OffsetRange {
+                start: 4096,
+                end: 8192,
+            },
+            |owner| {
+                targets
+                    .iter()
+                    .find(|target| {
+                        target.observation.key == owner.key
+                            && target.observation.incarnation == owner.incarnation
+                    })
+                    .map(response_completion_snapshot)
+            },
+        )
+        .unwrap();
+    let before = fixture.sender.next_prepared_recovery(
+        &fixture.binding,
+        &fixture.stream,
+        &AuthoritativeStreamAckSnapshot::default(),
+        lane,
+        &targets,
+        &[identity],
+        timing.fallback_at - Duration::from_nanos(1),
+    );
+    assert!(before.candidate.is_none());
+    assert_eq!(before.next_deadline, Some(timing.fallback_at));
+    let due = fixture
+        .sender
+        .next_prepared_recovery(
+            &fixture.binding,
+            &fixture.stream,
+            &AuthoritativeStreamAckSnapshot::default(),
+            lane,
+            &targets,
+            &[identity],
+            timing.fallback_at,
+        )
+        .candidate
+        .expect("the existing recovery epoch does not require stale membership");
+    assert_eq!(due.frame, fixture.frames[1]);
+    assert_eq!(fixture.stream.data_ack_frontier(), 0);
+    assert!(
+        targets
+            .iter()
+            .all(|target| !target.observation.stale_for_original_data)
+    );
+    assert_eq!(
+        fixture.binding.accepted_reinjected_data_in_flight_bytes_at(
+            ServerReinjectionOutputIdentity {
+                key: identity.key,
+                incarnation: identity.incarnation
+            }
+        ),
+        0
+    );
 }
 
 #[test]
@@ -378,7 +448,7 @@ fn prepared_recovery_keeps_suppression_deadline_without_debt_demand() {
 }
 
 #[test]
-fn prepared_recovery_accepts_disjoint_due_quanta_without_ack_and_stops_at_young_assignment() {
+fn prepared_recovery_pipelines_mature_live_owner_without_ack() {
     let lane = TrafficClass::Throughput;
     let limits = MuxLimits::default();
     let stream_id = StreamId(53);

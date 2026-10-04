@@ -8,7 +8,7 @@ use super::{
 use crate::model::admission::ReliableDataAckFrontierState;
 use crate::model::path::RelayPathInstance;
 use crate::mux::stream::StreamError;
-use crate::protocol::Frame;
+use crate::protocol::{Frame, UnderlayProtocol};
 use crate::runtime::error::RuntimeError;
 use crate::runtime::path::ClientPathContext;
 use crate::runtime::path::prepared::{
@@ -108,6 +108,12 @@ fn arm_work_change(
         let commands = output.commands();
         if remote.instance() != instance {
             waits.push(arm_notify(commands.writer_boundary().change_notify()));
+        }
+        if remote.instance().key.underlay == UnderlayProtocol::Tcp {
+            let mut changes = commands.tcp_peer_service_changes();
+            waits.push(Box::pin(async move {
+                let _ = changes.changed().await;
+            }));
         }
         if let Some(native) = commands.native_rate_authority() {
             let mut changes = native.accepted_change_cursor();
@@ -687,7 +693,10 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             Ok(_) => {
                 state.prepared.last_claimed_at = Some(Instant::now());
                 state.prepared.work_changed.notify_waiters();
-                Some(PreparedOriginalClaim::Claimed(frame.clone()))
+                Some(PreparedOriginalClaim::Claimed {
+                    frame: frame.clone(),
+                    source_backlogged: state.sender_queue.data_bytes() > 0,
+                })
             }
             Err(RequestFrameAdmissionError::Source(error)) => {
                 record_source_error(&mut state, RuntimeError::Stream(error));

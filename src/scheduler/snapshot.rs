@@ -44,6 +44,8 @@ pub struct PathSnapshot {
     pub data_level_queue_bytes: u64,
     /// Bytes reported in flight by the native carrier.
     pub bytes_in_flight: u64,
+    /// Physical reliable work awaiting an ordered peer receipt, including copies.
+    pub(crate) tcp_peer_unconfirmed_bytes: Option<u64>,
     /// MPP transmissions awaiting a Data ACK on this path.
     pub data_level_bytes_in_flight: u64,
     pub active_flows: u32,
@@ -104,6 +106,7 @@ impl PathSnapshot {
             queue_bytes: 0,
             data_level_queue_bytes: 0,
             bytes_in_flight: 0,
+            tcp_peer_unconfirmed_bytes: None,
             data_level_bytes_in_flight: 0,
             active_flows: 0,
             active_latency_sensitive_flows: 0,
@@ -200,6 +203,11 @@ impl CompletionPath<'_> {
     #[inline]
     pub(super) fn bytes_in_flight(self) -> u64 {
         self.0.bytes_in_flight
+    }
+
+    #[inline]
+    pub(super) fn tcp_peer_unconfirmed_bytes(self) -> Option<u64> {
+        self.0.tcp_peer_unconfirmed_bytes
     }
 
     #[inline]

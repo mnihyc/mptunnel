@@ -93,6 +93,38 @@ fn throughput_scoring_does_not_divide_per_flow_goodput_again() {
 }
 
 #[test]
+fn physical_carrier_debt_drains_once_while_the_new_flow_quantum_shares_capacity() {
+    let mut path = PathSnapshot::new(PathId(0), UnderlayProtocol::Tcp, 20.0, mbps(100.0));
+    path.active_flows = 4;
+    let idle = score_path(path, TrafficClass::Throughput, 0)
+        .unwrap()
+        .eta_ms;
+    path.tcp_peer_unconfirmed_bytes = Some(1_000_000);
+    let loaded = score_path(path, TrafficClass::Throughput, 0)
+        .unwrap()
+        .eta_ms;
+    assert!(
+        (loaded - idle - 80.0).abs() < 1e-9,
+        "aggregate one-MB drain uses100Mbps once"
+    );
+    let next = score_path(path, TrafficClass::Throughput, 100_000)
+        .unwrap()
+        .eta_ms;
+    assert!(
+        (next - loaded - 32.0).abs() < 1e-9,
+        "new flow service retains the25Mbps share"
+    );
+    path.data_level_bytes_in_flight = 1_000_000;
+    let ordered = score_path(path, TrafficClass::Throughput, 0)
+        .unwrap()
+        .eta_ms;
+    assert!(
+        (ordered - idle - 320.0).abs() < 1e-9,
+        "overlapping logical debt uses max duration, not sum"
+    );
+}
+
+#[test]
 fn completion_scoring_does_not_treat_raw_pacing_as_delivered_capacity() {
     let mut measured = PathSnapshot::new(PathId(0), UnderlayProtocol::Udp, 100.0, mbps(50.0));
     measured.rate_scope = PathRateScope::PathCapacity;

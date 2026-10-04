@@ -133,6 +133,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_rollback_wakes_cannot_keep_dispatch_inside_one_poll() {
+        use crate::protocol::{Frame, StreamId};
+        use crate::runtime::path::commands::reliable_path_command_channels;
+        use crate::runtime::stream::arm_carrier_capacity_notifies;
+        use crate::scheduler::TrafficClass;
+        use bytes::Bytes;
+        use std::cell::Cell;
+
+        let (commands, _receiver) = reliable_path_command_channels(1);
+        let (_input_tx, mut input_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let mut turn = RelayServiceTurn::default();
+        let dispatches = Cell::new(0);
+        let run = async {
+            for _ in 0..1024 {
+                let wake = arm_carrier_capacity_notifies(commands.capacity_notifies()).unwrap();
+                let service = turn
+                    .select(true, false, pending::<()>(), true, input_rx.recv())
+                    .await;
+                assert!(matches!(service, RelayServiceEvent::Dispatch));
+                // Failed Apply drops a real reservation and publishes capacity
+                // to the waiter armed before observation. No Native work ran.
+                drop(
+                    commands
+                        .try_reserve_reinjection_frame(
+                            Frame::StreamData {
+                                stream_id: StreamId(436),
+                                offset: 0,
+                                payload: Bytes::from_static(b"retained"),
+                            },
+                            TrafficClass::Throughput,
+                        )
+                        .unwrap(),
+                );
+                wake.await;
+                dispatches.set(dispatches.get() + 1);
+            }
+        };
+        let mut run = pin!(run);
+        assert!(futures::poll!(&mut run).is_pending());
+        assert!(dispatches.get() > 0 && dispatches.get() < 1024);
+    }
+
+    #[tokio::test]
     async fn disabled_source_is_not_polled_and_cancelled_selection_keeps_cursor() {
         let mut turn = RelayServiceTurn {
             next: ServiceClass::Read,

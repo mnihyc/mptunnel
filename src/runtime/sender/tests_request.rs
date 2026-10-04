@@ -378,7 +378,7 @@ async fn prepared_request_ready_alternate_claims_shared_prefix(stale_a: bool) {
         .writer_ready_boundary(b.path_instance_id)
         .expect("actual B writer boundary");
     let first_claim_started = std::time::Instant::now();
-    let PreparedOriginalClaim::Claimed(first) = b_work.try_claim(b_ready) else {
+    let PreparedOriginalClaim::Claimed { frame: first, .. } = b_work.try_claim(b_ready) else {
         panic!("the only ready exact writer must claim the first admitted shared prefix");
     };
     let first_claim_finished = std::time::Instant::now();
@@ -457,7 +457,7 @@ async fn prepared_request_ready_alternate_claims_shared_prefix(stale_a: bool) {
         let a_receipt = a_ready.receipt();
         match a_work.try_claim(a_ready) {
             PreparedOriginalClaim::Blocked(wait) => drop(wait),
-            PreparedOriginalClaim::Claimed(frame) => panic!(
+            PreparedOriginalClaim::Claimed { frame, .. } => panic!(
                 "stale A positively claimed forbidden fresh Original {:?} while non-stale B owned its writer transaction",
                 reliable_stream_frame_extent(&frame),
             ),
@@ -499,7 +499,7 @@ async fn prepared_request_ready_alternate_claims_shared_prefix(stale_a: bool) {
         let b_ready = b_receivers
             .writer_ready_boundary(b.path_instance_id)
             .expect("released B can offer the next native writer boundary");
-        let PreparedOriginalClaim::Claimed(second) = b_work.try_claim(b_ready) else {
+        let PreparedOriginalClaim::Claimed { frame: second, .. } = b_work.try_claim(b_ready) else {
             panic!("the released non-stale writer must claim the retained next prefix");
         };
         assert_eq!(
@@ -583,7 +583,7 @@ async fn prepared_request_ready_alternate_claims_shared_prefix(stale_a: bool) {
         assert_eq!(state.send_stream.reinjection_bytes(), quantum);
     }
     let second_claim_started = std::time::Instant::now();
-    let PreparedOriginalClaim::Claimed(second) = a_work.try_claim(a_ready) else {
+    let PreparedOriginalClaim::Claimed { frame: second, .. } = a_work.try_claim(a_ready) else {
         panic!("the next ready output must use unchanged whole-frame Product authority");
     };
     let second_claim_finished = std::time::Instant::now();
@@ -4716,7 +4716,10 @@ async fn retained_frontier_suppresses_new_target_until_accepted_copy_deadline() 
     let ready = owner_receivers
         .writer_ready_boundary(owner.path_instance_id)
         .unwrap();
-    let PreparedOriginalClaim::Claimed(original) = work.try_claim(ready) else {
+    let PreparedOriginalClaim::Claimed {
+        frame: original, ..
+    } = work.try_claim(ready)
+    else {
         panic!("the actual sole A writer must claim the retained original");
     };
     owner_receivers.register_claimed_writer_frame(&original);
@@ -5354,7 +5357,7 @@ fn prepared_competing_writer_claim_case(case: PreparedWriterClaimCase) -> (u64, 
             });
         }
         match a_work.try_claim(a_ready) {
-            PreparedOriginalClaim::Claimed(frame) => {
+            PreparedOriginalClaim::Claimed { frame, .. } => {
                 assert!(
                     !matches!(
                         case,
@@ -5452,7 +5455,7 @@ fn prepared_competing_writer_claim_case(case: PreparedWriterClaimCase) -> (u64, 
                         let mut receivers = b_receivers.lock().unwrap();
                         let ready = receivers.writer_ready_boundary(b.path_instance_id).unwrap();
                         assert_eq!(ready.receipt(), receipt);
-                        let PreparedOriginalClaim::Claimed(frame) =
+                        let PreparedOriginalClaim::Claimed { frame, .. } =
                             b_work.take().unwrap().try_claim(ready)
                         else {
                             panic!("the newly ready regular must claim the unchanged shared head");
@@ -6020,7 +6023,7 @@ fn prepared_advisory_lock_case(cut: PreparedAdvisoryLockCut, cancel_after_busy: 
     };
 
     let frame = if cut == PreparedAdvisoryLockCut::Uncontended {
-        let PreparedOriginalClaim::Claimed(frame) = first_claim else {
+        let PreparedOriginalClaim::Claimed { frame, .. } = first_claim else {
             panic!("same real source and writer must claim without contention");
         };
         frame
@@ -6061,7 +6064,7 @@ fn prepared_advisory_lock_case(cut: PreparedAdvisoryLockCut, cancel_after_busy: 
             idle,
             "a failed metadata attempt preserves idle ownership"
         );
-        let PreparedOriginalClaim::Claimed(frame) = work.try_claim(ready) else {
+        let PreparedOriginalClaim::Claimed { frame, .. } = work.try_claim(ready) else {
             panic!("identical current source and writer must claim after the actual unlock");
         };
         frame

@@ -332,7 +332,7 @@ mod tests {
                 .writer_ready_boundary(identity.path_instance_id)
                 .unwrap(),
         ) {
-            PreparedOriginalClaim::Claimed(frame) => frame,
+            PreparedOriginalClaim::Claimed { frame, .. } => frame,
             _ => panic!("actual current Native writer claims source"),
         };
         assert!(

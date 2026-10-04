@@ -10,6 +10,43 @@ use crate::protocol::{
 use crate::scheduler::TrafficClass;
 use bytes::Bytes;
 
+#[tokio::test]
+async fn tcp_peer_service_publication_wakes_before_poll_and_fences_incarnations() {
+    let (commands, receiver) = reliable_path_command_channels(1);
+    let old = crate::model::path::CarrierPathInstanceId::from_raw(8101);
+    let successor = crate::model::path::CarrierPathInstanceId::from_raw(8102);
+    let sample = crate::runtime::path::tcp::peer_service::TcpPeerServiceSnapshot {
+        rate_bps: 100_000_000.0,
+        outstanding_bytes: 524_288,
+    };
+    let mut changes = commands.tcp_peer_service_changes();
+    receiver.publish_tcp_peer_service(old, Some(sample));
+    assert!(
+        futures::poll!(Box::pin(changes.changed())).is_ready(),
+        "publication before first poll is retained"
+    );
+    assert_eq!(commands.tcp_peer_service(old), Some(sample));
+    assert_eq!(commands.tcp_peer_service(successor), None);
+    receiver.publish_tcp_peer_service(old, Some(sample));
+    assert!(
+        !changes.has_changed().unwrap(),
+        "unchanged snapshots must not create work"
+    );
+    commands.publish_tcp_peer_service(successor, Some(sample));
+    assert!(futures::poll!(Box::pin(changes.changed())).is_ready());
+    assert_eq!(commands.tcp_peer_service(old), None);
+    assert_eq!(commands.tcp_peer_service(successor), Some(sample));
+    let drained = crate::runtime::path::tcp::peer_service::TcpPeerServiceSnapshot {
+        outstanding_bytes: 0,
+        ..sample
+    };
+    commands.publish_tcp_peer_service(successor, Some(drained));
+    assert!(
+        futures::poll!(Box::pin(changes.changed())).is_ready(),
+        "receipt changes are an independent wake authority"
+    );
+}
+
 fn push_test_prepared_wait(
     receivers: &mut super::ReliablePathCommandReceivers,
     wait: super::PreparedOriginalWait,

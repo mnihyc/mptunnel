@@ -318,10 +318,7 @@ async fn write_prepared_response(carrier: &mut ProtectedCarrier) -> Frame {
             .expect("run actual protected writer"),
         ServerTcpSessionDisposition::Continue
     ));
-    let frame = tokio::time::timeout(Duration::from_secs(5), carrier.1.read_frame())
-        .await
-        .expect("protected peer receipt completion guard")
-        .expect("read protected response");
+    let frame = receive_product_frame(carrier).await;
     assert_eq!(carrier.2.pending_bytes(), 0);
     assert_eq!(carrier.2.writer_pending_bytes(), 0);
     frame
@@ -604,4 +601,32 @@ async fn prepared_response_cancelled_source_notice_does_not_own_the_carrier() {
         assert_eq!(carrier.2.writer_pending_bytes(), 0);
     }
     drop((path_stream, _accepted, registry));
+}
+
+async fn receive_product_frame(carrier: &mut ProtectedCarrier) -> Frame {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = carrier.1.read_frame().await.expect("protected peer frame");
+            if let Frame::PathProofData {
+                path_id,
+                proof_id,
+                payload,
+            } = frame
+            {
+                carrier
+                    .0
+                    .handle_frame(crate::runtime::path::proof::path_proof_ack_frame(
+                        path_id,
+                        proof_id,
+                        payload.len(),
+                    ))
+                    .await
+                    .expect("receipt for the actual protected prefix");
+            } else {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("existing protected peer completion guard")
 }

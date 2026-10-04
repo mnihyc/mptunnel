@@ -149,7 +149,11 @@ pub(in crate::runtime) fn prepared_wait_with_recovery_deadline(
 }
 
 pub(in crate::runtime) enum PreparedOriginalClaim {
-    Claimed(Frame),
+    Claimed {
+        frame: Frame,
+        /// Exact source observation after this prefix was committed; not admission credit.
+        source_backlogged: bool,
+    },
     /// Failure belongs to the invoking FIFO, not the shared Product source.
     CarrierFailed(RuntimeError),
     /// One exact repair queue/copy Apply committed; no Original was claimed.

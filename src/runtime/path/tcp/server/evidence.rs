@@ -34,6 +34,7 @@ pub(in crate::runtime::path::tcp) struct ServerTcpEvidenceState {
     native_drain_observed: bool,
     sender_refresh_pending: bool,
     path_proofs: PathProofTracker,
+    pub(super) peer_service: super::super::peer_service::TcpPeerService,
     request_capacity_receive: CapacityReceiveTracker,
     #[cfg(feature = "lab-diagnostics")]
     lab_wire_frontier: Option<LabTcpWireFrontier>,
@@ -80,6 +81,7 @@ impl ServerTcpEvidenceState {
             native_drain_observed: false,
             sender_refresh_pending: false,
             path_proofs: PathProofTracker::from_limits(mux_limits),
+            peer_service: super::super::peer_service::TcpPeerService::new(mux_limits),
             request_capacity_receive: CapacityReceiveTracker::new(
                 reliable_capacity_measurement_session_limit_bytes(mux_limits),
             ),
@@ -428,6 +430,7 @@ impl ServerTcpEvidenceState {
 
     pub(in crate::runtime::path::tcp) fn record_sent_frame(&mut self, frame: &Frame) {
         self.path_proofs.record_sent_frame(frame);
+        self.peer_service.record_written(frame, Instant::now());
     }
 
     pub(in crate::runtime::path::tcp) fn handle_path_proof_data(
@@ -447,6 +450,12 @@ impl ServerTcpEvidenceState {
         proof_id: u64,
         payload_bytes: u32,
     ) {
+        if self
+            .peer_service
+            .acknowledge(path_id, proof_id, payload_bytes, Instant::now())
+        {
+            return;
+        }
         if let Some(observation) = self
             .path_proofs
             .acknowledge(path_id, proof_id, payload_bytes)

@@ -146,6 +146,8 @@ impl ServerTcpPathSession {
             }
             admission
         };
+        let mut admission = admission;
+        admission.writer.peer_path_id = Some(admission.path_id);
         Self {
             session_id: admission.session_id,
             path_id: admission.path_id,
@@ -281,7 +283,12 @@ impl ServerTcpPathSession {
                 self.commands_rx.withdraw_writer_ready();
                 Some(ServerTcpPathEvent::Frame(frame))
             } else {
-                let may_handoff = self.writer.allows_original_handoff()?;
+                self.commands_tx.publish_tcp_peer_service(
+                    self.path_registration.path_instance_id(),
+                    self.evidence.peer_service.snapshot(),
+                );
+                let peer_handoff = self.evidence.peer_service.allows_handoff();
+                let may_handoff = peer_handoff && self.writer.allows_original_handoff()?;
                 if may_handoff {
                     let _ = self
                         .commands_rx
@@ -309,7 +316,7 @@ impl ServerTcpPathSession {
                     completion = self.datagrams.next_work() => {
                         Some(ServerTcpPathEvent::DatagramWork(completion?))
                     }
-                    result = self.writer.native_writable(), if !may_handoff => {
+                    result = self.writer.native_writable(), if !may_handoff && peer_handoff => {
                         result?;
                         // One carrier wake, not a claimed stream's wait.
                         // Recheck and republish before ordinary arbitration.
@@ -882,6 +889,10 @@ impl ServerTcpPathSession {
                     proof_id,
                     payload_bytes,
                 );
+                self.commands_tx.publish_tcp_peer_service(
+                    self.path_registration.path_instance_id(),
+                    self.evidence.peer_service.snapshot(),
+                );
                 Ok(ServerTcpFrameDisposition::Continue)
             }
             Frame::PathCapacityData {
@@ -1086,7 +1097,9 @@ impl ServerTcpPathSession {
                     {
                         break;
                     }
-                    if !self.writer.allows_original_handoff()? {
+                    if !self.evidence.peer_service.allows_handoff()
+                        || !self.writer.allows_original_handoff()?
+                    {
                         // Withdraw before arming so our own invalidation does
                         // not immediately wake this otherwise blocked notice.
                         self.commands_rx.withdraw_writer_ready();
@@ -1095,7 +1108,9 @@ impl ServerTcpPathSession {
                         };
                         // Arm before the fresh check: a recovered socket must
                         // not be stranded waiting for an already-passed wake.
-                        if !self.writer.allows_original_handoff()? {
+                        if !self.evidence.peer_service.allows_handoff()
+                            || !self.writer.allows_original_handoff()?
+                        {
                             self.commands_rx.defer_prepared_work(work, wait);
                             break;
                         }
@@ -1104,7 +1119,13 @@ impl ServerTcpPathSession {
                         break;
                     };
                     match work.try_claim(ready) {
-                        PreparedOriginalClaim::Claimed(frame) => {
+                        PreparedOriginalClaim::Claimed {
+                            frame,
+                            source_backlogged,
+                        } => {
+                            self.evidence
+                                .peer_service
+                                .record_original_source_backlog(source_backlogged);
                             let bytes = self.commands_rx.register_claimed_writer_frame(&frame);
                             writer_pending_bytes = writer_pending_bytes.checked_add(bytes).ok_or(
                                 RuntimeError::Protocol(

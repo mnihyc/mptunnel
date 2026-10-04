@@ -180,7 +180,10 @@ async fn authoritative_request_gap_clipped_successor_keeps_original_owner_exclud
     let ready = owner_receivers
         .writer_ready_boundary(owner.path_instance_id)
         .unwrap();
-    let PreparedOriginalClaim::Claimed(original) = work.try_claim(ready) else {
+    let PreparedOriginalClaim::Claimed {
+        frame: original, ..
+    } = work.try_claim(ready)
+    else {
         panic!("sole writer must claim the real queued Original");
     };
     let written = owner_receivers.register_claimed_writer_frame(&original);

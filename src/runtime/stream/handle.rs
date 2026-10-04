@@ -957,6 +957,16 @@ impl ReliablePathStreamHandle {
         self.output.can_enqueue_reinjection_frame_now(frame)
     }
 
+    /// Exact carrier payload service and unconfirmed physical work, including copies.
+    pub(in crate::runtime) fn tcp_peer_service(
+        &self,
+        instance: crate::model::path::CarrierPathInstanceId,
+    ) -> Option<crate::runtime::path::tcp::peer_service::TcpPeerServiceSnapshot> {
+        match &self.output {
+            ReliablePathStreamOutput::Fixed(fixed) => fixed.commands().tcp_peer_service(instance),
+            ReliablePathStreamOutput::Switchable(_) => None,
+        }
+    }
     /// Exact command work accepted by this request attachment but not yet
     /// released by its ordered carrier writer.
     pub(in crate::runtime) fn carrier_pending_bytes(&self) -> Option<u64> {

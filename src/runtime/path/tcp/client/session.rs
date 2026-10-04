@@ -552,7 +552,14 @@ async fn run_client_tcp_path_session_active(
         } else {
             false
         };
-        if may_publish_original && native_handoff_allowed {
+        commands.publish_tcp_peer_service(
+            connection.path_instance_id,
+            connection.peer_service.snapshot(),
+        );
+        if may_publish_original
+            && native_handoff_allowed
+            && connection.peer_service.allows_handoff()
+        {
             let _ = commands.writer_ready_boundary(connection.path_instance_id);
         } else {
             commands.withdraw_writer_ready();

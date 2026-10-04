@@ -19,10 +19,7 @@ async fn drain_one(carrier: &mut ProtectedCarrier, command: ReliablePathCommand)
 }
 
 async fn receive_one(carrier: &mut ProtectedCarrier) -> Frame {
-    tokio::time::timeout(Duration::from_secs(5), carrier.1.read_frame())
-        .await
-        .expect("existing protected peer completion guard")
-        .expect("protected peer frame")
+    receive_product_frame(carrier).await
 }
 
 #[tokio::test]
@@ -60,7 +57,7 @@ async fn prepared_tcp_stale_original_waits_for_occupied_nonstale_writer() {
         .writer_ready_boundary(b_instance)
         .unwrap();
     let b_receipt = b_ready.receipt();
-    let PreparedOriginalClaim::Claimed(owned) = b_work.try_claim(b_ready) else {
+    let PreparedOriginalClaim::Claimed { frame: owned, .. } = b_work.try_claim(b_ready) else {
         panic!("current Regular B must acquire the first Original")
     };
     assert_eq!(owned, first);
@@ -120,7 +117,7 @@ async fn prepared_tcp_stale_original_waits_for_occupied_nonstale_writer() {
     let a_receipt = a_ready.receipt();
     match a_work.try_claim(a_ready) {
         PreparedOriginalClaim::Blocked(_) => {}
-        PreparedOriginalClaim::Claimed(frame) => panic!(
+        PreparedOriginalClaim::Claimed { frame, .. } => panic!(
             "stale A acquired a fresh Original while non-stale B was occupied: {:?}",
             reliable_stream_frame_extent(&frame)
         ),
@@ -213,7 +210,7 @@ async fn prepared_tcp_stale_original_waits_for_occupied_nonstale_writer() {
 }
 
 #[tokio::test]
-async fn prepared_tcp_recovery_serves_two_due_ranges_before_fresh_original_without_ack() {
+async fn prepared_tcp_mature_recovery_serves_two_due_ranges_before_fresh_original_without_ack() {
     let mut fixture = PreparedResponseFixture::new().await;
     let stream_id = fixture.path_stream.stream_id;
     let limits = fixture.a.0.context.mux_limits;
@@ -273,7 +270,7 @@ async fn prepared_tcp_recovery_serves_two_due_ranges_before_fresh_original_witho
         .commands_rx
         .writer_ready_boundary(instance)
         .unwrap();
-    let PreparedOriginalClaim::Claimed(owned) = work.try_claim(ready) else {
+    let PreparedOriginalClaim::Claimed { frame: owned, .. } = work.try_claim(ready) else {
         panic!("sole owner acquires the young Original");
     };
     assert_eq!(owned, young);

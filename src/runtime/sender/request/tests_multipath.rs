@@ -2994,6 +2994,471 @@ async fn request_plan_revalidates_regular_backup_set_changes() {
 }
 
 #[tokio::test]
+async fn request_recovery_plan_keeps_native_absence_distinct_from_structural_eligibility() {
+    let stream_id = StreamId(436);
+    let (context, mut remotes, _input, tcp, udp, _commands, _tcp_rx, _udp_rx) =
+        bounded_mixed_remote_set(stream_id);
+    // A real transport activation precedes the next coherent Native shape.
+    // The old health record remains present, as it does between driver and
+    // telemetry turns. It must not resurrect this unavailable Native input.
+    let ReliablePathStreamOutput::Fixed(output) = &remotes
+        .paths
+        .iter()
+        .find(|path| path.instance() == udp)
+        .unwrap()
+        .stream
+        .output
+    else {
+        panic!("fixed QUIC output");
+    };
+    output
+        .commands()
+        .native_rate_authority()
+        .unwrap()
+        .advance_transport_activation_for_test(2)
+        .unwrap();
+    let frame = data_frame(stream_id, 0, 4096);
+    let mut controller = RequestMultipathController::new(stream_id);
+    controller.record_original_frame_for_test(udp, &frame);
+    let plan = controller
+        .plan_relay_path_send(
+            &context,
+            &mut remotes,
+            &frame,
+            TrafficClass::Latency,
+            RelaySendCause::ClientStalePathReinjection {
+                owner: udp,
+                target: ClientReinjectionOutputIdentity { instance: tcp },
+            },
+            &[udp],
+        )
+        .expect("the unchanged TCP survivor can repair the unavailable owner");
+    assert_eq!(plan.target().1, tcp);
+    assert!(
+        plan.target_retains_exact_eligibility(&context, TrafficClass::Latency),
+        "unchanged owners and policy must validate against the same Native-availability view",
+    );
+    context.set_tcp_endpoint_control(tcp.key.index, ClientTcpEndpointControlState::Disabled);
+    assert!(
+        !plan.target_retains_exact_eligibility(&context, TrafficClass::Latency),
+        "the surviving target still needs current structural admission",
+    );
+}
+
+#[tokio::test]
+async fn live_tail_does_not_republish_exhausted_copies_after_suppression_expiry() {
+    use super::super::{ClientQueuedDispatch, RequestSenderService};
+
+    let stream_id = StreamId(438);
+    let context = client_test_context_with_paths(&[
+        "quic://127.0.0.1:10438",
+        "quic://127.0.0.1:10439",
+        "quic://127.0.0.1:10440",
+    ]);
+    let (commands, mut owner_rx) = reliable_path_command_channels(8);
+    let (mut remotes, _input) = ReliableRelayRemoteSet::new(
+        opened_test_relay_stream_with_underlay(stream_id, UnderlayProtocol::Udp, 0, commands),
+        8,
+    );
+    let owner = remotes.paths[0].instance();
+    let (commands, mut copy_rx) = reliable_path_command_channels(8);
+    remotes.attach_candidate(opened_test_relay_stream_with_underlay(
+        stream_id,
+        UnderlayProtocol::Udp,
+        1,
+        commands,
+    ));
+    let copy = remotes.paths[1].instance();
+    for instance in [owner, copy] {
+        seed_client_bulk_evidence_for_test(&context, instance);
+    }
+    consume_client_path_proof_for_test(&mut owner_rx);
+    consume_client_path_proof_for_test(&mut copy_rx);
+    let mut source = ReliableSendStream::new(stream_id, context.mux_limits);
+    let prefix = source
+        .send_data(Bytes::from_static(b"acknowledged"))
+        .unwrap();
+    let tail = source.send_data(Bytes::from(vec![0x5a; 4096])).unwrap();
+    let mut sender = RequestSenderService::new(stream_id);
+    sender.record_original_frame_for_test(owner, &prefix);
+    sender.record_original_frame_for_test(owner, &tail);
+    let prefix_end = reliable_stream_frame_extent(&prefix).unwrap().1;
+    source
+        .apply_ack(&[OffsetRange {
+            start: 0,
+            end: prefix_end,
+        }])
+        .unwrap();
+    tokio::time::sleep(reliable_data_retransmission_interval(
+        Some(owner.key.underlay),
+        context.reliable_path_snapshot_for_instance(owner),
+    ))
+    .await;
+    let mut queue = ReliableRelaySenderQueue::default();
+    assert!(sender.enqueue_tail_reinjection(
+        &mut queue,
+        &context,
+        &remotes,
+        &source,
+        TrafficClass::Throughput,
+    ));
+    assert!(matches!(
+        sender
+            .dispatch_client_repair_work(
+                &context,
+                TrafficClass::Throughput,
+                &mut remotes,
+                &mut queue,
+            )
+            .unwrap(),
+        Some(ClientQueuedDispatch::Reinjection {
+            payload_bytes: 4096,
+            ..
+        })
+    ));
+    let command = try_recv_reliable_path_command(&mut copy_rx).unwrap();
+    assert!(matches!(&command, ReliablePathCommand::SendFrame(frame) if *frame == tail));
+    copy_rx.release_pending_command_bytes(reliable_path_command_pending_bytes(&command));
+    sender
+        .multipath
+        .request
+        .flights
+        .age_reinjected_flights_for_test(Duration::from_secs(60));
+    assert!(
+        sender
+            .earliest_reinjection_suppression_deadline(&remotes)
+            .is_none()
+    );
+    for _ in 0..8 {
+        assert!(
+            !sender.enqueue_tail_reinjection(
+                &mut queue,
+                &context,
+                &remotes,
+                &source,
+                TrafficClass::Throughput,
+            ),
+            "expiry permits another output, not another proposal to already occupied outputs"
+        );
+        assert!(queue.is_empty());
+    }
+    assert_eq!(sender.multipath.accepted_reinjected_data_bytes(copy), 4096);
+    assert_eq!(source.reinjection_bytes(), 4096);
+
+    // Membership is an actual new authority: both a third output and a new
+    // incarnation of an exhausted output must become usable without a timer.
+    for index in [2, 1] {
+        if index == 1 {
+            drop(remotes.remove_path_instance(copy));
+        }
+        let (commands, mut fresh_rx) = reliable_path_command_channels(8);
+        remotes.attach_candidate(opened_test_relay_stream_with_underlay(
+            stream_id,
+            UnderlayProtocol::Udp,
+            index,
+            commands,
+        ));
+        let fresh = remotes.paths.last().unwrap().instance();
+        assert_ne!(fresh, copy);
+        seed_client_bulk_evidence_for_test(&context, fresh);
+        consume_client_path_proof_for_test(&mut fresh_rx);
+        assert!(sender.enqueue_tail_reinjection(
+            &mut queue,
+            &context,
+            &remotes,
+            &source,
+            TrafficClass::Throughput,
+        ));
+        assert!(matches!(
+            sender
+                .dispatch_client_repair_work(
+                    &context,
+                    TrafficClass::Throughput,
+                    &mut remotes,
+                    &mut queue,
+                )
+                .unwrap(),
+            Some(ClientQueuedDispatch::Reinjection {
+                payload_bytes: 4096,
+                ..
+            })
+        ));
+        let command = try_recv_reliable_path_command(&mut fresh_rx).unwrap();
+        assert!(matches!(&command, ReliablePathCommand::SendFrame(frame) if *frame == tail));
+        fresh_rx.release_pending_command_bytes(reliable_path_command_pending_bytes(&command));
+        assert_eq!(sender.multipath.accepted_reinjected_data_bytes(fresh), 4096);
+        sender
+            .multipath
+            .request
+            .flights
+            .age_reinjected_flights_for_test(Duration::from_secs(60));
+        assert!(!sender.enqueue_tail_reinjection(
+            &mut queue,
+            &context,
+            &remotes,
+            &source,
+            TrafficClass::Throughput,
+        ));
+    }
+    assert!(try_recv_reliable_path_command(&mut owner_rx).is_none());
+}
+
+#[tokio::test]
+async fn live_tail_waits_for_coherent_native_target_before_publishing_work() {
+    use super::super::{ClientQueuedDispatch, RequestSenderService};
+
+    let stream_id = StreamId(439);
+    let (context, mut remotes, _input, owner, target, _commands, mut owner_rx, mut target_rx) =
+        bounded_mixed_remote_set(stream_id);
+    for instance in [owner, target] {
+        seed_client_bulk_evidence_for_test(&context, instance);
+    }
+    consume_client_path_proof_for_test(&mut owner_rx);
+    consume_client_path_proof_for_test(&mut target_rx);
+    let ReliablePathStreamOutput::Fixed(output) = &remotes.paths[1].stream.output else {
+        panic!("fixed QUIC output");
+    };
+    let native = output.commands().native_rate_authority().unwrap().clone();
+    let target_commands = output.commands().clone();
+    native.advance_transport_activation_for_test(2).unwrap();
+    let mut source = ReliableSendStream::new(stream_id, context.mux_limits);
+    let prefix = source
+        .send_data(Bytes::from_static(b"acknowledged"))
+        .unwrap();
+    let tail = source.send_data(Bytes::from(vec![0x5a; 4096])).unwrap();
+    let mut sender = RequestSenderService::new(stream_id);
+    sender.record_original_frame_for_test(owner, &prefix);
+    sender.record_original_frame_for_test(owner, &tail);
+    source
+        .apply_ack(&[OffsetRange {
+            start: 0,
+            end: reliable_stream_frame_extent(&prefix).unwrap().1,
+        }])
+        .unwrap();
+    tokio::time::sleep(reliable_data_retransmission_interval(
+        Some(owner.key.underlay),
+        context.reliable_path_snapshot_for_instance(owner),
+    ))
+    .await;
+    let mut queue = ReliableRelaySenderQueue::default();
+    assert!(
+        !sender.enqueue_tail_reinjection(
+            &mut queue,
+            &context,
+            &remotes,
+            &source,
+            TrafficClass::Throughput,
+        ),
+        "cached health cannot make an absent Native target dispatchable"
+    );
+    assert!(queue.is_empty());
+    native
+        .publish_observation_for_test(2, 1, Some(100_000_000))
+        .unwrap();
+    let _ = native
+        .refresh_scheduling_shape_for_test(
+            CarrierRateAuthorityScope::new(
+                target.path_instance_id,
+                PathMetricDirection::ClientToServer,
+            ),
+            2,
+            1,
+            Some(100_000_000),
+            Duration::from_millis(20),
+            Duration::from_millis(4),
+            512 * 1024,
+            0,
+            1400,
+            Some(100_000_000),
+            false,
+        )
+        .unwrap();
+    // A coherent but full target is a waitable obligation, unlike the absent
+    // target above. Releasing its native queue must permit the same proposal.
+    let mut queued_unrelated = 0;
+    loop {
+        match target_commands.try_enqueue_reinjection_frame(
+            data_frame(StreamId(999), 0, 4096),
+            TrafficClass::Throughput,
+        ) {
+            Ok(()) => {
+                queued_unrelated += 1;
+                assert!(queued_unrelated <= 8, "fixture's channel bound");
+            }
+            Err(RuntimeError::SenderServiceBlocked) => break,
+            Err(error) => panic!("unexpected native queue failure: {error:?}"),
+        }
+    }
+    assert!(queued_unrelated > 0);
+    assert!(sender.enqueue_tail_reinjection(
+        &mut queue,
+        &context,
+        &remotes,
+        &source,
+        TrafficClass::Throughput,
+    ));
+    assert!(matches!(
+        sender.dispatch_client_repair_work(
+            &context,
+            TrafficClass::Throughput,
+            &mut remotes,
+            &mut queue,
+        ),
+        Err(RuntimeError::SenderServiceBlocked)
+    ));
+    assert_eq!(queue.reinjection_bytes(), 4096);
+    assert_eq!(sender.multipath.accepted_reinjected_data_bytes(target), 0);
+    for _ in 0..queued_unrelated {
+        let command = try_recv_reliable_path_command(&mut target_rx).unwrap();
+        assert!(matches!(
+            &command,
+            ReliablePathCommand::SendFrame(Frame::StreamData {
+                stream_id: StreamId(999),
+                ..
+            })
+        ));
+        target_rx.release_pending_command_bytes(reliable_path_command_pending_bytes(&command));
+    }
+    assert!(matches!(
+        sender
+            .dispatch_client_repair_work(
+                &context,
+                TrafficClass::Throughput,
+                &mut remotes,
+                &mut queue,
+            )
+            .unwrap(),
+        Some(ClientQueuedDispatch::Reinjection {
+            payload_bytes: 4096,
+            ..
+        })
+    ));
+    assert!(matches!(try_recv_reliable_path_command(&mut target_rx),
+        Some(ReliablePathCommand::SendFrame(frame)) if frame == tail));
+    assert_eq!(
+        sender.multipath.accepted_reinjected_data_bytes(target),
+        4096
+    );
+}
+
+#[tokio::test]
+async fn direct_request_recovery_commits_with_unavailable_native_sibling() {
+    use super::super::RequestSenderService;
+    use crate::runtime::sender::ClientQueuedDispatch;
+
+    // Both a TCP survivor and a QUIC survivor must repair the unchanged owner.
+    // A target activation race must still refuse publication after reservation.
+    for (target_underlay, invalidate_target) in [
+        (UnderlayProtocol::Tcp, false),
+        (UnderlayProtocol::Udp, false),
+        (UnderlayProtocol::Udp, true),
+    ] {
+        let stream_id = StreamId(437);
+        let target_spec = match target_underlay {
+            UnderlayProtocol::Tcp => "tcp://127.0.0.1:10451?initial-srtt-s=0.02",
+            UnderlayProtocol::Udp => "quic://127.0.0.1:10451?initial-srtt-s=0.02",
+        };
+        let context = client_test_context_with_paths(&[
+            "quic://127.0.0.1:10450?initial-srtt-s=0.02",
+            target_spec,
+        ]);
+        let (owner_commands, mut owner_rx) = reliable_path_command_channels(8);
+        let (opened, owner_native) = opened_test_relay_stream_with_native_source(
+            stream_id,
+            UnderlayProtocol::Udp,
+            0,
+            owner_commands,
+            crate::transport::RateHint::BitsPerSecond(100_000_000),
+            7,
+            Some(100_000_000),
+        );
+        let (mut remotes, _input) = ReliableRelayRemoteSet::new(opened, 8);
+        let owner = remotes.paths[0].instance();
+        let (target_commands, mut target_rx) = reliable_path_command_channels(8);
+        let (opened, target_native) = opened_test_relay_stream_with_native_source(
+            stream_id,
+            target_underlay,
+            usize::from(target_underlay == UnderlayProtocol::Udp),
+            target_commands,
+            crate::transport::RateHint::BitsPerSecond(100_000_000),
+            7,
+            Some(100_000_000),
+        );
+        remotes.attach_candidate(opened);
+        let target = remotes.paths[1].instance();
+        for instance in [owner, target] {
+            context.install_relay_path_instance_for_test(instance);
+            seed_client_bulk_evidence_for_test(&context, instance);
+        }
+        consume_client_path_proof_for_test(&mut owner_rx);
+        consume_client_path_proof_for_test(&mut target_rx);
+        owner_native
+            .unwrap()
+            .advance_transport_activation_for_test(2)
+            .unwrap();
+
+        let mut send_stream = ReliableSendStream::new(stream_id, context.mux_limits);
+        let frame = send_stream
+            .send_data(Bytes::from(vec![0x5a; 4096]))
+            .unwrap();
+        let mut sender = RequestSenderService::new(stream_id);
+        sender.record_original_frame_for_test(owner, &frame);
+        assert!(sender.multipath.mark_path_stale(owner));
+        let reserved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed_reservation = reserved.clone();
+        sender.set_after_frame_reservation_for_test(move || {
+            observed_reservation.store(true, std::sync::atomic::Ordering::SeqCst);
+            if invalidate_target {
+                target_native
+                    .unwrap()
+                    .advance_transport_activation_for_test(2)
+                    .unwrap();
+            }
+        });
+        let queue = ReliableRelaySenderQueue::default();
+        let mut batch = sender.collect_request_path_recovery(&remotes, &queue);
+        let dispatch = sender
+            .dispatch_next_request_path_recovery(
+                &mut batch,
+                &context,
+                &mut remotes,
+                &send_stream,
+                &queue,
+            )
+            .expect("an unavailable Native view is backpressure, not session failure");
+        assert!(reserved.load(std::sync::atomic::Ordering::SeqCst));
+        if invalidate_target {
+            assert!(dispatch.is_none());
+            assert!(try_recv_reliable_path_command(&mut target_rx).is_none());
+            assert_eq!(sender.multipath.accepted_reinjected_data_bytes(target), 0);
+        } else {
+            assert!(matches!(
+                dispatch,
+                Some(ClientQueuedDispatch::Reinjection {
+                    payload_bytes: 4096,
+                    ..
+                })
+            ));
+            let command = try_recv_reliable_path_command(&mut target_rx)
+                .expect("surviving carrier receives the actual committed repair");
+            assert!(matches!(command,
+                ReliablePathCommand::SendFrame(Frame::StreamData {
+                    stream_id: actual, offset: 0, payload,
+                }) if actual == stream_id && payload == vec![0x5a; 4096]
+            ));
+            assert_eq!(
+                sender.multipath.accepted_reinjected_data_bytes(target),
+                4096
+            );
+        }
+        assert!(try_recv_reliable_path_command(&mut owner_rx).is_none());
+        assert_eq!(send_stream.data_ack_frontier(), 0);
+        assert_eq!(send_stream.reinjection_bytes(), 4096);
+        assert!(queue.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn persistent_ack_gap_does_not_borrow_a_successor_carriers_rate_model() {
     let context = client_test_context_with_paths(&[
         "tcp://127.0.0.1:10253?initial-srtt-s=0.04",

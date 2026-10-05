@@ -25,6 +25,7 @@ pub(super) async fn run_client_udp_stream(
     recv: UdpPathRecvStream,
     stream_id: StreamId,
     path_index: usize,
+    path_id: PathId,
     path_instance_id: CarrierPathInstanceId,
     codec_limits: CodecLimits,
     mux_limits: MuxLimits,
@@ -53,7 +54,6 @@ pub(super) async fn run_client_udp_stream(
     // FIN work must retain this actor's independent send half.
     let mut carrier_input_open = true;
     let mut product_terminal_received = false;
-    let path_id = PathId(path_index as u16);
     loop {
         let command_may_recv = !reliable_path_receivers_closed(&commands);
         if !command_may_recv {

@@ -20,6 +20,9 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 #[path = "tests_client_pending_open.rs"]
 mod pending_open;
 
+#[path = "tests_client_wire_identity.rs"]
+mod wire_identity;
+
 #[test]
 fn client_native_health_publication_rejects_stale_activation_before_mutation() {
     let instance = next_carrier_path_instance_id();
@@ -705,6 +708,19 @@ async fn cancelled_quic_candidate_leaves_a_bounded_reconcilable_vacancy() {
         2,
     );
     let cancelled_after = tokio::time::Instant::now();
+    assert_eq!(
+        fixture
+            .session
+            .runtime
+            .reconciliation
+            .wire_paths
+            .lock()
+            .expect("wire IDs")
+            .occupied
+            .len(),
+        1,
+        "the candidate owns its wire label before resolution completes",
+    );
     candidate.abort();
     assert!(
         candidate
@@ -713,6 +729,17 @@ async fn cancelled_quic_candidate_leaves_a_bounded_reconcilable_vacancy() {
             .is_cancelled()
     );
     let cancellation_observed_at = tokio::time::Instant::now();
+    assert!(
+        fixture
+            .session
+            .runtime
+            .reconciliation
+            .wire_paths
+            .lock()
+            .expect("wire IDs")
+            .occupied
+            .is_empty()
+    );
     observation.record("candidate cancellation joined".to_string());
     tokio::time::timeout(Duration::from_secs(5), changes.changed())
         .await

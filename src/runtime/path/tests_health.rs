@@ -226,7 +226,13 @@ fn t03_current_quic_shape_atomically_supersedes_stale_scalar_timing() {
         )
         .expect("matching current shape");
     let mut record = ClientPathHealthRecord::default();
-    record.install_udp_peer_usage(instance, 1, 0, PathUsage::Available);
+    record.install_udp_peer_usage(
+        crate::protocol::PathId(0),
+        instance,
+        1,
+        0,
+        PathUsage::Available,
+    );
     let now = Instant::now();
     let mut stale_metrics = request_quic_path_metrics(now, now + Duration::from_secs(1));
     stale_metrics.srtt = Duration::from_millis(400);
@@ -310,7 +316,13 @@ fn t02b_quic_startup_authority_blocks_nonselected_rate_from_legacy_peer_scheduli
     raw_ack_metrics.inflight_hi = 32 * 1024 * 1024;
 
     let mut record = ClientPathHealthRecord::default();
-    record.install_udp_peer_usage(instance, 7, 0, PathUsage::Available);
+    record.install_udp_peer_usage(
+        crate::protocol::PathId(0),
+        instance,
+        7,
+        0,
+        PathUsage::Available,
+    );
     record.mark_quic_path_metrics(instance, raw_ack_metrics);
     record.mark_quic_native_authority_metrics(instance, raw_ack_metrics, shape);
 
@@ -403,7 +415,13 @@ fn t02_quic_native_operational_rate_remains_a_wire_diagnostic_without_ack_proven
     metrics.delivery_sample_count = 0;
     metrics.delivery_sample_bytes = 0;
     let mut record = ClientPathHealthRecord::default();
-    record.install_udp_peer_usage(instance, 7, 0, PathUsage::Available);
+    record.install_udp_peer_usage(
+        crate::protocol::PathId(0),
+        instance,
+        7,
+        0,
+        PathUsage::Available,
+    );
     record.mark_quic_native_authority_metrics(instance, metrics, shape);
 
     let observation = record.observation_at(now + Duration::from_secs(3_600));
@@ -459,7 +477,13 @@ fn client_native_capacity_epoch_tracks_only_the_exact_native_lifetime() {
     let udp_instance = crate::model::path::next_carrier_path_instance_id();
     let mut udp = ClientPathHealthRecord::default();
     udp.mutate_eligibility(|record| {
-        record.install_udp_peer_usage(udp_instance, 7, 0, PathUsage::Available);
+        record.install_udp_peer_usage(
+            crate::protocol::PathId(0),
+            udp_instance,
+            7,
+            0,
+            PathUsage::Available,
+        );
     });
     assert_eq!(udp.native_capacity_epoch(), 7);
     let eligibility_epoch = udp.eligibility_epoch();
@@ -533,8 +557,20 @@ fn stale_quic_path_proof_ack_cannot_relabel_a_replacement_instance() {
     let predecessor = crate::model::path::next_carrier_path_instance_id();
     let replacement = crate::model::path::next_carrier_path_instance_id();
     let mut record = ClientPathHealthRecord::default();
-    record.install_udp_peer_usage(predecessor, 3, 0, PathUsage::Available);
-    record.install_udp_peer_usage(replacement, 4, 0, PathUsage::Available);
+    record.install_udp_peer_usage(
+        crate::protocol::PathId(0),
+        predecessor,
+        3,
+        0,
+        PathUsage::Available,
+    );
+    record.install_udp_peer_usage(
+        crate::protocol::PathId(0),
+        replacement,
+        4,
+        0,
+        PathUsage::Available,
+    );
 
     // Deliberately timestamp this after replacement. The exact-instance fence,
     // rather than the older coarse proof-time fence, must reject it.
@@ -578,7 +614,13 @@ fn new_quic_native_epoch_clears_old_diagnostics_before_partial_snapshot() {
     let deadline = now + Duration::from_secs(2);
     let path_instance_id = crate::model::path::next_carrier_path_instance_id();
     let mut record = ClientPathHealthRecord::default();
-    record.install_udp_peer_usage(path_instance_id, 7, 0, PathUsage::Available);
+    record.install_udp_peer_usage(
+        crate::protocol::PathId(0),
+        path_instance_id,
+        7,
+        0,
+        PathUsage::Available,
+    );
 
     let mut old_epoch = request_quic_path_metrics(now, deadline);
     old_epoch.controller_path_epoch = 7;
@@ -639,7 +681,13 @@ fn client_eligibility_epoch_is_the_exact_structural_fingerprint_lifetime() {
     assert_eq!(record.eligibility_epoch(), Some(0));
 
     record.mutate_eligibility(|record| {
-        record.install_udp_peer_usage(instance, 3, 0, PathUsage::Available);
+        record.install_udp_peer_usage(
+            crate::protocol::PathId(0),
+            instance,
+            3,
+            0,
+            PathUsage::Available,
+        );
     });
     assert_eq!(record.eligibility_epoch(), Some(1));
 

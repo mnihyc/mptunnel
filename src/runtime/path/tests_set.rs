@@ -92,3 +92,62 @@ fn peer_status_rejects_replacement_overlap_instead_of_returning_a_partial_set() 
         None
     );
 }
+
+#[test]
+fn peer_status_reports_only_exact_authenticated_quic_wire_labels() {
+    let paths: Vec<PathSpec> = ["quic://127.0.0.1:12700", "quic://127.0.0.1:12701"]
+        .into_iter()
+        .map(|s| s.parse().expect("QUIC path"))
+        .collect();
+    let state = ClientPathState::new(ClientPathHealth::new(
+        Vec::new(),
+        vec![
+            ClientPathHealthRecord::default(),
+            ClientPathHealthRecord::default(),
+        ],
+    ));
+    let inventory = AuthenticatedCarrierInventory::default();
+    assert_eq!(
+        client_peer_status_snapshot(&[], &paths, &state, &inventory),
+        Some(Vec::new())
+    );
+    state.publish_udp_peer_path_usage_committed(
+        0,
+        PathId(47),
+        CarrierPathInstanceId::from_raw(1),
+        1,
+        0,
+        PathUsage::Available,
+        0,
+        None,
+        None,
+        || true,
+        || {},
+    );
+    let _first = inventory.register();
+    let snapshot =
+        client_peer_status_snapshot(&[], &paths, &state, &inventory).expect("exact QUIC set");
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].metrics.path_id, PathId(47));
+
+    // An inconsistent owner inventory cannot be published as two copies of
+    // one wire label, or repaired by substituting configuration indices.
+    state.publish_udp_peer_path_usage_committed(
+        1,
+        PathId(47),
+        CarrierPathInstanceId::from_raw(2),
+        1,
+        0,
+        PathUsage::Available,
+        0,
+        None,
+        None,
+        || true,
+        || {},
+    );
+    let _second = inventory.register();
+    assert_eq!(
+        client_peer_status_snapshot(&[], &paths, &state, &inventory),
+        None
+    );
+}

@@ -628,12 +628,14 @@ impl ClientPathHealthRecord {
 
     pub(in crate::runtime) fn install_udp_peer_usage(
         &mut self,
+        wire_path_id: PathId,
         path_instance_id: CarrierPathInstanceId,
         native_capacity_epoch: u64,
         sequence: u64,
         usage: PathUsage,
     ) {
         self.install_peer_usage(path_instance_id, sequence, usage);
+        self.wire_path_id = Some(wire_path_id);
         self.native_capacity_epoch = native_capacity_epoch;
     }
 

@@ -47,7 +47,7 @@ use crate::transport::{
 };
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 #[cfg(feature = "lab-diagnostics")]
@@ -201,12 +201,60 @@ pub(in crate::runtime) struct ClientUdpPathSessionHandle {
 #[derive(Debug)]
 pub(in crate::runtime) struct ClientUdpCarrierReconciliation {
     changes: watch::Sender<u64>,
+    wire_paths: Mutex<ClientUdpWirePaths>,
+}
+
+/// Session/UDP wire-label namespace. Configured member slots have a separate
+/// lifetime; a peer can still own an old carrier after our Native owner dies.
+#[derive(Debug, Default)]
+struct ClientUdpWirePaths {
+    occupied: BTreeSet<u16>,
+    next: u16,
+}
+
+struct ClientUdpPathIdReservation {
+    owner: Arc<ClientUdpCarrierReconciliation>,
+    path_id: PathId,
+}
+
+impl Drop for ClientUdpPathIdReservation {
+    fn drop(&mut self) {
+        assert!(
+            self.owner
+                .wire_paths
+                .lock()
+                .expect("client QUIC wire path IDs")
+                .occupied
+                .remove(&self.path_id.0),
+            "QUIC wire PathId reservation released once"
+        );
+    }
 }
 
 impl ClientUdpCarrierReconciliation {
     pub(in crate::runtime) fn new() -> Arc<Self> {
         let (changes, _) = watch::channel(0);
-        Arc::new(Self { changes })
+        Arc::new(Self {
+            changes,
+            wire_paths: Mutex::new(ClientUdpWirePaths::default()),
+        })
+    }
+
+    fn reserve_path_id(self: &Arc<Self>) -> Option<ClientUdpPathIdReservation> {
+        let mut paths = self.wire_paths.lock().expect("client QUIC wire path IDs");
+        let mut candidate = paths.next;
+        let path_id = (0..=u16::MAX).find_map(|_| {
+            let available = !paths.occupied.contains(&candidate);
+            let selected = available.then_some(candidate);
+            candidate = candidate.wrapping_add(1);
+            selected
+        })?;
+        paths.next = candidate;
+        paths.occupied.insert(path_id);
+        Some(ClientUdpPathIdReservation {
+            owner: self.clone(),
+            path_id: PathId(path_id),
+        })
     }
 
     pub(in crate::runtime) fn subscribe(&self) -> watch::Receiver<u64> {
@@ -411,6 +459,8 @@ impl std::fmt::Debug for ClientUdpPathSessionHandle {
 
 impl ClientUdpPathSessionHandle {
     pub(in crate::runtime) fn new(runtime: ClientUdpPathSessionRuntime) -> Self {
+        // No wire carrier exists yet. The timeout consumes only this member's
+        // configured timing prior; this placeholder is never authenticated.
         let retry_interval = path_open_timeout(
             Some(path_startup_snapshot(
                 runtime.path(),
@@ -894,6 +944,7 @@ impl ClientUdpPathSessionHandle {
             .commit_if_active(|| {
                 self.runtime.state.publish_udp_peer_path_usage_committed(
                     self.runtime.path_index,
+                    carrier.path_id,
                     carrier.path_instance_id,
                     native_capacity_epoch,
                     0,
@@ -1197,12 +1248,15 @@ impl ClientUdpPathSessionRuntime {
 #[derive(Clone)]
 pub(super) struct ClientUdpCarrierInstance {
     pub(super) connection: UdpPathConnection,
+    pub(super) path_id: PathId,
     pub(super) path_instance_id: CarrierPathInstanceId,
 }
 
 struct ClientUdpPathConnection {
     endpoint: UdpPathEndpoint,
     carrier: ClientUdpCarrierInstance,
+    // Drop closes Native and aborts its children before this lease is released.
+    _path_id_reservation: ClientUdpPathIdReservation,
     peer_usage: PathUsage,
     local_addr: Option<std::net::SocketAddr>,
     validated_peer: Option<(u64, std::net::SocketAddr)>,
@@ -1238,6 +1292,7 @@ impl ClientUdpPathConnection {
             .take()
             .expect("new QUIC carrier starts its observers exactly once");
         let path_instance_id = self.carrier.path_instance_id;
+        let path_id = self.carrier.path_id;
         let connection = self.carrier.connection.clone();
         debug_assert!(self._authenticated_carrier.is_some());
         let retirement = runtime.state.session_retirement();
@@ -1257,6 +1312,7 @@ impl ClientUdpPathConnection {
         self.metrics_task = Some(spawn_client_udp_path_metrics(
             runtime.clone(),
             connection.clone(),
+            path_id,
             path_instance_id,
         ));
         if runtime.state.webhook_wants_validated_addresses()
@@ -1272,7 +1328,7 @@ impl ClientUdpPathConnection {
         let peer_status = runtime.peer_status.register_path(
             runtime.session_id,
             UnderlayProtocol::Udp,
-            PathId(runtime.path_index as u16),
+            path_id,
             runtime.config_index,
             Some(connection.remote_address().port()),
         );
@@ -1370,6 +1426,7 @@ fn commit_client_native_health_projection<R>(
 fn spawn_client_udp_path_metrics(
     runtime: ClientUdpPathSessionRuntime,
     connection: UdpPathConnection,
+    _path_id: PathId,
     path_instance_id: CarrierPathInstanceId,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -1433,7 +1490,7 @@ fn spawn_client_udp_path_metrics(
             #[cfg(feature = "lab-diagnostics")]
             log_quic_ack_poll_diagnostics(
                 runtime.session_id,
-                PathId(runtime.path_index as u16),
+                _path_id,
                 path_instance_id.as_u64(),
                 metrics,
                 poll_elapsed,
@@ -1503,6 +1560,17 @@ async fn connect_client_udp_path(
     if !carrier_path_instance_identity_is_available() {
         return Err(RuntimeError::ExactIdentityExhausted);
     }
+    // One MPP attempt owns a label across address racing and authentication.
+    // Only the winning Native connection authenticates it. Failed/cancelled
+    // attempts return the lease; the cursor still advances past that attempt.
+    let path_id_reservation =
+        runtime
+            .reconciliation
+            .reserve_path_id()
+            .ok_or(RuntimeError::Protocol(
+                "client QUIC wire path ID capacity exhausted",
+            ))?;
+    let path_id = path_id_reservation.path_id;
     let connect = async {
         let remote_port = runtime.path().endpoint.ports().select().map_err(|error| {
             RuntimeError::Io(std::io::Error::other(format!(
@@ -1594,7 +1662,7 @@ async fn connect_client_udp_path(
         // Address retry owns only carrier establishment. Authenticate exactly
         // once so a rejected MPP identity is never retried as a DNS decision.
         let (peer_usage, control_send, control_recv) =
-            match perform_client_udp_path_handshake(&connection, runtime).await {
+            match perform_client_udp_path_handshake(&connection, runtime, path_id).await {
                 Ok(handshake) => handshake,
                 Err(RuntimeError::RemoteClosed(reason)) => {
                     let reason = runtime.state.session_lifecycle().retire(reason);
@@ -1631,8 +1699,10 @@ async fn connect_client_udp_path(
             endpoint,
             carrier: ClientUdpCarrierInstance {
                 connection,
+                path_id,
                 path_instance_id,
             },
+            _path_id_reservation: path_id_reservation,
             peer_usage,
             local_addr,
             validated_peer,
@@ -1785,10 +1855,10 @@ fn spawn_client_udp_port_migration(
 async fn perform_client_udp_path_handshake(
     connection: &UdpPathConnection,
     runtime: &ClientUdpPathSessionRuntime,
+    path_id: PathId,
 ) -> Result<(PathUsage, UdpPathSendStream, UdpPathRecvStream), RuntimeError> {
     let (mut send, mut recv) = connection.open_bi().await?;
     send.set_traffic_class(TrafficClass::Control)?;
-    let path_id = PathId(runtime.path_index as u16);
     let [session_hello, session_auth, path_join] = ClientPathAuthenticationFrames::for_session(
         runtime.security(),
         path_id,
@@ -2138,6 +2208,7 @@ async fn open_client_udp_stream_on_connection(
                 recv,
                 stream_id,
                 stream_runtime.path_index,
+                carrier.path_id,
                 path_instance_id,
                 stream_runtime.codec_limits,
                 stream_runtime.mux_limits,
@@ -2162,7 +2233,7 @@ async fn open_client_udp_stream_on_connection(
             }
         }
     }));
-    let path_id = PathId(runtime.path_index as u16);
+    let path_id = carrier.path_id;
     // Both the submitted guard and its existing continuation owner are now
     // installed. A rejected publication must still transfer ordered retirement.
     if let Some(initial) = initial {
@@ -2183,7 +2254,7 @@ async fn open_client_udp_stream_on_connection(
     submitted.accept()?;
     let mut startup = path_startup_snapshot_for_instance(
         runtime.path(),
-        PathId(runtime.path_index as u16),
+        path_id,
         carrier.path_instance_id,
         PathMetricDirection::ClientToServer,
     );
@@ -2296,7 +2367,7 @@ async fn open_client_udp_datagram_stream(
     Ok(ClientUdpDatagramStream {
         send,
         frames,
-        path_id: PathId(runtime.path_index as u16),
+        path_id: carrier.path_id,
         path_instance_id: carrier.path_instance_id,
         runtime,
     })

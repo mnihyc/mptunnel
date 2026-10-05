@@ -296,6 +296,7 @@ impl ClientPathState {
     pub(in crate::runtime) fn publish_udp_peer_path_usage_committed(
         &self,
         index: usize,
+        path_id: PathId,
         path_instance_id: CarrierPathInstanceId,
         native_capacity_epoch: u64,
         sequence: u64,
@@ -318,7 +319,13 @@ impl ClientPathState {
             return false;
         };
         record.mutate_eligibility(|record| {
-            record.install_udp_peer_usage(path_instance_id, native_capacity_epoch, sequence, usage);
+            record.install_udp_peer_usage(
+                path_id,
+                path_instance_id,
+                native_capacity_epoch,
+                sequence,
+                usage,
+            );
         });
         publish_owner();
         drop(health);
@@ -329,10 +336,7 @@ impl ClientPathState {
                     index,
                 },
                 path_instance_id,
-                PathId(
-                    u16::try_from(index)
-                        .expect("validated UDP configured-member inventory fits wire path ID"),
-                ),
+                path_id,
                 local_addr,
                 peer_addr,
                 address_revision,

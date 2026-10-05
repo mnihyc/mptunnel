@@ -826,10 +826,7 @@ fn client_path_status(
     let tcp_endpoint = (underlay == UnderlayProtocol::Tcp)
         .then(|| context.tcp_endpoint_for_path(index))
         .flatten();
-    let active_port_path_id = match underlay {
-        UnderlayProtocol::Tcp => observation.wire_path_id,
-        UnderlayProtocol::Udp => Some(snapshot.id),
-    };
+    let active_port_path_id = observation.wire_path_id;
     let active_port = observed_client_active_port(context, underlay, active_port_path_id);
     let rate = client_rate_projection(spec, snapshot, observation, rate_diagnostics);
     let pacing = client_native_pacing_projection(rate, rate_diagnostics);
@@ -892,7 +889,7 @@ fn client_path_status(
             .flatten()
             .map(|ordinal| ordinal.saturating_add(1)),
         max_tcp_carriers: tcp_endpoint.map(|endpoint| endpoint.range.max()),
-        path_id: Some(snapshot.id.0.to_string()),
+        path_id: observation.wire_path_id.map(|id| id.0.to_string()),
         path_instance_id: record
             .path_instance_id()
             .map(|instance| instance.as_u64().to_string()),

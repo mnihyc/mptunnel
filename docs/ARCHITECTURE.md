@@ -438,6 +438,17 @@ requires attachment-wide work on creation/cleanup. Index capacity and native
 transport storage are separate from cached payload-byte limits.
 
 The initiator chooses the wire `path_id`; the receiver treats it as opaque.
+Each underlay has a session-wide allocation namespace. QUIC establishment owns
+one rotating wire-label reservation through resolution, address racing and
+authentication, transferring it to the ready physical connection. Retirement
+closes that exact connection before releasing its label. A replacement can
+authenticate under another label while the peer still retains its predecessor;
+both continue to count against ordinary server admission limits. The stable
+configured member, wire label and local physical instance remain separate.
+Client health publishes the actual label with its physical owner; stream proofs,
+status validation and management consume that publication or the exact carrier.
+Peer-status inventories contain authenticated carriers, not unconnected
+configuration rows with fabricated wire labels.
 Node composition retains the accepting listener's endpoint-local configuration
 ordinal through carrier registration. Startup hints and the full local
 `PathPolicy` come from that listener, never from a peer-ID lookup. Local

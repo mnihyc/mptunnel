@@ -7,9 +7,7 @@ use super::ConfiguredPathObservation;
 use super::carrier_inventory::AuthenticatedCarrierInventory;
 use super::commands::reliable_stream_frame_queue;
 use super::health::{ClientPathHealth, ClientPathHealthRecord};
-use super::model::{
-    ClientPathObservation, path_metrics_from_snapshot, path_snapshot, path_snapshot_with_id,
-};
+use super::model::{ClientPathObservation, path_metrics_from_snapshot, path_snapshot_with_id};
 use super::quic::client::{
     ClientUdpCarrierReconciliation, ClientUdpPathSessionHandle, ClientUdpPathSessionRuntime,
 };
@@ -960,15 +958,18 @@ fn client_peer_status_snapshot(
         }
         paths.push(peer_path_status_with_id(path, path_id, observation));
     }
-    paths.extend(
-        udp_paths
-            .iter()
-            .zip(&health.udp)
-            .enumerate()
-            .map(|(index, (path, record))| {
-                peer_path_status(path, index, record.observation_at(now))
-            }),
-    );
+    let mut udp_path_ids = std::collections::HashSet::with_capacity(health.udp.len());
+    for (path, record) in udp_paths.iter().zip(&health.udp) {
+        if !record.has_live_authenticated_carrier() {
+            continue;
+        }
+        let observation = record.observation_at(now);
+        let path_id = observation.wire_path_id?;
+        if !udp_path_ids.insert(path_id) {
+            return None;
+        }
+        paths.push(peer_path_status_with_id(path, path_id, observation));
+    }
     Some(paths)
 }
 
@@ -987,15 +988,6 @@ fn peer_path_status_with_id(
 #[cfg(test)]
 #[path = "tests_set.rs"]
 mod tests;
-
-fn peer_path_status(
-    path: &PathSpec,
-    index: usize,
-    observation: ClientPathObservation,
-) -> PeerPathStatus {
-    let snapshot = path_snapshot(path, index, observation);
-    peer_path_status_from_snapshot(path, snapshot, observation)
-}
 
 fn peer_path_status_from_snapshot(
     path: &PathSpec,

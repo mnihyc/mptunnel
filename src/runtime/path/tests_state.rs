@@ -53,6 +53,7 @@ fn udp_owner_publication_captures_the_cold_native_epoch_atomically() {
     let instance = next_carrier_path_instance_id();
     assert!(context.state.publish_udp_peer_path_usage_committed(
         0,
+        PathId(47),
         instance,
         41,
         0,
@@ -66,6 +67,7 @@ fn udp_owner_publication_captures_the_cold_native_epoch_atomically() {
 
     let health = context.health().lock().expect("UDP publication health");
     assert_eq!(health.udp[0].path_instance_id(), Some(instance));
+    assert_eq!(health.udp[0].wire_path_id(), Some(PathId(47)));
     assert_eq!(health.udp[0].native_capacity_epoch(), 41);
     assert_eq!(health.udp[0].eligibility_epoch(), Some(1));
 }

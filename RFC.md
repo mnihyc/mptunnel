@@ -510,16 +510,30 @@ treats the authenticated slot as an opaque Product ordering-domain identity;
 it MUST NOT use it as native carrier-instance authority or infer it from a
 listener, address, port, or `PathId`.
 
-The client session allocates TCP `PathId` values across the complete MPP
-session, not independently per configured endpoint. It MUST NOT assign a value
-held by a locally nonterminal TCP carrier. The receiver MUST reject a second
-current TCP carrier with the same `(SessionId, TCP, PathId)` without replacing
-or mutating the first. A reconnect may reuse a label after the client's old
+The client session allocates `PathId` values across the complete MPP session,
+independently for each underlay, not independently per configured endpoint.
+It MUST NOT assign a value held by a locally nonterminal carrier of that
+underlay. The receiver MUST reject a second current carrier with the same
+`(SessionId, underlay, PathId)` without replacing or mutating the first.
+Allocation advances through the available wire-label namespace instead of
+reusing a configured member's previous label immediately. A reconnect may
+reuse a label after the client's old
 instance reaches native failure, but the peer may still reject that admission
 until it observes the old terminal boundary. Such a rejected connection never
 becomes a carrier and transfers no state; at most one replacement attempt is
 active for that configured member. Reuse never transfers attachment, authority,
 evidence, queue, or flight state.
+
+A QUIC configured member owns at most one establishment attempt or current
+physical carrier. An attempt reserves its wire label before resolution and
+Native address racing; only the selected address authenticates that label.
+The reservation transfers to the ready connection owner. Failed or cancelled
+establishment releases it, and a published owner releases it after closing
+its exact Native connection. Configured-member identity remains stable across
+these attempts. Control, stream proofs, status and diagnostic observations
+MUST use the authenticated label of their exact connection, not the configured
+member index. A replacement with another label remains subject to the ordinary
+receiver admission limits, including any predecessor the receiver still owns.
 
 Local listener policy MUST NOT index local configuration with a peer-supplied
 `PathId`. Local policy remains off wire except for the directional

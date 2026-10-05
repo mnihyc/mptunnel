@@ -2161,6 +2161,7 @@ mod tests {
             datagram_underlay_candidates(&context, 64, 30_000, TrafficClass::Latency);
         let captured = candidates.clone();
         context.health().lock().expect("candidate health").udp[0].install_udp_peer_usage(
+            crate::protocol::PathId(0),
             crate::model::path::next_carrier_path_instance_id(),
             1,
             0,

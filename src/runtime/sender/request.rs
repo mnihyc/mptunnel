@@ -61,7 +61,7 @@ use crate::runtime::relay::io::{
 #[cfg(test)]
 use crate::runtime::stream::ReliablePathStreamHandle;
 use crate::runtime::stream::StreamFeedbackPublication;
-use crate::runtime::stream::request::RequestRecoveryOwnershipView;
+use crate::runtime::stream::request::{RequestRecoveryClockIndex, RequestRecoveryOwnershipView};
 use crate::runtime::stream::{
     ReliablePathStreamOutput, ReliableRecvProgress, ReliableRelayRemoteSet, RequalificationAttempt,
 };
@@ -70,6 +70,21 @@ use crate::scheduler::{PathSnapshot, TrafficClass};
 use bytes::Bytes;
 use std::cell::OnceCell;
 use std::time::{Duration, Instant};
+
+#[cfg(test)]
+thread_local! {
+    // Counterfactual uses ordinary discovery at every scored boundary. Keep
+    // Native capture, range traversal, clock effects and final Apply identical.
+    static FORCE_CANONICAL_OCCUPIED_RECOVERY: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
+    static RECOVERY_MODEL_WORK: std::cell::Cell<(usize, usize)> = const {
+        std::cell::Cell::new((0, 0))
+    };
+    static RECOVERY_CLOCK_RANGES: std::cell::RefCell<Option<Vec<OffsetRange>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
 
 #[cfg(test)]
 struct RequestAfterFrameReservationHook(Option<Box<dyn FnOnce() + Send>>);
@@ -265,6 +280,8 @@ pub(in crate::runtime) struct RequestDataAckGapObservation {
 /// of an ACK horizon or permission to copy an unobserved retained suffix.
 #[derive(Debug, Default)]
 pub(in crate::runtime) struct RequestDataAckGapService {
+    // Candidate fields are populated only for a ready action. A negative
+    // result still owns the independent flags and future wake below.
     pub(in crate::runtime) range: Option<OffsetRange>,
     pub(in crate::runtime) observation: RequestDataAckGapObservation,
     pub(in crate::runtime) ready: bool,
@@ -272,6 +289,15 @@ pub(in crate::runtime) struct RequestDataAckGapService {
     pub(in crate::runtime) target_service_exhausted: bool,
     pub(in crate::runtime) has_measured_target: bool,
     pub(in crate::runtime) next_deadline: Option<Instant>,
+}
+
+/// A negative target model, never admission authority. Product geometry and
+/// the advisory Native projection live only for this synchronous service pass.
+struct RequestOccupiedRecoveryRegion {
+    range: OffsetRange,
+    owner: RelayPathInstance,
+    model: RequestDataAckGapObservation,
+    clocks: Option<RequestRecoveryClockIndex>,
 }
 
 /// One candidate for normal carrier repair Apply, not provisional queue intent.
@@ -833,6 +859,11 @@ impl RequestSenderService {
         ownership: &RequestRecoveryOwnershipView,
         recovery_observation: &OnceCell<RequestRecoveryBatchObservation>,
     ) -> RequestDataAckGapObservation {
+        #[cfg(test)]
+        RECOVERY_MODEL_WORK.with(|work| {
+            let (models, reused) = work.get();
+            work.set((models + 1, reused));
+        });
         let Some((frontier, horizon)) = first_proven_ack_gap(normalized_ranges) else {
             return RequestDataAckGapObservation::default();
         };
@@ -866,25 +897,58 @@ impl RequestSenderService {
             start: frontier,
             end: frontier.saturating_add(scoring_payload_bytes as u64),
         };
-        let Some(scoring_frontier) = self.multipath.live_owner_uniform_frontier_in_view(
-            scoring_range,
-            &attached_instances,
-            ownership,
-        ) else {
-            return RequestDataAckGapObservation::default();
+        // The ownership view already proves constant attached owner/copy sets
+        // over this scored prefix. Target selection consumes avoidance only by
+        // membership; ranking and live enqueue checks still happen below. Its
+        // single Original owner's remaining sweep metadata is the latest exact
+        // assignment timestamp, read from this same current ledger/view.
+        #[cfg(test)]
+        let reuse_geometry = !FORCE_CANONICAL_OCCUPIED_RECOVERY.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let reuse_geometry = true;
+        let uniform_assignments = reuse_geometry
+            .then(|| {
+                self.multipath.latest_original_assignment_in_view(
+                    scoring_range,
+                    uniform_frontier.owners[0],
+                    ownership,
+                )
+            })
+            .flatten()
+            .map(|at| [(uniform_frontier.owners[0], at)]);
+        let scoring_frontier = if uniform_assignments.is_none() {
+            let Some(frontier) = self.multipath.live_owner_uniform_frontier_in_view(
+                scoring_range,
+                &attached_instances,
+                ownership,
+            ) else {
+                return RequestDataAckGapObservation::default();
+            };
+            if frontier.range != scoring_range
+                || frontier.owners != uniform_frontier.owners
+                // Invalid views retain the canonical proof and its ordering.
+                || frontier.avoid.len() != uniform_frontier.avoid.len()
+                || !frontier
+                    .avoid
+                    .iter()
+                    .all(|instance| uniform_frontier.avoid.contains(instance))
+            {
+                return RequestDataAckGapObservation::default();
+            }
+            Some(frontier)
+        } else {
+            None
         };
-        if scoring_frontier.range != scoring_range
-            || scoring_frontier.owners != uniform_frontier.owners
-            // The horizon view supplies coverage sets, not a ranking order.
-            // Preserve the scored query's exact ordering for every consumer.
-            || scoring_frontier.avoid.len() != uniform_frontier.avoid.len()
-            || !scoring_frontier
-                .avoid
-                .iter()
-                .all(|instance| uniform_frontier.avoid.contains(instance))
-        {
-            return RequestDataAckGapObservation::default();
-        }
+        let (scoring_avoid, owner_assignments) = match &uniform_assignments {
+            Some(assignments) => (uniform_frontier.avoid.as_slice(), assignments.as_slice()),
+            None => {
+                let frontier = scoring_frontier.as_ref().expect("canonical fallback above");
+                (
+                    frontier.avoid.as_slice(),
+                    frontier.owner_assignments.as_slice(),
+                )
+            }
+        };
         let Some(scoring_frames) =
             exact_contiguous_retransmission_frames(send_stream, scoring_range)
         else {
@@ -904,34 +968,28 @@ impl RequestSenderService {
                 send_stream.reinjection_bytes(),
                 context.mux_limits,
                 scoring_payload_bytes,
-                &scoring_frontier.avoid,
+                scoring_avoid,
                 recovery_observation,
                 ownership,
             );
         let exact_owner = uniform_frontier.owners[0];
         let owner_snapshot = model.original_path_timing;
-        let owner_recovery_timing = reliable_data_ack_gap_timing_for_assignments(
-            &scoring_frontier.owner_assignments,
-            |instance| {
+        let owner_recovery_timing =
+            reliable_data_ack_gap_timing_for_assignments(owner_assignments, |instance| {
                 (
                     instance.key.underlay,
                     (instance == exact_owner)
                         .then_some(owner_snapshot)
                         .flatten(),
                 )
-            },
-        );
+            });
         if model
             .reinjection_target
             .is_some_and(|(target, _)| uniform_frontier.avoid.contains(&target.instance))
         {
             return RequestDataAckGapObservation::default();
         }
-        model.original_assignment_at = scoring_frontier
-            .owner_assignments
-            .iter()
-            .map(|(_, sent_at)| *sent_at)
-            .max();
+        model.original_assignment_at = owner_assignments.iter().map(|(_, sent_at)| *sent_at).max();
         model.uniform_frontier_extent_bytes = uniform_frontier_extent_bytes;
         model.owner_recovery_timing = owner_recovery_timing;
         model
@@ -1459,10 +1517,21 @@ impl RequestSenderService {
             .multipath
             .recovery_ownership_view(gaps.last().map_or(0, |range| range.end));
         let recovery_observation = OnceCell::new();
-        let mut observation_deadline = None::<Instant>;
         for range in ranges {
             let mut cursor = range.start;
-            while cursor < range.end {
+            let mut occupied_region = None::<RequestOccupiedRecoveryRegion>;
+            // A refused region proof must not add another whole-region scan
+            // at each assignment. This marker skips only the optimization;
+            // ordinary discovery and positive service always continue.
+            let mut future_summary_checked_until = cursor;
+            let mut dominated_summary_checked_until = cursor;
+            'uncovered: while cursor < range.end {
+                if occupied_region
+                    .as_ref()
+                    .is_some_and(|region| cursor >= region.range.end)
+                {
+                    occupied_region = None;
+                }
                 let boundary = boundaries
                     .get(boundaries.partition_point(|end| *end <= cursor))
                     .copied()
@@ -1473,20 +1542,106 @@ impl RequestSenderService {
                 // that case retries the shorter real assignment boundary.
                 let mut candidate_end = range.end;
                 loop {
-                    let mut model = self.data_ack_gap_reinjection_model_from_view(
-                        context,
-                        remotes,
-                        send_stream,
-                        sender_queue,
-                        &[OffsetRange {
-                            start: cursor,
-                            end: candidate_end,
-                        }],
-                        preview_limit,
-                        lane,
-                        &ownership,
-                        &recovery_observation,
-                    );
+                    let reused_occupied_model = occupied_region.is_some();
+                    let mut model = if let Some(region) = &occupied_region {
+                        // Keep the live owner eligibility read at each scored
+                        // range. The region proves absence of an alternate,
+                        // not that its Original owner stays schedulable.
+                        if !self.multipath.owner_instance_is_capable(
+                            context,
+                            remotes,
+                            lane,
+                            region.owner,
+                        ) {
+                            break;
+                        }
+                        #[cfg(test)]
+                        RECOVERY_MODEL_WORK.with(|work| {
+                            let (models, reused) = work.get();
+                            work.set((models, reused + 1));
+                        });
+                        RequestDataAckGapObservation {
+                            uniform_frontier_extent_bytes: flight_interval_bytes(
+                                cursor,
+                                candidate_end.min(region.range.end),
+                            ),
+                            ..region.model
+                        }
+                    } else {
+                        let model = self.data_ack_gap_reinjection_model_from_view(
+                            context,
+                            remotes,
+                            send_stream,
+                            sender_queue,
+                            &[OffsetRange {
+                                start: cursor,
+                                end: candidate_end,
+                            }],
+                            preview_limit,
+                            lane,
+                            &ownership,
+                            &recovery_observation,
+                        );
+                        occupied_region = self.occupied_data_ack_recovery_region(
+                            remotes,
+                            send_stream,
+                            OffsetRange {
+                                start: cursor,
+                                end: candidate_end,
+                            },
+                            boundary,
+                            &boundaries,
+                            &ownership,
+                            model,
+                        );
+                        model
+                    };
+                    if !reused_occupied_model && cursor >= future_summary_checked_until {
+                        future_summary_checked_until =
+                            cursor.saturating_add(model.uniform_frontier_extent_bytes as u64);
+                        if let Some((end, deadline)) = self.observe_future_fallback_region(
+                            remotes,
+                            send_stream,
+                            OffsetRange {
+                                start: cursor,
+                                end: candidate_end,
+                            },
+                            boundary,
+                            &boundaries,
+                            &ownership,
+                            model,
+                            &recovery_observation,
+                            lane,
+                            observed_at,
+                        ) {
+                            service.has_measured_target = true;
+                            service.next_deadline = Some(
+                                service
+                                    .next_deadline
+                                    .map_or(deadline, |old| old.min(deadline)),
+                            );
+                            cursor = end;
+                            continue 'uncovered;
+                        }
+                    }
+                    if !reused_occupied_model
+                        && let Some(region) = occupied_region.as_mut()
+                        && let Some(clocks) = region.clocks.as_mut()
+                        && let Some((due, next_deadline)) = self
+                            .multipath
+                            .observe_occupied_recovery_clock_index(clocks, &boundaries, observed_at)
+                    {
+                        // The initial full model established this exact live
+                        // owner and one Native observation. Occupancy rules out
+                        // every action in the region, but not clock effects or
+                        // independent due/future obligations. No eligibility or
+                        // admission result survives this synchronous region.
+                        service.due_recovery_work |= due;
+                        service.next_deadline =
+                            service.next_deadline.into_iter().chain(next_deadline).min();
+                        cursor = region.range.end;
+                        continue 'uncovered;
+                    }
                     let extent = preview_limit.min(model.uniform_frontier_extent_bytes);
                     if !model.has_live_original_path || extent == 0 {
                         break;
@@ -1495,19 +1650,30 @@ impl RequestSenderService {
                         start: cursor,
                         end: cursor.saturating_add(extent as u64),
                     };
-                    let Some(timing) = self.multipath.observe_original_recovery_timing_in_view(
-                        scored,
-                        &ownership,
-                        |_| {
-                            // The pure model verified one exact live owner
-                            // throughout this scored range. Preserve its same
-                            // native timing observation through the decision.
-                            model.original_path_timing
-                        },
-                    ) else {
+                    #[cfg(test)]
+                    RECOVERY_CLOCK_RANGES.with(|ranges| {
+                        if let Some(ranges) = ranges.borrow_mut().as_mut() {
+                            ranges.push(scored);
+                        }
+                    });
+                    // The index projects the existing same-pass Native evidence
+                    // but mutates only the exact assignments visited by this
+                    // query. Irregular or invalidated views keep live traversal.
+                    let indexed_timing = occupied_region
+                        .as_mut()
+                        .and_then(|region| region.clocks.as_mut())
+                        .and_then(|clocks| {
+                            self.multipath.observe_recovery_clock_index(scored, clocks)
+                        });
+                    let Some(timing) = indexed_timing.or_else(|| {
+                        self.multipath.observe_original_recovery_timing_in_view(
+                            scored,
+                            &ownership,
+                            |_| model.original_path_timing,
+                        )
+                    }) else {
                         break;
                     };
-                    model.owner_recovery_timing = Some(timing);
                     let deadline = timing
                         .target_deadline(
                             model.reinjection_completion,
@@ -1526,15 +1692,9 @@ impl RequestSenderService {
                                 .map_or(deadline, |current| current.min(deadline)),
                         );
                     }
-                    if service.range.is_none()
-                        || observation_deadline.is_some_and(|current| deadline < current)
-                    {
-                        service.range = Some(scored);
-                        service.observation = model;
-                        observation_deadline = Some(deadline);
-                    }
                     if due && model.reinjection_target.is_some() && !model.target_service_exhausted
                     {
+                        model.owner_recovery_timing = Some(timing);
                         service.range = Some(scored);
                         service.observation = model;
                         service.ready = true;
@@ -1544,6 +1704,44 @@ impl RequestSenderService {
                         candidate_end = boundary;
                         continue;
                     }
+                    #[cfg(test)]
+                    if FORCE_CANONICAL_OCCUPIED_RECOVERY.with(std::cell::Cell::get) {
+                        // The reference scan must not pay the shortcut's
+                        // geometry lookup before refusing its implementation.
+                        break;
+                    }
+                    if !due
+                        && cursor >= dominated_summary_checked_until
+                        && service.has_measured_target
+                        && let Some(established_deadline) = service.next_deadline
+                        && let Some(uniform) = ownership.uniform_frontier(
+                            OffsetRange {
+                                start: cursor,
+                                end: range.end,
+                            },
+                            &live,
+                        )
+                    {
+                        // The ordinary short query has established a real
+                        // deadline. Refuse at most once per region; no marker
+                        // skips ordinary service when the proof fails.
+                        dominated_summary_checked_until = uniform.range.end;
+                        if self.observe_dominated_recovery_region(
+                            send_stream,
+                            uniform.range,
+                            &uniform.owners,
+                            boundary,
+                            range.end,
+                            &boundaries,
+                            &ownership,
+                            model,
+                            observed_at,
+                            established_deadline,
+                        ) {
+                            cursor = uniform.range.end;
+                            continue 'uncovered;
+                        }
+                    }
                     break;
                 }
                 // No target/clock service for this region: jump to its real
@@ -1552,6 +1750,168 @@ impl RequestSenderService {
             }
         }
         service
+    }
+
+    /// The measured-target OR and an earlier future deadline already belong
+    /// to the service result. Preserve clocks while omitting only questions
+    /// which cannot change that result, regardless of target queue changes.
+    #[allow(clippy::too_many_arguments)]
+    fn observe_dominated_recovery_region(
+        &mut self,
+        send_stream: &ReliableSendStream,
+        range: OffsetRange,
+        owners: &[RelayPathInstance],
+        next_boundary: u64,
+        scan_end: u64,
+        boundaries: &[u64],
+        ownership: &RequestRecoveryOwnershipView,
+        model: RequestDataAckGapObservation,
+        observed_at: Instant,
+        established_deadline: Instant,
+    ) -> bool {
+        #[cfg(test)]
+        if FORCE_CANONICAL_OCCUPIED_RECOVERY.with(std::cell::Cell::get) {
+            return false;
+        }
+        if !model.has_live_original_path
+            || owners.len() != 1
+            || established_deadline <= observed_at
+            || next_boundary >= range.end
+            || (range.end != scan_end && boundaries.binary_search(&range.end).is_err())
+            || !self
+                .multipath
+                .original_owner_covers_in_view(range, owners[0], ownership)
+            || send_stream.retained_ranges_in_scope(range) != [range]
+        {
+            return false;
+        }
+        let Some(mut clocks) = self.multipath.recovery_clock_index(
+            range,
+            owners[0],
+            model.original_path_timing,
+            ownership,
+        ) else {
+            return false;
+        };
+        self.multipath
+            .observe_dominated_recovery_clock_index(
+                &mut clocks,
+                boundaries,
+                observed_at,
+                established_deadline,
+            )
+            .is_some()
+    }
+
+    /// Observe a whole negative region only when every possible target uses
+    /// future fallback clocks. An actual initial target preserves the service
+    /// availability OR; capacity changes cannot defeat the timing lower bound.
+    #[allow(clippy::too_many_arguments)]
+    fn observe_future_fallback_region(
+        &mut self,
+        remotes: &ReliableRelayRemoteSet,
+        send_stream: &ReliableSendStream,
+        range: OffsetRange,
+        next_boundary: u64,
+        boundaries: &[u64],
+        ownership: &RequestRecoveryOwnershipView,
+        model: RequestDataAckGapObservation,
+        observation: &OnceCell<RequestRecoveryBatchObservation>,
+        lane: TrafficClass,
+        observed_at: Instant,
+    ) -> Option<(u64, Instant)> {
+        #[cfg(test)]
+        if FORCE_CANONICAL_OCCUPIED_RECOVERY.with(std::cell::Cell::get) {
+            return None;
+        }
+        if !model.has_live_original_path || model.reinjection_target.is_none() {
+            return None;
+        }
+        let attached = remotes.path_instances();
+        let uniform = ownership.uniform_frontier(range, &attached)?;
+        if uniform.owners.len() != 1
+            || next_boundary >= uniform.range.end
+            || (uniform.range.end != range.end
+                && boundaries.binary_search(&uniform.range.end).is_err())
+            || !self.multipath.recovery_alternates_require_fallback(
+                remotes,
+                &uniform.avoid,
+                lane,
+                model.owner_completion,
+                observation.get()?,
+            )
+            || !self.multipath.original_owner_covers_in_view(
+                uniform.range,
+                uniform.owners[0],
+                ownership,
+            )
+            || send_stream.retained_ranges_in_scope(uniform.range) != [uniform.range]
+        {
+            return None;
+        }
+        let mut clocks = self.multipath.recovery_clock_index(
+            uniform.range,
+            uniform.owners[0],
+            model.original_path_timing,
+            ownership,
+        )?;
+        let deadline = self
+            .multipath
+            .observe_future_fallback_recovery_clock_index(&mut clocks, boundaries, observed_at)?;
+        Some((uniform.range.end, deadline))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn occupied_data_ack_recovery_region(
+        &self,
+        remotes: &ReliableRelayRemoteSet,
+        send_stream: &ReliableSendStream,
+        range: OffsetRange,
+        next_boundary: u64,
+        boundaries: &[u64],
+        ownership: &RequestRecoveryOwnershipView,
+        model: RequestDataAckGapObservation,
+    ) -> Option<RequestOccupiedRecoveryRegion> {
+        #[cfg(test)]
+        if FORCE_CANONICAL_OCCUPIED_RECOVERY.with(std::cell::Cell::get) {
+            return None;
+        }
+        if !model.has_live_original_path
+            || model.reinjection_target.is_some()
+            || model.target_model_pending
+            || model.target_service_exhausted
+        {
+            return None;
+        }
+        let attached = remotes.path_instances();
+        let uniform = ownership.uniform_frontier(range, &attached)?;
+        if uniform.owners.len() != 1
+            || !attached.iter().all(|instance| uniform.avoid.contains(instance))
+            // Reuse only across a real additional iteration, with an endpoint
+            // already visited by ordinary service. This is no new work quantum.
+            || next_boundary >= uniform.range.end
+            || (uniform.range.end != range.end
+                && boundaries.binary_search(&uniform.range.end).is_err())
+            || !self.multipath.original_owner_covers_in_view(
+                uniform.range,
+                uniform.owners[0],
+                ownership,
+            )
+            || send_stream.retained_ranges_in_scope(uniform.range) != [uniform.range]
+        {
+            return None;
+        }
+        Some(RequestOccupiedRecoveryRegion {
+            range: uniform.range,
+            owner: uniform.owners[0],
+            model,
+            clocks: self.multipath.recovery_clock_index(
+                uniform.range,
+                uniform.owners[0],
+                model.original_path_timing,
+                ownership,
+            ),
+        })
     }
 
     /// Prepared Original source belongs to native claimants. The Product

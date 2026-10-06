@@ -3,6 +3,7 @@
 //! Original and reinjected ranges remain keyed by exact attachment instance so
 //! Data ACK attribution cannot cross a reconnect boundary.
 
+mod clock_index;
 mod index;
 use self::index::{FlightBuckets, FlightRangeIndex};
 use super::state::RequestProductQualificationReceipt;
@@ -19,6 +20,7 @@ use crate::protocol::frame::{
 use crate::protocol::{Frame, OffsetRange, UnderlayProtocol};
 use crate::runtime::stream::flight_overlap::{FlightIndexKey, ProductFlightIndex};
 use crate::scheduler::PathSnapshot;
+pub(in crate::runtime) use clock_index::RequestRecoveryClockIndex;
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -60,6 +62,7 @@ pub(in crate::runtime) struct RequestPathRelease {
 }
 
 #[derive(Debug, Default)]
+#[cfg_attr(test, derive(Clone))]
 pub(in crate::runtime) struct RequestFlightLedger {
     // OriginalData identifies the ordered path; ReinjectedData remains a duplicate.
     // Exact attachment instances fence ACK evidence across path replacement.
@@ -70,6 +73,9 @@ pub(in crate::runtime) struct RequestFlightLedger {
     // Only structural mutations invalidate a same-pass range index. Timing and
     // evidence updates remain live reads; they do not change bucket geometry.
     geometry_revision: u64,
+    // A projected timing index must also reject a different clock observation.
+    // Geometry-only views deliberately continue to read live clocks.
+    clock_revision: u64,
     /// Exact un-DataACKed OriginalData bytes across this logical stream.
     ///
     /// The serialized request sender is the only mutation owner. Keeping this
@@ -456,6 +462,51 @@ impl RequestFlightLedger {
         )
     }
 
+    /// Reads assignment history, not ownership authority. The caller must have
+    /// proved uniform coverage by this exact owner with the same current view.
+    /// A foreign, moved, stale or narrower view cannot support that proof and
+    /// returns None so the caller can use the canonical frontier query.
+    pub(in crate::runtime) fn latest_original_assignment_in_view(
+        &self,
+        range: OffsetRange,
+        owner: RelayPathInstance,
+        view: &RequestRecoveryOwnershipView,
+    ) -> Option<Instant> {
+        if !view.index.matches(
+            range,
+            self.geometry_revision,
+            std::ptr::from_ref(self) as usize,
+        ) {
+            return None;
+        }
+        self.recovery_buckets(range, Some(view))
+            .flat_map(|(_, flights)| flights)
+            .filter(|flight| {
+                flight.end > range.start
+                    && flight.instance == owner
+                    && flight.kind.is_original_transmission()
+            })
+            .map(|flight| flight.sent_at)
+            .max()
+    }
+
+    /// Stronger than attached-owner coverage: no detached Original may overlap
+    /// this region. Used only to reuse a negative model within the same pass.
+    pub(in crate::runtime) fn original_owner_covers_in_view(
+        &self,
+        range: OffsetRange,
+        owner: RelayPathInstance,
+        view: &RequestRecoveryOwnershipView,
+    ) -> bool {
+        view.index.matches(
+            range,
+            self.geometry_revision,
+            std::ptr::from_ref(self) as usize,
+        ) && self
+            .unique_original_flight_with_view(range, Some(view))
+            .is_some_and(|(instance, _)| instance == owner)
+    }
+
     /// Observes clocks only for Original assignments covering this exact range.
     ///
     /// The caller supplies current exact-owner evidence from one coherent
@@ -531,32 +582,8 @@ impl RequestFlightLedger {
                 Some(assignment.instance.key.underlay),
                 owner_snapshot(assignment.instance),
             )?;
-            let retained = assignment
-                .original_recovery_timing
-                .map_or(observed, |previous| ReliableDataAckGapTiming {
-                    assignment_at: assignment.sent_at,
-                    loss_at: previous.loss_at.into_iter().chain(observed.loss_at).min(),
-                    fallback_at: previous.fallback_at.min(observed.fallback_at),
-                });
-            if assignment.original_recovery_timing != Some(retained) {
-                // Every survivor starts inside its immutable accepted extent.
-                // Unchanged observations need no sibling walk. Timestamp
-                // equality alone is never an assignment identity.
-                for flights in self
-                    .flights
-                    .range_mut(assignment.assignment_range.start..assignment.assignment_range.end)
-                    .map(|(_, flights)| flights)
-                {
-                    for sibling in flights.iter_mut().filter(|sibling| {
-                        sibling.kind.is_original_transmission()
-                            && sibling.instance == assignment.instance
-                            && sibling.sent_at == assignment.sent_at
-                            && sibling.assignment_range == assignment.assignment_range
-                    }) {
-                        sibling.original_recovery_timing = Some(retained);
-                    }
-                }
-            }
+            let retained = retained_original_timing(assignment, observed);
+            self.retain_original_timing(assignment, retained);
             // Latest assignment time alone is insufficient once different
             // assignments have retained different first-observation intervals.
             aggregate = Some(match aggregate {
@@ -572,6 +599,56 @@ impl RequestFlightLedger {
             });
         }
         aggregate
+    }
+
+    fn retain_original_timing(
+        &mut self,
+        assignment: RequestFlight,
+        retained: ReliableDataAckGapTiming,
+    ) {
+        if assignment.original_recovery_timing == Some(retained) {
+            return;
+        }
+        // Every survivor starts inside its immutable accepted extent. Timestamp
+        // equality alone is never an assignment identity. This is the sole
+        // observation mutation owner, shared by indexed and ordinary queries.
+        for flights in self
+            .flights
+            .range_mut(assignment.assignment_range.start..assignment.assignment_range.end)
+            .map(|(_, flights)| flights)
+        {
+            for sibling in flights.iter_mut().filter(|sibling| {
+                sibling.kind.is_original_transmission()
+                    && sibling.instance == assignment.instance
+                    && sibling.sent_at == assignment.sent_at
+                    && sibling.assignment_range == assignment.assignment_range
+            }) {
+                sibling.original_recovery_timing = Some(retained);
+            }
+        }
+        self.clock_revision = self.clock_revision.wrapping_add(1);
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn original_clock_observations_for_test(
+        &self,
+    ) -> Vec<(
+        RelayPathInstance,
+        OffsetRange,
+        Option<ReliableDataAckGapTiming>,
+    )> {
+        self.flights
+            .values()
+            .flatten()
+            .filter(|flight| flight.kind.is_original_transmission())
+            .map(|flight| {
+                (
+                    flight.instance,
+                    flight.assignment_range,
+                    flight.original_recovery_timing,
+                )
+            })
+            .collect()
     }
 
     /// One retained OriginalData range for a non-owning requalification copy.
@@ -1619,6 +1696,19 @@ fn latest_original_transmission(flights: &[RequestFlight]) -> Option<&RequestFli
         .iter()
         .rev()
         .find(|flight| flight.kind.is_original_transmission())
+}
+
+fn retained_original_timing(
+    assignment: RequestFlight,
+    observed: ReliableDataAckGapTiming,
+) -> ReliableDataAckGapTiming {
+    assignment
+        .original_recovery_timing
+        .map_or(observed, |previous| ReliableDataAckGapTiming {
+            assignment_at: assignment.sent_at,
+            loss_at: previous.loss_at.into_iter().chain(observed.loss_at).min(),
+            fallback_at: previous.fallback_at.min(observed.fallback_at),
+        })
 }
 
 #[derive(Debug, Clone, Copy)]

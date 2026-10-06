@@ -19,7 +19,8 @@ pub(in crate::runtime) use attachment::{
 // Keep inferred result/state types nameable without exposing child modules.
 #[allow(unused_imports)]
 pub(in crate::runtime) use flight::{
-    RequestFlightLedger, RequestPathRelease, RequestRecoveryOwnershipView,
+    RequestFlightLedger, RequestPathRelease, RequestRecoveryClockIndex,
+    RequestRecoveryOwnershipView,
 };
 #[allow(unused_imports)]
 pub(in crate::runtime) use state::{

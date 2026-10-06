@@ -3,6 +3,77 @@
 //! unchanged Product debt/rate epoch of this one synchronous pass.
 use super::*;
 
+#[tokio::test]
+async fn recovery_fallback_bound_includes_small_payload_and_backup_alternates() {
+    let fixture = fragmented_pending_gap();
+    let controller = &fixture.sender.multipath;
+    let mut batch = controller.observe_recovery_batch(&fixture.context, &fixture.remotes);
+    let position = batch
+        .observation
+        .paths
+        .iter()
+        .position(|p| p.instance == fixture.target)
+        .unwrap();
+    let mut slow = PathSnapshot::new(PathId(1), UnderlayProtocol::Tcp, 200.0, 1_000_000.0);
+    slow.policy.backup = true;
+    batch.snapshots[position] = Some(slow);
+    let owner_completion = Some(Duration::from_millis(50));
+    assert!(controller.recovery_alternates_require_fallback(
+        &fixture.remotes,
+        &[fixture.owner],
+        TrafficClass::Throughput,
+        owner_completion,
+        &batch
+    ));
+    let mut fast = slow;
+    fast.set_timing(crate::model::timing::PathTiming::startup(1.0, 0.1));
+    fast.confidence = 1.0;
+    batch.snapshots[position] = Some(fast);
+    assert!(
+        scheduler::score_path(fast, TrafficClass::Throughput, 65_536)
+            .unwrap()
+            .eta_ms
+            > 50.0
+    );
+    assert!(
+        scheduler::score_path(fast, TrafficClass::Throughput, 0)
+            .unwrap()
+            .eta_ms
+            < 50.0
+    );
+    assert!(
+        !controller.recovery_alternates_require_fallback(
+            &fixture.remotes,
+            &[fixture.owner],
+            TrafficClass::Throughput,
+            owner_completion,
+            &batch
+        ),
+        "a slow full-size or backup target can still win for a smaller frame"
+    );
+    assert!(
+        controller.recovery_alternates_require_fallback(
+            &fixture.remotes,
+            &[fixture.owner],
+            TrafficClass::Throughput,
+            None,
+            &batch
+        ),
+        "unknown owner completion always uses fallback in target_deadline"
+    );
+    batch.snapshots[position] = None;
+    assert!(
+        controller.recovery_alternates_require_fallback(
+            &fixture.remotes,
+            &[fixture.owner],
+            TrafficClass::Throughput,
+            owner_completion,
+            &batch
+        ),
+        "missing same-batch evidence cannot become a ranked target"
+    );
+}
+
 fn assert_model_matches(
     fixture: &PreparedCompletionFixture,
     batch: &RequestRecoveryBatchObservation,
@@ -98,7 +169,10 @@ async fn recovery_projection_count_is_bounded_by_captured_paths_not_gap_fragment
     );
     assert!(!service.ready, "fresh assignments are not yet due");
     assert!(service.next_deadline.is_some_and(|at| at > now));
-    assert!(service.range.is_some());
+    assert!(
+        service.range.is_none(),
+        "future service has no ready candidate"
+    );
     eprintln!(
         "recovery projection work: paths={} projections={projections}",
         fixture.remotes.paths.len(),

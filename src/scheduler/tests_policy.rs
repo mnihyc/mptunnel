@@ -6,6 +6,41 @@ fn mbps(value: f64) -> f64 {
 }
 
 #[test]
+fn zero_payload_completion_bounds_every_recovery_extent() {
+    // The future-fallback region proof relies on this policy property. Include
+    // expensive-path serialization, shared versus per-flow debt, and backup
+    // policy; a full-size losing target alone is not a bound for smaller work.
+    for underlay in [UnderlayProtocol::Tcp, UnderlayProtocol::Udp] {
+        for lane in [TrafficClass::Throughput, TrafficClass::Latency] {
+            for expensive in [false, true] {
+                for scope in [PathRateScope::PathCapacity, PathRateScope::PerFlowGoodput] {
+                    let mut path = PathSnapshot::new(PathId(0), underlay, 50.0, mbps(30.0));
+                    path.policy.expensive = expensive;
+                    path.policy.backup = true;
+                    path.rate_scope = scope;
+                    path.queue_bytes = 100_000;
+                    path.bytes_in_flight = 400_000;
+                    path.data_level_bytes_in_flight = 300_000;
+                    path.data_level_queue_bytes = 200_000;
+                    path.tcp_peer_unconfirmed_bytes =
+                        (underlay == UnderlayProtocol::Tcp).then_some(800_000);
+                    path.active_flows = 4;
+                    path.active_latency_sensitive_flows = 1;
+                    path.loss_rate = 0.03;
+                    path.confidence = 0.7;
+                    let mut previous = score_path(path, lane, 0).unwrap().eta_ms;
+                    for bytes in [1, 8, 1_200, 16_384, 524_288, 64 * 1024 * 1024] {
+                        let next = score_path(path, lane, bytes).unwrap().eta_ms;
+                        assert!(next >= previous);
+                        previous = next;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn heterogeneous_links_send_interactive_to_low_latency_path() {
     let low_latency = PathSnapshot::new(PathId(0), UnderlayProtocol::Udp, 20.0, mbps(30.0));
     let high_bandwidth = PathSnapshot::new(PathId(1), UnderlayProtocol::Udp, 180.0, mbps(300.0));

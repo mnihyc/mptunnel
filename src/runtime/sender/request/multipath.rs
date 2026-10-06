@@ -64,7 +64,7 @@ use crate::runtime::path::{
     ClientPathContext, ReliableRequestNativeShape, ReliableRequestPathBatchObservation,
 };
 use crate::runtime::stream::request::{
-    RequestAckClockOperation, RequestFlightLedger, RequestPathRelease,
+    RequestAckClockOperation, RequestFlightLedger, RequestPathRelease, RequestRecoveryClockIndex,
     RequestRecoveryOwnershipView, RequestStreamState,
 };
 use crate::runtime::stream::{
@@ -1550,6 +1550,40 @@ impl RequestMultipathController {
         self.recovery_batch_from_observation(observation)
     }
 
+    /// A negative timing proof, independent of current queue availability.
+    /// Even a newly available alternate cannot race before fallback when its
+    /// zero-payload completion is no earlier than the exact owner's completion.
+    /// Include backups and otherwise ineligible paths: a superset is safe here.
+    pub(super) fn recovery_alternates_require_fallback(
+        &self,
+        remotes: &ReliableRelayRemoteSet,
+        avoid: &[RelayPathInstance],
+        lane: TrafficClass,
+        owner_completion: Option<Duration>,
+        observation: &RequestRecoveryBatchObservation,
+    ) -> bool {
+        let Some(owner_completion) = owner_completion else {
+            return true;
+        };
+        let observation = observation.view();
+        remotes.paths.iter().all(|path| {
+            if avoid.contains(&path.instance()) {
+                return true;
+            }
+            let completion = observation
+                .snapshot(self, path.instance())
+                // Payload serialization and the expensive-path penalty are
+                // nondecreasing in bytes. All other score inputs stay fixed.
+                .and_then(|snapshot| scheduler::score_path(snapshot, lane, 0))
+                .filter(|score| score.eta_ms.is_finite())
+                .map(|score| Duration::from_secs_f64(score.eta_ms.max(0.0) / 1000.0));
+            // A missing or unschedulable same-batch snapshot cannot be chosen
+            // by the ordinary target model either. No Native read is cached
+            // beyond this existing synchronous observation.
+            completion.is_none_or(|completion| completion >= owner_completion)
+        })
+    }
+
     fn recovery_batch_from_observation(
         &self,
         observation: RequestRelaySchedulingObservation,
@@ -1898,6 +1932,59 @@ impl RequestMultipathController {
         self.request_owner_capable_instances(context, remotes, lane)
     }
 
+    /// Read the same live eligibility predicate for this exact owner. Other
+    /// paths' eligibility reads have no publication or observation side effect.
+    pub(super) fn owner_instance_is_capable(
+        &self,
+        context: &ClientPathContext,
+        remotes: &ReliableRelayRemoteSet,
+        lane: TrafficClass,
+        owner: RelayPathInstance,
+    ) -> bool {
+        remotes
+            .paths
+            .iter()
+            .find(|path| path.instance() == owner)
+            .is_some_and(|path| self.path_is_payload_schedulable(context, path, lane))
+    }
+
+    pub(super) fn observe_occupied_recovery_clock_index(
+        &mut self,
+        index: &mut RequestRecoveryClockIndex,
+        boundaries: &[u64],
+        observed_at: Instant,
+    ) -> Option<(bool, Option<Instant>)> {
+        self.request
+            .flights
+            .observe_occupied_recovery_clock_index(index, boundaries, observed_at)
+    }
+
+    pub(super) fn observe_future_fallback_recovery_clock_index(
+        &mut self,
+        index: &mut RequestRecoveryClockIndex,
+        boundaries: &[u64],
+        observed_at: Instant,
+    ) -> Option<Instant> {
+        self.request
+            .flights
+            .observe_future_fallback_recovery_clock_index(index, boundaries, observed_at)
+    }
+
+    pub(super) fn observe_dominated_recovery_clock_index(
+        &mut self,
+        index: &mut RequestRecoveryClockIndex,
+        boundaries: &[u64],
+        observed_at: Instant,
+        established_deadline: Instant,
+    ) -> Option<()> {
+        self.request.flights.observe_dominated_recovery_clock_index(
+            index,
+            boundaries,
+            observed_at,
+            established_deadline,
+        )
+    }
+
     pub(super) fn original_transmission_instances_for_frame(
         &self,
         frame: &Frame,
@@ -1927,6 +2014,28 @@ impl RequestMultipathController {
         self.request
             .flights
             .live_owner_uniform_frontier_in_view(range, live_instances, view)
+    }
+
+    pub(super) fn latest_original_assignment_in_view(
+        &self,
+        range: OffsetRange,
+        owner: RelayPathInstance,
+        view: &RequestRecoveryOwnershipView,
+    ) -> Option<Instant> {
+        self.request
+            .flights
+            .latest_original_assignment_in_view(range, owner, view)
+    }
+
+    pub(super) fn original_owner_covers_in_view(
+        &self,
+        range: OffsetRange,
+        owner: RelayPathInstance,
+        view: &RequestRecoveryOwnershipView,
+    ) -> bool {
+        self.request
+            .flights
+            .original_owner_covers_in_view(range, owner, view)
     }
 
     pub(super) fn live_copy_coverage(
@@ -1970,6 +2079,28 @@ impl RequestMultipathController {
         self.request
             .flights
             .observe_original_recovery_timing_in_view(range, view, owner_snapshot)
+    }
+
+    pub(super) fn recovery_clock_index(
+        &self,
+        range: OffsetRange,
+        owner: RelayPathInstance,
+        snapshot: Option<PathSnapshot>,
+        view: &RequestRecoveryOwnershipView,
+    ) -> Option<RequestRecoveryClockIndex> {
+        self.request
+            .flights
+            .recovery_clock_index(range, owner, snapshot, view)
+    }
+
+    pub(super) fn observe_recovery_clock_index(
+        &mut self,
+        range: OffsetRange,
+        index: &mut RequestRecoveryClockIndex,
+    ) -> Option<ReliableDataAckGapTiming> {
+        self.request
+            .flights
+            .observe_recovery_clock_index(range, index)
     }
 
     pub(super) fn tail_reinjection_owner_keys(

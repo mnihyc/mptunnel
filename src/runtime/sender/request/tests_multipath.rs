@@ -204,6 +204,9 @@ mod credit_frontier;
 #[path = "tests_recovery_projection.rs"]
 mod recovery_projection;
 
+#[path = "tests_occupied_recovery.rs"]
+mod occupied_recovery;
+
 #[tokio::test]
 async fn prepared_latency_completion_uses_real_ready_apply_once_and_refusal_spends_nothing() {
     let mut f = PreparedCompletionFixture::new();

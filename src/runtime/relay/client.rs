@@ -721,6 +721,22 @@ pub(super) fn evaluate_client_data_ack_reinjection(
         relay_lane,
         observed_at,
     );
+    if !service.ready {
+        // There is no candidate to size or publish. Clock observation and
+        // independent service/wake obligations remain meaningful on refusal.
+        state.progress.data_ack_reinjection_at = service
+            .next_deadline
+            .filter(|deadline| *deadline > observed_at)
+            .map(tokio::time::Instant::from_std);
+        return ClientDataAckReinjectionOutcome {
+            has_multipath_alternative: has_multipath_reinjection_alternative,
+            has_measured_target: service.has_measured_target,
+            target_service_exhausted: service.target_service_exhausted
+                && send_stream.reinjection_bytes() > 0,
+            due_recovery_work: service.due_recovery_work,
+            ..ClientDataAckReinjectionOutcome::default()
+        };
+    }
     let reinjection = service.observation;
     let original_path_timing = reinjection.original_path_timing;
     let reinjection_target = reinjection.reinjection_target;

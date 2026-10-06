@@ -949,10 +949,10 @@ async fn authoritative_request_gap_evaluation_does_not_repeat_full_horizon_sweep
     assert_eq!(blocked.frame_count, 0);
     assert_eq!(queue.reinjection_bytes(), 0);
     assert_eq!(send_stream.data_ack_frontier(), gap.start);
-    assert!(
-        visits > 0,
-        "the actual evaluator must inspect retained ownership"
-    );
+    // This counter observes canonical frontier reconstruction, not all
+    // ownership reads. The current uniform view already proves this geometry;
+    // the blocked/ready controls still require fresh Native capacity below.
+    assert_eq!(visits, 0, "reuse the proved single-owner geometry");
 
     // Opposite control: restoring that same target's queue slot admits exactly
     // the first existing quantum across assignment/storage boundaries.
@@ -995,7 +995,8 @@ async fn authoritative_request_gap_evaluation_does_not_repeat_full_horizon_sweep
     // sweep plus one scored-prefix sweep per examined assignment. A span costs
     // at most six visits: filter, endpoint build, two boundary and two history
     // visits. A separate once-built ownership view may avoid the first sweep;
-    // this counter alone does not measure that view's construction cost.
+    // this counter alone does not measure that view's construction cost. A
+    // proved uniform prefix can also avoid the scored-prefix reconstruction.
     let scoring_spans = (1..=missing_assignments)
         .map(|remaining| remaining.min(q.div_ceil(assignment_bytes)))
         .sum::<usize>();

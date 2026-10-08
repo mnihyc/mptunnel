@@ -1004,8 +1004,8 @@
     ].join("\n");
   }
 
-  // Only an explicitly scoped exchange supplies MPP peer timing. Native and
-  // reported readings remain separate even when used in the generic RTT column.
+  // Only an explicitly scoped exchange supplies MPP link timing. Peer-result
+  // samples are locally measured and frozen with the exact diagnostic request.
   function peerRoundTripEvidence(path, residenceMs) {
     const sample = asObject(path.peer_round_trip);
     const value = sample.rtt_ms;
@@ -1016,12 +1016,13 @@
     return { rttMs: value, ageMs: age + Math.max(0, finiteNumber(residenceMs)), source: sample.source };
   }
 
-  function pathRoundTripReading(path, residenceMs, remote) {
-    const sample = remote ? null : peerRoundTripEvidence(path, residenceMs);
-    if (sample) return { ...sample, scope: "peer" };
+  function pathRoundTripReading(path, residenceMs) {
+    return peerRoundTripEvidence(path, residenceMs);
+  }
+
+  function reportedRoundTripReading(path, remote) {
     const source = remote ? "peer_advisory" : path.latency_source;
-    // A generic RTT column can show the reported measurement without calling
-    // it a timed MPP exchange. Configured and scheduler priors are not readings.
+    // Keep the carrier/model reading separate. Configured priors are not samples.
     if (!["native_carrier", "mpp_feedback", "local_sender", "peer_advisory"].includes(source)) return null;
     const value = remote ? path.srtt_us : path.srtt_ms;
     if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
@@ -1031,30 +1032,29 @@
 
   function pathRoundTripCell(path, snapshotStale, residenceMs, remote) {
     const cell = createElement("div");
-    const reading = pathRoundTripReading(path, residenceMs, remote);
+    const reading = pathRoundTripReading(path, residenceMs);
+    const reported = reportedRoundTripReading(path, remote);
+    const reportedValue = formatOptionalMetric(reported ? reported.rttMs : null, formatRtt, snapshotStale);
     cell.append(createElement("span", "cell-primary",
       formatOptionalMetric(reading ? reading.rttMs : null, formatRtt, snapshotStale)));
-    cell.append(createElement("span", "cell-secondary", remote
-      ? formatOptionalMetric(path.rttvar_us, formatObservedLatencyMicros, snapshotStale) +
-        " / " + formatOptionalMetric(path.jitter_us, formatObservedLatencyMicros, snapshotStale)
-      : formatOptionalMetric(path.jitter_ms, formatObservedLatency, snapshotStale)));
-    const details = reading && reading.scope === "peer" ? [
-      "MPP peer round trip (" + titleCase(reading.source) + ")",
+    cell.append(createElement("span", "cell-secondary",
+      (reported && reported.scope === "transport" ? "Native " : "Reported ") + reportedValue));
+    const details = reading ? [
+      "MPP link round trip (" + titleCase(reading.source) + ")",
+      "Measured at this endpoint on the same authenticated carrier",
       "Measured " + formatDuration(reading.ageMs) + " ago",
       "Includes protocol processing and queues; not application target latency",
       "Peer sample age is independent of native traffic counters"
-    ] : reading && reading.scope === "transport" ? [
-      "Native transport round trip",
-      "TCP timing reaches the TCP peer, which may be an intermediate proxy"
-    ] : reading ? [
-      remote ? "RTT reported by the remote carrier" : "RTT from " + titleCase(reading.source),
-      "May include transport or operation timing; not a separately timed MPP exchange"
-    ] : ["No RTT measurement yet"];
+    ] : ["No MPP link RTT measurement available"];
     details.push(
       "Reported source: " + titleCase(path.latency_source || "unknown"),
-      "Reported RTT: " + formatOptionalMetric(remote ? path.srtt_us : path.srtt_ms,
-        remote ? formatRttMicros : formatRtt, snapshotStale),
-      remote ? "Secondary values: reported RTT variation / jitter" : "Secondary value: carrier/model RTT variation",
+      "Reported RTT: " + reportedValue,
+      remote ? "Remote carrier/model reading; not a separately timed MPP exchange" : "Local carrier/model reading; separate from MPP link timing",
+      "Native TCP timing reaches the TCP peer, which may be an intermediate proxy",
+      remote ? "Reported RTT variation / jitter: " +
+        formatOptionalMetric(path.rttvar_us, formatObservedLatencyMicros, snapshotStale) + " / " +
+        formatOptionalMetric(path.jitter_us, formatObservedLatencyMicros, snapshotStale)
+        : "Carrier/model RTT variation: " + formatOptionalMetric(path.jitter_ms, formatObservedLatency, snapshotStale),
       "RTT variation is not packet jitter"
     );
     if (snapshotStale) details.push("Stale snapshot");
@@ -2225,7 +2225,7 @@
     ].join("\n");
     appendCell(row, "Use", usage);
 
-    appendCell(row, "Latency", pathRoundTripCell(
+    appendCell(row, "Link RTT", pathRoundTripCell(
       path, snapshotStale, statusResidenceMs(), false
     ));
 
@@ -2580,7 +2580,7 @@
     useDirection.title = "Usage direction: " + directionLabel(path.usage_direction);
     appendCell(row, "Use", useDirection);
 
-    appendCell(row, "Latency", pathRoundTripCell(
+    appendCell(row, "Link RTT", pathRoundTripCell(
       path, snapshotStale, peerResultResidenceMs(result), true
     ));
 

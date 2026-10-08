@@ -1001,13 +1001,26 @@ Retained estimates and pacing values remain visible after their three-PTO freshn
 prefixed with `~`; effective sample age includes time the management snapshot
 has resided in the browser. RTT, loss, queue, flight, and other instantaneous
 snapshot fields use API-result residence instead of the age of the most recent
-delivery sample. Last peer RTT instead retains the timestamp and source of the
-last authenticated same-carrier readiness, PathProof, or heartbeat exchange,
-plus browser residence. It includes protocol service and queueing, not target
-latency. Native TCP RTT can end at a terminating relay and is displayed
-separately. A prior is not an observed peer RTT; absent evidence remains
-unobserved, including legacy remote peer reports. RTT variation describes its
-estimator, not one-way packet jitter. Evidence sample counts and bytes belong to that same sender
+delivery sample. **Link RTT** in both local and peer tables shows the last locally
+timed authenticated same-carrier readiness, PathProof, or heartbeat exchange.
+Its details retain the source and sample age, including browser residence. It
+includes protocol service and queueing, not target latency. Native TCP RTT can
+end at a terminating relay; native or reported carrier/model RTT is shown on the
+second line, with its variation/jitter in details. Neither that reading nor a
+configured prior substitutes for a missing link measurement: the primary value
+then stays `-`, and sorting uses only observed link RTT.
+
+Peer-result `peer_round_trip` is endpoint-local diagnostic metadata, not a field
+reported by the remote peer. At an explicit diagnostic request, the endpoint
+reads the existing timing owner matching the session, transport, wire Path ID
+and local physical instance. It freezes that observation with the request;
+replacement during collection cannot borrow a sibling or successor's sample.
+The base `sample_age_ms` is computed at response receipt, so redisplaying the
+cached result adds residence once without refreshing old evidence. Retired paths
+can lack an accessible timing owner and remain unknown. This adds no probes and
+does not change the peer-status wire format, native metrics or scheduler timing.
+RTT variation describes its estimator, not one-way packet jitter. Evidence sample
+counts and bytes belong to that same sender
 direction and rate epoch; they are not bidirectional forwarding totals. A
 download therefore contributes server-to-client sender evidence, not the
 client's client-to-server path record. Path usage direction and metric

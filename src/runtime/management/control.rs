@@ -45,7 +45,11 @@ impl ManagementTarget {
         let selected = select_peer_status_broker(self, &request, requested_session)?;
         let result = selected
             .broker
-            .request(selected.session_id)
+            .request_with_round_trips(selected.session_id, |paths| {
+                selected
+                    .identity_source
+                    .round_trips(selected.session_id, paths)
+            })
             .await
             .map_err(map_peer_request_error)?;
         self.refresh_current_snapshot();

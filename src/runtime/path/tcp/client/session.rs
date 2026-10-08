@@ -1780,13 +1780,16 @@ pub(in crate::runtime::path::tcp) async fn connect_client_tcp_path(
         startup_snapshot = startup_snapshot.with_scheduling_service_rate(service_rate);
     }
     startup_snapshot.peer_usage = Some(carrier.peer_usage);
-    let peer_status = runtime.peer_status.register_path(
-        runtime.session_id,
-        UnderlayProtocol::Tcp,
-        path_id,
-        runtime.path_index,
-        Some(carrier.remote_port),
-    );
+    let peer_status = runtime
+        .peer_status
+        .register_path(
+            runtime.session_id,
+            UnderlayProtocol::Tcp,
+            path_id,
+            runtime.path_index,
+            Some(carrier.remote_port),
+        )
+        .with_path_instance_id(path_instance_id);
     Ok(ClientTcpPathConnection::new(
         path_instance_id,
         startup_snapshot,

@@ -252,6 +252,36 @@ test("cached copies and duplicate samples cannot renew evidence age", async () =
   assert.equal([...h.snapshot().points.values()][0].observedAt, [...snapshot.points.values()][0].observedAt);
 });
 
+test("peer link RTT survives cached refresh with one age clock in both tables", async () => {
+  const h = harness();
+  const response = result(1);
+  Object.assign(response.paths[0], {
+    srtt_us: 10000, latency_source: "peer_advisory",
+    peer_round_trip: { rtt_ms: 160, sample_age_ms: 1000, source: "heartbeat" }
+  });
+  await h.deliver(response);
+  function linkCell(row) {
+    return row.children.find(cell => cell.dataset.label === "Link RTT").children[0];
+  }
+  for (const row of [h.rows()[0], h.overviewRows()[0]]) {
+    const cell = linkCell(row);
+    assert.equal(cell.children[0].textContent, "160 ms");
+    assert.equal(cell.children[1].textContent, "Reported 10.0 ms");
+    assert.match(cell.title, /Measured 1.0 s ago/);
+  }
+  const snapshot = h.snapshot();
+  h.advance(5000);
+  h.setStatus([session], [structuredClone(snapshot.result)]);
+  for (const row of [h.rows()[0], h.overviewRows()[0]]) {
+    assert.match(linkCell(row).title, /Measured 6.0 s ago/);
+    assert.doesNotMatch(linkCell(row).title, /Measured 11/);
+  }
+  const invalid = result(2);
+  invalid.paths[0].srtt_us = 10000;
+  await h.deliver(invalid);
+  assert.equal(linkCell(h.rows()[0]).children[0].textContent, "-", "native timing cannot replace missing MPP evidence");
+});
+
 test("retained rows age naturally and long intervals remain explicitly stale", async () => {
   const h = harness();
   await establish(h);

@@ -420,6 +420,10 @@ pub(super) struct ManagementPeerStatusResult {
 
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct ManagementPeerPathStatus {
+    /// Last locally timed MPP exchange on this exact carrier, frozen at request
+    /// dispatch. Age is relative to this result's receipt, not API generation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) peer_round_trip: Option<ManagementPeerRoundTrip>,
     pub(super) native_delivery: Option<ManagementNativeDelivery>,
     pub(super) state: &'static str,
     pub(super) usage: &'static str,

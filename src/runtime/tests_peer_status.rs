@@ -48,6 +48,145 @@ fn status_for(underlay: UnderlayProtocol, path_id: u16) -> PeerPathStatus {
     status
 }
 
+#[tokio::test]
+async fn peer_round_trips_are_frozen_across_retirement_and_wire_identity_reuse() {
+    use crate::runtime::path::peer_round_trip::{PeerRoundTripObservation, PeerRoundTripSource};
+
+    let broker = PeerStatusBroker::new(true);
+    let session = SessionId(31);
+    // The request carrier survives. Losing that selected carrier deliberately
+    // cancels the RPC; this test concerns a different path's in-flight retirement.
+    let mut control = broker.register_path(session, UnderlayProtocol::Tcp, PathId(0), 0, None);
+    let tcp_key = (UnderlayProtocol::Tcp, PathId(7));
+    let udp_key = (UnderlayProtocol::Udp, PathId(7));
+    let old_id = CarrierPathInstanceId::from_raw(101);
+    let carrier = broker
+        .register_path(session, tcp_key.0, tcp_key.1, 0, None)
+        .with_path_instance_id(old_id);
+    let _udp = broker
+        .register_path(session, udp_key.0, udp_key.1, 0, None)
+        .with_path_instance_id(CarrierPathInstanceId::from_raw(102));
+    let sample = PeerRoundTripObservation {
+        elapsed: Duration::from_millis(160),
+        observed_at: Instant::now() - Duration::from_secs(5),
+        source: PeerRoundTripSource::Heartbeat,
+    };
+    let request = {
+        let broker = broker.clone();
+        tokio::spawn(async move {
+            broker
+                .request_with_round_trips(session, |paths| {
+                    assert_eq!(paths[&tcp_key].path_instance_id, Some(old_id));
+                    BTreeMap::from([
+                        (tcp_key, sample),
+                        (
+                            udp_key,
+                            PeerRoundTripObservation {
+                                elapsed: Duration::from_millis(50),
+                                ..sample
+                            },
+                        ),
+                    ])
+                })
+                .await
+        })
+    };
+    let request_id = control.recv_request().await.unwrap();
+    let _successor = broker
+        .register_path(session, tcp_key.0, tcp_key.1, 0, None)
+        .with_path_instance_id(CarrierPathInstanceId::from_raw(103));
+    drop(carrier);
+    assert!(control.receive_response(
+        request_id,
+        PeerStatusCode::Ok,
+        vec![
+            status_for(tcp_key.0, 7),
+            status_for(udp_key.0, 7),
+            status(8),
+        ]
+    ));
+    let result = request.await.unwrap().unwrap();
+    assert_eq!(result.local_paths[&tcp_key].peer_round_trip, Some(sample));
+    assert_eq!(result.local_paths[&tcp_key].path_instance_id, Some(old_id));
+    assert_eq!(
+        result.local_paths[&udp_key]
+            .peer_round_trip
+            .unwrap()
+            .elapsed,
+        Duration::from_millis(50)
+    );
+    assert!(
+        !result
+            .local_paths
+            .contains_key(&(UnderlayProtocol::Tcp, PathId(8)))
+    );
+    assert!(
+        result
+            .received_monotonic_at
+            .duration_since(sample.observed_at)
+            >= Duration::from_secs(5)
+    );
+    assert_eq!(
+        broker.latest(session).unwrap(),
+        result,
+        "cache cannot refresh the frozen observation or its receipt clock"
+    );
+}
+
+#[tokio::test]
+async fn peer_round_trips_revalidate_instance_after_unlocked_owner_read() {
+    use crate::runtime::path::peer_round_trip::{PeerRoundTripObservation, PeerRoundTripSource};
+
+    let broker = PeerStatusBroker::new(true);
+    let session = SessionId(32);
+    let mut control = broker.register_path(session, UnderlayProtocol::Tcp, PathId(0), 0, None);
+    let key = (UnderlayProtocol::Tcp, PathId(7));
+    let _old = broker
+        .register_path(session, key.0, key.1, 1, None)
+        .with_path_instance_id(CarrierPathInstanceId::from_raw(104));
+    let sample = PeerRoundTripObservation {
+        elapsed: Duration::from_millis(160),
+        observed_at: Instant::now(),
+        source: PeerRoundTripSource::PathProof,
+    };
+    let mut replacement = None;
+    let (result, ()) = tokio::join!(
+        broker.request_with_round_trips(session, |paths| {
+            assert_eq!(
+                paths[&key].path_instance_id,
+                Some(CarrierPathInstanceId::from_raw(104))
+            );
+            // This also exercises the lock boundary: owner reads may need
+            // broker metadata and must run outside its mutex.
+            replacement = Some(
+                broker
+                    .register_path(session, key.0, key.1, 1, None)
+                    .with_path_instance_id(CarrierPathInstanceId::from_raw(105)),
+            );
+            BTreeMap::from([(key, sample), ((UnderlayProtocol::Tcp, PathId(0)), sample)])
+        }),
+        async {
+            let id = control.recv_request().await.unwrap();
+            assert!(control.receive_response(id, PeerStatusCode::Ok, vec![status(0), status(7)]));
+        }
+    );
+    let result = result.unwrap();
+    assert_eq!(
+        result.local_paths[&key].path_instance_id,
+        Some(CarrierPathInstanceId::from_raw(105))
+    );
+    assert_eq!(
+        result.local_paths[&key].peer_round_trip, None,
+        "successor cannot borrow old timing"
+    );
+    assert_eq!(
+        result.local_paths[&(UnderlayProtocol::Tcp, PathId(0))].peer_round_trip,
+        None,
+        "unbound identity cannot claim a sample"
+    );
+    drop(replacement);
+}
+
 #[test]
 fn disabled_responder_does_not_sample_local_paths() {
     let broker = PeerStatusBroker::new(false);

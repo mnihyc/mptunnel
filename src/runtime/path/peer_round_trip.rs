@@ -25,7 +25,7 @@ impl PeerRoundTripSource {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) struct PeerRoundTripObservation {
     pub(in crate::runtime) elapsed: Duration,
     pub(in crate::runtime) observed_at: Instant,

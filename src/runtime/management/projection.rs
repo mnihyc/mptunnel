@@ -17,18 +17,24 @@ use super::schema::{
 };
 use super::snapshot::{SessionInventory, TelemetryAggregate, unix_millis};
 use crate::model::capacity::RELIABLE_INITIAL_RTT;
+use crate::model::path::RelayPathKey;
 use crate::model::timing::transport_rate_sample_freshness_horizon;
 use crate::product::Network;
 use crate::protocol::{
     PATH_METRIC_APPROXIMATE_LOSS, PATH_METRIC_APPROXIMATE_PACING, PATH_METRIC_APPROXIMATE_QUALITY,
-    PATH_METRIC_APPROXIMATE_RATE, PathMetricDirection, PeerPathState, TargetAddr, UnderlayProtocol,
+    PATH_METRIC_APPROXIMATE_RATE, PathId, PathMetricDirection, PeerPathState, SessionId,
+    TargetAddr, UnderlayProtocol,
 };
 use crate::runtime::path::model::{ClientPathObservation, path_snapshot};
+use crate::runtime::path::peer_round_trip::PeerRoundTripObservation;
 use crate::runtime::path::{
     AuthenticatedCarrierAvailability, ClientPathContext, ClientPathHealth, ClientPathHealthRecord,
-    ClientPathRateDiagnostics, ServerCarrierPathStatusSnapshot, ServerPathContext,
+    ClientPathRateDiagnostics, ServerCarrierPathIdentity, ServerCarrierPathStatusSnapshot,
+    ServerPathContext,
 };
-use crate::runtime::peer_status::{PeerStatusBroker, PeerStatusResult};
+use crate::runtime::peer_status::{
+    PeerStatusBroker, PeerStatusLocalPathSnapshot, PeerStatusResult,
+};
 use crate::runtime::telemetry::{
     ActiveProductFlowSnapshot, ProductFlowId, ProductFlowOriginKind, ProductFlowSourceKind,
 };
@@ -367,6 +373,64 @@ struct LocalPeerPathIdentity {
 }
 
 impl PeerPathIdentitySource<'_> {
+    pub(super) fn round_trips(
+        self,
+        session_id: SessionId,
+        paths: &BTreeMap<(UnderlayProtocol, PathId), PeerStatusLocalPathSnapshot>,
+    ) -> BTreeMap<(UnderlayProtocol, PathId), PeerRoundTripObservation> {
+        match self {
+            Self::Client(context) => {
+                if context.session_id != session_id {
+                    return BTreeMap::new();
+                }
+                let health = context.health().lock().expect("client path health lock");
+                paths
+                    .iter()
+                    .filter_map(|(&(underlay, path_id), path)| {
+                        let instance = path.path_instance_id?;
+                        let record = health.path_record(RelayPathKey {
+                            underlay,
+                            index: path.local_path_index,
+                        })?;
+                        if record.path_instance_id() != Some(instance)
+                            || record.wire_path_id() != Some(path_id)
+                        {
+                            return None;
+                        }
+                        record
+                            .last_peer_round_trip()
+                            .map(|sample| ((underlay, path_id), sample))
+                    })
+                    .collect()
+            }
+            Self::Server(context) => {
+                let identities = paths
+                    .iter()
+                    .filter_map(|(&(underlay, path_id), path)| {
+                        Some(ServerCarrierPathIdentity {
+                            session_id,
+                            underlay,
+                            path_id,
+                            path_instance_id: path.path_instance_id?,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                // This reads only the requested session's exact registrations;
+                // a diagnostic request must not scan every server session.
+                context
+                    .reliable_streams
+                    .carrier_path_statuses(&identities)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|path| {
+                        path.peer_round_trip
+                            .map(|sample| ((path.underlay, path.path_id), sample))
+                    })
+                    .collect()
+            }
+        }
+    }
+
     fn resolve(
         self,
         underlay: UnderlayProtocol,
@@ -426,6 +490,7 @@ pub(super) fn peer_status_result(
         paths,
         local_paths,
         received_at,
+        received_monotonic_at,
     } = result;
     let received_unix_ms = received_at
         .duration_since(UNIX_EPOCH)
@@ -443,17 +508,17 @@ pub(super) fn peer_status_result(
         paths: paths
             .into_iter()
             .map(|path| {
-                let identity = local_paths
+                let local_path = local_paths
                     .get(&(path.metrics.underlay, path.metrics.path_id))
-                    .copied()
-                    .and_then(|local_path| {
-                        identity_source.resolve(
-                            path.metrics.underlay,
-                            local_path.local_path_index,
-                            local_path.active_port,
-                            local_path.retired,
-                        )
-                    });
+                    .copied();
+                let identity = local_path.and_then(|local_path| {
+                    identity_source.resolve(
+                        path.metrics.underlay,
+                        local_path.local_path_index,
+                        local_path.active_port,
+                        local_path.retired,
+                    )
+                });
                 let latency_observed = path.metrics.srtt_us > 0;
                 // Peer PATH_METRICS has one age clock for its diagnostic
                 // bundle. Use it only when that bundle carries an observed
@@ -470,6 +535,9 @@ pub(super) fn peer_status_result(
                 let approximate_loss =
                     path.metrics.approximate_metrics & PATH_METRIC_APPROXIMATE_LOSS != 0;
                 ManagementPeerPathStatus {
+                    peer_round_trip: local_path
+                        .and_then(|path| path.peer_round_trip)
+                        .map(|sample| management_peer_round_trip(sample, received_monotonic_at)),
                     native_delivery: path.native_delivery.map(Into::into),
                     state: peer_path_state_name(path.state),
                     usage: path_usage_name(path.usage),

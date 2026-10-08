@@ -218,15 +218,17 @@ impl ServerPathContext {
         &self,
         path: &crate::runtime::path::ServerCarrierPathRegistration,
     ) -> PeerStatusCarrier {
-        self.peer_status.register_path_with_incoming(
-            path.session_id(),
-            path.underlay(),
-            path.path_id(),
-            path.local_config_ordinal(),
-            None,
-            self.peer_diagnostics_principals
-                .allows(path.principal_permit().principal()),
-        )
+        self.peer_status
+            .register_path_with_incoming(
+                path.session_id(),
+                path.underlay(),
+                path.path_id(),
+                path.local_config_ordinal(),
+                None,
+                self.peer_diagnostics_principals
+                    .allows(path.principal_permit().principal()),
+            )
+            .with_path_instance_id(path.path_instance_id())
     }
 
     pub(in crate::runtime) fn take_ip_tunnel_device(&self) -> Option<ServerIpTunnelDevice> {

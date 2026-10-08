@@ -930,6 +930,9 @@ fn management_rate_freshness_uses_the_runtime_three_pto_inputs() {
 
 #[test]
 fn peer_status_projects_local_path_identity_for_a_draining_authenticated_assignment() {
+    use crate::runtime::path::peer_round_trip::{PeerRoundTripObservation, PeerRoundTripSource};
+
+    let received_monotonic_at = std::time::Instant::now();
     let security = ClientSecurityConfig::for_test(
         SharedSecret::new(b"0123456789abcdef0123456789abcdef".to_vec()).expect("secret"),
     );
@@ -1016,11 +1019,18 @@ fn peer_status_projects_local_path_identity_for_a_draining_authenticated_assignm
             ),
             crate::runtime::peer_status::PeerStatusLocalPathSnapshot {
                 local_path_index: 2,
+                path_instance_id: Some(crate::model::path::CarrierPathInstanceId::from_raw(401)),
+                peer_round_trip: Some(PeerRoundTripObservation {
+                    elapsed: Duration::from_millis(160),
+                    observed_at: received_monotonic_at - Duration::from_secs(5),
+                    source: PeerRoundTripSource::Heartbeat,
+                }),
                 active_port: Some(7444),
                 retired: false,
             },
         )]),
         received_at: std::time::SystemTime::now(),
+        received_monotonic_at,
     };
     drop(draining);
     let mut absent_result = result.clone();
@@ -1048,6 +1058,15 @@ fn peer_status_projects_local_path_identity_for_a_draining_authenticated_assignm
         Some("tcp://127.0.0.1:7443-7445")
     );
     let encoded = serde_json::to_value(projected).expect("peer status JSON");
+    assert_eq!(encoded["paths"][0]["peer_round_trip"]["rtt_ms"], 160.0);
+    assert_eq!(
+        encoded["paths"][0]["peer_round_trip"]["source"],
+        "heartbeat"
+    );
+    assert_eq!(
+        encoded["paths"][0]["peer_round_trip"]["sample_age_ms"], 5_000,
+        "age is frozen at response receipt, not refreshed by management projection"
+    );
     assert_eq!(encoded["paths"][0]["path"], "primary-tcp");
     assert_eq!(encoded["paths"][0]["endpoint"], "tcp://127.0.0.1:7443-7445");
     assert_eq!(encoded["paths"][0]["port_hopping"], true);
@@ -1084,12 +1103,259 @@ fn peer_status_projects_local_path_identity_for_a_draining_authenticated_assignm
         super::projection::PeerPathIdentitySource::Client(&context),
     );
     let absent = serde_json::to_value(absent).expect("partial peer status JSON");
+    assert_eq!(
+        absent["paths"][0]["peer_round_trip"], encoded["paths"][0]["peer_round_trip"],
+        "reprojecting a cached result keeps the same base age for browser residence"
+    );
     assert!(absent["paths"][0]["bytes_in_flight"].is_null());
     assert!(absent["paths"][0]["queue_bytes"].is_null());
     assert_eq!(absent["paths"][0]["pacing_rate_bps"], "10000000");
     assert_eq!(absent["paths"][0]["pacing_rate_source"], "peer_advisory");
     assert_eq!(absent["paths"][0]["freshness_horizon_ms"], 4);
     assert_eq!(absent["paths"][0]["delivery_rate_observed"], true);
+}
+
+#[test]
+fn peer_link_timing_reads_exact_client_pool_member_underlay_and_session() {
+    use super::projection::PeerPathIdentitySource;
+    use crate::model::path::{CarrierPathInstanceId, RelayPathKey};
+    use crate::protocol::{PathId, PathUsage, SessionId, UnderlayProtocol};
+    use crate::runtime::peer_status::PeerStatusLocalPathSnapshot;
+
+    let security = ClientSecurityConfig::for_test(
+        SharedSecret::new(b"0123456789abcdef0123456789abcdef".to_vec()).unwrap(),
+    );
+    let context = ClientPathContext::new(
+        vec![
+            "tcp://127.0.0.1:7443?max-tcp-carriers=3".parse().unwrap(),
+            "quic://127.0.0.1:7444".parse().unwrap(),
+        ],
+        security,
+        ResourceLimits::default(),
+    )
+    .unwrap();
+    let mut paths = std::collections::BTreeMap::new();
+    for (underlay, id, index, instance, rtt) in [
+        (UnderlayProtocol::Tcp, 7, 0, 411, 160),
+        (UnderlayProtocol::Tcp, 8, 1, 412, 60),
+        (UnderlayProtocol::Udp, 7, 0, 413, 50),
+    ] {
+        let instance = CarrierPathInstanceId::from_raw(instance);
+        let mut health = context.health().lock().unwrap();
+        let record = health
+            .path_record_mut(RelayPathKey { underlay, index })
+            .unwrap();
+        match underlay {
+            UnderlayProtocol::Tcp => {
+                record.install_tcp_peer_usage(PathId(id), instance, 0, PathUsage::Available)
+            }
+            UnderlayProtocol::Udp => {
+                record.install_udp_peer_usage(PathId(id), instance, 0, 0, PathUsage::Available)
+            }
+        }
+        assert!(
+            record.mark_readiness_round_trip_for_instance(instance, Duration::from_millis(rtt))
+        );
+        paths.insert(
+            (underlay, PathId(id)),
+            PeerStatusLocalPathSnapshot {
+                local_path_index: index,
+                path_instance_id: Some(instance),
+                peer_round_trip: None,
+                active_port: None,
+                retired: false,
+            },
+        );
+    }
+    let source = PeerPathIdentitySource::Client(&context);
+    let samples = source.round_trips(context.session_id, &paths);
+    assert_eq!(samples.len(), 3);
+    for (underlay, id, rtt) in [
+        (UnderlayProtocol::Tcp, 7, 160),
+        (UnderlayProtocol::Tcp, 8, 60),
+        (UnderlayProtocol::Udp, 7, 50),
+    ] {
+        assert_eq!(
+            samples[&(underlay, PathId(id))].elapsed,
+            Duration::from_millis(rtt)
+        );
+    }
+    assert!(
+        source
+            .round_trips(SessionId(context.session_id.0.wrapping_add(1)), &paths)
+            .is_empty()
+    );
+
+    // A draining predecessor shares a configured slot with its replacement.
+    // Neither that replacement nor a pooled sibling supplies its observation.
+    {
+        let mut health = context.health().lock().unwrap();
+        let record = health.tcp_record_mut(0).unwrap();
+        let replacement = CarrierPathInstanceId::from_raw(414);
+        record.install_tcp_peer_usage(PathId(7), replacement, 0, PathUsage::Available);
+        record.mark_readiness_round_trip_for_instance(replacement, Duration::from_millis(1));
+    }
+    let samples = source.round_trips(context.session_id, &paths);
+    assert_eq!(samples.len(), 2);
+    assert!(!samples.contains_key(&(UnderlayProtocol::Tcp, PathId(7))));
+    paths
+        .get_mut(&(UnderlayProtocol::Tcp, PathId(8)))
+        .unwrap()
+        .local_path_index = 0;
+    assert_eq!(source.round_trips(context.session_id, &paths).len(), 1);
+}
+
+#[tokio::test]
+async fn peer_link_timing_server_uses_exact_tcp_and_quic_owners() {
+    use super::projection::PeerPathIdentitySource;
+    use crate::protocol::{PathId, SessionId, UnderlayProtocol};
+    use crate::runtime::path::{
+        ServerLocalPathProperties, peer_round_trip::PeerRoundTrip, proof::PathProofObservation,
+    };
+
+    let crate::runtime::node::server::ServerIdentityRuntime { paths: context, .. } =
+        crate::runtime::node::server::new_identity_runtime(
+            vec![
+                "tcp://127.0.0.1:7443".parse().unwrap(),
+                "quic://127.0.0.1:7444".parse().unwrap(),
+            ],
+            OutboundConfig::Direct,
+            crate::config::DEFAULT_OUTBOUND_CONNECT_TIMEOUT,
+            crate::config::ServerSecurityConfig::for_test(
+                SharedSecret::new(b"0123456789abcdef0123456789abcdef".to_vec()).unwrap(),
+            ),
+            crate::config::MppPerformanceConfig::default(),
+            ResourceLimits::default(),
+        );
+    let session = SessionId(92);
+    let mut metrics = crate::runtime::path::model::path_startup_metrics(
+        &context.server_paths[0],
+        PathId(7),
+        crate::protocol::PathMetricDirection::ServerToClient,
+    );
+    metrics.srtt_us = 10_000;
+    let tcp = context.reliable_streams.register_test_carrier_path(
+        session,
+        UnderlayProtocol::Tcp,
+        PathId(7),
+        ServerLocalPathProperties {
+            initial_metrics: Some(metrics),
+            ..Default::default()
+        },
+    );
+    let quic = context.reliable_streams.register_test_carrier_path(
+        session,
+        UnderlayProtocol::Udp,
+        PathId(7),
+        ServerLocalPathProperties {
+            config_ordinal: 1,
+            ..Default::default()
+        },
+    );
+    let unrelated = context.reliable_streams.register_test_carrier_path(
+        SessionId(93),
+        UnderlayProtocol::Tcp,
+        PathId(7),
+        ServerLocalPathProperties::default(),
+    );
+    tcp.bind_peer_timing(PeerRoundTrip::for_test(160.0, 20.0));
+    unrelated.bind_peer_timing(PeerRoundTrip::for_test(1.0, 0.1));
+    context.reliable_streams.record_path_proof_success(
+        &quic,
+        PathProofObservation {
+            proof_id: 1,
+            elapsed: Duration::from_millis(50),
+            sent_at: std::time::Instant::now() - Duration::from_secs(1),
+        },
+    );
+    let mut tcp_control = context.register_peer_status(&tcp);
+    let _quic_control = context.register_peer_status(&quic);
+    let (result, ()) = tokio::join!(
+        context
+            .peer_status
+            .request_with_round_trips(session, |paths| {
+                let source = PeerPathIdentitySource::Server(&context);
+                let samples = source.round_trips(session, paths);
+                assert_eq!(samples.len(), 2);
+                assert_eq!(
+                    samples[&(UnderlayProtocol::Tcp, PathId(7))].elapsed,
+                    Duration::from_millis(160)
+                );
+                assert_eq!(
+                    samples[&(UnderlayProtocol::Udp, PathId(7))].elapsed,
+                    Duration::from_millis(50)
+                );
+                assert!(
+                    source.round_trips(SessionId(93), paths).is_empty(),
+                    "another session cannot borrow these instance IDs"
+                );
+                drop(quic);
+                assert_eq!(
+                    source.round_trips(session, paths).len(),
+                    1,
+                    "retired owner does not retain a live reader"
+                );
+                samples
+            }),
+        async {
+            let id = tcp_control.recv_request().await.unwrap();
+            let paths = context.reliable_streams.peer_status_snapshot(session);
+            assert!(tcp_control.receive_response(id, crate::protocol::PeerStatusCode::Ok, paths));
+        }
+    );
+    let result = result.unwrap();
+    let projected = super::projection::peer_status_result(
+        result,
+        "mpp_inbound",
+        0,
+        None,
+        PeerPathIdentitySource::Server(&context),
+    );
+    assert_eq!(projected.paths.len(), 1);
+    assert_eq!(
+        projected.paths[0].peer_round_trip.as_ref().unwrap().rtt_ms,
+        160.0
+    );
+    assert_eq!(
+        projected.paths[0].srtt_us,
+        Some(10_000),
+        "wire-reported timing retains its original scope"
+    );
+
+    let target = ManagementTarget {
+        webhooks: Default::default(),
+        clients: Vec::new(),
+        servers: vec![context.clone()],
+        inventory: ProductRuntimeInventory::default(),
+        tun_l3_inventory: TunL3RuntimeInventory::default(),
+        product_telemetry: RuntimeTelemetry::new(8),
+        state: ManagementState::new("node"),
+        config_control: None,
+        gateway_control: None,
+        dns: None,
+        product_admission: ProductAdmission::default(),
+        generation: RuntimeGenerationControl::new(),
+    };
+    let body = serde_json::to_vec(&serde_json::json!({
+        "service": "mpp_inbound", "service_name": context.name, "session_id": "92",
+    }))
+    .unwrap();
+    let (api, ()) = tokio::join!(target.peer_diagnostics_json(&body), async {
+        let id = tcp_control.recv_request().await.unwrap();
+        let paths = context.reliable_streams.peer_status_snapshot(session);
+        assert!(tcp_control.receive_response(id, crate::protocol::PeerStatusCode::Ok, paths));
+    });
+    let api = api.unwrap();
+    assert_eq!(
+        api["paths"][0]["peer_round_trip"]["rtt_ms"], 160.0,
+        "the actual management request must collect timing before projection"
+    );
+    let cached = serde_json::to_value(target.snapshot().as_ref()).unwrap();
+    assert_eq!(
+        cached["diagnostics"]["peer_results"][0]["paths"][0]["peer_round_trip"],
+        api["paths"][0]["peer_round_trip"],
+        "manual result and cached status share a frozen age reference"
+    );
 }
 
 #[test]

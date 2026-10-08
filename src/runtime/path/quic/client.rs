@@ -1325,13 +1325,16 @@ impl ClientUdpPathConnection {
                 revision,
             ));
         }
-        let peer_status = runtime.peer_status.register_path(
-            runtime.session_id,
-            UnderlayProtocol::Udp,
-            path_id,
-            runtime.config_index,
-            Some(connection.remote_address().port()),
-        );
+        let peer_status = runtime
+            .peer_status
+            .register_path(
+                runtime.session_id,
+                UnderlayProtocol::Udp,
+                path_id,
+                runtime.config_index,
+                Some(connection.remote_address().port()),
+            )
+            .with_path_instance_id(path_instance_id);
         let path_metadata = peer_status
             .path_metadata_handle()
             .expect("QUIC peer-status registration has path metadata");

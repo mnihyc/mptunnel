@@ -3,8 +3,10 @@
 //! Carrier actors retain writer ownership. This broker only selects a live
 //! carrier, correlates one request per session, and caches the latest result.
 
+use crate::model::path::CarrierPathInstanceId;
 use crate::protocol::codec::{CodecLimits, peer_status_response_path_limit};
 use crate::protocol::{Frame, PathId, PeerPathStatus, PeerStatusCode, SessionId, UnderlayProtocol};
+use crate::runtime::path::peer_round_trip::PeerRoundTripObservation;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -28,6 +30,8 @@ pub(in crate::runtime) struct PeerStatusResult {
     pub(in crate::runtime) local_paths:
         BTreeMap<(UnderlayProtocol, PathId), PeerStatusLocalPathSnapshot>,
     pub(in crate::runtime) received_at: SystemTime,
+    /// The frozen observation's age is anchored here, not at each projection.
+    pub(in crate::runtime) received_monotonic_at: Instant,
 }
 
 /// Endpoint-local metadata owned by one exact authenticated carrier
@@ -35,6 +39,8 @@ pub(in crate::runtime) struct PeerStatusResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) struct PeerStatusLocalPathSnapshot {
     pub(in crate::runtime) local_path_index: usize,
+    pub(in crate::runtime) path_instance_id: Option<CarrierPathInstanceId>,
+    pub(in crate::runtime) peer_round_trip: Option<PeerRoundTripObservation>,
     pub(in crate::runtime) active_port: Option<u16>,
     /// True when this mapping was already a retired carrier tombstone at the
     /// exact request-dispatch boundary. Retaining the port is useful for
@@ -142,6 +148,7 @@ struct PeerStatusSession {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LocalPathAssignment {
     local_path_index: usize,
+    path_instance_id: Option<CarrierPathInstanceId>,
     registration_id: u64,
     active_port: Option<u16>,
 }
@@ -331,6 +338,7 @@ impl PeerStatusBroker {
                     identity,
                     LocalPathAssignment {
                         local_path_index,
+                        path_instance_id: None,
                         registration_id,
                         active_port,
                     },
@@ -413,10 +421,37 @@ impl PeerStatusBroker {
             .and_then(|session| session.latest.clone())
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) async fn request(
         &self,
         session_id: SessionId,
     ) -> Result<PeerStatusResult, PeerStatusRequestError> {
+        self.request_with_round_trips(session_id, |_| BTreeMap::new())
+            .await
+    }
+
+    /// Read timing from existing owners without nesting their locks inside the
+    /// broker lock. Revalidate the exact incarnation at dispatch; a replacement
+    /// during observation produces missing evidence, never a borrowed sample.
+    pub(in crate::runtime) async fn request_with_round_trips(
+        &self,
+        session_id: SessionId,
+        observe: impl FnOnce(
+            &BTreeMap<(UnderlayProtocol, PathId), PeerStatusLocalPathSnapshot>,
+        ) -> BTreeMap<(UnderlayProtocol, PathId), PeerRoundTripObservation>,
+    ) -> Result<PeerStatusResult, PeerStatusRequestError> {
+        let observed_paths = {
+            let state = self.inner.state.lock().expect("peer status broker lock");
+            let session = state
+                .sessions
+                .get(&session_id)
+                .ok_or(PeerStatusRequestError::SessionUnavailable)?;
+            if session.pending.is_some() {
+                return Err(PeerStatusRequestError::RequestInProgress);
+            }
+            local_path_snapshot(session)
+        };
+        let observations = observe(&observed_paths);
         let (response_tx, response_rx) = oneshot::channel();
         let request_id = {
             let mut state = self.inner.state.lock().expect("peer status broker lock");
@@ -431,32 +466,16 @@ impl PeerStatusBroker {
             let Some(registration_id) = try_send_request(session, request_id) else {
                 return Err(PeerStatusRequestError::NoAvailableCarrier);
             };
-            let mut local_paths = session
-                .retired_local_path_assignments
-                .iter()
-                .map(|(identity, assignment)| {
-                    (
-                        *identity,
-                        PeerStatusLocalPathSnapshot {
-                            local_path_index: assignment.local_path_index,
-                            active_port: assignment.active_port,
-                            retired: true,
-                        },
-                    )
-                })
-                .collect::<BTreeMap<_, _>>();
-            local_paths.extend(session.local_path_assignments.iter().map(
-                |(identity, assignment)| {
-                    (
-                        *identity,
-                        PeerStatusLocalPathSnapshot {
-                            local_path_index: assignment.local_path_index,
-                            active_port: assignment.active_port,
-                            retired: false,
-                        },
-                    )
-                },
-            ));
+            let mut local_paths = local_path_snapshot(session);
+            for (identity, path) in &mut local_paths {
+                if path.path_instance_id.is_some()
+                    && observed_paths
+                        .get(identity)
+                        .is_some_and(|observed| observed.path_instance_id == path.path_instance_id)
+                {
+                    path.peer_round_trip = observations.get(identity).copied();
+                }
+            }
             session.pending = Some(PendingPeerStatusRequest {
                 request_id,
                 registration_id,
@@ -528,6 +547,7 @@ impl PeerStatusBroker {
             paths,
             local_paths,
             received_at: SystemTime::now(),
+            received_monotonic_at: Instant::now(),
         };
         session.latest = Some(result.clone());
         let _ = pending.response.send(result);
@@ -609,6 +629,36 @@ impl PeerStatusBroker {
 }
 
 impl PeerStatusCarrier {
+    /// Bind once, immediately after authentication. An unbound registration
+    /// can still carry diagnostics, but cannot supply an exact timing sample.
+    pub(in crate::runtime) fn with_path_instance_id(self, id: CarrierPathInstanceId) -> Self {
+        {
+            let mut state = self
+                .broker
+                .inner
+                .state
+                .lock()
+                .expect("peer status broker lock");
+            if let Some(assignment) = self
+                .local_path_identity
+                .and_then(|identity| {
+                    state
+                        .sessions
+                        .get_mut(&self.session_id)?
+                        .local_path_assignments
+                        .get_mut(&identity)
+                })
+                .filter(|assignment| {
+                    assignment.registration_id == self.registration_id
+                        && assignment.path_instance_id.is_none()
+                })
+            {
+                assignment.path_instance_id = Some(id);
+            }
+        }
+        self
+    }
+
     pub(in crate::runtime) fn path_metadata_handle(&self) -> Option<PeerStatusPathMetadataHandle> {
         self.local_path_identity
             .map(|local_path_identity| PeerStatusPathMetadataHandle {
@@ -739,6 +789,34 @@ impl Drop for PendingRequestGuard {
             session.pending = None;
         }
     }
+}
+
+fn local_path_snapshot(
+    session: &PeerStatusSession,
+) -> BTreeMap<(UnderlayProtocol, PathId), PeerStatusLocalPathSnapshot> {
+    session
+        .retired_local_path_assignments
+        .iter()
+        .map(|(identity, path)| (identity, path, true))
+        .chain(
+            session
+                .local_path_assignments
+                .iter()
+                .map(|(identity, path)| (identity, path, false)),
+        )
+        .map(|(identity, path, retired)| {
+            (
+                *identity,
+                PeerStatusLocalPathSnapshot {
+                    local_path_index: path.local_path_index,
+                    path_instance_id: path.path_instance_id,
+                    peer_round_trip: None,
+                    active_port: path.active_port,
+                    retired,
+                },
+            )
+        })
+        .collect()
 }
 
 fn try_send_request(session: &mut PeerStatusSession, request_id: u64) -> Option<u64> {

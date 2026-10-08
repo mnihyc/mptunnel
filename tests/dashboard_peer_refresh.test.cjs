@@ -94,7 +94,7 @@ function harness() {
   assert.ok(source.includes(startup));
   vm.runInContext(source.replace(startup, `  globalThis.app = {
     state, elements, requestPeerStatus, requestPeerStatuses, renderSelectedPeerResult, renderDiagnostics,
-    pathQualities, peerResultResidenceMs, peerSessionKey, clearToken,
+    pathQualities, peerResultResidenceMs, peerSessionKey, clearToken, renderOverviewPaths, renderPaths,
     ingestPeerResult: typeof ingestPeerResult === "function" ? ingestPeerResult : null,
     reconcilePeerDiagnostics: typeof reconcilePeerDiagnostics === "function" ? reconcilePeerDiagnostics : null
   };\n})();`), context);
@@ -252,11 +252,45 @@ test("cached copies and duplicate samples cannot renew evidence age", async () =
   assert.equal([...h.snapshot().points.values()][0].observedAt, [...snapshot.points.values()][0].observedAt);
 });
 
+test("local path latency remains independent of peer diagnostics success, failure and removal", async () => {
+  const h = harness();
+  h.state.status.paths = [{
+    ...session, path: "path-1", path_id: "0", path_instance_id: "1", underlay: "tcp", state: "active",
+    srtt_ms: 10, jitter_ms: 1, latency_source: "native_carrier",
+    peer_round_trip: { rtt_ms: 160, sample_age_ms: 0, source: "heartbeat" }
+  }];
+  h.elements.pathUnderlayFilter.value = "all";
+  h.elements.pathStateFilter.value = "all";
+  const assertLocal = () => {
+    h.renderOverviewPaths();
+    h.renderPaths();
+    for (const body of [h.elements.overviewPathsBody, h.elements.pathsBody]) {
+      const cell = body.children[0].children.find(cell => cell.dataset.label === "Latency").children[0];
+      assert.deepEqual(Array.from(cell.children, child => child.textContent), ["160 ms", "10.0 ms / 1.00 ms"]);
+    }
+  };
+  assertLocal();
+  assert.equal(h.requests.length, 0, "local rendering requires no peer request");
+  const response = result(1);
+  Object.assign(response.paths[0], {
+    srtt_us: 900000, rttvar_us: 500000, latency_source: "peer_advisory",
+    peer_round_trip: { rtt_ms: 800, sample_age_ms: 0, source: "heartbeat" }
+  });
+  await h.deliver(response);
+  assertLocal();
+  await h.deliver(result(2, "unavailable"));
+  assertLocal();
+  h.state.peerDiagnostics.clear();
+  h.state.status.diagnostics = {};
+  h.state.status.controls.peer_diagnostics.supported = false;
+  assertLocal();
+});
+
 test("peer link RTT survives cached refresh with one age clock in both tables", async () => {
   const h = harness();
   const response = result(1);
   Object.assign(response.paths[0], {
-    srtt_us: 10000, rttvar_us: 1000, jitter_us: 500, latency_source: "peer_advisory",
+    srtt_us: 10000, rttvar_us: 1000, jitter_us: 1000, latency_source: "peer_advisory",
     peer_round_trip: { rtt_ms: 160, sample_age_ms: 1000, source: "heartbeat" }
   });
   await h.deliver(response);
@@ -266,7 +300,7 @@ test("peer link RTT survives cached refresh with one age clock in both tables", 
   for (const row of [h.rows()[0], h.overviewRows()[0]]) {
     const cell = linkCell(row);
     assert.equal(cell.children[0].textContent, "160 ms");
-    assert.equal(cell.children[1].textContent, "1.00 ms / 0.50 ms");
+    assert.equal(cell.children[1].textContent, "10.0 ms / 1.00 ms");
     assert.match(cell.title, /Reported RTT: 10.0 ms/);
     assert.match(cell.title, /Measured 1.0 s ago/);
   }

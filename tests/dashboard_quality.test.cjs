@@ -415,7 +415,7 @@ function peerEvidenceHarness() {
   const names = [
     "asObject", "finiteNumber", "metricAvailable", "formatOptionalMetric",
     "formatDuration", "formatRtt", "formatRttMicros", "formatObservedLatency", "formatObservedLatencyMicros", "titleCase", "peerRoundTripEvidence",
-    "pathRoundTripReading", "reportedRoundTripReading", "pathRoundTripCell", "localPathSortValue", "peerPathSortValue",
+    "pathRoundTripReading", "reportedRoundTripSource", "reportedRoundTripReading", "pathRoundTripCell", "localPathSortValue", "peerPathSortValue",
     "formatDiagnosticMetric", "unsignedBigInt", "formatBigQuantity",
     "formatPpm", "formatCount", "formatBytes", "formatBitRate",
     "directionLabel", "carrierLabel", "formatQualitySerialization", "nativeQualityCell", "nativeRateCell"
@@ -426,13 +426,13 @@ function peerEvidenceHarness() {
 
 test("link RTT never substitutes native or reported carrier readings", () => {
   const h = peerEvidenceHarness();
-  for (const source of ["native_carrier", "mpp_feedback", "local_sender", "peer_advisory"]) {
+  for (const source of ["native_carrier", "mpp_feedback", "local_sender"]) {
     const path = { srtt_ms: 127, latency_source: source };
     assert.equal(h.peerRoundTripEvidence(path, 0), null);
     const cell = h.pathRoundTripCell(path, false, 0, false);
     assert.equal(cell.children.length, 2);
     assert.equal(cell.children[0].text, "-");
-    assert.equal(cell.children[1].text, "-");
+    assert.equal(cell.children[1].text, "127 ms / -");
     assert.match(cell.title, /Reported RTT: 127 ms/);
     assert.equal(h.localPathSortValue("latency", { path }), null);
   }
@@ -445,12 +445,25 @@ test("link RTT never substitutes native or reported carrier readings", () => {
   const remote = h.pathRoundTripCell(path, false, 0, true);
   assert.equal(remote.children.length, 2);
   assert.equal(remote.children[0].text, "-");
-  assert.equal(remote.children[1].text, "2.50 ms / 0.90 ms");
+  assert.equal(remote.children[1].text, "18.2 ms / 2.50 ms");
   assert.match(remote.title, /Reported RTT: 18.2 ms/);
-  assert.match(remote.title, /Reported RTT variation \/ jitter: 2.50 ms \/ 0.90 ms/);
+  assert.match(remote.title, /RTT variation: 2.50 ms/);
   assert.equal(h.peerPathSortValue("latency", { path }), null);
   for (const value of [null, undefined, 0, -1, NaN, Infinity, "18200"]) {
     assert.equal(h.pathRoundTripCell({ srtt_us: value }, false, 0, true).children[0].text, "-");
+  }
+});
+
+test("local latency rejects peer-reported timing and priors without hiding its MPP observation", () => {
+  const h = peerEvidenceHarness();
+  for (const source of ["peer_advisory", "peer_hint", "configured_prior", "scheduler_default", "startup_prior", "unknown", undefined]) {
+    const path = {
+      srtt_ms: 127, jitter_ms: 3, latency_source: source,
+      peer_round_trip: { rtt_ms: 160, sample_age_ms: 0, source: "heartbeat" }
+    };
+    const cell = h.pathRoundTripCell(path, false, 0, false);
+    assert.deepEqual(Array.from(cell.children, child => child.text), ["160 ms", "- / -"], source);
+    assert.equal(h.localPathSortValue("latency", { path }), 160);
   }
 });
 
@@ -462,7 +475,7 @@ test("native RTT cannot replace an explicit slow peer observation", () => {
   };
   const cell = h.pathRoundTripCell(path, false, 2000, false);
   assert.equal(cell.children[0].text, "160 ms");
-  assert.deepEqual(Array.from(cell.children, child => child.text), ["160 ms", "0.02 ms"]);
+  assert.deepEqual(Array.from(cell.children, child => child.text), ["160 ms", "0.10 ms / 0.02 ms"]);
   assert.match(cell.title, /Reported RTT: 0.10 ms/);
   assert.match(cell.title, /Measured 3.0 s ago/);
   assert.match(cell.title, /not application target latency/);
@@ -472,15 +485,15 @@ test("native RTT cannot replace an explicit slow peer observation", () => {
   assert.equal(h.peerRoundTripEvidence(path, 8000).rttMs, 160);
 });
 
-test("peer rows retain visible variance and jitter while rendering and sorting MPP RTT", () => {
+test("peer rows show native RTT and one variation below the MPP RTT", () => {
   const h = peerEvidenceHarness();
   const path = {
     srtt_us: 10000, rttvar_us: 1000, jitter_us: 500, latency_source: "peer_advisory",
     peer_round_trip: { rtt_ms: 160, sample_age_ms: 1000, source: "heartbeat" }
   };
   const cell = h.pathRoundTripCell(path, false, 2000, true);
-  assert.deepEqual(Array.from(cell.children, child => child.text), ["160 ms", "1.00 ms / 0.50 ms"]);
-  assert.match(cell.title, /not variation of the MPP link sample/);
+  assert.deepEqual(Array.from(cell.children, child => child.text), ["160 ms", "10.0 ms / 1.00 ms"]);
+  assert.match(cell.title, /not the MPP link sample/);
   assert.match(cell.title, /Measured at this endpoint/);
   assert.match(cell.title, /Measured 3.0 s ago/);
   assert.match(cell.title, /Reported RTT: 10.0 ms/);
@@ -488,6 +501,24 @@ test("peer rows retain visible variance and jitter while rendering and sorting M
   path.srtt_us = 100;
   assert.equal(h.pathRoundTripCell(path, false, 6000, true).children[0].text, "160 ms");
   assert.match(h.pathRoundTripCell(path, false, 6000, true).title, /Measured 7.0 s ago/);
+});
+
+test("both tables display each available latency independently, including zero variation", () => {
+  const h = peerEvidenceHarness();
+  for (const remote of [false, true]) {
+    const path = remote
+      ? { srtt_us: 10000, rttvar_us: 0, jitter_us: 0, latency_source: "peer_advisory" }
+      : { srtt_ms: 10, jitter_ms: 0, latency_source: "native_carrier" };
+    const values = () => Array.from(h.pathRoundTripCell(path, false, 0, remote).children, child => child.text);
+    assert.deepEqual(values(), ["-", "10.0 ms / 0.00 ms"]);
+    path.peer_round_trip = { rtt_ms: 160, sample_age_ms: 0, source: "heartbeat" };
+    path[remote ? "rttvar_us" : "jitter_ms"] = null;
+    assert.deepEqual(values(), ["160 ms", "10.0 ms / -"]);
+    path[remote ? "srtt_us" : "srtt_ms"] = null;
+    assert.deepEqual(values(), ["160 ms", "- / -"]);
+    path[remote ? "rttvar_us" : "jitter_ms"] = remote ? 1000 : 1;
+    assert.deepEqual(values(), ["160 ms", "- / 1.00 ms"]);
+  }
 });
 
 test("invalid or unscoped samples stay unknown and do not affect RTT sorting", () => {
@@ -514,7 +545,7 @@ test("stale RTT keeps its value and independently aged sample", () => {
   };
   const stale = h.pathRoundTripCell(path, true, 1000, false);
   assert.equal(stale.children[0].text, "~160 ms");
-  assert.deepEqual(Array.from(stale.children, child => child.text), ["~160 ms", "~0.02 ms"]);
+  assert.deepEqual(Array.from(stale.children, child => child.text), ["~160 ms", "~0.10 ms / ~0.02 ms"]);
   assert.match(stale.title, /Measured 1m 1s ago/);
   assert.match(stale.title, /Stale snapshot/);
   assert.equal(h.pathRoundTripCell(path, false, 0, true).children[0].text, "160 ms");

@@ -1020,10 +1020,17 @@
     return peerRoundTripEvidence(path, residenceMs);
   }
 
+  function reportedRoundTripSource(path, remote) {
+    if (remote) return "peer_advisory";
+    // Local status can include a peer hint before the server has local metrics.
+    // Neither that hint nor a configured prior is a local timing observation.
+    return ["native_carrier", "mpp_feedback", "local_sender"].includes(path.latency_source)
+      ? path.latency_source : null;
+  }
+
   function reportedRoundTripReading(path, remote) {
-    const source = remote ? "peer_advisory" : path.latency_source;
-    // Keep the carrier/model reading separate. Configured priors are not samples.
-    if (!["native_carrier", "mpp_feedback", "local_sender", "peer_advisory"].includes(source)) return null;
+    const source = reportedRoundTripSource(path, remote);
+    if (!source) return null;
     const value = remote ? path.srtt_us : path.srtt_ms;
     if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
     return { rttMs: remote ? value / 1000 : value, ageMs: null, source: source,
@@ -1031,35 +1038,35 @@
   }
 
   function pathRoundTripCell(path, snapshotStale, residenceMs, remote) {
-    // Keep the original numeric layout: link RTT, then carrier/model variation.
-    // Source corrections belong in the values and details, not new row labels.
+    // Same three numeric slots on both tables: MPP RTT, then carrier RTT / RTT
+    // variation. Missing observations never hide another available reading.
     const cell = createElement("div");
     const reading = pathRoundTripReading(path, residenceMs);
     const reported = reportedRoundTripReading(path, remote);
     const reportedValue = formatOptionalMetric(reported ? reported.rttMs : null, formatRtt, snapshotStale);
+    const variation = reportedRoundTripSource(path, remote)
+      ? (remote ? path.rttvar_us : path.jitter_ms) : null;
+    const variationValue = formatOptionalMetric(
+      typeof variation === "number" && Number.isFinite(variation) && variation >= 0 ? variation : null,
+      remote ? formatObservedLatencyMicros : formatObservedLatency, snapshotStale);
     cell.append(createElement("span", "cell-primary",
       formatOptionalMetric(reading ? reading.rttMs : null, formatRtt, snapshotStale)));
-    cell.append(createElement("span", "cell-secondary", remote
-      ? formatOptionalMetric(path.rttvar_us, formatObservedLatencyMicros, snapshotStale) +
-        " / " + formatOptionalMetric(path.jitter_us, formatObservedLatencyMicros, snapshotStale)
-      : formatOptionalMetric(path.jitter_ms, formatObservedLatency, snapshotStale)));
+    cell.append(createElement("span", "cell-secondary", reportedValue + " / " + variationValue));
     const details = reading ? [
       "MPP link round trip (" + titleCase(reading.source) + ")",
       "Measured at this endpoint on the same authenticated carrier",
       "Measured " + formatDuration(reading.ageMs) + " ago",
       "Includes protocol processing and queues; not application target latency",
-      "Peer sample age is independent of native traffic counters"
+      "MPP sample age is independent of native traffic counters"
     ] : ["No MPP link RTT measurement available"];
     details.push(
       "Reported source: " + titleCase(path.latency_source || "unknown"),
       "Reported RTT: " + reportedValue,
-      remote ? "Remote carrier/model reading; not a separately timed MPP exchange" : "Local carrier/model reading; separate from MPP link timing",
+      remote ? "Remote carrier/model reading; not a separately timed MPP exchange" : "Local carrier/model reading; peer reports and configured priors are excluded",
       "Native TCP timing reaches the TCP peer, which may be an intermediate proxy",
-      "Secondary values describe carrier/model timing, not variation of the MPP link sample",
-      remote ? "Reported RTT variation / jitter: " +
-        formatOptionalMetric(path.rttvar_us, formatObservedLatencyMicros, snapshotStale) + " / " +
-        formatOptionalMetric(path.jitter_us, formatObservedLatencyMicros, snapshotStale)
-        : "Carrier/model RTT variation: " + formatOptionalMetric(path.jitter_ms, formatObservedLatency, snapshotStale),
+      "Second line: carrier/model RTT / RTT variation",
+      "RTT variation: " + variationValue,
+      "This variation belongs to the carrier/model RTT, not the MPP link sample",
       "RTT variation is not packet jitter"
     );
     if (snapshotStale) details.push("Stale snapshot");

@@ -1001,16 +1001,29 @@ Retained estimates and pacing values remain visible after their three-PTO freshn
 prefixed with `~`; effective sample age includes time the management snapshot
 has resided in the browser. RTT, loss, queue, flight, and other instantaneous
 snapshot fields use API-result residence instead of the age of the most recent
-delivery sample. **Latency** in both local and peer tables shows the last locally
-timed authenticated same-carrier readiness, PathProof, or heartbeat exchange.
-Its details retain the source and sample age, including browser residence. It
-includes protocol service and queueing, not target latency. Native TCP RTT can
-end at a terminating relay; native or reported carrier/model RTT remains in the
-details. The second line shows carrier/model RTT variation
-(local rows) or reported RTT variation / jitter (peer rows). These values are
-not variance of the MPP exchange sample. Neither the carrier RTT nor a
-configured prior substitutes for a missing link measurement: the primary value
-then stays `-`, and sorting uses only observed link RTT.
+delivery sample. **Latency** uses the same three values in local and peer tables:
+MPP link RTT on the first line, then native/reported RTT / RTT variation on the
+second. Each available value displays independently; missing observations stay
+`-`, and zero variation is a valid reading. The duplicate jitter field is not
+shown as a separate measurement.
+
+MPP link RTT is the last locally timed authenticated same-carrier readiness,
+PathProof, or heartbeat exchange. Details retain its source and sample age,
+including browser residence. It includes protocol service and queueing, not
+target latency. Native TCP RTT can end at a terminating relay. The second-line
+variation belongs to the native/reported carrier timing, not the MPP sample.
+Neither the carrier RTT nor a configured prior substitutes for a missing link
+measurement; sorting uses only observed link RTT.
+
+Local rows, including **Path health and capacity**, read `paths` from
+`GET /api/v4/status` independently of peer diagnostics. Their `peer_round_trip`
+field means a round trip **to** the peer measured by this endpoint's carrier
+owner; it is not an RTT reported by the peer. Their second line uses local
+TCP/QUIC carrier measurements or explicitly marked local model evidence
+(`native_carrier`, `mpp_feedback`, `local_sender`). A server status can contain
+`peer_advisory` metrics before local metrics exist; the local latency cell
+excludes both that RTT and its variation, along with configured priors. Each
+unavailable local value stays `-`, even when peer diagnostics have a value.
 
 Peer-result `peer_round_trip` is endpoint-local diagnostic metadata, not a field
 reported by the remote peer. At an explicit diagnostic request, the endpoint

@@ -10,10 +10,15 @@ use crate::runtime::path::commands::{
     ClientTcpOpenedDatagramAttachment, ReliablePathCommand, ReliablePathCommandSender,
 };
 use crate::runtime::path::received::{InputInbox, ReceivedPathFrame};
+use crate::runtime::ready_queue::{ReadyMembership, ReadyQueue};
 use crate::runtime::recent_ids::RecentIdCache;
 use crate::scheduler::PathSnapshot;
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll, Waker};
 use tokio::sync::{mpsc, oneshot};
 
 static NEXT_CLIENT_TCP_DATAGRAM_ATTACHMENT_ID: AtomicU64 = AtomicU64::new(1);
@@ -351,12 +356,22 @@ struct ClientTcpDatagramAttachmentRoute {
 struct ClientTcpDatagramFlowRoute {
     attachment_id: u64,
     target: TargetAddr,
+    pending_close: Option<Box<PendingDatagramClose>>,
+}
+
+struct PendingDatagramClose {
+    // Cancel exact readiness before dropping its capacity wait. A stale waker
+    // owns no route and cannot enqueue work for a replacement with the same ID.
+    ready: ReadyMembership<DatagramFlowId>,
+    send: Pin<Box<dyn Future<Output = bool> + Send>>,
 }
 
 pub(in crate::runtime::path::tcp) struct ClientTcpDatagramState {
     attachments: HashMap<u64, ClientTcpDatagramAttachmentRoute>,
     flows: HashMap<DatagramFlowId, ClientTcpDatagramFlowRoute>,
     closed_flows: RecentIdCache<DatagramFlowId>,
+    close_ready: Arc<ReadyQueue<DatagramFlowId>>,
+    pending_close_count: usize,
     flow_limit: usize,
 }
 
@@ -366,6 +381,8 @@ impl ClientTcpDatagramState {
             attachments: HashMap::new(),
             flows: HashMap::new(),
             closed_flows: RecentIdCache::new(closed_flow_limit),
+            close_ready: Arc::new(ReadyQueue::default()),
+            pending_close_count: 0,
             flow_limit: flow_limit.max(1),
         }
     }
@@ -411,6 +428,9 @@ impl ClientTcpDatagramState {
             return Err(RuntimeError::ReliablePathSessionClosed);
         }
         if let Some(flow) = self.flows.get(&flow_id) {
+            if flow.pending_close.is_some() {
+                return Err(RuntimeError::ReliablePathSessionClosed);
+            }
             return if flow.attachment_id == attachment_id && flow.target == *target {
                 Ok(false)
             } else {
@@ -438,6 +458,7 @@ impl ClientTcpDatagramState {
             ClientTcpDatagramFlowRoute {
                 attachment_id,
                 target,
+                pending_close: None,
             },
         );
     }
@@ -458,14 +479,81 @@ impl ClientTcpDatagramState {
             }
         };
         match self.flows.get(&flow_id) {
-            Some(flow) if flow.attachment_id == attachment_id => Ok(()),
+            Some(flow) if flow.attachment_id == attachment_id && flow.pending_close.is_none() => {
+                Ok(())
+            }
             _ => Err(RuntimeError::ReliablePathSessionClosed),
         }
     }
 
     pub(in crate::runtime::path::tcp) fn commit_close_flow(&mut self, flow_id: DatagramFlowId) {
-        self.flows.remove(&flow_id);
+        if let Some(flow) = self.flows.remove(&flow_id)
+            && flow.pending_close.is_some()
+        {
+            self.pending_close_count -= 1;
+        }
         self.closed_flows.insert(flow_id);
+    }
+
+    /// Closing routes retain their existing flow slot until the bounded inbox
+    /// accepts the terminal event. Only capacity/closure wakes are polled; this
+    /// never waits inside the shared carrier's ordinary input handler.
+    pub(in crate::runtime::path::tcp) fn poll_closes(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        // Maintain this count at route mutation, avoiding readiness locking or
+        // a flow scan on every healthy carrier event when no close is waiting.
+        if self.pending_close_count == 0 {
+            return Poll::Pending;
+        }
+        self.close_ready.register(cx.waker());
+        // A cooperative channel wait may self-wake while returning Pending.
+        // Poll only the ready set present on entry, so it cannot monopolize a
+        // carrier turn by immediately reentering its own freshly queued key.
+        let ready_count = self.close_ready.len();
+        for _ in 0..ready_count {
+            let Some(key) = self.close_ready.pop() else {
+                break;
+            };
+            let flow_id = key.key();
+            let Some(flow) = self.flows.get_mut(&flow_id) else {
+                continue;
+            };
+            let Some(close) = &mut flow.pending_close else {
+                continue;
+            };
+            if !close.ready.matches(&key) {
+                continue;
+            }
+            let waker = Waker::from(key);
+            let mut child = Context::from_waker(&waker);
+            if let Poll::Ready(sent) = close.send.as_mut().poll(&mut child) {
+                let attachment_id = flow.attachment_id;
+                if sent {
+                    self.commit_close_flow(flow_id);
+                } else {
+                    // The entire attachment receiver is gone, so every route
+                    // belonging to that receiver has lost its consumer.
+                    self.remove_attachment(attachment_id);
+                }
+                return Poll::Ready(());
+            }
+        }
+        Poll::Pending
+    }
+
+    /// Preserve already-observed terminal delivery while a native write waits.
+    /// The operation stays pinned across wakes; no partial write is canceled.
+    pub(in crate::runtime::path::tcp) async fn drive_closes_until<F: Future>(
+        &mut self,
+        operation: F,
+    ) -> F::Output {
+        tokio::pin!(operation);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut operation => return result,
+                _ = std::future::poll_fn(|cx| self.poll_closes(cx)) => {}
+            }
+        }
     }
 
     pub(in crate::runtime::path::tcp) fn route_inbound(
@@ -495,6 +583,11 @@ impl ClientTcpDatagramState {
                 Err(RuntimeError::Protocol("unknown TCP datagram flow"))
             };
         };
+        if route.pending_close.is_some() {
+            // Terminal authority is already known; neither duplicate closes
+            // nor late input may create work behind this exact close.
+            return Ok(());
+        }
         let attachment_id = route.attachment_id;
         let Some(attachment) = self.attachments.get(&attachment_id) else {
             return Err(RuntimeError::Protocol(
@@ -521,6 +614,27 @@ impl ClientTcpDatagramState {
                     }
                 }
                 false
+            }
+            Err(mpsc::error::TrySendError::Full(_)) if terminal => {
+                let frames = attachment.frames.clone();
+                let received_at = tokio::time::Instant::now();
+                let close = PendingDatagramClose {
+                    ready: self.close_ready.insert(flow_id),
+                    send: Box::pin(async move {
+                        frames
+                            .send(Ok(ClientTcpDatagramInbound { frame, received_at }))
+                            .await
+                            .is_ok()
+                    }),
+                };
+                self.flows
+                    .get_mut(&flow_id)
+                    .expect("exact closing route")
+                    .pending_close = Some(Box::new(close));
+                self.pending_close_count += 1;
+                // Keep this slot charged. Custody has not yet reached the
+                // receiver, so removing the route here would lose its wake.
+                return Ok(());
             }
             Err(mpsc::error::TrySendError::Full(_)) => false,
             Err(mpsc::error::TrySendError::Closed(_)) => true,
@@ -557,13 +671,13 @@ impl ClientTcpDatagramState {
         self.attachments.remove(&attachment_id);
         let flow_ids = self.attachment_flow_ids(attachment_id);
         for flow_id in flow_ids {
-            self.flows.remove(&flow_id);
-            self.closed_flows.insert(flow_id);
+            self.commit_close_flow(flow_id);
         }
     }
 
     pub(in crate::runtime::path::tcp) fn clear(&mut self) {
         self.flows.clear();
+        self.pending_close_count = 0;
         for (_, mut attachment) in self.attachments.drain() {
             if let Some(failure) = attachment.failure.take() {
                 let _ = failure.send(());

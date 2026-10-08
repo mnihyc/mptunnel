@@ -192,7 +192,6 @@ impl<K: Copy> ReadyQueue<K> {
         // needed. Release only metadata/backing storage here, outside the fence.
         drop(slots);
     }
-    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.state.lock().expect("child ready queue").queued
     }

@@ -160,6 +160,92 @@ async fn settle_actors(context: &ClientPathContext) {
     .expect("all real carrier actor owners settle");
 }
 
+#[tokio::test]
+async fn tcp_datagram_close_after_full_inbox_keeps_carrier_and_sibling_usable() {
+    use crate::protocol::DatagramFlowId;
+    use crate::runtime::path::received::ReceivedPathFrame;
+    let Fixture { context, mut peers } = Fixture::new_with_path_count(1).await;
+    let mut peer = peers.pop().unwrap();
+    let session = &context.tcp_sessions[0];
+    let instance = session.connection_instance_id();
+    let deadline = tokio::time::Instant::now() + PEER_GUARD;
+    let mut attachment = session.open_datagram_attachment(deadline, 1).await.unwrap();
+    for flow_id in [DatagramFlowId(1), DatagramFlowId(2)] {
+        attachment
+            .open_flow(
+                flow_id,
+                TargetAddr::Ip(([127, 0, 0, 1], 53).into()),
+                deadline,
+            )
+            .await
+            .unwrap();
+        loop {
+            match tokio::time::timeout(PEER_GUARD, peer.read_frame())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                Frame::OpenDatagramFlow { flow_id: id, .. } => {
+                    assert_eq!(id, flow_id);
+                    break;
+                }
+                Frame::PathMetrics { .. } | Frame::PathProofData { .. } | Frame::Pong { .. } => {}
+                Frame::Ping { nonce } => {
+                    peer.write_frame(&Frame::Pong { nonce }).await.unwrap();
+                    peer.flush().await.unwrap();
+                }
+                frame => panic!("unexpected flow-open frame: {frame:?}"),
+            }
+        }
+    }
+    let feedback = Frame::DatagramFeedback {
+        flow_id: DatagramFlowId(2),
+        received: vec![],
+    };
+    peer.write_frame(&feedback).await.unwrap();
+    peer.write_frame(&Frame::DatagramClose {
+        flow_id: DatagramFlowId(1),
+    })
+    .await
+    .unwrap();
+    // Pong joins actual actor processing of both preceding wire frames. The
+    // consumer has not polled its one-slot inbox, so close meets real pressure.
+    tokio::time::timeout(PEER_GUARD, routed(&mut peer, 301))
+        .await
+        .unwrap();
+    assert!(matches!(
+        attachment.next_frame().await.unwrap().frame,
+        ReceivedPathFrame::Frame(Frame::DatagramFeedback {
+            flow_id: DatagramFlowId(2),
+            ..
+        })
+    ));
+    let close = tokio::time::timeout(PEER_GUARD, attachment.next_frame())
+        .await
+        .expect("actual carrier actor resumes the retained close on capacity")
+        .unwrap();
+    assert!(matches!(
+        close.frame,
+        ReceivedPathFrame::Frame(Frame::DatagramClose {
+            flow_id: DatagramFlowId(1)
+        })
+    ));
+    peer.write_frame(&feedback).await.unwrap();
+    tokio::time::timeout(PEER_GUARD, routed(&mut peer, 302))
+        .await
+        .unwrap();
+    assert!(matches!(
+        attachment.next_frame().await.unwrap().frame,
+        ReceivedPathFrame::Frame(Frame::DatagramFeedback {
+            flow_id: DatagramFlowId(2),
+            ..
+        })
+    ));
+    assert_eq!(session.connection_instance_id(), instance);
+    drop(attachment);
+    settle_actors(&context).await;
+}
+
 async fn retained_race(original_wins: bool) {
     let Fixture { context, peers } = Fixture::new().await;
     let identities: Vec<_> = context

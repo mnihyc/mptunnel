@@ -2028,6 +2028,14 @@ MPP protocol validation, or native carrier failure handling. A successfully
 published local `DGRAM_CLOSE` retires only its exact attachment's route; late
 frames for that closed route are handled by bounded closed-flow history.
 
+An authenticated incoming `DGRAM_CLOSE` is terminal control, not droppable UDP
+payload. If the local attachment inbox is full, the TCP client MUST retain the
+close under that flow's existing admission limit until the inbox accepts it or
+the attachment is canceled. Closing flows admit no new traffic. Capacity wakes
+resume terminal delivery without blocking unrelated carrier work; delivery into
+the inbox preserves its already-queued prefix and transfers custody to that
+bounded inbox. Native carrier failure retains its ordinary terminal authority.
+
 Datagram IDs are directional and monotonic within a flow. The full identity is
 `(session_id, flow_id, direction, datagram_id)`. Direction is implicit in
 authenticated frame travel. Equal numeric IDs in opposite directions are

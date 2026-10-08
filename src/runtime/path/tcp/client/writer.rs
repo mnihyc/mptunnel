@@ -575,8 +575,12 @@ async fn commit_client_tcp_frame_transaction_interlocked(
         frames.push(marker);
     }
     if deferred_frame.is_some() {
-        connection.carrier.writer.write_frames(frames).await?;
-        connection.carrier.writer.flush().await?;
+        datagrams
+            .drive_closes_until(async {
+                connection.carrier.writer.write_frames(frames).await?;
+                connection.carrier.writer.flush().await
+            })
+            .await?;
     } else {
         let commit = async {
             connection.carrier.writer.write_frames(frames).await?;
@@ -602,6 +606,7 @@ async fn commit_client_tcp_frame_transaction_interlocked(
                     }
                     routed_frames = routed_frames.saturating_add(1);
                 }
+                _ = std::future::poll_fn(|cx| datagrams.poll_closes(cx)) => {}
                 incoming = connection.carrier.frames.recv_received(), if deferred_frame.is_none() && mailbox.is_none() => {
                     match incoming {
                         Some(Ok(frame)) => match try_route_client_tcp_frame_during_write_for_session(
@@ -770,6 +775,7 @@ async fn client_write_tcp_capacity_probe_interlocked(
                 }
                 routed_frames = routed_frames.saturating_add(1);
             }
+            _ = std::future::poll_fn(|cx| datagrams.poll_closes(cx)) => {}
             incoming = connection.carrier.frames.recv_received(), if reader_open && mailbox.is_none() => {
                 let frame = match incoming {
                     Some(Ok(frame)) => frame,
@@ -1135,6 +1141,10 @@ async fn handle_connected_client_tcp_command(
                     flow_id,
                     target: target.clone(),
                 };
+                // Keep validation -> OPEN publication -> route commitment one
+                // actor transaction. Driving a failed older close here could
+                // remove this attachment before commit_open_flow, resurrecting
+                // a route without its consumer. No inbound work runs here.
                 connection.carrier.writer.write_frame(&frame).await?;
                 connection.carrier.writer.flush().await?;
                 connection.path_proofs.record_sent_frame(&frame);
@@ -1165,8 +1175,12 @@ async fn handle_connected_client_tcp_command(
                     return Ok(());
                 }
             };
-            connection.carrier.writer.write_frame(&frame).await?;
-            connection.carrier.writer.flush().await?;
+            datagrams
+                .drive_closes_until(async {
+                    connection.carrier.writer.write_frame(&frame).await?;
+                    connection.carrier.writer.flush().await
+                })
+                .await?;
             connection.path_proofs.record_sent_frame(&frame);
             if let Frame::DatagramClose { flow_id } = &frame {
                 // Only successful native publication retires this route. Late
@@ -1183,14 +1197,19 @@ async fn handle_connected_client_tcp_command(
         } => {
             let flow_ids = datagrams.attachment_flow_ids(attachment_id);
             let wrote_close = !flow_ids.is_empty();
-            for flow_id in flow_ids {
-                let frame = Frame::DatagramClose { flow_id };
-                connection.carrier.writer.write_frame(&frame).await?;
-                connection.path_proofs.record_sent_frame(&frame);
-            }
-            if wrote_close {
-                connection.carrier.writer.flush().await?;
-            }
+            datagrams
+                .drive_closes_until(async {
+                    for flow_id in flow_ids {
+                        let frame = Frame::DatagramClose { flow_id };
+                        connection.carrier.writer.write_frame(&frame).await?;
+                        connection.path_proofs.record_sent_frame(&frame);
+                    }
+                    if wrote_close {
+                        connection.carrier.writer.flush().await?;
+                    }
+                    Ok::<(), RuntimeError>(())
+                })
+                .await?;
             datagrams.remove_attachment(attachment_id);
             if let Some(response) = response {
                 let _ = response.send(Ok(()));

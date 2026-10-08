@@ -8,6 +8,101 @@ use crate::runtime::path::commands::{ReliablePathCommand, reliable_path_command_
 use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
 
+#[tokio::test(start_paused = true)]
+async fn inbound_close_survives_a_full_queue_without_closing_its_sibling() {
+    use super::ClientTcpDatagramAttachment;
+    use crate::model::path::CarrierPathInstanceId;
+    use crate::runtime::path::received::ReceivedPathFrame;
+
+    for fill_queue in [false, true] {
+        let mut state = ClientTcpDatagramState::new(2, 4);
+        let (frames, receiver) = mpsc::channel(1);
+        let (failure, failed) = oneshot::channel();
+        state.attach(7, frames, failure, 1024).unwrap();
+        for flow in [DatagramFlowId(1), DatagramFlowId(2)] {
+            state.commit_open_flow(7, flow, TargetAddr::Ip("127.0.0.1:53".parse().unwrap()));
+        }
+        let (commands, _commands_rx) = reliable_path_command_channels(1);
+        let mut attachment = ClientTcpDatagramAttachment::new(
+            7,
+            CarrierPathInstanceId::from_raw(1),
+            crate::scheduler::PathSnapshot::new(
+                crate::protocol::PathId(0),
+                crate::protocol::UnderlayProtocol::Tcp,
+                10.0,
+                1_000_000.0,
+            ),
+            commands,
+            receiver,
+            failed,
+        );
+        let feedback = || Frame::DatagramFeedback {
+            flow_id: DatagramFlowId(2),
+            received: vec![],
+        };
+        if fill_queue {
+            state
+                .route_inbound(ReceivedPathFrame::Frame(feedback()))
+                .unwrap();
+        }
+        state
+            .route_inbound(ReceivedPathFrame::Frame(Frame::DatagramClose {
+                flow_id: DatagramFlowId(1),
+            }))
+            .unwrap();
+        state.validate_outbound(7, &feedback()).unwrap();
+        assert!(
+            state
+                .validate_outbound(
+                    7,
+                    &Frame::DatagramClose {
+                        flow_id: DatagramFlowId(1)
+                    }
+                )
+                .is_err()
+        );
+        if fill_queue {
+            assert!(futures::poll!(std::future::poll_fn(|cx| state.poll_closes(cx))).is_pending());
+            assert!(matches!(
+                attachment.next_frame().await.unwrap().frame,
+                ReceivedPathFrame::Frame(Frame::DatagramFeedback {
+                    flow_id: DatagramFlowId(2),
+                    ..
+                })
+            ));
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                std::future::poll_fn(|cx| state.poll_closes(cx)),
+            )
+            .await
+            .expect("capacity wake completes exact close");
+        }
+        let close =
+            tokio::time::timeout(std::time::Duration::from_secs(1), attachment.next_frame())
+                .await
+                .expect("exact flow close must remain observable after the queued prefix")
+                .unwrap();
+        assert!(matches!(
+            close.frame,
+            ReceivedPathFrame::Frame(Frame::DatagramClose {
+                flow_id: DatagramFlowId(1)
+            })
+        ));
+        state
+            .route_inbound(ReceivedPathFrame::Frame(feedback()))
+            .unwrap();
+        assert!(matches!(
+            attachment.next_frame().await.unwrap().frame,
+            ReceivedPathFrame::Frame(Frame::DatagramFeedback {
+                flow_id: DatagramFlowId(2),
+                ..
+            })
+        ));
+        let mut next = Box::pin(attachment.next_frame());
+        assert!(futures::poll!(&mut next).is_pending());
+    }
+}
+
 #[test]
 fn explicit_datagram_close_keeps_sibling_route_and_absorbs_late_feedback() {
     use crate::runtime::path::received::ReceivedPathFrame;
@@ -51,6 +146,316 @@ fn explicit_datagram_close_keeps_sibling_route_and_absorbs_late_feedback() {
         .route_inbound(ReceivedPathFrame::Frame(feedback(DatagramFlowId(2))))
         .unwrap();
     assert!(sibling_rx.try_recv().unwrap().is_ok());
+}
+
+#[test]
+fn pending_datagram_closes_keep_flow_credit_and_wake_on_real_capacity() {
+    use crate::runtime::path::received::ReceivedPathFrame;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::task::{Context, Wake, Waker};
+    struct CountWake(AtomicUsize);
+    impl Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let wake = Arc::new(CountWake(AtomicUsize::new(0)));
+    let waker = Waker::from(wake.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut state = ClientTcpDatagramState::new(2, 4);
+    let (frames, mut receiver) = mpsc::channel(1);
+    let (failure, _failed) = oneshot::channel();
+    state.attach(7, frames, failure, 1024).unwrap();
+    let target = TargetAddr::Ip("127.0.0.1:53".parse().unwrap());
+    for flow in [DatagramFlowId(1), DatagramFlowId(2)] {
+        state.commit_open_flow(7, flow, target.clone());
+    }
+    state
+        .route_inbound(ReceivedPathFrame::Frame(Frame::DatagramFeedback {
+            flow_id: DatagramFlowId(2),
+            received: vec![],
+        }))
+        .unwrap();
+    for id in [1, 1, 2, 2] {
+        state
+            .route_inbound(ReceivedPathFrame::Frame(Frame::DatagramClose {
+                flow_id: DatagramFlowId(id),
+            }))
+            .unwrap();
+    }
+    assert_eq!(
+        state.close_ready.len(),
+        2,
+        "duplicate close has no new custody"
+    );
+    assert_eq!(
+        state.flow_ids().len(),
+        2,
+        "undelivered terminals retain flow slots"
+    );
+    assert!(matches!(
+        state.validate_open_flow(7, DatagramFlowId(1), &target),
+        Err(RuntimeError::ReliablePathSessionClosed)
+    ));
+    assert!(matches!(
+        state.validate_open_flow(7, DatagramFlowId(3), &target),
+        Err(RuntimeError::Datagram(
+            crate::mux::datagram::DatagramError::FlowLimitExceeded { .. }
+        ))
+    ));
+    assert!(state.poll_closes(&mut cx).is_pending());
+    let before = wake.0.load(Ordering::Relaxed);
+    receiver.try_recv().unwrap().unwrap();
+    assert!(
+        wake.0.load(Ordering::Relaxed) > before,
+        "capacity wakes the actor"
+    );
+    assert!(state.poll_closes(&mut cx).is_ready());
+    assert!(matches!(
+        receiver.try_recv().unwrap().unwrap().frame,
+        ReceivedPathFrame::Frame(Frame::DatagramClose {
+            flow_id: DatagramFlowId(1)
+        })
+    ));
+    assert!(
+        state
+            .validate_open_flow(7, DatagramFlowId(3), &target)
+            .unwrap()
+    );
+    state.commit_open_flow(7, DatagramFlowId(3), target);
+    assert!(state.poll_closes(&mut cx).is_ready());
+    assert!(matches!(
+        receiver.try_recv().unwrap().unwrap().frame,
+        ReceivedPathFrame::Frame(Frame::DatagramClose {
+            flow_id: DatagramFlowId(2)
+        })
+    ));
+    state
+        .validate_outbound(
+            7,
+            &Frame::DatagramClose {
+                flow_id: DatagramFlowId(3),
+            },
+        )
+        .unwrap();
+    assert_eq!(state.flow_ids(), vec![DatagramFlowId(3)]);
+    assert!(state.poll_closes(&mut cx).is_pending());
+}
+
+#[test]
+fn pending_datagram_close_cancellation_cannot_wake_a_replacement_route() {
+    use crate::runtime::path::received::ReceivedPathFrame;
+    let mut state = ClientTcpDatagramState::new(2, 4);
+    let (frames, mut receiver) = mpsc::channel(1);
+    let (failure, _failed) = oneshot::channel();
+    state.attach(7, frames, failure, 1024).unwrap();
+    let target = TargetAddr::Ip("127.0.0.1:53".parse().unwrap());
+    let flow_id = DatagramFlowId(1);
+    state.commit_open_flow(7, flow_id, target.clone());
+    let feedback = || Frame::DatagramFeedback {
+        flow_id,
+        received: vec![],
+    };
+    state
+        .route_inbound(ReceivedPathFrame::Frame(feedback()))
+        .unwrap();
+    state
+        .route_inbound(ReceivedPathFrame::Frame(Frame::DatagramClose { flow_id }))
+        .unwrap();
+    let stale = std::task::Waker::from(
+        state.flows[&flow_id]
+            .pending_close
+            .as_ref()
+            .unwrap()
+            .ready
+            .handle()
+            .clone(),
+    );
+    let waker = futures::task::noop_waker();
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(state.poll_closes(&mut cx).is_pending());
+    state.remove_attachment(7);
+    let (frames, mut replacement) = mpsc::channel(1);
+    let (failure, _failed_replacement) = oneshot::channel();
+    state.attach(8, frames, failure, 1024).unwrap();
+    state.commit_open_flow(8, flow_id, target);
+    receiver.try_recv().unwrap().unwrap();
+    stale.wake_by_ref();
+    assert_eq!(
+        state.close_ready.len(),
+        0,
+        "retired membership cannot reenter by numeric ID"
+    );
+    assert!(state.poll_closes(&mut cx).is_pending());
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(mpsc::error::TryRecvError::Disconnected)
+    ));
+    state
+        .route_inbound(ReceivedPathFrame::Frame(feedback()))
+        .unwrap();
+    assert!(matches!(
+        replacement.try_recv().unwrap().unwrap().frame,
+        ReceivedPathFrame::Frame(Frame::DatagramFeedback { .. })
+    ));
+}
+
+#[test]
+fn pending_datagram_close_receiver_loss_and_native_failure_release_custody() {
+    use crate::runtime::path::received::ReceivedPathFrame;
+    for carrier_failure in [false, true] {
+        let mut state = ClientTcpDatagramState::new(2, 4);
+        let (frames, receiver) = mpsc::channel(1);
+        let (failure, mut failed) = oneshot::channel();
+        state.attach(7, frames, failure, 1024).unwrap();
+        let (frames, mut sibling) = mpsc::channel(1);
+        let (failure, mut sibling_failed) = oneshot::channel();
+        state.attach(8, frames, failure, 1024).unwrap();
+        let target = TargetAddr::Ip("127.0.0.1:53".parse().unwrap());
+        state.commit_open_flow(7, DatagramFlowId(1), target.clone());
+        state.commit_open_flow(8, DatagramFlowId(2), target);
+        let feedback = |id| Frame::DatagramFeedback {
+            flow_id: DatagramFlowId(id),
+            received: vec![],
+        };
+        state
+            .route_inbound(ReceivedPathFrame::Frame(feedback(1)))
+            .unwrap();
+        state
+            .route_inbound(ReceivedPathFrame::Frame(Frame::DatagramClose {
+                flow_id: DatagramFlowId(1),
+            }))
+            .unwrap();
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(state.poll_closes(&mut cx).is_pending());
+        if carrier_failure {
+            state.clear();
+            assert_eq!(failed.try_recv(), Ok(()));
+            assert_eq!(sibling_failed.try_recv(), Ok(()));
+            assert!(state.is_empty());
+        } else {
+            drop(receiver);
+            assert!(state.poll_closes(&mut cx).is_ready());
+            assert!(state.attachment_flow_ids(7).is_empty());
+            assert!(matches!(
+                failed.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ));
+            assert!(matches!(
+                sibling_failed.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            state
+                .route_inbound(ReceivedPathFrame::Frame(feedback(2)))
+                .unwrap();
+            assert!(sibling.try_recv().unwrap().is_ok());
+        }
+        assert_eq!(state.close_ready.len(), 0);
+        assert_eq!(state.pending_close_count, 0);
+        assert!(state.poll_closes(&mut cx).is_pending());
+    }
+}
+
+#[tokio::test]
+async fn pending_datagram_close_progress_does_not_cancel_a_held_native_operation() {
+    use crate::runtime::path::received::ReceivedPathFrame;
+    let mut state = ClientTcpDatagramState::new(2, 4);
+    let (frames, mut receiver) = mpsc::channel(1);
+    let (failure, _failed) = oneshot::channel();
+    state.attach(7, frames, failure, 1024).unwrap();
+    let flow_id = DatagramFlowId(1);
+    state.commit_open_flow(7, flow_id, TargetAddr::Ip("127.0.0.1:53".parse().unwrap()));
+    state
+        .route_inbound(ReceivedPathFrame::Frame(Frame::DatagramFeedback {
+            flow_id,
+            received: vec![],
+        }))
+        .unwrap();
+    state
+        .route_inbound(ReceivedPathFrame::Frame(Frame::DatagramClose { flow_id }))
+        .unwrap();
+    let (complete, operation) = oneshot::channel();
+    let mut held = Box::pin(state.drive_closes_until(operation));
+    assert!(futures::poll!(&mut held).is_pending());
+    receiver.try_recv().unwrap().unwrap();
+    assert!(
+        futures::poll!(&mut held).is_pending(),
+        "terminal progress does not complete the native write"
+    );
+    assert!(
+        !complete.is_closed(),
+        "terminal progress did not cancel write custody"
+    );
+    assert!(matches!(
+        receiver.try_recv().unwrap().unwrap().frame,
+        ReceivedPathFrame::Frame(Frame::DatagramClose {
+            flow_id: DatagramFlowId(1)
+        })
+    ));
+    complete.send(51).unwrap();
+    assert_eq!(held.await, Ok(51));
+    assert_eq!(state.pending_close_count, 0);
+}
+
+#[test]
+fn pending_datagram_close_self_wake_cannot_repoll_forever_in_one_turn() {
+    use crate::runtime::path::received::ReceivedPathFrame;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let mut state = ClientTcpDatagramState::new(2, 4);
+    let (frames, _receiver) = mpsc::channel(1);
+    let (failure, _failed) = oneshot::channel();
+    state.attach(7, frames, failure, 1024).unwrap();
+    let flow_id = DatagramFlowId(1);
+    state.commit_open_flow(7, flow_id, TargetAddr::Ip("127.0.0.1:53".parse().unwrap()));
+    state
+        .route_inbound(ReceivedPathFrame::Frame(Frame::DatagramFeedback {
+            flow_id,
+            received: vec![],
+        }))
+        .unwrap();
+    state
+        .route_inbound(ReceivedPathFrame::Frame(Frame::DatagramClose { flow_id }))
+        .unwrap();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let observed = polls.clone();
+    state
+        .flows
+        .get_mut(&flow_id)
+        .unwrap()
+        .pending_close
+        .as_mut()
+        .unwrap()
+        .send = Box::pin(std::future::poll_fn(move |cx| {
+        assert_eq!(
+            observed.fetch_add(1, Ordering::Relaxed),
+            0,
+            "self-wake must yield to its parent turn"
+        );
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    }));
+    let waker = futures::task::noop_waker();
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(state.poll_closes(&mut cx).is_pending());
+    assert_eq!(polls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        state.close_ready.len(),
+        1,
+        "wake remains armed for the next turn"
+    );
+    state.remove_attachment(7);
+    assert_eq!(state.close_ready.len(), 0);
+    assert_eq!(state.pending_close_count, 0);
 }
 
 #[test]

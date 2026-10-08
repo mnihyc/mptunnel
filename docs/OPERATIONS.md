@@ -1128,6 +1128,12 @@ Live-target and response-completion limits remain separate and unchanged.
 These are local queue bounds, not an aggregate process memory limit; many
 associations can each consume resources. Bursts beyond capacity still drop.
 
+Incoming TCP datagram close notifications survive a full attachment inbox.
+Their closing flows retain existing flow admission until notification handoff
+or cancellation; a stalled consumer can therefore delay new flow admission.
+This terminal handling does not increase payload queue limits or close sibling
+flows on a healthy shared carrier.
+
 The two datagram entry controls are positive per-flow counts. Replay history
 retains exact admitted identities per direction; the response cache retains
 server reverse identities and any replay payload. Its replay payload is also

@@ -673,6 +673,7 @@ async fn run_client_tcp_path_session_active(
                     }
                 }
             }
+            _ = std::future::poll_fn(|cx| state.datagrams.poll_closes(cx)) => {}
             frame = connection.carrier.frames.recv_received() => {
                 commands.withdraw_writer_ready();
                 match frame {
@@ -1222,7 +1223,9 @@ async fn drain_client_tcp_path(
         return Ok(());
     }
     loop {
-        let frame = connection.carrier.frames.recv_received().await;
+        let frame = datagrams
+            .drive_closes_until(connection.carrier.frames.recv_received())
+            .await;
         match frame {
             Some(Ok(frame)) => {
                 match apply_client_tcp_drain_frame(

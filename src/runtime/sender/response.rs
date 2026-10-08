@@ -9,6 +9,7 @@ mod dispatch;
 mod multipath;
 mod owner;
 mod prepared;
+mod refusal;
 mod scheduling;
 mod service;
 #[cfg(test)]

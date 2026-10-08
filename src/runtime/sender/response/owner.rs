@@ -14,6 +14,8 @@ struct Inner {
     state: Mutex<ResponseProductState>,
     binding: Arc<ResponseStreamBinding>,
     unlocked: Arc<Notify>,
+    #[cfg(test)]
+    writer_claims: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Clone)]
@@ -37,6 +39,8 @@ impl SharedResponseProduct {
             state: Mutex::new(state),
             binding,
             unlocked: Arc::new(Notify::new()),
+            #[cfg(test)]
+            writer_claims: std::sync::atomic::AtomicUsize::new(0),
         }))
     }
 
@@ -67,9 +71,20 @@ impl SharedResponseProduct {
 
     /// Every native writer access, including advisory reads, is nonblocking.
     pub(in crate::runtime) fn arm_claim(&self) -> ResponseProductClaimAttempt<'_> {
+        #[cfg(test)]
+        self.0
+            .writer_claims
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut wait = Box::pin(self.0.unlocked.clone().notified_owned());
         wait.as_mut().enable();
         ResponseProductClaimAttempt { owner: self, wait }
+    }
+
+    #[cfg(test)]
+    pub(super) fn writer_claims_for_test(&self) -> usize {
+        self.0
+            .writer_claims
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

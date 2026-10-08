@@ -175,4 +175,4 @@ impl NativeCommitmentBarrier {
 
 #[cfg(test)]
 #[path = "tests_native_commitment.rs"]
-mod tests;
+pub(in crate::runtime) mod tests;

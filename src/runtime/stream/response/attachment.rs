@@ -868,6 +868,7 @@ impl ResponseStreamBinding {
             .fetch_add(1, Ordering::AcqRel);
         self.output_membership_generation
             .fetch_add(1, Ordering::AcqRel);
+        self.note_recovery_membership_change(&outputs);
         drop(outputs);
         drop(current_lane);
         self.notify_update();
@@ -950,6 +951,7 @@ impl ResponseStreamBinding {
             .fetch_add(1, Ordering::AcqRel);
         self.output_membership_generation
             .fetch_add(1, Ordering::AcqRel);
+        self.note_recovery_membership_change(&outputs);
         drop(outputs);
         self.notify_update();
         Some(ResponsePathDetachOutcome::Begun(output_incarnation))
@@ -1020,6 +1022,7 @@ impl ResponseStreamBinding {
                 self.output_membership_generation
                     .fetch_add(1, Ordering::AcqRel);
             }
+            self.note_recovery_membership_change(&outputs);
             drop(outputs);
             self.notify_update();
         }

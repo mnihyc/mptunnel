@@ -13,6 +13,7 @@ use super::dispatch::{
 #[cfg(test)]
 use super::multipath::plan_response_data_payload_with_data_ack_outstanding_impl;
 use super::prepared::revalidated_recovery_frames_equal;
+use super::refusal::ResponseRefusal;
 use super::response_reinjection_avoid_outputs;
 use super::scheduling::{response_completion_snapshot, select_response_frame_path_for_extent};
 #[cfg(all(test, feature = "lab-diagnostics"))]
@@ -271,6 +272,7 @@ pub(in crate::runtime) struct ResponsePreparedRecoveryCandidate {
 pub(in crate::runtime) struct ResponsePreparedRecoveryObservation {
     pub(in crate::runtime) candidate: Option<ResponsePreparedRecoveryCandidate>,
     pub(in crate::runtime) next_deadline: Option<Instant>,
+    pub(super) refusal: Option<ResponseRefusal>,
 }
 
 impl ServerResponseSenderService {
@@ -304,6 +306,7 @@ impl ServerResponseSenderService {
         // one discovery observation. Reuse one coherent slot-debt snapshot if
         // the first range falls through; final admission still revalidates it.
         let mut target_copy_debts = None;
+        let mut exceptional_attempted = false;
         if (send_stream.next_offset() == send_stream.peer_max_offset()
             || authoritative_ack.reports_frontier(send_stream))
             && let Some(range) = retained.first().copied()
@@ -312,6 +315,7 @@ impl ServerResponseSenderService {
                 .iter()
                 .any(|copy| copy.start <= range.start && copy.end > range.start)
         {
+            exceptional_attempted = true;
             let exceptional = self.prepared_recovery_for_range(
                 binding,
                 &copy_work,
@@ -338,9 +342,23 @@ impl ServerResponseSenderService {
             return ResponsePreparedRecoveryObservation {
                 candidate: None,
                 next_deadline,
+                refusal: if !exceptional_attempted && self.is_empty() {
+                    retained.first().and_then(|head| {
+                        ResponseRefusal::covered(
+                            send_stream,
+                            copy_work.recovery_revision,
+                            lane,
+                            head.start,
+                            next_deadline,
+                            observed_at,
+                        )
+                    })
+                } else {
+                    None
+                },
             };
         };
-        self.prepared_recovery_for_range(
+        let mut observation = self.prepared_recovery_for_range(
             binding,
             &copy_work,
             send_stream,
@@ -353,7 +371,11 @@ impl ServerResponseSenderService {
             false,
             next_deadline,
             &mut target_copy_debts,
-        )
+        );
+        if exceptional_attempted {
+            observation.refusal = None;
+        }
+        observation
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -376,6 +398,7 @@ impl ServerResponseSenderService {
         let mut result = ResponsePreparedRecoveryObservation {
             candidate: None,
             next_deadline,
+            refusal: None,
         };
         for queued in self.queue.queued_reinjection_ranges() {
             if queued.start <= range.start && queued.end > range.start {
@@ -588,6 +611,20 @@ impl ServerResponseSenderService {
                     if boundary < scored.end {
                         range.end = boundary;
                         continue;
+                    }
+                    if !credit_frontier
+                        && lane == TrafficClass::Throughput
+                        && owner.key.underlay == crate::protocol::UnderlayProtocol::Tcp
+                        && self.is_empty()
+                        && authoritative_ack.gap_at(range.start).is_none()
+                    {
+                        result.refusal = ResponseRefusal::temporal_hint(
+                            send_stream,
+                            binding,
+                            lane,
+                            result.next_deadline,
+                            observed_at,
+                        );
                     }
                     return result;
                 }

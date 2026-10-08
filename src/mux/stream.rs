@@ -1,3 +1,4 @@
+use crate::model::revision::StateRevision;
 use crate::mux::MuxLimits;
 use crate::protocol::frame::{normalize_offset_ranges, normalized_offset_ranges};
 use crate::protocol::{Frame, OffsetRange, StreamId};
@@ -17,6 +18,7 @@ pub struct ReliableSendStream {
     max_offset: u64,
     reinjection_bytes: usize,
     reinjection_cache: BTreeMap<u64, SentChunk>,
+    retained_revision: StateRevision,
     limits: MuxLimits,
 }
 
@@ -45,6 +47,7 @@ impl ReliableSendStream {
             max_offset: initial_max_offset,
             reinjection_bytes: 0,
             reinjection_cache: BTreeMap::new(),
+            retained_revision: StateRevision::default(),
             limits,
         }
     }
@@ -68,6 +71,17 @@ impl ReliableSendStream {
 
     pub fn reinjection_bytes(&self) -> usize {
         self.reinjection_bytes
+    }
+
+    /// Receipt for exact retained geometry/bytes under this stream's owner.
+    /// Offsets alone cannot distinguish commit followed by rollback.
+    pub(crate) fn retained_revision(&self) -> Option<std::num::NonZeroU64> {
+        self.retained_revision.receipt()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exhaust_retained_revision_on_next_change(&mut self) {
+        self.retained_revision.exhaust_on_next_change();
     }
 
     #[cfg(test)]
@@ -240,6 +254,7 @@ impl ReliableSendStream {
                 payload: payload.clone(),
             },
         );
+        self.retained_revision.advance();
         Ok(())
     }
 
@@ -262,6 +277,8 @@ impl ReliableSendStream {
         let Some(chunk) = self.reinjection_cache.remove(offset) else {
             return Err(StreamError::InvalidPreparedFrame);
         };
+        // Removal owns invalidation even if the later validation returns Err.
+        self.retained_revision.advance();
         if chunk.payload.len() != payload.len() || chunk.offset != *offset {
             return Err(StreamError::InvalidPreparedFrame);
         }
@@ -347,6 +364,9 @@ impl ReliableSendStream {
             }
         }
         self.reinjection_bytes = previous_reinjection_bytes.saturating_sub(released_bytes);
+        if released_bytes > 0 {
+            self.retained_revision.advance();
+        }
         Ok(AckOutcome {
             released_bytes,
             released_chunks,

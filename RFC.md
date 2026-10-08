@@ -3568,6 +3568,26 @@ their owner/change wake before a nonblocking attempt; they do not wait while
 retaining a native fence or keep cancelled source alive. No ownership guard
 crosses native I/O.
 
+A response Product MAY retain one bounded negative recovery observation to
+avoid repeating unchanged discovery. Such reuse MUST preserve the canonical
+action, required clock effects and wake deadline. The implemented scopes are
+complete current accepted-copy coverage without exceptional frontier work, and
+an unreported Throughput range whose complete first uncovered range belongs to
+one TCP Original assignment with initialized, unchanged recovery clocks. A
+temporal eligibility hint or failed construction is not a negative proof.
+
+The record MUST use the original coherent observation receipt, checked revisions
+of the actual retained/recovery owners and current source, ACK/MAX, lane,
+membership, timing and lifetime guards. Counter exhaustion disables reuse; it
+MUST NOT revive an older receipt. Each writer still requires its actual Ready,
+fresh change/deadline waits and selected Native terminal observation. It carries
+and revalidates the same local receipt across Native observation and evaluates
+ordinary recovery directly on a miss, without an actor or evaluator prerequisite.
+Lookup and publication occur inside existing Product transactions; an older
+reader MUST NOT erase a newer writer's published result. Negative metadata owns
+no bytes, positive permission or native capacity. Expiry does not release accepted
+copy debt, and every positive commitment retains the final Apply checks above.
+
 The writer may synchronously claim successive bounded transactions without a
 Product actor roundtrip or native/Data ACK between quanta. It re-enters class
 and dependency arbitration at the existing transaction boundary; a claimed

@@ -50,6 +50,49 @@ fn send_stream_keeps_data_until_tunnel_ack() {
 }
 
 #[test]
+fn refusal_retained_receipts_follow_actual_mutation_including_rollback_error() {
+    let mut stream = ReliableSendStream::new(StreamId(992), limits());
+    let initial = stream.retained_revision();
+    let frame = stream
+        .prepare_data(Bytes::from_static(b"abcdefgh"))
+        .unwrap();
+    assert_eq!(stream.retained_revision(), initial);
+    stream.commit_prepared_data(&frame).unwrap();
+    let committed = stream.retained_revision();
+    assert_ne!(committed, initial);
+    stream.rollback_committed_data(&frame).unwrap();
+    let rolled_back = stream.retained_revision();
+    assert_ne!(
+        rolled_back, initial,
+        "equal offsets cannot revive an older receipt"
+    );
+    stream.commit_prepared_data(&frame).unwrap();
+    let recommitted = stream.retained_revision();
+    assert_ne!(recommitted, committed);
+    stream
+        .apply_ack(&[OffsetRange { start: 4, end: 8 }])
+        .unwrap();
+    let fragmented = stream.retained_revision();
+    assert_ne!(fragmented, recommitted);
+    stream
+        .apply_ack(&[OffsetRange { start: 4, end: 8 }])
+        .unwrap();
+    stream.update_max_offset(8192);
+    assert_eq!(
+        stream.retained_revision(),
+        fragmented,
+        "duplicate ACK and MAX are not geometry mutations"
+    );
+    assert!(stream.rollback_committed_data(&frame).is_err());
+    assert_ne!(
+        stream.retained_revision(),
+        fragmented,
+        "the existing API removes the fragment before its length check fails"
+    );
+    assert_eq!(stream.reinjection_chunks(), 0);
+}
+
+#[test]
 fn validated_stream_ack_accepts_the_exact_assigned_extent() {
     let mut stream = ReliableSendStream::new(StreamId(101), limits());
     stream

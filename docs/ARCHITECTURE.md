@@ -251,6 +251,22 @@ resulting Product queue change. It does not republish the same unchanged source
 as a second wake. Native observations, recovery clocks and the writers' existing
 retry dependencies remain owned by their original producers.
 
+Response Product also owns one bounded record of unchanged negative recovery
+work. Complete accepted-copy coverage can reuse the original observation's
+receipt. A future TCP-owner recovery deadline can qualify only after read-only
+construction proves the whole first uncovered range and unchanged clock effects.
+Actual retained-byte, flight, clock and membership mutations invalidate their
+owner revisions; current ACK/MAX, source, lane, timing and lifetime guards remain
+separate. Revision exhaustion permanently disables reuse.
+
+Lookup and publication use the writers' existing Product transactions. A writer
+keeps its own receipt across Native observation and revalidates it on reentry;
+another writer's publication cannot replace that local context. Every callback
+still arms its existing fresh waits and checks current Ready and selected Native
+termination. Expired, unsupported or invalidated results enter ordinary discovery
+directly. This metadata carries no payload, positive admission, native credit or
+actor dependency, and it never refunds accepted recovery debt.
+
 Latency-sensitive demand prefers completion time and low queue/reorder cost.
 Sustained throughput demand may use several available paths when measured
 delivery opportunity exceeds the ordering and queue cost. A backup path is not

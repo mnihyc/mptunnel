@@ -2,6 +2,10 @@
 //! This layer linearizes product ACK release and current flight identity; carrier ACK
 //! and packet recovery remain below it, while sender ranking remains above it.
 
+#[cfg(test)]
+#[path = "tests_refusal_revisions.rs"]
+mod refusal_revision_tests;
+
 use super::ack_clock::apply_response_ack_clock_release_samples;
 use super::attachment::ResponseDispatchTarget;
 use super::snapshot::{server_native_bulk_output_snapshot_at, server_output_payload_schedulable};
@@ -14,6 +18,7 @@ use crate::model::product_qualification::ProductQualificationReceipt;
 use crate::model::requalification::StreamPathQualification;
 #[cfg(test)]
 use crate::model::response::CarrierPathFlightDebt;
+use crate::model::revision::StateRevision;
 use crate::model::timing::{
     ReliableDataAckGapTiming, reliable_data_ack_gap_timing, reliable_data_retransmission_interval,
 };
@@ -76,6 +81,17 @@ pub(in crate::runtime) struct CarrierPathFlight {
     pub(super) reinjection_suppression_deadline: Option<Instant>,
 }
 
+/// Complete initialized clock inputs of a uniquely supported Original range.
+/// Revision receipts fence the assignment geometry; this owns no payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) struct ResponseRecoveryAssignment {
+    pub(in crate::runtime) key: CarrierPathKey,
+    pub(in crate::runtime) incarnation: u64,
+    pub(in crate::runtime) sent_at: Instant,
+    pub(in crate::runtime) timing: ReliableDataAckGapTiming,
+    pub(in crate::runtime) fallback_at: Instant,
+}
+
 /// One ephemeral per-slot union accumulated during a batched debt observation.
 /// The flight map is traversed in ascending start-offset order, so each slot's
 /// matching ranges can be unioned online without a per-range temporary Vec.
@@ -95,6 +111,9 @@ pub(in crate::runtime) struct ResponsePreparedCopyObservation<'binding> {
     model_generation: u64,
     pub(in crate::runtime) covered: Vec<OffsetRange>,
     pub(in crate::runtime) next_deadline: Option<Instant>,
+    /// Original receipt of the coverage read under outputs -> flights. A later
+    /// stamp cannot authenticate this geometry after membership changes.
+    pub(in crate::runtime) recovery_revision: Option<std::num::NonZeroU64>,
     // The inline path covers the established one-to-four-member common case.
     // Wider memberships retain the existing batched debt query, not a cap.
     debt: Option<PreparedCopyDebtView>,
@@ -295,6 +314,7 @@ pub(in crate::runtime) struct ResponseDataAckRelease {
 pub(in crate::runtime::stream) struct ResponseProductFlightLedger {
     flights: BTreeMap<u64, Vec<CarrierPathFlight>>,
     overlap: ProductFlightIndex,
+    recovery_revision: StateRevision,
 }
 
 impl Deref for ResponseProductFlightLedger {
@@ -312,13 +332,22 @@ impl ResponseProductFlightLedger {
         self.overlap
             .publish(FlightIndexKey { start, order }, flight.end);
         bucket.push(flight);
+        self.recovery_revision.advance();
     }
 
     pub(in crate::runtime::stream) fn release(
         &mut self,
         ranges: &[OffsetRange],
     ) -> Vec<(u64, CarrierPathReleasedFlight)> {
-        release_indexed_carrier_path_flight_ranges(&mut self.flights, &mut self.overlap, ranges)
+        let released = release_indexed_carrier_path_flight_ranges(
+            &mut self.flights,
+            &mut self.overlap,
+            ranges,
+        );
+        if !released.is_empty() {
+            self.recovery_revision.advance();
+        }
+        released
     }
 
     #[cfg(test)]
@@ -414,6 +443,9 @@ impl ResponseProductFlightLedger {
                 removed += old_len - write;
             }
         }
+        if removed > 0 {
+            self.recovery_revision.advance();
+        }
         removed
     }
 
@@ -425,6 +457,7 @@ impl ResponseProductFlightLedger {
         assignment_range: OffsetRange,
         timing: ReliableDataAckGapTiming,
     ) {
+        let mut changed = false;
         for flight in self
             .flights
             .range_mut(assignment_range.start..assignment_range.end)
@@ -437,8 +470,13 @@ impl ResponseProductFlightLedger {
                     && flight.assignment_range == assignment_range
             })
         {
+            changed |= flight.original_recovery_timing != Some(timing)
+                || flight.owner_fallback_deadline != Some(timing.fallback_at);
             flight.original_recovery_timing = Some(timing);
             flight.owner_fallback_deadline = Some(timing.fallback_at);
+        }
+        if changed {
+            self.recovery_revision.advance();
         }
     }
 
@@ -450,6 +488,7 @@ impl ResponseProductFlightLedger {
         sent_at: Instant,
         deadline: Instant,
     ) {
+        let mut changed = false;
         if let Some(entries) = self.flights.get_mut(&start) {
             for flight in entries.iter_mut().filter(|flight| {
                 flight.kind.is_original_transmission()
@@ -457,12 +496,17 @@ impl ResponseProductFlightLedger {
                     && flight.output_incarnation == incarnation
                     && flight.sent_at == sent_at
             }) {
-                flight.owner_fallback_deadline = Some(
+                let next = Some(
                     flight
                         .owner_fallback_deadline
                         .map_or(deadline, |current| current.min(deadline)),
                 );
+                changed |= flight.owner_fallback_deadline != next;
+                flight.owner_fallback_deadline = next;
             }
+        }
+        if changed {
+            self.recovery_revision.advance();
         }
     }
 
@@ -480,6 +524,7 @@ impl ResponseProductFlightLedger {
 
     #[cfg(test)]
     pub(super) fn expire_reinjection_suppression_for_test(&mut self) {
+        self.recovery_revision.advance();
         for flight in self.flights.values_mut().flatten() {
             if flight.kind == CarrierWorkKind::ReinjectedData {
                 flight.reinjection_suppression_deadline = Some(Instant::now());
@@ -489,6 +534,7 @@ impl ResponseProductFlightLedger {
 
     #[cfg(test)]
     pub(super) fn age_reinjected_flights_for_test(&mut self, age: Duration) {
+        self.recovery_revision.advance();
         let sent_at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
         for flight in self.flights.values_mut().flatten() {
             if flight.kind == CarrierWorkKind::ReinjectedData {
@@ -502,6 +548,7 @@ impl ResponseProductFlightLedger {
 
     #[cfg(test)]
     pub(super) fn age_original_flights_for_test(&mut self, age: Duration) {
+        self.recovery_revision.advance();
         let sent_at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
         for flight in self.flights.values_mut().flatten() {
             if flight.kind == CarrierWorkKind::OriginalData {
@@ -2801,8 +2848,136 @@ impl ResponseStreamBinding {
             model_generation: self.response_model_generation.load(Ordering::Acquire),
             covered: normalize_offset_ranges(covered),
             next_deadline,
+            recovery_revision: flights.recovery_revision.receipt(),
             debt,
         }
+    }
+
+    /// Read membership and recovery identity in the same order as coverage.
+    /// Never hold Native authority across this owner transaction.
+    pub(in crate::runtime) fn response_recovery_revision(&self) -> Option<std::num::NonZeroU64> {
+        let _outputs = self
+            .outputs
+            .lock()
+            .expect("server reliable stream binding lock");
+        let flights = self
+            .flights
+            .lock()
+            .expect("server reliable stream flight lock");
+        self.response_stream_open
+            .load(Ordering::Acquire)
+            .then(|| flights.recovery_revision.receipt())
+            .flatten()
+    }
+
+    /// Call while publishing membership under outputs. A withdrawal changes
+    /// active copy coverage even when no flight row is removed.
+    pub(super) fn note_recovery_membership_change(&self, _outputs: &ResponseStreamOutputs) {
+        self.flights
+            .lock()
+            .expect("server reliable stream flight lock")
+            .recovery_revision
+            .advance();
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn exhaust_recovery_revision_on_next_change(&self) {
+        self.flights
+            .lock()
+            .expect("server reliable stream flight lock")
+            .recovery_revision
+            .exhaust_on_next_change();
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn recovery_flight_state_for_test(&self) -> Vec<(u64, String)> {
+        self.flights
+            .lock()
+            .expect("server reliable stream flight lock")
+            .iter()
+            .map(|(&start, entries)| (start, format!("{entries:?}")))
+            .collect()
+    }
+
+    /// Whole-range, read-only support for a temporal refusal. Canonical may
+    /// inspect just a quantum prefix; an assignment's declared extent alone
+    /// does not prove that it uniquely covers this complete range.
+    pub(in crate::runtime) fn retained_recovery_assignment(
+        &self,
+        range: OffsetRange,
+    ) -> Option<ResponseRecoveryAssignment> {
+        if range.is_empty() {
+            return None;
+        }
+        let flights = self
+            .flights
+            .lock()
+            .expect("server reliable stream flight lock");
+        let mut assignment: Option<CarrierPathFlight> = None;
+        let mut covered_until = range.start;
+        for (&start, entries) in flights.range(..range.end) {
+            for flight in entries
+                .iter()
+                .filter(|flight| flight.kind.is_original_transmission() && flight.end > range.start)
+            {
+                if start > covered_until
+                    || flight.assignment_range.start > range.start
+                    || flight.assignment_range.end < range.end
+                {
+                    return None;
+                }
+                if let Some(previous) = assignment {
+                    if (
+                        flight.key,
+                        flight.output_incarnation,
+                        flight.sent_at,
+                        flight.assignment_range,
+                    ) != (
+                        previous.key,
+                        previous.output_incarnation,
+                        previous.sent_at,
+                        previous.assignment_range,
+                    ) {
+                        return None;
+                    }
+                } else {
+                    assignment = Some(*flight);
+                }
+                covered_until = covered_until.max(flight.end.min(range.end));
+            }
+        }
+        if covered_until < range.end {
+            return None;
+        }
+        let assignment = assignment?;
+        let timing = assignment.original_recovery_timing?;
+        let fallback_at = assignment.owner_fallback_deadline?;
+        // Canonical clock writes visit every retained fragment of an assignment.
+        // Reuse must skip no initialization/tightening outside the query prefix.
+        for flight in flights
+            .range(assignment.assignment_range.start..assignment.assignment_range.end)
+            .flat_map(|(_, entries)| entries)
+            .filter(|flight| {
+                flight.kind.is_original_transmission()
+                    && flight.key == assignment.key
+                    && flight.output_incarnation == assignment.output_incarnation
+                    && flight.sent_at == assignment.sent_at
+                    && flight.assignment_range == assignment.assignment_range
+            })
+        {
+            if flight.original_recovery_timing != Some(timing)
+                || flight.owner_fallback_deadline != Some(fallback_at)
+            {
+                return None;
+            }
+        }
+        Some(ResponseRecoveryAssignment {
+            key: assignment.key,
+            incarnation: assignment.output_incarnation,
+            sent_at: assignment.sent_at,
+            timing,
+            fallback_at,
+        })
     }
 
     /// Preserve each assignment's first observed clocks, including all ACK

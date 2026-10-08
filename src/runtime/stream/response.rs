@@ -42,7 +42,7 @@ pub(in crate::runtime::stream) use delivery::ResponseProductFlightLedger;
 pub(super) use delivery::{CarrierPathFlight, product_flights_have_recent_reinjection_overlap};
 pub(in crate::runtime) use delivery::{
     ResponseCreditFrontierProof, ResponseDataAckRecoveryCandidate, ResponseDataAckRelease,
-    ResponsePreparedCopyObservation,
+    ResponsePreparedCopyObservation, ResponseRecoveryAssignment,
 };
 pub(in crate::runtime) use diagnostics::record_server_sender_decision;
 pub(in crate::runtime) use evidence::{ServerPathMetricsEntry, ServerPathMetricsSource};
@@ -461,4 +461,4 @@ mod tests_slot_debt;
 
 #[cfg(test)]
 #[path = "response/tests_test_support.rs"]
-mod test_support;
+pub(in crate::runtime) mod test_support;

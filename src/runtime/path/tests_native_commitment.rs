@@ -9,10 +9,17 @@ use tokio::sync::Notify;
 /// Controls only the component's input/wait adapter. Actual native packet
 /// construction and H3 framing have their separate producer integration tests.
 #[derive(Debug)]
-pub(super) struct ControlledObserver {
+pub(in crate::runtime) struct ControlledObserver {
     state: Mutex<Result<SendStreamProgress, SendStreamObservationError>>,
     snapshots: AtomicUsize,
     changed: Notify,
+    paused_snapshot: Mutex<Option<SnapshotPause>>,
+}
+
+#[derive(Debug)]
+struct SnapshotPause {
+    entered: std::sync::mpsc::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
 }
 
 impl ControlledObserver {
@@ -21,17 +28,54 @@ impl ControlledObserver {
             state: Mutex::new(Ok(progress(0, 0))),
             snapshots: AtomicUsize::new(0),
             changed: Notify::new(),
+            paused_snapshot: Mutex::new(None),
         })
     }
 
     pub(super) fn snapshot(&self) -> Result<SendStreamProgress, SendStreamObservationError> {
         self.snapshots.fetch_add(1, Ordering::Relaxed);
-        self.state.lock().unwrap().clone()
+        let snapshot = self.state.lock().unwrap().clone();
+        // Pause this one already-captured observation without holding Native
+        // or Product, so another real writer can observe and publish meanwhile.
+        let pause = self.paused_snapshot.lock().unwrap().take();
+        if let Some(pause) = pause {
+            pause.entered.send(()).unwrap();
+            pause
+                .resume
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("test must release paused Native observation");
+        }
+        snapshot
     }
 
-    fn publish(&self, value: Result<SendStreamProgress, SendStreamObservationError>) {
+    pub(in crate::runtime) fn publish(
+        &self,
+        value: Result<SendStreamProgress, SendStreamObservationError>,
+    ) {
         *self.state.lock().unwrap() = value;
         self.changed.notify_waiters();
+    }
+
+    pub(in crate::runtime) fn snapshot_count(&self) -> usize {
+        self.snapshots.load(Ordering::Relaxed)
+    }
+
+    pub(in crate::runtime) fn pause_next_snapshot(
+        &self,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, observed) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        assert!(
+            self.paused_snapshot
+                .lock()
+                .unwrap()
+                .replace(SnapshotPause {
+                    entered,
+                    resume: resumed
+                })
+                .is_none()
+        );
+        (observed, resume)
     }
 
     pub(super) async fn wait_until_packetized(
@@ -73,7 +117,7 @@ fn progress(accepted_end: u64, first_unpacketized: u64) -> SendStreamProgress {
     }
 }
 
-fn fixture() -> (NativeOperationCommitment, Arc<ControlledObserver>) {
+pub(in crate::runtime) fn fixture() -> (NativeOperationCommitment, Arc<ControlledObserver>) {
     let native = ControlledObserver::new();
     let owner =
         NativeOperationCommitment::from_observer(NativeObserver::Controlled(native.clone()))

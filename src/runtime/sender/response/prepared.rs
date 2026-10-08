@@ -1,5 +1,6 @@
 //! Response bytes receive their first DSN and path owner at native claim.
 
+use super::refusal::ResponseRefusal;
 use super::scheduling::select_prepared_response_data_path;
 use super::service::response_data_dispatch_lane;
 use super::{ServerResponseSenderService, SharedResponseProduct};
@@ -61,6 +62,11 @@ pub(in crate::runtime) struct ResponseProductState {
 }
 
 pub(in crate::runtime) struct PreparedResponseSource {
+    pub(super) refusal: Option<ResponseRefusal>,
+    #[cfg(test)]
+    pub(super) refusal_constructions: usize,
+    #[cfg(test)]
+    pub(super) refusal_hits: usize,
     pub(in crate::runtime) response_lane: TrafficClass,
     pub(in crate::runtime) data_quantum_bytes: usize,
     pub(in crate::runtime) claims_active: bool,
@@ -74,6 +80,11 @@ pub(in crate::runtime) struct PreparedResponseSource {
 impl PreparedResponseSource {
     pub(in crate::runtime) fn new(response_lane: TrafficClass, data_quantum_bytes: usize) -> Self {
         Self {
+            refusal: None,
+            #[cfg(test)]
+            refusal_constructions: 0,
+            #[cfg(test)]
+            refusal_hits: 0,
             response_lane,
             data_quantum_bytes,
             claims_active: true,
@@ -286,16 +297,32 @@ pub(in crate::runtime) fn claim_prepared_response_data(
     ready: &ReliableWriterReadyGuard,
     registration: &PreparedOriginalRegistration,
 ) -> PreparedOriginalClaim {
+    claim_prepared_response_data_inner(owner, identity, ready, registration, true)
+}
+
+fn claim_prepared_response_data_inner(
+    owner: &SharedResponseProduct,
+    identity: ResponseAcquisitionOutputId,
+    ready: &ReliableWriterReadyGuard,
+    registration: &PreparedOriginalRegistration,
+    reuse_refusal: bool,
+) -> PreparedOriginalClaim {
     if ready.receipt().instance() != identity.path_instance_id {
         return PreparedOriginalClaim::Empty;
     }
-    let state = match owner.arm_claim().try_lock() {
+    let mut state = match owner.arm_claim().try_lock() {
         Ok(state) => state,
         Err(wait) => return PreparedOriginalClaim::Busy(wait),
     };
     if !current(&state, identity, registration) {
         return PreparedOriginalClaim::Empty;
     }
+    // Look up and, if needed, construct inside the initial Product claim.
+    // Early misses continue below with this same guard. No publisher, extra
+    // unlock notification, evaluator lease or actor turn is introduced.
+    let refusal = (reuse_refusal && ready.receipt().is_current())
+        .then(|| state.reusable_response_refusal(owner.binding(), Instant::now()))
+        .flatten();
     // Subscribe before observing membership; a replacement between capture
     // and resolution must remain a pending wake if its receipt is rejected.
     let updates = owner.binding().subscribe_updates();
@@ -327,11 +354,15 @@ pub(in crate::runtime) fn claim_prepared_response_data(
     });
     let offset = state.send_stream.next_offset();
     drop(state);
-    let commitments = PreparedNativeCommitmentInputs::capture(
-        outputs
-            .iter()
-            .map(|output| (output.identity, output.commands.native_commitment())),
-    );
+    let commitments = if refusal.is_some() {
+        PreparedNativeCommitmentInputs::capture([(identity, output.commands.native_commitment())])
+    } else {
+        PreparedNativeCommitmentInputs::capture(
+            outputs
+                .iter()
+                .map(|output| (output.identity, output.commands.native_commitment())),
+        )
+    };
     let wake = prepared_wait_with_native_commitment(
         wake,
         commitments
@@ -340,7 +371,9 @@ pub(in crate::runtime) fn claim_prepared_response_data(
             .collect(),
     );
     let mut commitment_waits = Vec::new();
-    let mut inputs = ResponsePreparedNativeInputs::resolve(outputs.clone());
+    let inputs = refusal
+        .is_none()
+        .then(|| ResponsePreparedNativeInputs::resolve(outputs.clone()));
     let mut state = match owner.arm_claim().try_lock() {
         Ok(state) => state,
         Err(wait) => return PreparedOriginalClaim::Busy(wait),
@@ -354,6 +387,33 @@ pub(in crate::runtime) fn claim_prepared_response_data(
     if let Err(error) = commitments.check_selected(identity) {
         return PreparedOriginalClaim::CarrierFailed(RuntimeError::from(error));
     }
+    if let Some(proof) = refusal {
+        // Revalidate the SAME local receipt. Another writer can replace the
+        // Product slot during Native capture; neither adopt nor erase it here.
+        if !output.commands.is_closed() && proof.matches(&state, owner.binding(), Instant::now()) {
+            #[cfg(test)]
+            {
+                state.prepared.refusal_hits += 1;
+            }
+            return PreparedOriginalClaim::Blocked(prepared_wait_with_recovery_deadline(
+                wake,
+                Some(proof.wake()),
+            ));
+        }
+        drop(state);
+        // Genuine late mutation needs full released observation. Preserve the
+        // already armed change event, and bypass proof reuse for this fallback.
+        return match claim_prepared_response_data_inner(owner, identity, ready, registration, false)
+        {
+            PreparedOriginalClaim::Blocked(next) => {
+                PreparedOriginalClaim::Blocked(Box::pin(async move {
+                    let _ = futures::future::select(wake, next).await;
+                }))
+            }
+            other => other,
+        };
+    }
+    let mut inputs = inputs.expect("canonical claim captured all Native inputs outside Product");
     let original_observation = if source.is_some() {
         let Some(observation) = owner
             .binding()
@@ -387,6 +447,9 @@ pub(in crate::runtime) fn claim_prepared_response_data(
         &ready_outputs(&outputs),
         Instant::now(),
     );
+    // Canonical owns Product already. Publish the original typed receipt here,
+    // before releasing this guard; a hint cannot downgrade matching metadata.
+    state.publish_response_refusal(recovery.refusal);
     let wake = prepared_wait_with_recovery_deadline(wake, recovery.next_deadline);
     if let Some(candidate) = recovery.candidate {
         let selected = ResponseAcquisitionOutputId {
@@ -761,6 +824,10 @@ pub(in crate::runtime) fn claim_prepared_response_data(
         PreparedOriginalClaim::Blocked(prepared_wait_with_native_commitment(wake, commitment_waits))
     })
 }
+
+#[cfg(test)]
+#[path = "tests_refusal.rs"]
+mod refusal_tests;
 
 #[cfg(test)]
 mod tests {

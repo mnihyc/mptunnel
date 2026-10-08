@@ -664,12 +664,13 @@
     const samples = state.trafficSamples;
     const hidden = aggregate && unsignedBigInt(asObject(state.status.diagnostics).active_flow_detail_overflow) > 0n;
     const scope = aggregate ? "Currently visible active flows only; not lifetime service traffic" : "Application payload counters";
-    const upload = appendCell(row, "Traffic ↑", directionalTrafficCell(summary.toPeer, summary.toPeerPackets), "", [summary.toPeer, summary.toPeerPackets]);
-    const download = appendCell(row, "Traffic ↓", directionalTrafficCell(summary.fromPeer, summary.fromPeerPackets), "", [summary.fromPeer, summary.fromPeerPackets]);
-    upload.title = download.title = scope + (hidden ? "; flow detail is incomplete" : "");
-    ["Speed ↑", "Speed ↓"].forEach(function (label, direction) {
+    ["↑", "↓"].forEach(function (arrow, direction) {
+      const bytes = direction === 0 ? summary.toPeer : summary.fromPeer;
+      const packets = direction === 0 ? summary.toPeerPackets : summary.fromPeerPackets;
+      const traffic = appendCell(row, "Traffic " + arrow, directionalTrafficCell(bytes, packets), "", [bytes, packets]);
+      traffic.title = scope + (hidden ? "; flow detail is incomplete" : "");
       const partial = hidden || (coverage && coverage[direction] < flowCount);
-      const cell = appendCell(row, label, "", "", rates[direction]);
+      const cell = appendCell(row, "Speed " + arrow, "", "", rates[direction]);
       cell.dataset.trafficSpeed = "";
       cell.trafficRate = { value: rates[direction], partial: partial };
       updateTrafficSpeedCell(cell);

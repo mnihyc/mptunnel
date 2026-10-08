@@ -89,7 +89,7 @@ test("duplicate snapshots, wall-clock jumps and rerenders cannot renew or consum
   h.updateTrafficSpeedCell(cell(row, "Speed ↑"));
   assert.equal(cell(row, "Speed ↑").textContent, "~125 B/s");
   for (let i = 0; i < 3; i++) {
-    h.cycleTableSort("overview-connections", 10, "Speed ↑");
+    h.cycleTableSort("overview-connections", 9, "Speed ↑");
     h.renderOverviewConnections();
     assert.equal(h.state.trafficSamples, observation);
   }

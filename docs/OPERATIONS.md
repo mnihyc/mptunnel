@@ -1053,8 +1053,8 @@ Per-flow detail is capped independently from forwarding capacity; aggregate
 counters remain exact. Diagnostics report both current and cumulative detail
 overflow, and per-session flow counts carry an explicit completeness flag.
 
-Traffic tables separate **Traffic ↑**, **Traffic ↓**, **Speed ↑**, and
-**Speed ↓** (↑ upload, ↓ download). Each total shows bytes with its packet count
+Traffic tables pair **Traffic ↑** with **Speed ↑**, followed by **Traffic ↓**
+and **Speed ↓** (↑ upload, ↓ download). Each total shows bytes with its packet count
 below; speeds use bytes per second. Traffic breakdown totals cover the runtime lifetime.
 Connection totals cover that flow's lifetime. Inbound/outbound service totals
 and speeds cover currently visible active flows, so completed or hidden flows

@@ -256,17 +256,18 @@ test("peer link RTT survives cached refresh with one age clock in both tables", 
   const h = harness();
   const response = result(1);
   Object.assign(response.paths[0], {
-    srtt_us: 10000, latency_source: "peer_advisory",
+    srtt_us: 10000, rttvar_us: 1000, jitter_us: 500, latency_source: "peer_advisory",
     peer_round_trip: { rtt_ms: 160, sample_age_ms: 1000, source: "heartbeat" }
   });
   await h.deliver(response);
   function linkCell(row) {
-    return row.children.find(cell => cell.dataset.label === "Link RTT").children[0];
+    return row.children.find(cell => cell.dataset.label === "Latency").children[0];
   }
   for (const row of [h.rows()[0], h.overviewRows()[0]]) {
     const cell = linkCell(row);
     assert.equal(cell.children[0].textContent, "160 ms");
-    assert.equal(cell.children[1].textContent, "Reported 10.0 ms");
+    assert.equal(cell.children[1].textContent, "1.00 ms / 0.50 ms");
+    assert.match(cell.title, /Reported RTT: 10.0 ms/);
     assert.match(cell.title, /Measured 1.0 s ago/);
   }
   const snapshot = h.snapshot();

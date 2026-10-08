@@ -1001,12 +1001,14 @@ Retained estimates and pacing values remain visible after their three-PTO freshn
 prefixed with `~`; effective sample age includes time the management snapshot
 has resided in the browser. RTT, loss, queue, flight, and other instantaneous
 snapshot fields use API-result residence instead of the age of the most recent
-delivery sample. **Link RTT** in both local and peer tables shows the last locally
+delivery sample. **Latency** in both local and peer tables shows the last locally
 timed authenticated same-carrier readiness, PathProof, or heartbeat exchange.
 Its details retain the source and sample age, including browser residence. It
 includes protocol service and queueing, not target latency. Native TCP RTT can
-end at a terminating relay; native or reported carrier/model RTT is shown on the
-second line, with its variation/jitter in details. Neither that reading nor a
+end at a terminating relay; native or reported carrier/model RTT remains in the
+details. The second line shows carrier/model RTT variation
+(local rows) or reported RTT variation / jitter (peer rows). These values are
+not variance of the MPP exchange sample. Neither the carrier RTT nor a
 configured prior substitutes for a missing link measurement: the primary value
 then stays `-`, and sorting uses only observed link RTT.
 

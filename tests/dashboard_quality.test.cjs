@@ -432,7 +432,8 @@ test("link RTT never substitutes native or reported carrier readings", () => {
     const cell = h.pathRoundTripCell(path, false, 0, false);
     assert.equal(cell.children.length, 2);
     assert.equal(cell.children[0].text, "-");
-    assert.match(cell.children[1].text, /127 ms/);
+    assert.equal(cell.children[1].text, "-");
+    assert.match(cell.title, /Reported RTT: 127 ms/);
     assert.equal(h.localPathSortValue("latency", { path }), null);
   }
   for (const source of ["configured_prior", "scheduler_default", "startup_prior", "unknown"]) {
@@ -444,7 +445,8 @@ test("link RTT never substitutes native or reported carrier readings", () => {
   const remote = h.pathRoundTripCell(path, false, 0, true);
   assert.equal(remote.children.length, 2);
   assert.equal(remote.children[0].text, "-");
-  assert.equal(remote.children[1].text, "Reported 18.2 ms");
+  assert.equal(remote.children[1].text, "2.50 ms / 0.90 ms");
+  assert.match(remote.title, /Reported RTT: 18.2 ms/);
   assert.match(remote.title, /Reported RTT variation \/ jitter: 2.50 ms \/ 0.90 ms/);
   assert.equal(h.peerPathSortValue("latency", { path }), null);
   for (const value of [null, undefined, 0, -1, NaN, Infinity, "18200"]) {
@@ -460,7 +462,7 @@ test("native RTT cannot replace an explicit slow peer observation", () => {
   };
   const cell = h.pathRoundTripCell(path, false, 2000, false);
   assert.equal(cell.children[0].text, "160 ms");
-  assert.deepEqual(Array.from(cell.children, child => child.text), ["160 ms", "Native 0.10 ms"]);
+  assert.deepEqual(Array.from(cell.children, child => child.text), ["160 ms", "0.02 ms"]);
   assert.match(cell.title, /Reported RTT: 0.10 ms/);
   assert.match(cell.title, /Measured 3.0 s ago/);
   assert.match(cell.title, /not application target latency/);
@@ -470,14 +472,15 @@ test("native RTT cannot replace an explicit slow peer observation", () => {
   assert.equal(h.peerRoundTripEvidence(path, 8000).rttMs, 160);
 });
 
-test("peer rows render and sort the exact local MPP observation, keeping remote RTT separate", () => {
+test("peer rows retain visible variance and jitter while rendering and sorting MPP RTT", () => {
   const h = peerEvidenceHarness();
   const path = {
     srtt_us: 10000, rttvar_us: 1000, jitter_us: 500, latency_source: "peer_advisory",
     peer_round_trip: { rtt_ms: 160, sample_age_ms: 1000, source: "heartbeat" }
   };
   const cell = h.pathRoundTripCell(path, false, 2000, true);
-  assert.deepEqual(Array.from(cell.children, child => child.text), ["160 ms", "Reported 10.0 ms"]);
+  assert.deepEqual(Array.from(cell.children, child => child.text), ["160 ms", "1.00 ms / 0.50 ms"]);
+  assert.match(cell.title, /not variation of the MPP link sample/);
   assert.match(cell.title, /Measured at this endpoint/);
   assert.match(cell.title, /Measured 3.0 s ago/);
   assert.match(cell.title, /Reported RTT: 10.0 ms/);
@@ -511,16 +514,16 @@ test("stale RTT keeps its value and independently aged sample", () => {
   };
   const stale = h.pathRoundTripCell(path, true, 1000, false);
   assert.equal(stale.children[0].text, "~160 ms");
-  assert.deepEqual(Array.from(stale.children, child => child.text), ["~160 ms", "Native ~0.10 ms"]);
+  assert.deepEqual(Array.from(stale.children, child => child.text), ["~160 ms", "~0.02 ms"]);
   assert.match(stale.title, /Measured 1m 1s ago/);
   assert.match(stale.title, /Stale snapshot/);
   assert.equal(h.pathRoundTripCell(path, false, 0, true).children[0].text, "160 ms");
 });
 
-test("table headers distinguish link RTT from native and reported RTT", () => {
+test("v0.6.3 table labels stay compact while RTT provenance remains in details", () => {
   const html = fs.readFileSync("assets/dashboard/index.html", "utf8");
-  assert.doesNotMatch(html, /completion ETA|>Transport rate<|>Last peer RTT</);
-  assert.equal((html.match(/>Link RTT</g) || []).length, 4);
+  assert.doesNotMatch(html, /completion ETA|>Transport rate<|>Last peer RTT<|>Link RTT</);
+  assert.equal((html.match(/>Latency</g) || []).length, 4);
   assert.equal((html.match(/>Quality</g) || []).length, 4);
   assert.equal((html.match(/>Rate</g) || []).length, 4);
   assert.match(dashboard, /not unique application payload/);

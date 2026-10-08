@@ -1031,14 +1031,18 @@
   }
 
   function pathRoundTripCell(path, snapshotStale, residenceMs, remote) {
+    // Keep the original numeric layout: link RTT, then carrier/model variation.
+    // Source corrections belong in the values and details, not new row labels.
     const cell = createElement("div");
     const reading = pathRoundTripReading(path, residenceMs);
     const reported = reportedRoundTripReading(path, remote);
     const reportedValue = formatOptionalMetric(reported ? reported.rttMs : null, formatRtt, snapshotStale);
     cell.append(createElement("span", "cell-primary",
       formatOptionalMetric(reading ? reading.rttMs : null, formatRtt, snapshotStale)));
-    cell.append(createElement("span", "cell-secondary",
-      (reported && reported.scope === "transport" ? "Native " : "Reported ") + reportedValue));
+    cell.append(createElement("span", "cell-secondary", remote
+      ? formatOptionalMetric(path.rttvar_us, formatObservedLatencyMicros, snapshotStale) +
+        " / " + formatOptionalMetric(path.jitter_us, formatObservedLatencyMicros, snapshotStale)
+      : formatOptionalMetric(path.jitter_ms, formatObservedLatency, snapshotStale)));
     const details = reading ? [
       "MPP link round trip (" + titleCase(reading.source) + ")",
       "Measured at this endpoint on the same authenticated carrier",
@@ -1051,6 +1055,7 @@
       "Reported RTT: " + reportedValue,
       remote ? "Remote carrier/model reading; not a separately timed MPP exchange" : "Local carrier/model reading; separate from MPP link timing",
       "Native TCP timing reaches the TCP peer, which may be an intermediate proxy",
+      "Secondary values describe carrier/model timing, not variation of the MPP link sample",
       remote ? "Reported RTT variation / jitter: " +
         formatOptionalMetric(path.rttvar_us, formatObservedLatencyMicros, snapshotStale) + " / " +
         formatOptionalMetric(path.jitter_us, formatObservedLatencyMicros, snapshotStale)
@@ -2225,7 +2230,7 @@
     ].join("\n");
     appendCell(row, "Use", usage);
 
-    appendCell(row, "Link RTT", pathRoundTripCell(
+    appendCell(row, "Latency", pathRoundTripCell(
       path, snapshotStale, statusResidenceMs(), false
     ));
 
@@ -2580,7 +2585,7 @@
     useDirection.title = "Usage direction: " + directionLabel(path.usage_direction);
     appendCell(row, "Use", useDirection);
 
-    appendCell(row, "Link RTT", pathRoundTripCell(
+    appendCell(row, "Latency", pathRoundTripCell(
       path, snapshotStale, peerResultResidenceMs(result), true
     ));
 

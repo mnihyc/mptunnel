@@ -1117,6 +1117,17 @@ transmission modes and not desired memory occupancy.
 | `quic_path_keep_alive_interval_s` | 10 s |
 | `quic_path_idle_timeout_s` | 30 s |
 
+Application UDP request queues derive their item bound from
+`max_datagram_queue_bytes / min(max_payload_bytes, 65535)`. With the defaults,
+this permits 256 queued packets within the same 16 MiB queued-payload budget.
+Payloads above that native UDP envelope are discarded before admission;
+the actual socket or proxy can impose a smaller limit. Server target workers
+also retain at most one active request. Queued and active requests retain their
+original expiry, so increasing capacity does not extend packet lifetime.
+Live-target and response-completion limits remain separate and unchanged.
+These are local queue bounds, not an aggregate process memory limit; many
+associations can each consume resources. Bursts beyond capacity still drop.
+
 The two datagram entry controls are positive per-flow counts. Replay history
 retains exact admitted identities per direction; the response cache retains
 server reverse identities and any replay payload. Its replay payload is also

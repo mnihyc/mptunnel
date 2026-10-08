@@ -1474,7 +1474,7 @@ where
     let mut next_lane_id = 0usize;
     let route_limit = mux_limits
         .max_streams
-        .min(crate::runtime::datagram::udp_edge_queue_slots(mux_limits))
+        .min(crate::runtime::datagram::udp_edge_lane_limit(mux_limits))
         .max(1);
     let mut routes = Vec::<SocksUdpTargetRoute>::new();
     let activity = ProductFlowActivity::new();

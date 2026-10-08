@@ -60,6 +60,20 @@ impl Default for MuxLimits {
     }
 }
 
+impl MuxLimits {
+    /// Application UDP ingress and all supported UDP target sockets use a
+    /// 16-bit packet envelope. The larger codec limit also serves streams/IP.
+    pub(crate) fn udp_payload_limit(self) -> usize {
+        self.max_payload_bytes.min(u16::MAX as usize)
+    }
+
+    /// Count bounds remain conservative even for maximum-sized native packets;
+    /// smaller DNS requests need not each reserve the stream codec's maximum.
+    pub(crate) fn udp_request_queue_slots(self) -> usize {
+        (self.max_datagram_queue_bytes / self.udp_payload_limit().max(1)).max(1)
+    }
+}
+
 impl From<ResourceLimits> for MuxLimits {
     fn from(value: ResourceLimits) -> Self {
         Self {

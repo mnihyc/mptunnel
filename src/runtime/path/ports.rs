@@ -347,6 +347,7 @@ pub(in crate::runtime) struct AcceptedServerDatagramFlow {
     flow_id: crate::protocol::DatagramFlowId,
     requests: mpsc::Sender<ServerDatagramWorkerMessage>,
     request_slots: Arc<tokio::sync::Semaphore>,
+    max_payload_bytes: usize,
     commands: ReliablePathCommandSender,
     route_lifetime: Arc<ServerDatagramAttachmentLifetime>,
     route: ServerDatagramResponseRoute,
@@ -362,6 +363,7 @@ impl AcceptedServerDatagramFlow {
         flow_id: crate::protocol::DatagramFlowId,
         requests: mpsc::Sender<ServerDatagramWorkerMessage>,
         request_slots: Arc<tokio::sync::Semaphore>,
+        max_payload_bytes: usize,
         commands: ReliablePathCommandSender,
         route_lifetime: Arc<ServerDatagramAttachmentLifetime>,
         route: ServerDatagramResponseRoute,
@@ -379,6 +381,7 @@ impl AcceptedServerDatagramFlow {
             flow_id,
             requests,
             request_slots,
+            max_payload_bytes,
             commands,
             route_lifetime,
             route,
@@ -414,7 +417,9 @@ impl AcceptedServerDatagramFlow {
         if self.retired.load(Ordering::Acquire) || self.session_retirement.is_retired() {
             return Err(ServerDatagramSendOutcome::Closed);
         }
-        if expires_at <= tokio::time::Instant::now() {
+        if expires_at <= tokio::time::Instant::now()
+            || request.payload.len() > self.max_payload_bytes
+        {
             return Err(ServerDatagramSendOutcome::Full);
         }
         let request_lease = Arc::new(
@@ -2292,6 +2297,7 @@ mod datagram_admission_custody_tests {
             crate::protocol::DatagramFlowId(1),
             requests,
             slots.clone(),
+            MuxLimits::default().udp_payload_limit(),
             commands,
             route_lifetime,
             route,

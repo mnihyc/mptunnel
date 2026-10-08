@@ -375,7 +375,6 @@ impl ServerDatagramOwnerOpenFailure {
     fn target_open(error: RuntimeError) -> Self {
         use crate::dns::DnsRuntimeError as Dns;
         use crate::outbound::OutboundConnectError as Connect;
-        use crate::outbound::socks5::Socks5ClientError as Socks;
         use crate::transport::tcp::TcpTransportError as Tcp;
         use crate::transport::udp::UdpTransportError as Udp;
         let mut classified = Self::from(error);
@@ -399,19 +398,18 @@ impl ServerDatagramOwnerOpenFailure {
                     | Udp::Io(_),
                 )
                 | Connect::Dns(
-                    Dns::Timeout { .. }
+                    Dns::InvalidDomain { .. }
+                    | Dns::InvalidPort
+                    | Dns::Timeout { .. }
                     | Dns::NoRecords { .. }
                     | Dns::TooManyAnswers { .. }
                     | Dns::AllUpstreamsFailed { .. },
                 )
-                | Connect::Socks5Client(
-                    Socks::Incomplete
-                    | Socks::UnsupportedVersion(_)
-                    | Socks::UnsupportedAuthVersion(_)
-                    | Socks::AuthenticationRejected
-                    | Socks::UnsupportedAddressType(_)
-                    | Socks::InvalidReservedByte,
-                )
+                // A proxy relay address crosses reply parsing, Endpoint and
+                // DNS normalization. Each error still belongs to target
+                // setup; the MPP target was validated before this boundary.
+                | Connect::Endpoint(_)
+                | Connect::Socks5Client(_)
                 | Connect::HttpConnectClient(_)
                 | Connect::ProxyAuthRejected(_)
                 | Connect::ConnectTimeout
@@ -750,6 +748,7 @@ impl ServerDatagramPortBackend for ServerDatagramService {
                 flow_id,
                 worker,
                 slot.request_slots.clone(),
+                self.mux_limits.udp_payload_limit(),
                 commands,
                 route_lifetime,
                 route,
@@ -845,11 +844,7 @@ async fn attach_server_datagram_route(
 }
 
 fn server_datagram_request_queue_len(mux_limits: MuxLimits) -> usize {
-    let unit = mux_limits.max_payload_bytes.max(1);
-    mux_limits
-        .max_datagram_queue_bytes
-        .saturating_div(unit)
-        .max(1)
+    mux_limits.udp_request_queue_slots()
 }
 
 struct QueuedServerDatagramRequest {
@@ -926,8 +921,13 @@ impl DeferredServerDatagramRequests {
 struct PendingServerTargetSend<'a> {
     request: QueuedServerDatagramRequest,
     identity: DatagramPayloadIdentity,
-    write:
-        Pin<Box<dyn Future<Output = Result<ServerDatagramSendOutcome, RuntimeError>> + Send + 'a>>,
+    write: Pin<
+        Box<
+            dyn Future<Output = Result<ServerDatagramSendOutcome, outbound::OutboundConnectError>>
+                + Send
+                + 'a,
+        >,
+    >,
 }
 
 struct PendingServerDatagramAttach {
@@ -993,7 +993,7 @@ enum ServerDatagramIoEvent {
     Owner(Result<(), RuntimeError>),
     AttachmentChanged,
     AttachmentCancelled,
-    TargetWrite(Result<ServerDatagramSendOutcome, RuntimeError>),
+    TargetWrite(Result<ServerDatagramSendOutcome, outbound::OutboundConnectError>),
     Message(Option<ServerDatagramWorkerMessage>),
     TargetRead(Result<usize, outbound::OutboundConnectError>),
     DetachedExpired,
@@ -1122,7 +1122,7 @@ async fn run_server_datagram_flow_worker(
                                     _ = tokio::time::sleep_until(expires_at) => Ok(ServerDatagramSendOutcome::Full),
                                     result = send => match result {
                                         Ok(_) => Ok(ServerDatagramSendOutcome::Accepted),
-                                        Err(error) => Err(RuntimeError::OutboundConnect(error)),
+                                        Err(error) => Err(error),
                                     },
                                 }
                             }),
@@ -1294,7 +1294,29 @@ async fn run_server_datagram_flow_worker(
                 let completed = pending_target
                     .take()
                     .expect("completed retained target send");
-                if matches!(&result, Ok(ServerDatagramSendOutcome::Accepted)) {
+                let outcome = match result {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        // This socket belongs to the logical target, not to any
+                        // of its shared carriers. Match receive-side retirement:
+                        // fence every alias before settling the failed request,
+                        // then drop all queued/active work during owner cleanup.
+                        failure = Some(error.to_string());
+                        crate::observability::process_event!(
+                            Warn,
+                            "udp_outbound",
+                            "send_failed",
+                            "UDP outbound send failed: {error}"
+                        );
+                        retire_server_datagram_attachments(key.1, &slot);
+                        let _ = completed
+                            .request
+                            .admission
+                            .send(Ok(ServerDatagramSendOutcome::Closed));
+                        break;
+                    }
+                };
+                if outcome == ServerDatagramSendOutcome::Accepted {
                     state
                         .received_requests
                         .record_fresh(completed.request.request.datagram_id.0, completed.identity);
@@ -1313,7 +1335,7 @@ async fn run_server_datagram_flow_worker(
                     );
                 }
                 report_server_datagram_request_result(
-                    result,
+                    Ok(outcome),
                     completed.request.admission,
                     &mut target_owner.gateway_lease,
                 );

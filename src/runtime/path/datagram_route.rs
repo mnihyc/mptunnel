@@ -314,6 +314,7 @@ impl ServerDatagramCarrierContext {
             flow_id,
             requests,
             request_slots,
+            crate::mux::MuxLimits::default().udp_payload_limit(),
             self.inner.commands.clone(),
             attachment,
             route,

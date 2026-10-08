@@ -87,8 +87,8 @@ async fn offline_edge_test_plan(
 
 fn edge_test_mux_limits(queue_slots: usize) -> MuxLimits {
     MuxLimits {
-        max_payload_bytes: 1,
-        max_datagram_queue_bytes: queue_slots,
+        max_payload_bytes: 1024,
+        max_datagram_queue_bytes: queue_slots * 1024,
         max_streams: queue_slots,
         ..MuxLimits::default()
     }
@@ -103,6 +103,78 @@ fn edge_test_retirement_gate() -> Arc<std::sync::Mutex<UdpEdgeRetirementGate>> {
         accepting: true,
         activity: ProductFlowActivity::new(),
     }))
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_burst_admission_preserves_payload_bound_and_completion_custody() {
+    let target = TargetAddr::Ip("203.0.113.16:53".parse().unwrap());
+    let (plan, _held_product_flows) = offline_edge_test_plan(&target).await;
+    let limits = MuxLimits::default();
+    assert_eq!(udp_edge_queue_slots(limits), 256);
+    assert_eq!(udp_edge_lane_limit(limits), 16);
+    assert_eq!(udp_edge_completion_queue(limits), 16);
+    assert!(
+        udp_edge_queue_slots(limits) * limits.udp_payload_limit()
+            <= limits.max_datagram_queue_bytes
+    );
+    let (completion_tx, mut completion_rx) = mpsc::channel(udp_edge_completion_queue(limits));
+    let mut lanes = Vec::new();
+    let mut next_lane_id = 0;
+    // Admission precedes actor execution. Even an oversized first packet must
+    // not allocate a target/lane or steal any accepted request's credit.
+    assert!(
+        dispatch_udp_edge_request(
+            &mut lanes,
+            &mut next_lane_id,
+            &plan,
+            limits,
+            &completion_tx,
+            UdpEdgeRequest::new(
+                target.clone(),
+                Bytes::from(vec![0; limits.udp_payload_limit() + 1]),
+                1_000,
+                9
+            )
+        )
+        .is_err()
+    );
+    assert!(lanes.is_empty());
+    for _ in 0..udp_edge_queue_slots(limits) {
+        assert!(
+            dispatch_udp_edge_request(
+                &mut lanes,
+                &mut next_lane_id,
+                &plan,
+                limits,
+                &completion_tx,
+                edge_test_request(&target, b"DNS")
+            )
+            .is_ok()
+        );
+    }
+    assert!(
+        dispatch_udp_edge_request(
+            &mut lanes,
+            &mut next_lane_id,
+            &plan,
+            limits,
+            &completion_tx,
+            edge_test_request(&target, b"over count")
+        )
+        .is_err()
+    );
+    let mut remaining = udp_edge_queue_slots(limits);
+    while remaining != 0 {
+        let completion = completion_rx.recv().await.unwrap();
+        assert_eq!(
+            lanes[0].pending, remaining,
+            "dequeue/actor failure cannot refund before parent consumes completion"
+        );
+        finish_udp_edge_completion(&mut lanes, &completion);
+        remaining -= 1;
+    }
+    assert_eq!(lanes[0].pending, 0);
+    close_udp_edge_lanes(lanes).await;
 }
 
 #[tokio::test(start_paused = true)]

@@ -199,12 +199,18 @@ fn spawn_udp_edge_lane_retirement<M>(mut lane: UdpEdgeLane<M>) {
 }
 
 pub(in crate::runtime) fn udp_edge_queue_slots(mux_limits: MuxLimits) -> usize {
-    let payload = mux_limits.max_payload_bytes.max(1);
-    (mux_limits.max_datagram_queue_bytes / payload).max(1)
+    mux_limits.udp_request_queue_slots()
 }
 
 pub(in crate::runtime) fn udp_edge_completion_queue(mux_limits: MuxLimits) -> usize {
-    udp_edge_queue_slots(mux_limits)
+    // Received MPP payloads and terminal reports have their own lifetime and
+    // envelope. Raising request capacity must not enlarge this retained inbox.
+    (mux_limits.max_datagram_queue_bytes / mux_limits.max_payload_bytes.max(1)).max(1)
+}
+
+pub(in crate::runtime) fn udp_edge_lane_limit(mux_limits: MuxLimits) -> usize {
+    // Keep the existing live target/task bound independent of packet bursts.
+    udp_edge_completion_queue(mux_limits).min(mux_limits.max_streams)
 }
 
 fn spawn_udp_edge_lane<M>(
@@ -1171,7 +1177,10 @@ where
     M: Clone + Eq + Send + Sync + 'static,
 {
     let queue_slots = udp_edge_queue_slots(mux_limits);
-    let lane_limit = queue_slots.min(mux_limits.max_streams);
+    let lane_limit = udp_edge_lane_limit(mux_limits);
+    if request.payload.len() > mux_limits.udp_payload_limit() {
+        return Err(request);
+    }
     let mut request = request;
     loop {
         // A closed request sender marks a terminal reporter, not a finished

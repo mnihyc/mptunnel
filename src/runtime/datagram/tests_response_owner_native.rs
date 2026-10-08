@@ -595,6 +595,7 @@ async fn response_owner_actual_native_close_keeps_queued_request_valid_and_healt
             OWNER_FLOW,
             requests,
             Arc::new(tokio::sync::Semaphore::new(1)),
+            MuxLimits::default().udp_payload_limit(),
             fixture.routes[0]._commands.clone(),
             fixture.routes[0].attachment.as_ref().unwrap().clone(),
             a.clone(),

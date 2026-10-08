@@ -2019,6 +2019,15 @@ peer. `DGRAM_CLOSE(flow_id)` closes that carrier's flow attachment.
 A flow ID binds one target during its retained lifetime. Reuse with another
 target is a protocol violation.
 
+Target establishment and target socket errors belong to that logical flow,
+not to the shared carrier. A terminal target failure MUST retire its live
+attachments and pending requests without positive feedback for failed work;
+unrelated flows and carriers remain usable. Parsing an outgoing proxy's reply
+is part of target establishment. This does not relax authentication, incoming
+MPP protocol validation, or native carrier failure handling. A successfully
+published local `DGRAM_CLOSE` retires only its exact attachment's route; late
+frames for that closed route are handled by bounded closed-flow history.
+
 Datagram IDs are directional and monotonic within a flow. The full identity is
 `(session_id, flow_id, direction, datagram_id)`. Direction is implicit in
 authenticated frame travel. Equal numeric IDs in opposite directions are
@@ -2065,6 +2074,13 @@ relative duration. An expired request that has not begun a payload send is a
 local discard and releases its accepted-request accounting exactly once.
 This does not retract a native write already accepted by its transport or
 change the relative-TTL wire representation.
+
+Application UDP request queues MUST bound both retained payload and item count.
+A native UDP packet envelope may be narrower than the shared MPP codec's limit;
+using it to derive request capacity requires rejecting larger payloads before
+queue custody. More request slots MUST NOT implicitly enlarge live-target or
+response-completion limits. Local oversize, expiry and queue pressure are
+discards without positive feedback, not carrier failures.
 
 `DGRAM_FEEDBACK` reports directional MPP admission, not target execution or
 end-to-end delivery. Request feedback stops request replay because target

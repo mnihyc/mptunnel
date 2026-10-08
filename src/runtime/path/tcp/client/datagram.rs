@@ -448,9 +448,9 @@ impl ClientTcpDatagramState {
         frame: &Frame,
     ) -> Result<(), RuntimeError> {
         let flow_id = match frame {
-            Frame::DatagramData { flow_id, .. } | Frame::DatagramFeedback { flow_id, .. } => {
-                *flow_id
-            }
+            Frame::DatagramData { flow_id, .. }
+            | Frame::DatagramFeedback { flow_id, .. }
+            | Frame::DatagramClose { flow_id } => *flow_id,
             _ => {
                 return Err(RuntimeError::Protocol(
                     "TCP datagram attachment received a non-datagram frame",
@@ -461,6 +461,11 @@ impl ClientTcpDatagramState {
             Some(flow) if flow.attachment_id == attachment_id => Ok(()),
             _ => Err(RuntimeError::ReliablePathSessionClosed),
         }
+    }
+
+    pub(in crate::runtime::path::tcp) fn commit_close_flow(&mut self, flow_id: DatagramFlowId) {
+        self.flows.remove(&flow_id);
+        self.closed_flows.insert(flow_id);
     }
 
     pub(in crate::runtime::path::tcp) fn route_inbound(
@@ -525,8 +530,7 @@ impl ClientTcpDatagramState {
             return Ok(());
         }
         if terminal {
-            self.flows.remove(&flow_id);
-            self.closed_flows.insert(flow_id);
+            self.commit_close_flow(flow_id);
         }
         Ok(())
     }

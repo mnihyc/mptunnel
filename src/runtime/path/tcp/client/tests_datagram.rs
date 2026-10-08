@@ -9,6 +9,51 @@ use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
 
 #[test]
+fn explicit_datagram_close_keeps_sibling_route_and_absorbs_late_feedback() {
+    use crate::runtime::path::received::ReceivedPathFrame;
+    let mut state = ClientTcpDatagramState::new(2, 4);
+    let (frames, _closed_rx) = mpsc::channel(2);
+    let (failure, _closed_failure) = oneshot::channel();
+    state.attach(11, frames, failure, 1024).unwrap();
+    let (frames, mut sibling_rx) = mpsc::channel(2);
+    let (failure, _sibling_failure) = oneshot::channel();
+    state.attach(22, frames, failure, 1024).unwrap();
+    let target = TargetAddr::Ip("127.0.0.1:53".parse().unwrap());
+    state.commit_open_flow(11, DatagramFlowId(1), target.clone());
+    state.commit_open_flow(22, DatagramFlowId(2), target);
+    let close = Frame::DatagramClose {
+        flow_id: DatagramFlowId(1),
+    };
+    assert!(
+        state.validate_outbound(22, &close).is_err(),
+        "no sibling close authority"
+    );
+    state.validate_outbound(11, &close).unwrap();
+    // Writer commits only after close's successful write/flush.
+    state.commit_close_flow(DatagramFlowId(1));
+    let feedback = |flow_id| Frame::DatagramFeedback {
+        flow_id,
+        received: vec![],
+    };
+    assert!(
+        state
+            .validate_outbound(11, &feedback(DatagramFlowId(1)))
+            .is_err()
+    );
+    state
+        .route_inbound(ReceivedPathFrame::Frame(feedback(DatagramFlowId(1))))
+        .unwrap();
+    state.remove_attachment(11);
+    state
+        .validate_outbound(22, &feedback(DatagramFlowId(2)))
+        .unwrap();
+    state
+        .route_inbound(ReceivedPathFrame::Frame(feedback(DatagramFlowId(2))))
+        .unwrap();
+    assert!(sibling_rx.try_recv().unwrap().is_ok());
+}
+
+#[test]
 fn cancelled_attachment_open_closes_custody_before_overtaking_full_control_queue() {
     use crate::runtime::path::commands::try_recv_reliable_path_command;
     // No runtime exists: cleanup must be synchronous, without spawning a

@@ -1168,6 +1168,12 @@ async fn handle_connected_client_tcp_command(
             connection.carrier.writer.write_frame(&frame).await?;
             connection.carrier.writer.flush().await?;
             connection.path_proofs.record_sent_frame(&frame);
+            if let Frame::DatagramClose { flow_id } = &frame {
+                // Only successful native publication retires this route. Late
+                // DATA/feedback then belongs to its closed-flow tombstone,
+                // while sibling attachments keep their carrier and routes.
+                datagrams.commit_close_flow(*flow_id);
+            }
             let _ = response.send(Ok(()));
             Ok(())
         }

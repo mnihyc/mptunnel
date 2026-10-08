@@ -930,7 +930,7 @@ fn tcp_datagram_response_timeout_uses_tcp_path_response_model() {
 }
 
 #[test]
-fn udp_edge_association_queue_is_bounded_by_resource_bytes() {
+fn udp_edge_live_target_limit_stays_bounded_by_codec_sized_responses() {
     let path = "quic://127.0.0.1:10183".parse().expect("path");
     let resources = ResourceLimits {
         max_datagram_queue_bytes: ResourceLimits::default().max_payload_bytes * 3,
@@ -938,7 +938,7 @@ fn udp_edge_association_queue_is_bounded_by_resource_bytes() {
     };
     let context = ClientPathContext::new(vec![path], security(), resources).expect("context");
 
-    assert_eq!(udp_edge_queue_slots(context.mux_limits), 3);
+    assert_eq!(udp_edge_lane_limit(context.mux_limits), 3);
 }
 
 #[test]

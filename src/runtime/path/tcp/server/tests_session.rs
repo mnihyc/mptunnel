@@ -3577,6 +3577,34 @@ async fn server_tcp_unavailable_datagram_opens_preserve_sibling_and_bounded_refu
 
 #[tokio::test]
 async fn server_tcp_real_target_proxy_rejection_preserves_existing_udp_flow() {
+    server_tcp_target_proxy_failure_preserves_existing_udp_flow(None).await;
+}
+
+#[tokio::test]
+async fn server_tcp_malformed_target_proxy_reply_preserves_existing_udp_flow() {
+    server_tcp_target_proxy_failure_preserves_existing_udp_flow(Some(&[5, 0, 0, 3, 0, 0, 53]))
+        .await;
+}
+
+#[tokio::test]
+async fn server_tcp_zero_port_target_proxy_reply_preserves_existing_udp_flow() {
+    server_tcp_target_proxy_failure_preserves_existing_udp_flow(Some(&[
+        5, 0, 0, 1, 127, 0, 0, 1, 0, 0,
+    ]))
+    .await;
+}
+
+#[tokio::test]
+async fn server_tcp_invalid_dns_target_proxy_reply_preserves_existing_udp_flow() {
+    server_tcp_target_proxy_failure_preserves_existing_udp_flow(Some(&[
+        5, 0, 0, 3, 4, b'a', b'.', b'.', b'b', 0, 53,
+    ]))
+    .await;
+}
+
+async fn server_tcp_target_proxy_failure_preserves_existing_udp_flow(
+    malformed_reply: Option<&'static [u8]>,
+) {
     use crate::product::{
         EgressAction, InboundId, InitialDemand, RouteAction, RouteMatchSpec, RouteRuleSpec, RuleId,
     };
@@ -3612,7 +3640,15 @@ async fn server_tcp_real_target_proxy_rejection_preserves_existing_udp_flow() {
             let (mut failed_control, _) = listener.accept().await.unwrap();
             failed_control.read_exact(&mut greeting).await.unwrap();
             assert_eq!(greeting, crate::outbound::socks5::no_auth_greeting());
-            failed_control.write_all(&[5, 0xff]).await.unwrap();
+            if let Some(reply) = malformed_reply {
+                failed_control.write_all(&[5, 0]).await.unwrap();
+                failed_control.read_exact(&mut associate).await.unwrap();
+                // Errors from proxy reply parsing, endpoint construction and
+                // relay DNS normalization all belong to this target setup.
+                failed_control.write_all(reply).await.unwrap();
+            } else {
+                failed_control.write_all(&[5, 0xff]).await.unwrap();
+            }
             // This is an actual upstream proxy refusal, not an injected
             // RuntimeError and not an MPP authentication failure.
             (healthy_control, relay)

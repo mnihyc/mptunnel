@@ -2233,6 +2233,183 @@ async fn target_response_deadline_uses_response_retention_instead_of_request_ttl
     .expect("finite real target response fixture");
 }
 
+// The maximum-sized native send is a Linux regression; other platforms can
+// impose smaller socket limits. Portable edge tests cover the admission bound.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn server_udp_queue_rejects_oversize_before_custody_and_accepts_large_native_packet() {
+    let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let telemetry = RuntimeTelemetry::new(8);
+    let datagrams = test_server_datagram_port(telemetry);
+    let session_id = SessionId(951);
+    let flow_id = DatagramFlowId(952);
+    let (commands, _rx) = reliable_path_command_channels(8);
+    let flow = datagrams
+        .open(TestServerDatagramOpenRequest {
+            principal_permit: crate::product::PrincipalPermit::for_test("test-peer"),
+            session_id,
+            flow_id,
+            target: TargetAddr::Ip(target.local_addr().unwrap()),
+            commands,
+        })
+        .await
+        .unwrap();
+    let slot = datagrams.service.flows.lock().unwrap()[&(session_id, flow_id)].clone();
+    let bound = slot.request_slots.available_permits();
+    assert_eq!(
+        bound, 257,
+        "256 queued plus the existing one active request"
+    );
+    assert!(matches!(
+        flow.begin_send(ServerDatagramRequest {
+            datagram_id: DatagramId(0),
+            ttl_ms: 30_000,
+            payload: Bytes::from(vec![0; u16::MAX as usize + 1]),
+        }),
+        Err(ServerDatagramSendOutcome::Full)
+    ));
+    assert_eq!(slot.request_slots.available_permits(), bound);
+    assert!(!slot.retired.load(Ordering::Acquire));
+    // Maximum IPv4 UDP payload: packet-count expansion must preserve ordinary
+    // large datagrams, not buy a DNS win by imposing a small-packet-only limit.
+    let payload = Bytes::from(vec![0x5a; 65_507]);
+    assert_eq!(
+        flow.send(ServerDatagramRequest {
+            datagram_id: DatagramId(1),
+            ttl_ms: 30_000,
+            payload: payload.clone(),
+        })
+        .await
+        .unwrap(),
+        ServerDatagramSendOutcome::Accepted
+    );
+    let mut received = vec![0; u16::MAX as usize];
+    let (len, _) = tokio::time::timeout(Duration::from_secs(1), target.recv_from(&mut received))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&received[..len], payload.as_ref());
+    assert_eq!(slot.request_slots.available_permits(), bound);
+}
+
+#[tokio::test]
+async fn target_send_failure_retires_only_its_flow_and_settles_every_alias() {
+    let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target.local_addr().unwrap();
+    let telemetry = RuntimeTelemetry::new(8);
+    let datagrams = test_server_datagram_port(telemetry.clone());
+    let session_id = SessionId(948);
+    let flow_id = DatagramFlowId(949);
+    let (commands, mut first_rx) = reliable_path_command_channels(8);
+    let flow = datagrams
+        .open(TestServerDatagramOpenRequest {
+            principal_permit: crate::product::PrincipalPermit::for_test("test-peer"),
+            session_id,
+            flow_id,
+            target: TargetAddr::Ip(target_addr),
+            commands,
+        })
+        .await
+        .unwrap();
+    let (commands, mut second_rx) = reliable_path_command_channels(8);
+    let alias = datagrams
+        .open(TestServerDatagramOpenRequest {
+            principal_permit: crate::product::PrincipalPermit::for_test("test-peer"),
+            session_id,
+            flow_id,
+            target: TargetAddr::Ip(target_addr),
+            commands,
+        })
+        .await
+        .unwrap();
+    let (commands, _healthy_rx) = reliable_path_command_channels(8);
+    let healthy = datagrams
+        .open(TestServerDatagramOpenRequest {
+            principal_permit: crate::product::PrincipalPermit::for_test("test-peer"),
+            session_id,
+            flow_id: DatagramFlowId(950),
+            target: TargetAddr::Ip(target_addr),
+            commands,
+        })
+        .await
+        .unwrap();
+    let request = |id, payload| ServerDatagramRequest {
+        datagram_id: DatagramId(id),
+        ttl_ms: 30_000,
+        payload,
+    };
+    let slot = datagrams.service.flows.lock().unwrap()[&(session_id, flow_id)].clone();
+    let permits = slot.request_slots.available_permits();
+    let gate = Arc::new(ServerTargetSendGate::default());
+    *slot.target_send_gate.lock().unwrap() = Some(gate.clone());
+    // A real IPv4 UDP send cannot carry this payload. Unlike ICMP refusal,
+    // EMSGSIZE deterministically exercises send failure, not a receive race.
+    let failed = flow
+        .begin_send(request(0, Bytes::from(vec![0; u16::MAX as usize])))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), gate.entered.notified())
+        .await
+        .unwrap();
+    let queued = alias
+        .begin_send(request(1, Bytes::from_static(b"must not send")))
+        .unwrap();
+    let cancelled = alias
+        .begin_send(request(2, Bytes::from_static(b"cancelled")))
+        .unwrap();
+    drop(cancelled);
+    gate.release.notify_one();
+    for pending in [failed, queued] {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), pending)
+                .await
+                .unwrap()
+                .expect("target failure is a flow outcome, never a carrier error"),
+            ServerDatagramSendOutcome::Closed
+        );
+    }
+    assert!(slot.retired.load(Ordering::Acquire));
+    for receiver in [&mut first_rx, &mut second_rx] {
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), recv_reliable_path_command(receiver))
+                .await.unwrap(),
+            Some(ReliablePathCommand::SendFrame(Frame::DatagramClose { flow_id: id }))
+                if id == flow_id
+        ));
+        assert!(
+            try_recv_reliable_path_command(receiver).is_none(),
+            "one close per alias; no positive DATA receipt"
+        );
+    }
+    await_active_datagram_flows(
+        &telemetry,
+        1,
+        "failed target releases only its Product flow",
+    )
+    .await;
+    assert_eq!(slot.request_slots.available_permits(), permits);
+    assert!(matches!(
+        alias.begin_send(request(3, Bytes::from_static(b"late"))),
+        Err(ServerDatagramSendOutcome::Closed)
+    ));
+    let mut packet = [0; 64];
+    assert_eq!(
+        target.try_recv_from(&mut packet).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        healthy
+            .send(request(0, Bytes::from_static(b"healthy")))
+            .await
+            .unwrap(),
+        ServerDatagramSendOutcome::Accepted
+    );
+    let (len, _) = tokio::time::timeout(Duration::from_secs(1), target.recv_from(&mut packet))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&packet[..len], b"healthy");
+}
+
 #[tokio::test]
 async fn pending_target_send_preserves_receive_control_expiry_and_exact_request_capacity() {
     let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -2240,7 +2417,8 @@ async fn pending_target_send_preserves_receive_control_expiry_and_exact_request_
     let telemetry = RuntimeTelemetry::new(8);
     let defaults = MuxLimits::default();
     let mux_limits = MuxLimits {
-        max_datagram_queue_bytes: 2 * defaults.max_payload_bytes,
+        max_payload_bytes: defaults.udp_payload_limit(),
+        max_datagram_queue_bytes: 2 * defaults.udp_payload_limit(),
         ..defaults
     };
     assert_eq!(server_datagram_request_queue_len(mux_limits), 2);

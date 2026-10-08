@@ -69,11 +69,11 @@ test("traffic deltas retain u64 precision and separate direction, packets and sp
   assert.deepEqual(h.rates(second), [1000, 2000]);
   const row = h.createConnectionRow(second);
   assert.equal(row.children.length, 12);
-  assert.equal(cell(row, "Upload").sortValue[0], large + 125n);
-  assert.match(cell(row, "Upload").textContent, /10 pkt$/);
-  assert.match(cell(row, "Download").textContent, /20 pkt$/);
-  assert.equal(cell(row, "Upload speed").textContent, "125 B/s");
-  assert.equal(cell(row, "Download speed").textContent, "250 B/s");
+  assert.equal(cell(row, "Traffic ↑").sortValue[0], large + 125n);
+  assert.match(cell(row, "Traffic ↑").textContent, /10 pkt$/);
+  assert.match(cell(row, "Traffic ↓").textContent, /20 pkt$/);
+  assert.equal(cell(row, "Speed ↑").textContent, "125 B/s");
+  assert.equal(cell(row, "Speed ↓").textContent, "250 B/s");
 });
 
 test("duplicate snapshots, wall-clock jumps and rerenders cannot renew or consume speeds", () => {
@@ -86,17 +86,17 @@ test("duplicate snapshots, wall-clock jumps and rerenders cannot renew or consum
   h.sample({ ...sample, generated_unix_ms: 999999999 });
   assert.equal(h.state.trafficSamples, observation);
   const row = h.createConnectionRow(sample.flows[0]);
-  h.updateTrafficSpeedCell(cell(row, "Upload speed"));
-  assert.equal(cell(row, "Upload speed").textContent, "~125 B/s");
+  h.updateTrafficSpeedCell(cell(row, "Speed ↑"));
+  assert.equal(cell(row, "Speed ↑").textContent, "~125 B/s");
   for (let i = 0; i < 3; i++) {
-    h.cycleTableSort("overview-connections", 10, "Upload speed");
+    h.cycleTableSort("overview-connections", 10, "Speed ↑");
     h.renderOverviewConnections();
     assert.equal(h.state.trafficSamples, observation);
   }
   assert.equal(h.state.tableSorts.has("overview-connections"), false);
   h.state.trafficSamples = null; // Authentication changes discard the owner.
-  h.updateTrafficSpeedCell(cell(row, "Upload speed"));
-  assert.equal(cell(row, "Upload speed").textContent, "-", "detached cells cannot revive a discarded sample");
+  h.updateTrafficSpeedCell(cell(row, "Speed ↑"));
+  assert.equal(cell(row, "Speed ↑").textContent, "-", "detached cells cannot revive a discarded sample");
 });
 
 test("resets and missing directions are unknown, runtime restart and departure discard baselines", () => {
@@ -124,16 +124,16 @@ test("service speed sums matched flows without subtracting departed totals and m
   h.sample(status(2000, [flow("1", 1250, 1500), flow("3", 999, 999)]));
   h.renderServiceInventories();
   for (const body of [h.elements.inboundServicesBody, h.elements.outboundServicesBody]) {
-    assert.equal(cell(body.children[0], "Upload speed").textContent, "250 B/s*");
-    assert.equal(cell(body.children[0], "Download speed").textContent, "500 B/s*");
-    assert.match(cell(body.children[0], "Upload speed").title, /Matched flows: 1\/2/);
+    assert.equal(cell(body.children[0], "Speed ↑").textContent, "250 B/s*");
+    assert.equal(cell(body.children[0], "Speed ↓").textContent, "500 B/s*");
+    assert.match(cell(body.children[0], "Speed ↑").title, /Matched flows: 1\/2/);
   }
   h.sample(status(3000, [flow("1", 1250, 1500)]));
   h.renderServiceInventories();
-  assert.equal(cell(h.elements.inboundServicesBody.children[0], "Upload speed").textContent, "0 B/s");
+  assert.equal(cell(h.elements.inboundServicesBody.children[0], "Speed ↑").textContent, "0 B/s");
   h.state.status.diagnostics.active_flow_detail_overflow = "1";
   h.renderServiceInventories();
-  assert.equal(cell(h.elements.inboundServicesBody.children[0], "Upload speed").textContent, "0 B/s*");
+  assert.equal(cell(h.elements.inboundServicesBody.children[0], "Speed ↑").textContent, "0 B/s*");
 });
 
 test("numeric total and speed sorts keep unknowns last and preserve default order on third click", () => {
@@ -141,22 +141,22 @@ test("numeric total and speed sorts keep unknowns last and preserve default orde
   h.sample(status(1000, [flow("10", 0, 0), flow("2", 0, 0)]));
   h.sample(status(2000, [flow("10", 1000, 100), flow("2", 100, 1000), flow("1", 10000, 0)]));
   const ids = () => Array.from(h.elements.overviewConnectionsBody.children, row => cell(row, "Connection").sortValue[0]);
-  h.cycleTableSort("overview-connections", 11, "Download speed");
+  h.cycleTableSort("overview-connections", 11, "Speed ↓");
   h.renderOverviewConnections();
   assert.deepEqual(ids(), ["10", "2", "1"]);
-  h.cycleTableSort("overview-connections", 11, "Download speed");
+  h.cycleTableSort("overview-connections", 11, "Speed ↓");
   h.renderOverviewConnections();
   assert.deepEqual(ids(), ["2", "10", "1"]);
   h.renderOverviewConnections();
   assert.deepEqual(ids(), ["2", "10", "1"], "refresh retains independent table sort state");
-  h.cycleTableSort("overview-connections", 11, "Download speed");
+  h.cycleTableSort("overview-connections", 11, "Speed ↓");
   h.renderOverviewConnections();
   assert.deepEqual(ids(), ["10", "2", "1"]);
   h.cycleTableSort("overview-connections", 3, "Connection");
   h.renderOverviewConnections();
   assert.deepEqual(ids(), ["1", "2", "10"]);
   h.sample(status(3000, [flow("10", 9007199254740993n, 0), flow("2", 9007199254740992n, 0)]));
-  h.cycleTableSort("overview-connections", 8, "Upload");
+  h.cycleTableSort("overview-connections", 8, "Traffic ↑");
   h.renderOverviewConnections();
   assert.deepEqual(ids(), ["2", "10"], "adjacent counters beyond Number precision remain ordered");
 });

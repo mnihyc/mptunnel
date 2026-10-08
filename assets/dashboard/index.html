@@ -195,8 +195,10 @@
                 <thead>
                   <tr>
                     <th scope="col">Class</th>
-                    <th scope="col" title="Upload bytes / packets">↑ B / pkt</th>
-                    <th scope="col" title="Download bytes / packets">↓ B / pkt</th>
+                    <th scope="col" title="Uploaded bytes / packets">Upload</th>
+                    <th scope="col" title="Downloaded bytes / packets">Download</th>
+                    <th scope="col" title="Upload byte delta per snapshot interval">Upload speed</th>
+                    <th scope="col" title="Download byte delta per snapshot interval">Download speed</th>
                     <th scope="col">Opened</th>
                     <th scope="col">Active</th>
                     <th scope="col">Completed</th>
@@ -254,6 +256,9 @@
               <col class="service-col--auth">
               <col class="service-col--flows">
               <col class="service-col--traffic">
+              <col class="service-col--traffic">
+              <col class="service-col--speed">
+              <col class="service-col--speed">
             </colgroup>
             <thead>
               <tr>
@@ -263,7 +268,10 @@
                 <th scope="col">Target</th>
                 <th scope="col">Auth</th>
                 <th scope="col" title="Visible active flows">Flows</th>
-                <th scope="col" title="Upload bytes / download bytes / upload packets / download packets">↑ / ↓ / pkt ↑↓</th>
+                <th scope="col" title="Uploaded bytes / packets">Upload</th>
+                <th scope="col" title="Downloaded bytes / packets">Download</th>
+                <th scope="col" title="Upload byte delta per snapshot interval">Upload speed</th>
+                <th scope="col" title="Download byte delta per snapshot interval">Download speed</th>
               </tr>
             </thead>
             <tbody id="inbound-services-body"></tbody>
@@ -342,27 +350,38 @@
           </div>
           <span id="overview-paths-count" class="badge badge--neutral">0 paths</span>
         </div>
-        <div class="table-wrap table-wrap--records">
-          <table class="records-table records-table--paths-complete">
-            <thead>
-              <tr>
-                <th scope="col">State</th>
-                <th scope="col" title="Configured path / endpoint / active observed hopping port / Path ID / physical carrier instance">Path</th>
-                <th scope="col" title="Service name / service kind / MPP session (16-hex)">Service</th>
-                <th scope="col" title="Carrier / TCP member and pool size">Carrier</th>
-                <th scope="col" title="Path usage and its traffic direction / policy">Use</th>
-                <th scope="col" title="MPP link RTT / native or reported RTT / RTT variation; source and sample age in details">Latency</th>
-                <th scope="col" title="Delivery rate / native pacing when observed / independent metric direction / provenance / scope">Rate</th>
-                <th scope="col" title="Loss / ECN">Loss</th>
-                <th scope="col" title="Transport ACK-rate share / 64 KiB serialization only; not capacity or end-to-end completion time">Quality</th>
-                <th scope="col" title="Queue / native carrier flight / MPP data flight / native limit">Flight</th>
-                <th scope="col" title="Sender-direction confidence / samples / bytes / effective age and freshness window / native, Product, ACK and app-limited flags">Evidence</th>
-                <th scope="col" title="Active flows / latency-sensitive flows">Flows</th>
-              </tr>
-            </thead>
-            <tbody id="overview-paths-body"></tbody>
-          </table>
-        </div>
+        <div id="overview-path-groups" class="peer-path-groups"></div>
+        <template id="overview-path-group-template">
+          <article class="peer-outbound-group">
+            <div class="peer-outbound-group__header">
+              <div>
+                <h3 class="peer-outbound-group__title" data-local-path-title></h3>
+                <p class="section-meta" data-local-path-context></p>
+              </div>
+            </div>
+            <div class="table-wrap table-wrap--records">
+              <table class="records-table records-table--paths-complete">
+                <thead>
+                  <tr>
+                    <th scope="col">State</th>
+                    <th scope="col" title="Configured path / endpoint / active observed hopping port / Path ID / physical carrier instance">Path</th>
+                    <th scope="col" title="Service name / service kind / MPP session (16-hex)">Service</th>
+                    <th scope="col" title="Carrier / TCP member and pool size">Carrier</th>
+                    <th scope="col" title="Path usage and its traffic direction / policy">Use</th>
+                    <th scope="col" title="MPP link RTT / native or reported RTT / RTT variation; source and sample age in details">Latency</th>
+                    <th scope="col" title="Delivery rate / native pacing when observed / independent metric direction / provenance / scope">Rate</th>
+                    <th scope="col" title="Loss / ECN">Loss</th>
+                    <th scope="col" title="Transport ACK-rate share / 64 KiB serialization only; not capacity or end-to-end completion time">Quality</th>
+                    <th scope="col" title="Queue / native carrier flight / MPP data flight / native limit">Flight</th>
+                    <th scope="col" title="Sender-direction confidence / samples / bytes / effective age and freshness window / native, Product, ACK and app-limited flags">Evidence</th>
+                    <th scope="col" title="Active flows / latency-sensitive flows">Flows</th>
+                  </tr>
+                </thead>
+                <tbody data-local-paths></tbody>
+              </table>
+            </div>
+          </article>
+        </template>
         <div id="overview-paths-empty" class="empty-state empty-state--compact" hidden>
           <h3>No configured or connected paths</h3>
         </div>
@@ -453,7 +472,10 @@
                 <th scope="col">Destination</th>
                 <th scope="col">Outbound</th>
                 <th scope="col">Age / idle</th>
-                <th scope="col" title="Upload / download / packets">↑ / ↓ / pkt</th>
+                <th scope="col" title="Uploaded bytes / packets">Upload</th>
+                <th scope="col" title="Downloaded bytes / packets">Download</th>
+                <th scope="col" title="Upload byte delta per snapshot interval">Upload speed</th>
+                <th scope="col" title="Download byte delta per snapshot interval">Download speed</th>
               </tr>
             </thead>
             <tbody id="overview-connections-body"></tbody>
@@ -481,6 +503,9 @@
               <col class="service-col--net">
               <col class="service-col--flows">
               <col class="service-col--traffic">
+              <col class="service-col--traffic">
+              <col class="service-col--speed">
+              <col class="service-col--speed">
             </colgroup>
             <thead>
               <tr>
@@ -488,7 +513,10 @@
                 <th scope="col">Proto</th>
                 <th scope="col">Net</th>
                 <th scope="col" title="Visible active flows">Flows</th>
-                <th scope="col" title="Upload bytes / download bytes / upload packets / download packets">↑ / ↓ / pkt ↑↓</th>
+                <th scope="col" title="Uploaded bytes / packets">Upload</th>
+                <th scope="col" title="Downloaded bytes / packets">Download</th>
+                <th scope="col" title="Upload byte delta per snapshot interval">Upload speed</th>
+                <th scope="col" title="Download byte delta per snapshot interval">Download speed</th>
               </tr>
             </thead>
             <tbody id="outbound-services-body"></tbody>
@@ -653,7 +681,7 @@
 
       <div class="data-section data-section--wide">
         <div class="table-wrap table-wrap--records">
-          <table class="records-table">
+          <table class="records-table records-table--connections">
             <thead>
               <tr>
                 <th scope="col">Type</th>
@@ -664,7 +692,10 @@
                 <th scope="col">Destination</th>
                 <th scope="col">Outbound</th>
                 <th scope="col">Age / idle</th>
-                <th scope="col" title="Upload / download / packets">↑ / ↓ / pkt</th>
+                <th scope="col" title="Uploaded bytes / packets">Upload</th>
+                <th scope="col" title="Downloaded bytes / packets">Download</th>
+                <th scope="col" title="Upload byte delta per snapshot interval">Upload speed</th>
+                <th scope="col" title="Download byte delta per snapshot interval">Download speed</th>
               </tr>
             </thead>
             <tbody id="flows-body"></tbody>

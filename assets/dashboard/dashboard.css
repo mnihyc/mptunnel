@@ -818,7 +818,7 @@ h3 {
 }
 
 .records-table--connections {
-  min-width: 1400px;
+  min-width: 1640px;
 }
 
 .records-table--sessions {
@@ -831,21 +831,24 @@ h3 {
 
 .records-table--services {
   table-layout: fixed;
+  min-width: 1200px;
 }
 
-.records-table--services .service-col--name { width: 23%; }
-.records-table--services .service-col--proto { width: 10%; }
-.records-table--services .service-col--listen { width: 17%; }
-.records-table--services .service-col--target { width: 19%; }
-.records-table--services .service-col--auth { width: 10%; }
-.records-table--services .service-col--flows { width: 8%; }
-.records-table--services .service-col--traffic { width: 13%; }
+.records-table--services .service-col--name { width: 18%; }
+.records-table--services .service-col--proto { width: 7%; }
+.records-table--services .service-col--listen { width: 13%; }
+.records-table--services .service-col--target { width: 15%; }
+.records-table--services .service-col--auth { width: 6%; }
+.records-table--services .service-col--flows { width: 5%; }
+.records-table--services .service-col--traffic,
+.records-table--services .service-col--speed { width: 9%; }
 
-.records-table--services-outbound .service-col--name { width: 26%; }
-.records-table--services-outbound .service-col--proto { width: 14%; }
-.records-table--services-outbound .service-col--net { width: 16%; }
-.records-table--services-outbound .service-col--flows { width: 9%; }
-.records-table--services-outbound .service-col--traffic { width: 35%; }
+.records-table--services-outbound .service-col--name { width: 22%; }
+.records-table--services-outbound .service-col--proto { width: 10%; }
+.records-table--services-outbound .service-col--net { width: 14%; }
+.records-table--services-outbound .service-col--flows { width: 6%; }
+.records-table--services-outbound .service-col--traffic,
+.records-table--services-outbound .service-col--speed { width: 12%; }
 
 .records-table--services td {
   overflow-wrap: anywhere;
@@ -1617,11 +1620,8 @@ input:disabled {
   }
 
   .records-table thead {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip: rect(0, 0, 0, 0);
+    display: block;
+    border-bottom: 1px solid var(--border);
   }
 
   .records-table,
@@ -1639,6 +1639,22 @@ input:disabled {
 
   .records-table tr:last-child {
     border-bottom: 0;
+  }
+
+  .records-table thead tr {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+  }
+
+  .records-table th {
+    display: block;
+    padding: 0;
+    border: 0;
+  }
+
+  .records-table .table-sort-button {
+    min-height: 32px;
   }
 
   .records-table td {

@@ -80,7 +80,7 @@ function harness() {
       getElementById(id) {
         if (!ids.has(id)) {
           const element = new Element();
-          if (id === "overview-peer-path-group-template") element.content = { firstElementChild: new Element() };
+          if (["overview-peer-path-group-template", "overview-path-group-template"].includes(id)) element.content = { firstElementChild: new Element() };
           ids.set(id, element);
         }
         return ids.get(id);
@@ -94,7 +94,7 @@ function harness() {
   assert.ok(source.includes(startup));
   vm.runInContext(source.replace(startup, `  globalThis.app = {
     state, elements, requestPeerStatus, requestPeerStatuses, renderSelectedPeerResult, renderDiagnostics,
-    pathQualities, peerResultResidenceMs, peerSessionKey, clearToken, renderOverviewPaths, renderPaths,
+    pathQualities, peerResultResidenceMs, peerSessionKey, clearToken, renderOverviewPaths, renderPaths, overviewPathGroupNodes,
     ingestPeerResult: typeof ingestPeerResult === "function" ? ingestPeerResult : null,
     reconcilePeerDiagnostics: typeof reconcilePeerDiagnostics === "function" ? reconcilePeerDiagnostics : null
   };\n})();`), context);
@@ -264,7 +264,8 @@ test("local path latency remains independent of peer diagnostics success, failur
   const assertLocal = () => {
     h.renderOverviewPaths();
     h.renderPaths();
-    for (const body of [h.elements.overviewPathsBody, h.elements.pathsBody]) {
+    const groupedBody = Array.from(h.overviewPathGroupNodes.values())[0].querySelector("[data-local-paths]");
+    for (const body of [groupedBody, h.elements.pathsBody]) {
       const cell = body.children[0].children.find(cell => cell.dataset.label === "Latency").children[0];
       assert.deepEqual(Array.from(cell.children, child => child.textContent), ["160 ms", "10.0 ms / 1.00 ms"]);
     }

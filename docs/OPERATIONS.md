@@ -1053,6 +1053,41 @@ Per-flow detail is capped independently from forwarding capacity; aggregate
 counters remain exact. Diagnostics report both current and cumulative detail
 overflow, and per-session flow counts carry an explicit completeness flag.
 
+Traffic tables separate **Upload**, **Download**, **Upload speed**, and
+**Download speed**. Each total shows bytes with its packet count below; speeds
+use bytes per second. Traffic breakdown totals cover the runtime lifetime.
+Connection totals cover that flow's lifetime. Inbound/outbound service totals
+and speeds cover currently visible active flows, so completed or hidden flows
+are not included in those service rows.
+
+Speeds use byte deltas between local status snapshots, timed by runtime uptime.
+The first observation, a reset counter, or a restarted runtime needs a new
+baseline and displays `-`. An observed unchanged counter displays zero. Sorting
+and repeated cached snapshots cannot create new rate samples. Service speeds
+sum matched flow deltas rather than subtracting aggregate totals when flows
+disappear. `*` marks partial coverage from newly observed flows or capped flow
+detail; the tooltip gives the matched count and sampling interval. `~` marks
+stale rates, including averages over intervals longer than the current refresh
+freshness window. Native path **Rate** columns retain their transport ACK-rate
+meaning and sender direction.
+
+**Path health and capacity** groups local paths by balancer where possible,
+otherwise by outbound or inbound service. For overlapping balancers, the one
+with the most distinct configured MPP outbound members owns the display row;
+ties use the first balancer in local status (the API orders these by name).
+Only groups with local paths appear. Idle and failed paths remain visible,
+and distinct carrier instances or sessions are retained. Grouping does not
+change rate sampling or the session/direction scope of path quality shares.
+
+Every table heading sorts its column: ascending, descending, then original
+order on the third activation. Numeric values use the underlying counters or
+durations, so displayed units and hexadecimal IDs do not change ordering.
+Unknown values sort last in either direction, and equal values retain their
+original order. Each table/group keeps its own selection through refreshes and
+filters. Combined cells sort their primary value, then the remaining values;
+the balancer Actions column sorts member mode, then pinned status. Headers
+remain clickable and keyboard accessible on mobile.
+
 Peer diagnostics have two endpoint controls. On an MPP outbound,
 `allow_peer_diagnostics = true` permits its authenticated peer. On an MPP
 inbound, `peer_diagnostics_principal_ids = ["..."]` permits only the listed

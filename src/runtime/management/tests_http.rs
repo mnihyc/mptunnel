@@ -329,7 +329,8 @@ fn dashboard_auto_refresh_contract_is_bounded_and_includes_peer_status() {
         r#"id="tun-l3-services-body""#,
         r#"id="tun-l3-services-count""#,
         r#"id="admission-body""#,
-        r#"id="overview-paths-body""#,
+        r#"id="overview-path-groups""#,
+        r#"id="overview-path-group-template""#,
         r#"id="overview-peer-path-groups""#,
         r#"id="overview-peer-allow-badge""#,
         r#"id="chart-mode-speed""#,
@@ -459,7 +460,7 @@ fn dashboard_auto_refresh_contract_is_bounded_and_includes_peer_status() {
     for visible_session_surface in [
         r#"flow.session_id ? formatSessionId(flow.session_id) : "Local""#,
         r#""cell-secondary cell-mono", formatSessionId(path.session_id)"#,
-        r#"appendCell(row, "Session", formatSessionId(session.session_id), "cell-mono");"#,
+        r#"appendCell(row, "Session", formatSessionId(session.session_id), "cell-mono", session.session_id);"#,
         r#"" / Session " + formatSessionId(session.session_id)"#,
         r#""Session " + formatSessionId(group.sessions[0].session_id)"#,
         r#"appendMetric(elements.peerResultSummary, "Session", formatSessionId(result.session_id));"#,

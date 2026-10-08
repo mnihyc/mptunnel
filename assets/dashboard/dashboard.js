@@ -65,7 +65,8 @@
     overviewSessionsBody: byId("overview-sessions-body"),
     overviewSessionsEmpty: byId("overview-sessions-empty"),
     overviewSessionsCount: byId("overview-sessions-count"),
-    overviewPathsBody: byId("overview-paths-body"),
+    overviewPathGroups: byId("overview-path-groups"),
+    overviewPathGroupTemplate: byId("overview-path-group-template"),
     overviewPathsEmpty: byId("overview-paths-empty"),
     overviewPathsCount: byId("overview-paths-count"),
     overviewPeerContext: byId("overview-peer-context"),
@@ -163,11 +164,13 @@
     selectedPeerSessionKey: "",
     selectedTab: "overview",
     tableSorts: new Map(),
-    nativeDeliveryCursors: new Map()
+    nativeDeliveryCursors: new Map(),
+    trafficSamples: null
   };
 
   const sortableTableGroups = new Map();
   const overviewPeerGroupNodes = new Map();
+  const overviewPathGroupNodes = new Map();
 
   class HttpError extends Error {
     constructor(status, message, body) {
@@ -286,6 +289,7 @@
     state.authenticationGeneration += 1;
     state.authenticationRefreshPending = false;
     state.peerDiagnostics.clear();
+    state.trafficSamples = null;
     if (state.status) renderSelectedPeerResult();
     storeToken("");
     try {
@@ -311,7 +315,7 @@
     element.textContent = value === undefined || value === null ? "--" : String(value);
   }
 
-  function appendCell(row, label, content, className) {
+  function appendCell(row, label, content, className, sortValue) {
     const cell = createElement("td", className || "");
     cell.dataset.label = label;
     if (content instanceof Node) {
@@ -320,6 +324,10 @@
       cell.textContent = content === undefined || content === null ? "--" : String(content);
     }
     row.append(cell);
+    // Retain canonical values next to their presentation; never parse units,
+    // rounded counts or hexadecimal IDs back out of rendered text for sorting.
+    cell.sortValue = arguments.length >= 5 ? sortValue
+      : content instanceof Node ? content.textContent : content;
     return cell;
   }
 
@@ -456,6 +464,7 @@
     const table = body ? body.closest("table") : null;
     const headings = table ? Array.from(table.querySelectorAll("thead th")) : [];
     if (headings.length !== columns.length) return;
+    table.dataset.sortKey = tableKey;
 
     const group = sortableTableGroups.get(tableKey) || { surfaces: [], render: render };
     group.render = render;
@@ -472,6 +481,12 @@
       );
       button.addEventListener("click", function () {
         cycleTableSort(tableKey, columns[index], label);
+        if (!button.isConnected) {
+          const replacement = sortableTableGroups.get(tableKey);
+          if (replacement && replacement.surfaces[0]) {
+            replacement.surfaces[0].headings[index].querySelector("button").focus();
+          }
+        }
       });
       heading.replaceChildren(button);
       return label;
@@ -486,6 +501,24 @@
     if (!group) return;
     group.surfaces = group.surfaces.filter(function (surface) { return surface.table !== table; });
     if (group.surfaces.length === 0) sortableTableGroups.delete(tableKey);
+  }
+
+  function sortRenderedTable(body, tableKey) {
+    if (!state.tableSorts.has(tableKey)) return;
+    const rows = Array.from(body.children).map(function (row, defaultIndex) {
+      return { row: row, defaultIndex: defaultIndex };
+    });
+    const sorted = sortTableEntries(rows, tableKey, function (column, entry) {
+      return entry.row.children[column].sortValue;
+    });
+    body.replaceChildren();
+    sorted.forEach(function (entry) { body.append(entry.row); });
+  }
+
+  function bindDataTable(body, tableKey, render) {
+    const table = body.closest("table");
+    const columns = Array.from(table.querySelectorAll("thead th"), function (_heading, index) { return index; });
+    bindSortableTable(body, tableKey, columns, render);
   }
 
   function asArray(value) {
@@ -563,17 +596,98 @@
     }, { count: 0, toPeer: 0n, fromPeer: 0n, toPeerPackets: 0n, fromPeerPackets: 0n });
   }
 
-  function trafficCell(summary) {
+  function trafficCounter(value) {
+    return typeof value === "string" && /^\d+$/.test(value) ? BigInt(value) : null;
+  }
+
+  function flowTrafficKey(flow) {
+    return JSON.stringify([flow.flow_kind, flow.session_id || null, flow.flow_id]);
+  }
+
+  function ingestTrafficSamples(status) {
+    const previous = state.trafficSamples;
+    const uptime = status.uptime_ms;
+    const sameRuntime = previous && previous.startedAt === status.started_unix_ms;
+    // A cached response does not create a new interval or renew speed freshness.
+    if (sameRuntime && uptime === previous.uptime) return;
+    const elapsedMs = sameRuntime && Number.isFinite(uptime) && uptime > previous.uptime
+      ? uptime - previous.uptime : null;
+    const counters = new Map();
+    const rates = new Map();
+    function collect(key, ioValue) {
+      const io = asObject(ioValue);
+      const values = [trafficCounter(io.to_peer_bytes), trafficCounter(io.from_peer_bytes)];
+      const before = elapsedMs && previous.counters.get(key);
+      counters.set(key, values);
+      rates.set(key, values.map(function (value, direction) {
+        const old = before && before[direction];
+        return value !== null && typeof old === "bigint" && value >= old
+          ? Number(value - old) * 8000 / elapsedMs : null;
+      }));
+    }
+    ["reliable", "datagram"].forEach(function (kind) {
+      collect("kind:" + kind, asObject(asObject(status.traffic)[kind]).io);
+    });
+    asArray(status.flows).forEach(function (flow) { collect(flowTrafficKey(flow), flow.io); });
+    // Replacement also prunes retired flows and clears baselines after restart.
+    state.trafficSamples = {
+      startedAt: status.started_unix_ms, uptime: uptime, elapsedMs: elapsedMs,
+      observedAt: performance.now(), counters: counters, rates: rates
+    };
+  }
+
+  function flowTrafficRates(flows) {
+    const samples = state.trafficSamples;
+    const rates = [null, null];
+    const coverage = [0, 0];
+    flows.forEach(function (flow) {
+      const reading = samples && samples.rates.get(flowTrafficKey(flow));
+      if (!reading) return;
+      reading.forEach(function (value, direction) {
+        if (value === null) return;
+        rates[direction] = (rates[direction] || 0) + value;
+        coverage[direction] += 1;
+      });
+    });
+    if (flows.length === 0 && samples && samples.elapsedMs !== null) return { rates: [0, 0], coverage: coverage };
+    return { rates: rates, coverage: coverage };
+  }
+
+  function directionalTrafficCell(bytes, packets) {
     const content = createElement("div");
-    content.append(createElement("span", "cell-primary", formatBytes(summary.toPeer.toString())));
-    content.append(createElement("span", "cell-secondary", formatBytes(summary.fromPeer.toString())));
-    content.append(createElement(
-      "span",
-      "cell-secondary",
-      formatCount(summary.toPeerPackets.toString()) + " / " +
-        formatCount(summary.fromPeerPackets.toString())
-    ));
+    content.append(createElement("span", "cell-primary", formatBytes(bytes)));
+    content.append(createElement("span", "cell-secondary", formatCount(packets) + " pkt"));
     return content;
+  }
+
+  function appendTrafficCells(row, summary, rates, coverage, flowCount, aggregate) {
+    const samples = state.trafficSamples;
+    const hidden = aggregate && unsignedBigInt(asObject(state.status.diagnostics).active_flow_detail_overflow) > 0n;
+    const scope = aggregate ? "Currently visible active flows only; not lifetime service traffic" : "Application payload counters";
+    const upload = appendCell(row, "Upload", directionalTrafficCell(summary.toPeer, summary.toPeerPackets), "", [summary.toPeer, summary.toPeerPackets]);
+    const download = appendCell(row, "Download", directionalTrafficCell(summary.fromPeer, summary.fromPeerPackets), "", [summary.fromPeer, summary.fromPeerPackets]);
+    upload.title = download.title = scope + (hidden ? "; flow detail is incomplete" : "");
+    ["Upload speed", "Download speed"].forEach(function (label, direction) {
+      const partial = hidden || (coverage && coverage[direction] < flowCount);
+      const cell = appendCell(row, label, "", "", rates[direction]);
+      cell.dataset.trafficSpeed = "";
+      cell.trafficRate = { value: rates[direction], partial: partial };
+      updateTrafficSpeedCell(cell);
+      cell.title = scope + "\nByte delta over " + (samples && samples.elapsedMs !== null ? formatDuration(samples.elapsedMs) : "an unavailable interval") +
+        "; first or reset samples stay unknown. ~ = stale; * = partial coverage" +
+        (coverage ? "\nMatched flows: " + coverage[direction] + "/" + flowCount : "");
+    });
+  }
+
+  function updateTrafficSpeedCell(cell) {
+    const samples = state.trafficSamples;
+    const stale = samples && (performance.now() - samples.observedAt >= staleAfterMs() || samples.elapsedMs > staleAfterMs());
+    cell.textContent = formatDiagnosticMetric(samples ? cell.trafficRate.value : null, formatByteSpeed, stale, cell.trafficRate.partial);
+  }
+
+  function appendFlowTrafficCells(row, flows, aggregate) {
+    const rates = flowTrafficRates(flows);
+    appendTrafficCells(row, summarizeFlowIo(flows), rates.rates, rates.coverage, flows.length, aggregate);
   }
 
   function formatBitRate(value) {
@@ -1368,6 +1482,7 @@
       mergeChartSamples(asArray(asObject(state.status.traffic).trends));
       state.health = validateHealth(responses[1]);
       state.lastReceivedAt = Date.now();
+      ingestTrafficSamples(state.status);
       reconcilePeerDiagnostics(previousStartedAt);
       state.lastError = null;
       state.authenticationRequired = false;
@@ -1612,20 +1727,15 @@
       const flows = asObject(kind.flows);
       const row = createElement("tr");
       appendCell(row, "Class", entry[0], "cell-primary");
-      const toPeer = createElement("div");
-      toPeer.append(createElement("span", "cell-primary", formatBytes(io.to_peer_bytes)));
-      toPeer.append(createElement("span", "cell-secondary", formatCount(io.to_peer_packets)));
-      appendCell(row, "↑ B / pkt", toPeer);
-      const fromPeer = createElement("div");
-      fromPeer.append(createElement("span", "cell-primary", formatBytes(io.from_peer_bytes)));
-      fromPeer.append(createElement("span", "cell-secondary", formatCount(io.from_peer_packets)));
-      appendCell(row, "↓ B / pkt", fromPeer);
-      appendCell(row, "Opened", formatCount(flows.opened));
-      appendCell(row, "Active", formatCount(flows.active));
-      appendCell(row, "Completed", formatCount(flows.completed));
-      appendCell(row, "Failed", formatCount(flows.failed));
+      const rates = state.trafficSamples && state.trafficSamples.rates.get("kind:" + entry[0].toLowerCase());
+      appendTrafficCells(row, summarizeFlowIo([{ io: io }]), rates || [null, null], null, 0, false);
+      appendCell(row, "Opened", formatCount(flows.opened), "", flows.opened);
+      appendCell(row, "Active", formatCount(flows.active), "", flows.active);
+      appendCell(row, "Completed", formatCount(flows.completed), "", flows.completed);
+      appendCell(row, "Failed", formatCount(flows.failed), "", flows.failed);
       elements.trafficBreakdownBody.append(row);
     });
+    sortRenderedTable(elements.trafficBreakdownBody, "traffic-breakdown");
   }
 
   function renderServices() {
@@ -1711,25 +1821,26 @@
       [
         "Outbound scopes",
         admission.tracked_outbounds,
-        formatCount(limits.max_live_flows_per_outbound) + " / " + formatCount(limits.max_connects_per_outbound),
-        formatCount(rejections.outbound_live_flows) + " / " + formatCount(rejections.outbound_connects)
+        [limits.max_live_flows_per_outbound, limits.max_connects_per_outbound],
+        [rejections.outbound_live_flows, rejections.outbound_connects]
       ],
       [
         "Target scopes",
         admission.tracked_targets,
-        formatCount(limits.max_live_flows_per_target) + " / " + formatCount(limits.max_connects_per_target),
-        formatCount(rejections.target_live_flows) + " / " + formatCount(rejections.target_connects)
+        [limits.max_live_flows_per_target, limits.max_connects_per_target],
+        [rejections.target_live_flows, rejections.target_connects]
       ]
     ];
     elements.admissionBody.replaceChildren();
     rows.forEach(function (entry) {
       const row = createElement("tr");
       appendCell(row, "Resource", entry[0], "cell-primary");
-      appendCell(row, "Current", formatCount(entry[1]));
-      appendCell(row, "Limit", typeof entry[2] === "string" && entry[2].includes(" /") ? entry[2] : formatCount(entry[2]));
-      appendCell(row, "Rejected", typeof entry[3] === "string" && entry[3].includes(" /") ? entry[3] : formatCount(entry[3]));
+      appendCell(row, "Current", formatCount(entry[1]), "", entry[1]);
+      appendCell(row, "Limit", [].concat(entry[2]).map(formatCount).join(" / "), "", entry[2]);
+      appendCell(row, "Rejected", [].concat(entry[3]).map(formatCount).join(" / "), "", entry[3]);
       elements.admissionBody.append(row);
     });
+    sortRenderedTable(elements.admissionBody, "admission");
   }
 
   function createConnectionRow(flowValue) {
@@ -1740,12 +1851,12 @@
     const inbound = createElement("div");
     inbound.append(createElement("span", "cell-primary", flow.inbound));
     inbound.append(createElement("span", "cell-secondary", titleCase(flow.inbound_kind)));
-    appendCell(row, "Inbound", inbound);
+    appendCell(row, "Inbound", inbound, "", [flow.inbound, flow.inbound_kind]);
 
     const source = createElement("div");
     source.append(createElement("span", "cell-primary cell-mono", flow.source));
     source.append(createElement("span", "cell-secondary", titleCase(flow.source_kind)));
-    appendCell(row, "Source", source);
+    appendCell(row, "Source", source, "", [flow.source, flow.source_kind]);
 
     const connection = createElement("div");
     connection.append(createElement("span", "cell-mono", formatIdentifier(flow.flow_id)));
@@ -1754,21 +1865,21 @@
       "cell-secondary cell-mono",
       flow.session_id ? formatSessionId(flow.session_id) : "Local"
     ));
-    appendCell(row, "Connection", connection);
+    appendCell(row, "Connection", connection, "", [flow.flow_id, flow.session_id]);
     appendCell(row, "Network", String(flow.network).toUpperCase());
     appendCell(row, "Destination", flow.target ? String(flow.target) : "Multiple");
 
     const egress = createElement("div");
     egress.append(createElement("span", "cell-primary", flow.outbound || "Pending"));
     if (flow.balancer) egress.append(createElement("span", "cell-secondary", flow.balancer));
-    appendCell(row, "Outbound", egress);
+    appendCell(row, "Outbound", egress, "", [flow.outbound, flow.balancer]);
 
     const activity = createElement("div");
       activity.append(createElement("span", "cell-primary", formatDuration(flow.age_ms)));
       activity.append(createElement("span", "cell-secondary", formatDuration(flow.idle_ms)));
-    appendCell(row, "Age / idle", activity);
+    appendCell(row, "Age / idle", activity, "", [flow.age_ms, flow.idle_ms]);
 
-    appendCell(row, "↑ / ↓ / pkt", trafficCell(summarizeFlowIo([flow])));
+    appendFlowTrafficCells(row, [flow], false);
     return row;
   }
 
@@ -1781,6 +1892,7 @@
     flows.forEach(function (flow) {
       elements.overviewConnectionsBody.append(createConnectionRow(flow));
     });
+    sortRenderedTable(elements.overviewConnectionsBody, "overview-connections");
     elements.overviewConnectionsEmpty.hidden = flows.length !== 0;
     const total = formatCount(summary.active_flows);
     const shown = formatCount(flows.length);
@@ -1794,6 +1906,15 @@
     const inbounds = asArray(state.status.local_inbounds);
     const flows = asArray(state.status.flows);
     const hiddenFlows = unsignedBigInt(asObject(state.status.diagnostics).active_flow_detail_overflow);
+    const byInbound = new Map();
+    const byOutbound = new Map();
+    flows.forEach(function (flow) {
+      [[byInbound, flow.inbound], [byOutbound, flow.outbound]].forEach(function (pair) {
+        const key = String(pair[1] || "");
+        if (!pair[0].has(key)) pair[0].set(key, []);
+        pair[0].get(key).push(flow);
+      });
+    });
     elements.inboundServicesBody.replaceChildren();
     elements.inboundServicesEmpty.hidden = inbounds.length !== 0;
     elements.inboundServicesCount.textContent = hiddenFlows > 0n
@@ -1802,7 +1923,7 @@
     elements.inboundServicesCount.className = "badge " + (hiddenFlows > 0n ? "badge--warning" : "badge--neutral");
     inbounds.forEach(function (inbound) {
       const row = createElement("tr");
-      const inboundFlows = flows.filter(function (flow) { return String(flow.inbound) === String(inbound.name || ""); });
+      const inboundFlows = byInbound.get(String(inbound.name || "")) || [];
       appendCell(
         row,
         "Name",
@@ -1814,10 +1935,11 @@
       appendCell(row, "Listen", listeners.join(", ") || "Host");
       appendCell(row, "Target", inbound.target || "Route");
       appendCell(row, "Auth", inbound.auth_required ? badge("Required", "success") : badge("None", "neutral"));
-      appendCell(row, "Flows", formatCount(inboundFlows.length));
-      appendCell(row, "↑ / ↓ / pkt ↑↓", trafficCell(summarizeFlowIo(inboundFlows)));
+      appendCell(row, "Flows", formatCount(inboundFlows.length), "", inboundFlows.length);
+      appendFlowTrafficCells(row, inboundFlows, true);
       elements.inboundServicesBody.append(row);
     });
+    sortRenderedTable(elements.inboundServicesBody, "inbound-services");
 
     const tunL3Services = asArray(state.status.tun_l3_services);
     elements.tunL3ServicesBody.replaceChildren();
@@ -1829,10 +1951,11 @@
       appendCell(row, "Name", service.name || "TUN-L3", "cell-primary");
       appendCell(row, "Interface", service.interface_name || "Host selected");
       appendCell(row, "MPP binding", service.mpp_binding || "--");
-      appendCell(row, "MTU", service.mtu === undefined ? "Server assigned" : formatCount(service.mtu));
-      appendCell(row, "Allocations", service.allocation_count === undefined ? "--" : formatCount(service.allocation_count));
+      appendCell(row, "MTU", service.mtu === undefined ? "Server assigned" : formatCount(service.mtu), "", service.mtu);
+      appendCell(row, "Allocations", service.allocation_count === undefined ? "--" : formatCount(service.allocation_count), "", service.allocation_count);
       elements.tunL3ServicesBody.append(row);
     });
+    sortRenderedTable(elements.tunL3ServicesBody, "tun-l3-services");
 
     const outbounds = asArray(state.status.outbounds);
     elements.outboundServicesBody.replaceChildren();
@@ -1843,7 +1966,7 @@
     elements.outboundServicesCount.className = "badge " + (hiddenFlows > 0n ? "badge--warning" : "badge--neutral");
     outbounds.forEach(function (outbound) {
       const row = createElement("tr");
-      const outboundFlows = flows.filter(function (flow) { return String(flow.outbound || "") === String(outbound.name || ""); });
+      const outboundFlows = byOutbound.get(String(outbound.name || "")) || [];
       appendCell(row, "Name", createElement("span", "cell-primary", outbound.name || "Outbound"));
       appendCell(row, "Proto", titleCase(outbound.protocol));
       appendCell(
@@ -1851,10 +1974,11 @@
         "Net",
         asArray(outbound.networks).map(function (network) { return String(network).toUpperCase(); }).join(" + ") || "--"
       );
-      appendCell(row, "Flows", formatCount(outboundFlows.length));
-      appendCell(row, "↑ / ↓ / pkt ↑↓", trafficCell(summarizeFlowIo(outboundFlows)));
+      appendCell(row, "Flows", formatCount(outboundFlows.length), "", outboundFlows.length);
+      appendFlowTrafficCells(row, outboundFlows, true);
       elements.outboundServicesBody.append(row);
     });
+    sortRenderedTable(elements.outboundServicesBody, "outbound-services");
   }
 
   function renderOverviewBalancers() {
@@ -1875,7 +1999,7 @@
           ? "Manual / " + balancer.manual_outbound
           : "Auto / " + formatIdentifier(balancer.generation)
       ));
-      appendCell(row, "Policy / gen", strategy);
+      appendCell(row, "Policy / gen", strategy, "", [balancer.strategy, balancer.generation]);
 
       const members = createElement("div");
       members.append(createElement(
@@ -1885,7 +2009,7 @@
           formatCount(balancer.draining_members) + " / " +
           formatCount(balancer.unavailable_members)
       ));
-      appendCell(row, "Ready / drain / down", members);
+      appendCell(row, "Ready / drain / down", members, "", [balancer.ready_members, balancer.draining_members, balancer.unavailable_members]);
 
       const load = createElement("div");
       load.append(createElement(
@@ -1893,7 +2017,7 @@
         "cell-primary",
         formatCount(balancer.active_flows) + " / " + formatCount(balancer.pending_flows)
       ));
-      appendCell(row, "Flows / pend", load);
+      appendCell(row, "Flows / pend", load, "", [balancer.active_flows, balancer.pending_flows]);
 
       const probeValue = asObject(balancer.probe);
       const probe = createElement("div");
@@ -1907,9 +2031,10 @@
       } else {
         probe.append(createElement("span", "cell-primary", "--"));
       }
-      appendCell(row, "Probe / int / to", probe);
+      appendCell(row, "Probe / int / to", probe, "", [probeValue.target, probeValue.interval_ms, probeValue.timeout_ms]);
       elements.overviewBalancersBody.append(row);
     });
+    sortRenderedTable(elements.overviewBalancersBody, "overview-balancers");
   }
 
   function balancerControl() {
@@ -1937,6 +2062,12 @@
 
   function renderBalancers() {
     const balancers = asArray(state.status.balancers).map(asObject);
+    const keys = new Set(balancers.map(function (balancer) { return "balancer-members:" + balancer.name; }));
+    Array.from(sortableTableGroups.keys()).forEach(function (key) {
+      if (!key.startsWith("balancer-members:")) return;
+      sortableTableGroups.delete(key);
+      if (!keys.has(key)) state.tableSorts.delete(key);
+    });
     elements.balancerList.replaceChildren();
     elements.balancersEmpty.hidden = balancers.length !== 0;
     balancers.forEach(function (balancer) {
@@ -1990,7 +2121,10 @@
         "Age / error",
         "Actions"
       ].forEach(function (label) {
-        headRow.append(createElement("th", "", label));
+        const heading = createElement("th", "", label);
+        heading.scope = "col";
+        if (label === "Actions") heading.title = "Sort by member mode, then pinned status";
+        headRow.append(heading);
       });
       head.append(headRow);
       const body = createElement("tbody");
@@ -2001,12 +2135,12 @@
         const identity = createElement("div");
         identity.append(createElement("span", "cell-primary", member.outbound || "--"));
         identity.append(createElement("span", "cell-secondary", asArray(member.networks).map(titleCase).join(" + ") || "--"));
-        appendCell(row, "Outbound", identity);
+        appendCell(row, "Outbound", identity, "", [member.outbound, asArray(member.networks).join(" ")]);
 
         const readiness = createElement("div");
         readiness.append(balancerBadge(member.readiness));
         readiness.append(createElement("span", "cell-secondary", titleCase(member.reason) + " / " + titleCase(member.mode)));
-        appendCell(row, "Readiness", readiness);
+        appendCell(row, "Readiness", readiness, "", [member.readiness, member.reason, member.mode]);
 
         const health = createElement("div");
         health.append(balancerBadge(member.health));
@@ -2015,7 +2149,7 @@
         if (member.cooldown_remaining_ms !== undefined) {
           health.append(createElement("span", "cell-secondary", formatDuration(member.cooldown_remaining_ms)));
         }
-        appendCell(row, "Health", health);
+        appendCell(row, "Health", health, "", [member.health, member.freshness, member.cooldown_remaining_ms]);
 
         const latency = createElement("div");
         latency.append(createElement(
@@ -2027,38 +2161,38 @@
           ? "--"
           : titleCase(member.latency_source) + " / " + formatDuration(member.latency_age_ms);
         latency.append(createElement("span", "cell-secondary", observation));
-        appendCell(row, "RTT / src / age", latency);
+        appendCell(row, "RTT / src / age", latency, "", [member.latency_ewma_us, member.latency_source, member.latency_age_ms]);
 
         const load = createElement("div");
         load.append(createElement("span", "cell-primary", formatCount(member.active_flows) + " / " + formatCount(member.pending_flows)));
-        appendCell(row, "Flows / pend", load);
+        appendCell(row, "Flows / pend", load, "", [member.active_flows, member.pending_flows]);
 
         const counters = asObject(member.counters);
         appendCell(
           row,
           "Open ok / err",
-          formatCount(counters.open_successes) + " / " + formatCount(counters.open_failures)
+          formatCount(counters.open_successes) + " / " + formatCount(counters.open_failures), "", [counters.open_successes, counters.open_failures]
         );
         appendCell(
           row,
           "Flow ok / err",
-          formatCount(counters.flow_successes) + " / " + formatCount(counters.flow_failures)
+          formatCount(counters.flow_successes) + " / " + formatCount(counters.flow_failures), "", [counters.flow_successes, counters.flow_failures]
         );
         appendCell(
           row,
           "Probe ok / err",
-          formatCount(counters.probe_successes) + " / " + formatCount(counters.probe_failures)
+          formatCount(counters.probe_successes) + " / " + formatCount(counters.probe_failures), "", [counters.probe_successes, counters.probe_failures]
         );
         appendCell(
           row,
           "Eject / recover",
-          formatCount(counters.ejections) + " / " + formatCount(counters.recoveries)
+          formatCount(counters.ejections) + " / " + formatCount(counters.recoveries), "", [counters.ejections, counters.recoveries]
         );
 
         appendCell(
           row,
           "Select / open",
-          formatCount(counters.selections) + " / " + formatCount(counters.open_attempts)
+          formatCount(counters.selections) + " / " + formatCount(counters.open_attempts), "", [counters.selections, counters.open_attempts]
         );
         const age = createElement(
           "span",
@@ -2070,7 +2204,7 @@
           member.last_selection_reason ? "Selection: " + titleCase(member.last_selection_reason) : "",
           member.last_error ? "Error: " + String(member.last_error) : ""
         ].filter(Boolean).join("\n");
-        appendCell(row, "Age / error", age);
+        appendCell(row, "Age / error", age, "", [member.last_selected_age_ms, member.last_error_age_ms]);
 
         const actions = createElement("div", "balancer-actions balancer-actions--member");
         actions.append(
@@ -2079,13 +2213,16 @@
           balancerActionButton("Drain", "drain-member", balancer.name, member.outbound, "button--quiet", member.mode === "draining"),
           balancerActionButton("Disable", "disable-member", balancer.name, member.outbound, "button--danger-quiet", member.mode === "disabled")
         );
-        appendCell(row, "Actions", actions);
+        appendCell(row, "Actions", actions, "", [member.mode, balancer.manual_outbound === member.outbound ? 0 : 1]);
         body.append(row);
       });
       table.append(head, body);
       wrap.append(table);
       card.append(wrap);
       elements.balancerList.append(card);
+      const tableKey = "balancer-members:" + balancer.name;
+      sortRenderedTable(body, tableKey);
+      bindDataTable(body, tableKey, function () { if (state.status) renderBalancers(); });
     });
   }
 
@@ -2306,14 +2443,78 @@
     });
   }
 
+  function overviewLocalPathGroups() {
+    const configured = asArray(state.status.outbounds).filter(function (outbound) { return outbound.protocol === "mpp"; });
+    const names = new Set(configured.map(function (outbound) { return outbound.name; }));
+    const preferred = new Map();
+    asArray(state.status.balancers).forEach(function (balancer) {
+      const members = new Set(asArray(balancer.members).map(function (member) { return member.outbound; })
+        .filter(function (name) { return names.has(name); }));
+      const group = { key: JSON.stringify(["balancer", balancer.name]), name: balancer.name, kind: "Balancer", members: members };
+      members.forEach(function (name) {
+        const previous = preferred.get(name);
+        if (!previous || group.members.size > previous.members.size) preferred.set(name, group);
+      });
+    });
+    const groups = new Map();
+    asArray(state.status.paths).forEach(function (path) {
+      const outbound = path.service === "mpp_outbound"
+        ? path.service_name || asObject(configured[path.service_index]).name : null;
+      const owner = preferred.get(outbound) || {
+        key: JSON.stringify([path.service, path.service_name || null, path.service_index]),
+        name: outbound || path.service_name || serviceLabel(path),
+        kind: path.service === "mpp_outbound" ? "Outbound" : "Inbound"
+      };
+      if (!groups.has(owner.key)) groups.set(owner.key, { ...owner, paths: [] });
+      // One assignment per physical row; shared balancer membership cannot
+      // duplicate it, while different instances/sessions remain distinct.
+      groups.get(owner.key).paths.push(path);
+    });
+    return Array.from(groups.values());
+  }
+
   function renderOverviewPaths() {
     const paths = asArray(state.status.paths);
-    renderPathRows(
-      elements.overviewPathsBody,
-      elements.overviewPathsEmpty,
-      paths,
-      "overview-paths"
-    );
+    // Sampling owns the full local inventory, independent of visual partition.
+    const qualities = pathQualities(paths, null, "overview-paths");
+    const qualityByPath = new Map(paths.map(function (path, index) { return [path, qualities[index]]; }));
+    const groups = overviewLocalPathGroups();
+    const active = new Set();
+    elements.overviewPathGroups.replaceChildren();
+    groups.forEach(function (group, index) {
+      const tableKey = "overview-paths:" + group.key;
+      let article = overviewPathGroupNodes.get(group.key);
+      const fresh = !article;
+      if (!article) {
+        article = elements.overviewPathGroupTemplate.content.firstElementChild.cloneNode(true);
+        overviewPathGroupNodes.set(group.key, article);
+      }
+      active.add(group.key);
+      const title = article.querySelector("[data-local-path-title]");
+      title.id = "overview-local-path-title-" + index;
+      title.textContent = group.name;
+      article.setAttribute("aria-labelledby", title.id);
+      article.querySelector("[data-local-path-context]").textContent = group.kind + " · " + group.paths.length +
+        (group.paths.length === 1 ? " path" : " paths");
+      const body = article.querySelector("[data-local-paths]");
+      body.replaceChildren();
+      const entries = group.paths.map(function (path, defaultIndex) {
+        return { path: path, quality: qualityByPath.get(path), defaultIndex: defaultIndex };
+      });
+      sortTableEntries(entries, tableKey, localPathSortValue).forEach(function (entry) {
+        body.append(createPathRow(entry.path, entry.quality));
+      });
+      if (fresh) bindSortableTable(body, tableKey, LOCAL_PATH_SORT_COLUMNS, function () { if (state.status) renderOverviewPaths(); });
+      elements.overviewPathGroups.append(article);
+    });
+    Array.from(overviewPathGroupNodes.entries()).forEach(function (entry) {
+      if (active.has(entry[0])) return;
+      const tableKey = "overview-paths:" + entry[0];
+      unbindSortableTable(tableKey, entry[1].querySelector("table"));
+      overviewPathGroupNodes.delete(entry[0]);
+      state.tableSorts.delete(tableKey);
+    });
+    elements.overviewPathsEmpty.hidden = paths.length !== 0;
     elements.overviewPathsCount.textContent = formatCount(paths.length) + " paths";
   }
 
@@ -2332,13 +2533,13 @@
     const session = asObject(sessionValue);
     const row = createElement("tr");
     appendCell(row, "State", stateIndicator(session.state));
-    appendCell(row, "Session", formatSessionId(session.session_id), "cell-mono");
+    appendCell(row, "Session", formatSessionId(session.session_id), "cell-mono", session.session_id);
     appendCell(row, "Service", serviceLabel(session));
-    appendCell(row, "Carriers", formatCount(session.carrier_count));
-    appendCell(row, "References", session.reference_count === undefined ? "--" : formatCount(session.reference_count));
+    appendCell(row, "Carriers", formatCount(session.carrier_count), "", session.carrier_count);
+    appendCell(row, "References", session.reference_count === undefined ? "--" : formatCount(session.reference_count), "", session.reference_count);
     const countSuffix = session.active_flow_counts_complete === false ? "+" : "";
-    appendCell(row, "Reliable flows", formatCount(session.active_reliable_flows) + countSuffix);
-    appendCell(row, "Datagram flows", formatCount(session.active_datagram_flows) + countSuffix);
+    appendCell(row, "Reliable flows", formatCount(session.active_reliable_flows) + countSuffix, "", session.active_reliable_flows);
+    appendCell(row, "Datagram flows", formatCount(session.active_datagram_flows) + countSuffix, "", session.active_datagram_flows);
     return row;
   }
 
@@ -2347,6 +2548,7 @@
     elements.overviewSessionsBody.replaceChildren();
     elements.overviewSessionsEmpty.hidden = sessions.length !== 0;
     sessions.forEach(function (session) { elements.overviewSessionsBody.append(createSessionRow(session)); });
+    sortRenderedTable(elements.overviewSessionsBody, "overview-sessions");
     elements.overviewSessionsCount.textContent = formatCount(sessions.length) + " sessions";
   }
 
@@ -2367,6 +2569,7 @@
     elements.sessionsBody.replaceChildren();
     elements.sessionsEmpty.hidden = sessions.length !== 0;
     sessions.forEach(function (session) { elements.sessionsBody.append(createSessionRow(session)); });
+    sortRenderedTable(elements.sessionsBody, "sessions");
 
     const flows = asArray(state.status.flows).filter(function (flow) {
       if (!query) return true;
@@ -2390,6 +2593,7 @@
     flows.forEach(function (flow) {
       elements.flowsBody.append(createConnectionRow(flow));
     });
+    sortRenderedTable(elements.flowsBody, "connections");
   }
 
   function peerControl() {
@@ -3569,12 +3773,6 @@
 
   function bindPathTableSorting() {
     bindSortableTable(
-      elements.overviewPathsBody,
-      "overview-paths",
-      LOCAL_PATH_SORT_COLUMNS,
-      function () { if (state.status) renderOverviewPaths(); }
-    );
-    bindSortableTable(
       elements.pathsBody,
       "path-inventory",
       LOCAL_PATH_SORT_COLUMNS,
@@ -3590,6 +3788,20 @@
 
   function bindEvents() {
     bindPathTableSorting();
+    [
+      [elements.trafficBreakdownBody, "traffic-breakdown", renderTrafficBreakdown],
+      [elements.admissionBody, "admission", renderAdmission],
+      [elements.inboundServicesBody, "inbound-services", renderServiceInventories],
+      [elements.tunL3ServicesBody, "tun-l3-services", renderServiceInventories],
+      [elements.outboundServicesBody, "outbound-services", renderServiceInventories],
+      [elements.overviewConnectionsBody, "overview-connections", renderOverviewConnections],
+      [elements.overviewBalancersBody, "overview-balancers", renderOverviewBalancers],
+      [elements.overviewSessionsBody, "overview-sessions", renderOverviewSessions],
+      [elements.sessionsBody, "sessions", renderSessions],
+      [elements.flowsBody, "connections", renderSessions]
+    ].forEach(function (entry) {
+      bindDataTable(entry[0], entry[1], function () { if (state.status) entry[2](); });
+    });
     Array.from(document.querySelectorAll("[role='tab'][data-tab]")).forEach(function (tab) {
       tab.addEventListener("click", function () { switchTab(tab.dataset.tab, false); });
       tab.addEventListener("keydown", handleTabKeydown);
@@ -3640,6 +3852,7 @@
       state.authenticationRefreshPending = true;
       state.authenticationRequired = false;
       state.peerDiagnostics.clear();
+      state.trafficSamples = null;
       if (state.status) renderSelectedPeerResult();
       closeAuthDialog();
       runPendingAuthenticationRefresh();
@@ -3687,6 +3900,7 @@
       if (!document.hidden) {
         updateConnectionState();
         if (state.status) {
+          document.querySelectorAll("[data-traffic-speed]").forEach(updateTrafficSpeedCell);
           elements.overviewTimestamp.textContent = "Sample " + formatWallTime(state.status.generated_unix_ms) + " / " + formatResidenceRelative(statusResidenceMs());
           if (state.selectedTab === "overview") renderOverviewPaths();
           if (state.selectedTab === "paths") renderPaths();

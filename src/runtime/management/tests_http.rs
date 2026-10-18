@@ -360,7 +360,7 @@ fn dashboard_auto_refresh_contract_is_bounded_and_includes_peer_status() {
         DASHBOARD_JS.contains("function nativeRateCell(path, quality, rateStale, pacingStale)")
     );
     assert!(DASHBOARD_JS.contains("path.delivery_rate_observed === true"));
-    assert!(DASHBOARD_JS.contains("function pathQualities(paths, result, tableKey)"));
+    assert!(DASHBOARD_JS.contains("function pathQualities(paths, result)"));
     assert!(DASHBOARD_JS.contains("QUALITY_PAYLOAD_BYTES * 8 / rate * 1000"));
     assert!(DASHBOARD_JS.contains("quality.sharePpm = quality.rate * 1000000 / group.totalRate;"));
     assert!(DASHBOARD_JS.contains("if (quality.rateFresh && quality.rate !== null)"));
@@ -607,7 +607,7 @@ fn dashboard_auto_refresh_contract_is_bounded_and_includes_peer_status() {
 #[test]
 fn dashboard_path_sorting_is_numeric_stable_and_table_local() {
     for table_key in [
-        "overview-paths",
+        "overview-paths:",
         "path-inventory",
         "overview-peer-outbound:",
         "peer-path-status",

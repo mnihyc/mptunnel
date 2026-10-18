@@ -164,7 +164,7 @@
     selectedPeerSessionKey: "",
     selectedTab: "overview",
     tableSorts: new Map(),
-    nativeDeliveryCursors: new Map(),
+    localNativeDelivery: null,
     trafficSamples: null
   };
 
@@ -289,6 +289,7 @@
     state.authenticationGeneration += 1;
     state.authenticationRefreshPending = false;
     state.peerDiagnostics.clear();
+    state.localNativeDelivery = null;
     state.trafficSamples = null;
     if (state.status) renderSelectedPeerResult();
     storeToken("");
@@ -919,6 +920,7 @@
     return [
       result ? result.service : path.service,
       result ? result.service_index : path.service_index,
+      result ? result.service_name : path.service_name,
       result ? result.session_id : path.session_id,
       path.native_delivery ? path.native_delivery.direction : path.direction
     ].map(function (value) { return String(value === undefined || value === null ? "" : value); })
@@ -934,11 +936,16 @@
     paths.forEach(function (pathValue) {
       const path = asObject(pathValue);
       const key = nativeDeliveryKey(path, result);
+      const old = previous.get(key);
       const sample = path.native_delivery;
-      if (!sample) return;
+      if (!sample) {
+        // An unobserved counter is not a reset or zero progress. Keep its
+        // original age and baseline while this exact path remains present.
+        if (old) current.set(key, old);
+        return;
+      }
       const bytes = BigInt(sample.acked_bytes);
       const at = BigInt(sample.sampled_at_us);
-      const old = previous.get(key);
       const sameEpoch = old && old.epoch === sample.epoch && old.direction === sample.direction;
       let point;
       if (sameEpoch && at === old.at && bytes === old.bytes) {
@@ -958,20 +965,35 @@
     return current;
   }
 
-  function pathQualities(paths, result, tableKey) {
+  function ingestLocalNativeDelivery(status) {
+    const previous = state.localNativeDelivery;
+    const continuous = previous && previous.startedAt === status.started_unix_ms &&
+      !(status.uptime_ms < previous.uptime);
+    const paths = asArray(status.paths);
+    state.localNativeDelivery = {
+      startedAt: status.started_unix_ms, uptime: status.uptime_ms, paths: paths,
+      points: sampleNativeDelivery(paths, null, continuous ? previous.points : new Map(), state.lastReceivedAt)
+    };
+  }
+
+  function pathQualities(paths, result) {
     const now = Date.now();
     let current;
+    let inventory = paths;
     if (result) {
       const peer = state.peerDiagnostics.get(peerSessionKey(result));
       // Peer measurements belong to accepted observations, never to a table render.
       current = peer && peer.snapshot && peer.snapshot.result === result
         ? peer.snapshot.points : new Map();
     } else {
-      current = sampleNativeDelivery(paths, null, state.nativeDeliveryCursors.get(tableKey) || new Map(), now);
-      state.nativeDeliveryCursors.set(tableKey, current);
+      // All local views consume one accepted status observation. Filtering,
+      // sorting and the age clock cannot discard or resample its intervals.
+      const observation = state.localNativeDelivery;
+      current = observation ? observation.points : new Map();
+      if (observation) inventory = observation.paths;
     }
     const snapshotStale = (result ? peerResultResidenceMs(result) : statusResidenceMs()) >= staleAfterMs();
-    const qualities = paths.map(function (pathValue) {
+    const qualities = inventory.map(function (pathValue) {
       const path = asObject(pathValue);
       const group = qualityGroupKey(path, result);
       const sample = path.native_delivery;
@@ -1030,7 +1052,10 @@
       // byte delta to a three-second delta would invent an allocation bias.
       quality.sharePpm = quality.rate * 1000000 / group.totalRate;
     });
-    return qualities;
+    const byPath = new Map(inventory.map(function (path, index) {
+      return [nativeDeliveryKey(path, result), qualities[index]];
+    }));
+    return paths.map(function (path) { return byPath.get(nativeDeliveryKey(path, result)); });
   }
 
   function nativeRateCell(path, quality, rateStale, pacingStale) {
@@ -1277,7 +1302,7 @@
   }
 
   function sortedPathEntries(paths, result, tableKey, valueForColumn) {
-    const qualities = pathQualities(paths, result, tableKey);
+    const qualities = pathQualities(paths, result);
     const entries = paths.map(function (pathValue, index) {
       return {
         path: asObject(pathValue),
@@ -1478,12 +1503,17 @@
         state.authenticationRefreshPending = Boolean(state.bearerToken);
         return false;
       }
+      // Accept the paired response before replacing the inventory or any of
+      // its measurement owners. A failed health reply keeps the old snapshot.
+      const status = validateStatus(responses[0]);
+      const health = validateHealth(responses[1]);
       const previousStartedAt = asObject(state.status).started_unix_ms;
-      state.status = validateStatus(responses[0]);
+      state.status = status;
       mergeChartSamples(asArray(asObject(state.status.traffic).trends));
-      state.health = validateHealth(responses[1]);
+      state.health = health;
       state.lastReceivedAt = Date.now();
       ingestTrafficSamples(state.status);
+      ingestLocalNativeDelivery(state.status);
       reconcilePeerDiagnostics(previousStartedAt);
       state.lastError = null;
       state.authenticationRequired = false;
@@ -2477,7 +2507,7 @@
   function renderOverviewPaths() {
     const paths = asArray(state.status.paths);
     // Sampling owns the full local inventory, independent of visual partition.
-    const qualities = pathQualities(paths, null, "overview-paths");
+    const qualities = pathQualities(paths, null);
     const qualityByPath = new Map(paths.map(function (path, index) { return [path, qualities[index]]; }));
     const groups = overviewLocalPathGroups();
     const active = new Set();

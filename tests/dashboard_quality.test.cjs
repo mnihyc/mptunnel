@@ -63,7 +63,7 @@ function extractFunction(name) {
 function makeHarness() {
   const clock = { ms: 0 };
   const state = {
-    nativeDeliveryCursors: new Map(),
+    localNativeDelivery: null,
     refreshIntervalMs: 5_000,
     peerDiagnostics: new Map(),
     lastReceivedAt: 0,
@@ -77,6 +77,7 @@ function makeHarness() {
   });
   const names = [
     "asObject",
+    "asArray",
     "finiteNumber",
     "metricAvailable",
     "statusResidenceMs",
@@ -89,6 +90,7 @@ function makeHarness() {
     "qualityGroupKey",
     "nativeDeliveryKey",
     "sampleNativeDelivery",
+    "ingestLocalNativeDelivery",
     "pathQualities",
     "staleAfterMs"
   ];
@@ -109,6 +111,8 @@ function makeHarness() {
         }
       } else {
         state.lastReceivedAt = clock.ms;
+        state.status = { ...state.status, paths, started_unix_ms: 1, uptime_ms: clock.ms };
+        context.ingestLocalNativeDelivery(state.status);
       }
       return Array.from(context.pathQualities(paths, result, tableKey), (quality) => ({
         rate: quality.rate,

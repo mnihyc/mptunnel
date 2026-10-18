@@ -93,8 +93,10 @@ function harness() {
   const startup = "  initialize();\n})();";
   assert.ok(source.includes(startup));
   vm.runInContext(source.replace(startup, `  globalThis.app = {
-    state, elements, requestPeerStatus, requestPeerStatuses, renderSelectedPeerResult, renderDiagnostics,
+    state, elements, refreshStatus, requestPeerStatus, requestPeerStatuses, renderSelectedPeerResult, renderDiagnostics,
     pathQualities, peerResultResidenceMs, peerSessionKey, clearToken, renderOverviewPaths, renderPaths, overviewPathGroupNodes,
+    sortedPathEntries, localPathSortValue,
+    ingestLocalNativeDelivery: typeof ingestLocalNativeDelivery === "function" ? ingestLocalNativeDelivery : null,
     ingestPeerResult: typeof ingestPeerResult === "function" ? ingestPeerResult : null,
     reconcilePeerDiagnostics: typeof reconcilePeerDiagnostics === "function" ? reconcilePeerDiagnostics : null
   };\n})();`), context);
@@ -124,6 +126,11 @@ function harness() {
       await app.requestPeerStatus("manual", false);
     },
     select(owner) { app.state.selectedPeerSessionKey = app.peerSessionKey(owner); app.renderSelectedPeerResult(); },
+    local(paths, uptime, started = 1) {
+      app.state.status = { ...app.state.status, paths, uptime_ms: uptime, started_unix_ms: started };
+      app.state.lastReceivedAt = clock.wall;
+      if (app.ingestLocalNativeDelivery) app.ingestLocalNativeDelivery(app.state.status);
+    },
     rows() { return app.elements.peerPathsBody.children; },
     overviewRows(index = 0) {
       return app.elements.overviewPeerPathsList.children[index].querySelector("[data-peer-outbound-paths]").children;
@@ -235,7 +242,7 @@ test("repeated render, sorting and two table surfaces do not mutate peer measure
   }
   assert.equal(h.snapshot(), snapshot);
   assert.equal([...snapshot.points.values()][0], point);
-  assert.equal(h.state.nativeDeliveryCursors.size, 0, "peer render must not own a per-table cursor");
+  assert.equal(h.state.localNativeDelivery, null, "peer render must not sample local measurements");
 });
 
 test("cached copies and duplicate samples cannot renew evidence age", async () => {
@@ -533,4 +540,120 @@ test("a late request failure cannot poison a replacement session", async () => {
   assert.equal(h.peer().error, null);
   assert.equal(h.peer().nextRequestAt, 0);
   assert.equal(h.rows().length, 0);
+});
+
+function localPaths(bytes = [0, 0], atUs = 1_000_000) {
+  return bytes.map((count, index) => ({
+    ...result(1).paths[0], ...session,
+    path: "path-" + index, path_id: String(index), path_instance_id: String(100 + index),
+    underlay: index === 0 ? "tcp" : "udp",
+    native_delivery: { epoch: "7", direction: "server_to_client", acked_bytes: String(count), sampled_at_us: String(atUs) }
+  }));
+}
+
+function localQualityRows(h) {
+  return Array.from(h.sortedPathEntries(h.state.status.paths, null, "path-inventory", h.localPathSortValue),
+    entry => ({ path: entry.path.path, rate: entry.quality.rate, share: entry.quality.sharePpm }));
+}
+
+function establishLocal(h) {
+  h.state.tableSorts.set("path-inventory", { column: "quality", direction: "desc" });
+  h.local(localPaths(), 1000);
+  localQualityRows(h);
+  h.advance(1000);
+  h.local(localPaths([1000, 3000], 2_000_000), 2000);
+  assert.deepEqual(localQualityRows(h), [
+    { path: "path-1", rate: 24000, share: 750000 },
+    { path: "path-0", rate: 8000, share: 250000 }
+  ]);
+}
+
+test("a missing native sample retains the interval and quality sort until a new measurement", () => {
+  const h = harness();
+  establishLocal(h);
+  const expected = localQualityRows(h);
+  h.advance(1000);
+  const missing = localPaths([2000, 6000], 3_000_000);
+  missing[1].native_delivery = null;
+  h.local(missing, 3000);
+  assert.deepEqual(localQualityRows(h), expected, "no blank quality cell or sort jump for an unobserved interval");
+  h.advance(1000);
+  h.local(localPaths([3000, 9000], 4_000_000), 4000);
+  assert.deepEqual(localQualityRows(h), expected, "recovery uses the retained counter and full elapsed interval");
+});
+
+test("local measurements belong to status ingestion, not filters or table renders", () => {
+  const h = harness();
+  establishLocal(h);
+  const expected = localQualityRows(h);
+  h.elements.pathStateFilter.value = "all";
+  h.elements.pathUnderlayFilter.value = "tcp";
+  h.renderPaths();
+  assert.match(h.elements.pathsBody.children[0].children.find(cell => cell.dataset.label === "Quality").textContent,
+    /^25.0%/, "filtering the view must not change the measured comparison population");
+  h.elements.pathUnderlayFilter.value = "all";
+  h.renderPaths();
+  assert.deepEqual(localQualityRows(h), expected, "hiding a path must not retire its measurement");
+  const snapshot = h.state.localNativeDelivery;
+  h.renderOverviewPaths();
+  h.renderPaths();
+  assert.equal(h.state.localNativeDelivery, snapshot, "rendering cannot resample or renew evidence");
+  const overview = Array.from(h.pathQualities(h.state.status.paths, null, "overview-paths"), q => q.rate);
+  assert.deepEqual(overview, [8000, 24000], "all local views consume the same accepted intervals");
+});
+
+test("retained native history still expires and cannot cross retirement, restart or authentication", () => {
+  const h = harness();
+  establishLocal(h);
+  h.advance(7000);
+  const missing = localPaths();
+  missing.forEach(path => { path.native_delivery = null; });
+  h.local(missing, 9000);
+  const stale = Array.from(h.pathQualities(missing, null, "path-inventory"));
+  assert.deepEqual(stale.map(q => q.rate), [8000, 24000]);
+  assert.ok(stale.every(q => q.stale && q.sharePpm === null), "retained rates cannot assert current share after expiry");
+  h.local([], 10000);
+  h.local(localPaths([5000, 15000], 6_000_000), 11000);
+  assert.ok(localQualityRows(h).every(q => q.rate === null), "departed paths need a new baseline");
+  h.local(localPaths([6000, 18000], 7_000_000), 12000);
+  assert.ok(localQualityRows(h).every(q => q.rate !== null));
+  h.local(localPaths([7000, 21000], 8_000_000), 1000, 2);
+  assert.ok(localQualityRows(h).every(q => q.rate === null), "a new runtime cannot inherit old intervals");
+  h.local(localPaths([8000, 24000], 9_000_000), 2000, 2);
+  assert.ok(localQualityRows(h).every(q => q.rate !== null));
+  h.clearToken();
+  assert.ok(localQualityRows(h).every(q => q.rate === null), "authentication retirement clears local measurements too");
+});
+
+test("a partial successful peer refresh preserves its native interval without renewing its age", async () => {
+  const h = harness();
+  await establish(h);
+  const before = [...h.snapshot().points.values()][0];
+  const missing = result(3);
+  missing.paths[0].native_delivery = null;
+  await h.deliver(missing);
+  assert.equal(h.rate(), "↓ 8 Kbps");
+  assert.equal([...h.snapshot().points.values()][0].observedAt, before.observedAt);
+  await h.deliver(result(4, "ok", 3000, 4_000_000));
+  assert.equal(h.rate(), "↓ 8 Kbps", "missing telemetry does not require a second warm-up sample");
+  await h.deliver(result(5, "ok", 3000, 5_000_000));
+  assert.equal(h.rate(), "↓ 0 bps", "a measured zero is different from no measurement");
+  const replacement = result(6, "ok", 3000, 6_000_000);
+  replacement.paths[0].native_delivery.epoch = "8";
+  await h.deliver(replacement);
+  assert.equal(h.rate(), "↓ -", "a changed counter epoch must reset the interval");
+});
+
+test("a rejected paired refresh cannot replace the inventory behind retained local measurements", async () => {
+  const h = harness();
+  establishLocal(h);
+  const status = h.state.status;
+  const observation = h.state.localNativeDelivery;
+  h.respond(url => url.endsWith("/health") ? { schema: "invalid-health" } : {
+    ...status, schema: "mptunnel.management.v4", flows: [], paths: [], uptime_ms: 3000
+  });
+  assert.equal(await h.refreshStatus("manual"), false);
+  assert.equal(h.state.status, status);
+  assert.equal(h.state.localNativeDelivery, observation);
+  assert.equal(localQualityRows(h)[0].rate, 24000);
 });

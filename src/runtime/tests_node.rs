@@ -864,8 +864,8 @@ async fn path_down_and_repeated_real_probes_deliver_canonical_webhooks() {
     node.webhooks.max_pending_deliveries = 32;
     node.webhooks.rules[0].name = "down-and-rechecks".into();
     node.webhooks.rules[0].when = EventMatcher {
-        outbounds: vec!["edge-mpp".into()],
-        paths: vec!["wan".into()],
+        outbounds: Some(vec!["edge-mpp".into()].into()),
+        paths: Some(vec!["wan".into()].into()),
         branches: vec![
             EventMatcherBranch {
                 events: vec![EventKind::PathStateChanged],

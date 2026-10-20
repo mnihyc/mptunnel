@@ -2085,7 +2085,7 @@ ipv4 = "10.88.0.2"
     let unknown = load_config_toml_str(&document(Some(
         "peer_diagnostics_principal_ids = [\"missing-peer\"]",
     )));
-    assert!(matches!(unknown, Err(ConfigFileError::PeerDiagnostics(_))));
+    assert!(matches!(unknown, Err(ConfigFileError::NameSelector(_))));
 }
 
 #[test]
@@ -2531,7 +2531,7 @@ fn shipped_configuration_documents_match_the_runtime_schema() {
         "bypass-v2ray-private-literals"
     );
     assert_eq!(
-        enabled_private_rule.matcher.inbounds,
+        enabled_private_rule.matcher.inbounds.selected_values(),
         [InboundId::parse("local-mixed").expect("client inbound")]
     );
     assert_eq!(
@@ -4397,9 +4397,11 @@ decision = "reject"
 
     assert!(matches!(
         error,
-        ConfigFileError::Config(ConfigError::ProductPolicy(message))
+        ConfigFileError::NameSelector(message)
             if message.contains("unreachable-principal")
-                && message.contains("principal alice is not reachable")
+                && message.contains("principal_ids")
+                && message.contains("alice")
+                && message.contains("matches no configured names in this scope")
     ));
 }
 
@@ -4545,8 +4547,8 @@ outbound = "direct"
         let config = load_config_toml_str(&document).expect("identity wildcard route");
         let CommandConfig::Node(node) = config.command;
         let rule = &node.product_policy.expect("routing policy").routes[0];
-        assert!(rule.matcher.inbounds.is_empty());
-        assert!(rule.matcher.principals.is_empty());
+        assert!(rule.matcher.inbounds.is_all());
+        assert!(rule.matcher.principals.is_all());
         assert_eq!(rule.action.disposition(), RouteDisposition::Allow);
     }
 }
@@ -5354,3 +5356,6 @@ fn datagram_entry_resources_reject_zero_and_resolve_overrides_separately() {
     assert_eq!(mux.max_datagram_replay_entries, 7);
     assert_eq!(mux.max_datagram_response_cache_entries, 4);
 }
+
+#[path = "tests_selectors.rs"]
+mod selectors;

@@ -1,3 +1,6 @@
+mod selectors;
+use selectors::{MAX_SELECTOR_VALUES, NameSelectorFileValue};
+
 use super::secret::{MaterialSource, MaterialSourceError};
 use super::{
     AppConfig, ClientPathConfig, ClientSecurityConfig, CommandConfig, ConfigError,
@@ -40,9 +43,9 @@ use crate::product::{
     DnsUpstreamEndpoint, DnsUpstreamId, DnsUpstreamSpec, DnsUpstreamStrategy, DomainName,
     EgressAction, GatewayBalancer, GatewayBalancerSpec, GatewayHealthPolicy, GatewayMemberMode,
     GatewayMemberSpec, GatewayProbePolicy, GatewayStickinessKey, GatewayStickinessPolicy,
-    GatewayStrategy, InboundId, InitialDemand, MAX_RULE_SET_ENVELOPE_BYTES, Network, OutboundId,
-    PortRange, PrincipalId, ProtocolTarget, RouteAction, RouteMatchSpec, RouteRuleSpec, RouteStage,
-    RuleId, RuleSetId, RuleSetPublisher, RuleSetPublisherCatalog, RuleSetPublisherId,
+    GatewayStrategy, InboundId, InitialDemand, MAX_RULE_SET_ENVELOPE_BYTES, NameSelection, Network,
+    OutboundId, PortRange, PrincipalId, ProtocolTarget, RouteAction, RouteMatchSpec, RouteRuleSpec,
+    RouteStage, RuleId, RuleSetId, RuleSetPublisher, RuleSetPublisherCatalog, RuleSetPublisherId,
     TargetResolutionMode, TunL3AddressPlan, TunL3AllocationSpec, TunL3ServerSpec, VerifiedRuleSet,
 };
 use crate::transport::encrypted::{SharedTransportSecret, TcpClientTlsConfig, TcpServerTlsConfig};
@@ -284,7 +287,7 @@ impl FileConfig {
             default_mpp_performance,
         )?;
         let dns_policy = self.dns.into_config(generation, &parsed_outbounds)?;
-        let product_policy = match (forwarding_mode, self.routing) {
+        let routing = match (forwarding_mode, self.routing) {
             (ForwardingMode::L4, Some(routing)) => {
                 let RoutingFileConfig {
                     balancers,
@@ -297,14 +300,7 @@ impl FileConfig {
                     compile_rule_set_registry(rule_set_publishers, rule_sets, material_base)?;
                 apply_routing(generation, balancers, &mut parsed_outbounds)?;
                 let local_inbound_names = configured_routed_inbound_names(&self.inbounds)?;
-                compile_product_policy(
-                    generation,
-                    rules,
-                    target_resolution,
-                    &rule_sets,
-                    &local_inbound_names,
-                    &parsed_outbounds,
-                )?
+                Some((rules, target_resolution, rule_sets, local_inbound_names))
             }
             (ForwardingMode::L4, None) => {
                 return Err(ConfigFileError::L4RoutingSectionRequired);
@@ -323,9 +319,38 @@ impl FileConfig {
                 &local_user_catalog,
                 default_mpp_performance,
             )?;
-        let webhooks = self
+        let mut node = NodeConfig {
+            forwarding_mode,
+            outbounds,
+            gateway_balancers,
+            local_ingresses,
+            tun_l3_ingresses,
+            product_policy: None,
+            dns_policy,
+            webhooks: WebhookConfig::default(),
+            servers,
+        };
+        if let Some((rules, target_resolution, rule_sets, inbounds)) = routing {
+            let catalog = RoutingNameCatalog {
+                inbounds,
+                outbounds: node
+                    .outbounds
+                    .iter()
+                    .map(|value| value.id().as_str().to_owned())
+                    .collect(),
+                balancers: node
+                    .gateway_balancers
+                    .iter()
+                    .map(|value| value.id.as_str().to_owned())
+                    .collect(),
+                principals: super::model::l4_inbound_reachability(&node)?,
+            };
+            node.product_policy =
+                compile_product_policy(generation, rules, target_resolution, &rule_sets, &catalog)?;
+        }
+        node.webhooks = self
             .webhooks
-            .map(|webhooks| webhooks.into_config(material_base, &dns_policy))
+            .map(|webhooks| webhooks.into_config(material_base, &node))
             .transpose()?
             .unwrap_or_default();
         let config = AppConfig {
@@ -337,17 +362,7 @@ impl FileConfig {
             resources: self.resources.into_limits(),
             admission: self.admission.into_config(forwarding_mode),
             management: self.management.into_config(material_base)?,
-            command: CommandConfig::Node(NodeConfig {
-                forwarding_mode,
-                outbounds,
-                gateway_balancers,
-                local_ingresses,
-                tun_l3_ingresses,
-                product_policy,
-                dns_policy,
-                webhooks,
-                servers,
-            }),
+            command: CommandConfig::Node(node),
         };
         config.validate()?;
         Ok(config)
@@ -1462,80 +1477,52 @@ fn infer_forwarding_mode(
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-enum PeerDiagnosticsPrincipalSelectorFileValue {
-    Scalar(String),
-    Concrete(Vec<String>),
-}
+type PeerDiagnosticsPrincipalSelectorFileValue = NameSelectorFileValue;
 
-impl Default for PeerDiagnosticsPrincipalSelectorFileValue {
-    fn default() -> Self {
-        Self::Concrete(Vec::new())
-    }
-}
-
-impl PeerDiagnosticsPrincipalSelectorFileValue {
+impl NameSelectorFileValue {
     fn into_policy(
         self,
         inbound: &str,
         authority: &crate::product::CredentialAuthority,
     ) -> Result<crate::config::PeerDiagnosticsPrincipalPolicy, ConfigFileError> {
-        let values = match self {
-            Self::Scalar(value) if value == "*" => {
-                return Ok(crate::config::PeerDiagnosticsPrincipalPolicy::All);
-            }
-            Self::Scalar(value) => {
-                return Err(ConfigFileError::PeerDiagnostics(format!(
-                    "MPP inbound {inbound:?} peer_diagnostics_principal_ids scalar must be exactly \"*\", got {value:?}"
-                )));
-            }
-            Self::Concrete(values) if values.iter().any(|value| value == "*") => {
-                return Err(ConfigFileError::PeerDiagnostics(format!(
-                    "MPP inbound {inbound:?} peer diagnostics wildcard must be the scalar \"*\" and cannot be mixed with concrete principals"
-                )));
-            }
-            Self::Concrete(values) => values,
-        };
-
-        let now_unix_secs = SystemTime::now()
+        let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| {
-                ConfigFileError::PeerDiagnostics(
-                    "system clock is before the Unix epoch".to_string(),
-                )
+                ConfigFileError::PeerDiagnostics("system clock is before the Unix epoch".to_owned())
             })?
             .as_secs();
-        let active_principals = authority
+        let mut catalog: Vec<_> = authority
             .credentials()
             .into_iter()
             .filter(|credential| {
                 !credential.revoked()
                     && credential
                         .expires_at_unix_secs()
-                        .is_none_or(|expiry| now_unix_secs < expiry)
+                        .is_none_or(|expiry| now < expiry)
             })
-            .map(|credential| credential.principal().clone())
-            .collect::<HashSet<_>>();
-        let mut selected = Vec::with_capacity(values.len());
-        let mut unique = HashSet::with_capacity(values.len());
-        for value in values {
-            let principal = PrincipalId::parse(&value)
-                .map_err(|error| ConfigFileError::PeerDiagnostics(error.to_string()))?;
-            if !unique.insert(principal.clone()) {
-                return Err(ConfigFileError::PeerDiagnostics(format!(
-                    "MPP inbound {inbound:?} repeats peer diagnostics principal {principal}"
-                )));
-            }
-            if !active_principals.contains(&principal) {
-                return Err(ConfigFileError::PeerDiagnostics(format!(
-                    "MPP inbound {inbound:?} peer diagnostics principal {principal} has no active, unrevoked, unexpired accepted credential"
-                )));
-            }
-            selected.push(principal);
+            .map(|credential| credential.principal().as_str().to_owned())
+            .collect();
+        catalog.sort();
+        catalog.dedup();
+        let selected = self.resolve(
+            &catalog,
+            &format!("inbound {inbound:?} peer_diagnostics_principal_ids"),
+            true,
+            crate::product::MAX_CREDENTIALS,
+        )?;
+        if selected.is_all() {
+            return Ok(crate::config::PeerDiagnosticsPrincipalPolicy::All);
         }
+        let principals = selected
+            .selected_values()
+            .iter()
+            .map(|name| {
+                PrincipalId::parse(name)
+                    .map_err(|error| ConfigFileError::PeerDiagnostics(error.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(crate::config::PeerDiagnosticsPrincipalPolicy::selected(
-            selected,
+            principals,
         ))
     }
 }
@@ -1983,7 +1970,7 @@ impl WebhooksFileConfig {
     fn into_config(
         self,
         material_base: &Path,
-        dns: &DnsPolicyConfig,
+        node: &NodeConfig,
     ) -> Result<WebhookConfig, ConfigFileError> {
         let defaults = WebhookConfig::default();
         let delivery_defaults = self
@@ -1994,7 +1981,7 @@ impl WebhooksFileConfig {
         let rules = self
             .rules
             .into_iter()
-            .map(|rule| rule.into_rule(material_base, dns, delivery_defaults))
+            .map(|rule| rule.into_rule(material_base, node, delivery_defaults))
             .collect::<Result<Vec<_>, _>>()?;
         let config = WebhookConfig {
             max_in_flight: self.max_in_flight.unwrap_or(defaults.max_in_flight),
@@ -2028,11 +2015,11 @@ impl WebhookRuleFileConfig {
     fn into_rule(
         self,
         material_base: &Path,
-        dns: &DnsPolicyConfig,
+        node: &NodeConfig,
         delivery_defaults: DeliveryPolicy,
     ) -> Result<WebhookRule, ConfigFileError> {
         let name = canonical_config_name(&self.name)?;
-        let (when, interval) = self.when.into_matcher()?;
+        let (when, interval) = self.when.into_matcher(node, &name)?;
         let target = self.target.into_target(material_base)?;
         let delivery = self
             .delivery
@@ -2044,11 +2031,14 @@ impl WebhookRuleFileConfig {
                 "rule {name:?} cannot use target_resolution = \"route-only\""
             )));
         }
-        if target
-            .dns_policy
-            .as_ref()
-            .is_some_and(|policy| !dns.spec.plans.iter().any(|plan| &plan.id == policy))
-        {
+        if target.dns_policy.as_ref().is_some_and(|policy| {
+            !node
+                .dns_policy
+                .spec
+                .plans
+                .iter()
+                .any(|plan| &plan.id == policy)
+        }) {
             return Err(ConfigFileError::Webhook(format!(
                 "rule {name:?} references an unknown DNS policy"
             )));
@@ -2070,13 +2060,13 @@ struct WebhookWhenFileConfig {
     #[serde(default)]
     any: Vec<WebhookWhenBranchFileConfig>,
     #[serde(default)]
-    outbounds: Vec<String>,
+    outbounds: Option<NameSelectorFileValue>,
     #[serde(default)]
-    inbounds: Vec<String>,
+    inbounds: Option<NameSelectorFileValue>,
     #[serde(default)]
-    balancers: Vec<String>,
+    balancers: Option<NameSelectorFileValue>,
     #[serde(default)]
-    paths: Vec<String>,
+    paths: Option<NameSelectorFileValue>,
     #[serde(default)]
     transports: Vec<String>,
     #[serde(default)]
@@ -2119,20 +2109,16 @@ struct WebhookWhenBranchFileConfig {
 }
 
 impl WebhookWhenFileConfig {
-    fn into_matcher(self) -> Result<(EventMatcher, Option<Duration>), ConfigFileError> {
+    fn into_matcher(
+        self,
+        node: &NodeConfig,
+        rule_name: &str,
+    ) -> Result<(EventMatcher, Option<Duration>), ConfigFileError> {
         if self.events.is_some() != self.any.is_empty() {
             return Err(ConfigFileError::Webhook(
                 "when requires exactly one of events or any".to_string(),
             ));
         }
-        let sources = EventMatcher {
-            branches: Vec::new(),
-            outbounds: canonical_selector_names(self.outbounds, "outbound")?,
-            inbounds: canonical_selector_names(self.inbounds, "inbound")?,
-            balancers: canonical_selector_names(self.balancers, "balancer")?,
-            paths: canonical_selector_names(self.paths, "path")?,
-            transports: parse_transport_filters(self.transports)?,
-        };
         let branches = if let Some(events) = self.events {
             vec![
                 WebhookWhenBranchFileConfig {
@@ -2194,8 +2180,121 @@ impl WebhookWhenFileConfig {
             }
             _ => {}
         }
-        let mut matcher = sources;
-        matcher.branches = branches;
+        let requires_mpp = branches
+            .iter()
+            .flat_map(|branch| &branch.events)
+            .any(|event| {
+                super::model::is_path_event(*event)
+                    || super::model::is_carrier_or_session_event(*event)
+            });
+        let balancer_only = branches
+            .iter()
+            .flat_map(|branch| &branch.events)
+            .all(|event| super::model::is_balancer_event(*event));
+        let balancers = self
+            .balancers
+            .map(|selector| {
+                selector.resolve(
+                    &node
+                        .gateway_balancers
+                        .iter()
+                        .map(|balancer| balancer.id.as_str().to_owned())
+                        .collect::<Vec<_>>(),
+                    &format!("webhook rule {rule_name:?} balancers"),
+                    false,
+                    MAX_SELECTOR_VALUES,
+                )
+            })
+            .transpose()?;
+        let member_scope: HashSet<_> = node
+            .gateway_balancers
+            .iter()
+            .filter(|balancer| {
+                balancers.as_ref().is_none_or(|selection| {
+                    selection.is_none() || selection.contains(balancer.id.as_str())
+                })
+            })
+            .flat_map(|balancer| {
+                balancer
+                    .spec
+                    .members
+                    .iter()
+                    .map(|member| member.id.as_str())
+            })
+            .collect();
+        let outbound_names: Vec<_> = node
+            .outbounds
+            .iter()
+            .filter(|outbound| !requires_mpp || matches!(outbound, OutboundLeafConfig::Mpp { .. }))
+            .filter(|outbound| {
+                !balancer_only
+                    || balancers.as_ref().is_some_and(NameSelection::is_none)
+                    || member_scope.contains(outbound.id().as_str())
+            })
+            .map(|outbound| outbound.id().as_str().to_owned())
+            .collect();
+        let inbounds = self
+            .inbounds
+            .map(|selector| {
+                selector.resolve(
+                    &node
+                        .servers
+                        .iter()
+                        .map(|server| server.name.clone())
+                        .collect::<Vec<_>>(),
+                    &format!("webhook rule {rule_name:?} inbounds"),
+                    false,
+                    MAX_SELECTOR_VALUES,
+                )
+            })
+            .transpose()?;
+        let outbounds = self
+            .outbounds
+            .map(|selector| {
+                selector.resolve(
+                    &outbound_names,
+                    &format!("webhook rule {rule_name:?} outbounds"),
+                    false,
+                    MAX_SELECTOR_VALUES,
+                )
+            })
+            .transpose()?;
+        let inactive_parent = [&inbounds, &outbounds, &balancers]
+            .iter()
+            .any(|selection| selection.as_ref().is_some_and(NameSelection::is_none));
+        let path_names: Vec<_> = node
+            .outbounds
+            .iter()
+            .filter_map(|outbound| match outbound {
+                OutboundLeafConfig::Mpp { id, config }
+                    if inactive_parent
+                        || outbounds.as_ref().is_none_or(|s| s.contains(id.as_str())) =>
+                {
+                    Some(config.paths.iter().map(|path| path.name.clone()))
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let paths = self
+            .paths
+            .map(|selector| {
+                selector.resolve(
+                    &path_names,
+                    &format!("webhook rule {rule_name:?} paths"),
+                    false,
+                    MAX_SELECTOR_VALUES,
+                )
+            })
+            .transpose()?;
+        let matcher = EventMatcher {
+            branches,
+            outbounds,
+            inbounds,
+            balancers,
+            paths,
+            transports: parse_transport_filters(self.transports)?,
+        };
         Ok((matcher, interval))
     }
 }
@@ -2233,23 +2332,6 @@ impl WebhookWhenBranchFileConfig {
         validate_event_branch(&branch)?;
         Ok(branch)
     }
-}
-
-fn canonical_selector_names(
-    values: Vec<String>,
-    kind: &'static str,
-) -> Result<Vec<String>, ConfigFileError> {
-    let mut names = Vec::with_capacity(values.len());
-    for value in values {
-        let value = canonical_config_name(&value)?;
-        if names.contains(&value) {
-            return Err(ConfigFileError::Webhook(format!(
-                "duplicate {kind} selector {value:?}"
-            )));
-        }
-        names.push(value);
-    }
-    Ok(names)
 }
 
 fn parse_transport_filters(values: Vec<String>) -> Result<Vec<String>, ConfigFileError> {
@@ -2738,7 +2820,8 @@ struct RoutingBalancerFileConfig {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RoutingBalancerMemberFileConfig {
-    outbound: String,
+    outbound: Option<String>,
+    outbounds: Option<NameSelectorFileValue>,
     #[serde(default = "default_gateway_member_weight")]
     weight: u32,
     #[serde(default)]
@@ -2864,9 +2947,9 @@ struct RoutingRuleFileConfig {
     #[serde(default)]
     networks: Vec<RoutingNetworkFileValue>,
     #[serde(default)]
-    inbounds: RoutingIdentitySelectorFileValue,
+    inbounds: Option<NameSelectorFileValue>,
     #[serde(default)]
-    principal_ids: RoutingIdentitySelectorFileValue,
+    principal_ids: Option<NameSelectorFileValue>,
     #[serde(default)]
     stages: Vec<RoutingStageFileValue>,
     decision: Option<RoutingDecisionFileValue>,
@@ -2900,36 +2983,6 @@ impl RoutingTargetResolutionFileValue {
 enum RoutingPortFileValue {
     Single(u16),
     Range(String),
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-enum RoutingIdentitySelectorFileValue {
-    Scalar(String),
-    Concrete(Vec<String>),
-}
-
-impl Default for RoutingIdentitySelectorFileValue {
-    fn default() -> Self {
-        Self::Concrete(Vec::new())
-    }
-}
-
-impl RoutingIdentitySelectorFileValue {
-    fn into_concrete(self, field: &'static str) -> Result<Vec<String>, ConfigFileError> {
-        match self {
-            Self::Scalar(value) if value == "*" => Ok(Vec::new()),
-            Self::Scalar(value) => Err(ConfigFileError::RoutingValue(format!(
-                "routing {field} scalar must be exactly \"*\", got {value:?}"
-            ))),
-            Self::Concrete(values) if values.iter().any(|value| value == "*") => {
-                Err(ConfigFileError::RoutingValue(format!(
-                    "routing {field} wildcard must be the scalar \"*\" and cannot be mixed with concrete values"
-                )))
-            }
-            Self::Concrete(values) => Ok(values),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -3202,20 +3255,48 @@ fn apply_routing(
         };
         let mut members = Vec::with_capacity(balancer.members.len());
         for member in balancer.members {
-            let name = canonical_config_name(&member.outbound)?;
-            let leaf = parsed
-                .leaves
-                .get(&name)
-                .ok_or_else(|| ConfigFileError::MissingOutboundName(name.clone()))?;
+            let selection = match (member.outbound, member.outbounds) {
+                (Some(outbound), None) => {
+                    let name = canonical_config_name(&outbound)?;
+                    if !parsed.leaves.contains_key(&name) {
+                        return Err(ConfigFileError::MissingOutboundName(name));
+                    }
+                    NameSelection::selected([name])
+                }
+                (None, Some(selector)) => selector.resolve(
+                    &parsed.order,
+                    &format!("balancer {name:?} member outbounds"),
+                    false,
+                    crate::product::MAX_GATEWAY_MEMBERS,
+                )?,
+                _ => {
+                    return Err(ConfigFileError::RoutingValue(format!(
+                        "balancer {name:?} member requires exactly one of outbound or outbounds"
+                    )));
+                }
+            };
+            let names = if selection.is_all() {
+                &parsed.order[..]
+            } else {
+                selection.selected_values()
+            };
+            if names.is_empty() {
+                return Err(ConfigFileError::RoutingBalancerRequiresMembers(
+                    name.clone(),
+                ));
+            }
             let mode = match member.mode {
                 RoutingBalancerMemberModeFileValue::Enabled => GatewayMemberMode::Enabled,
                 RoutingBalancerMemberModeFileValue::Draining => GatewayMemberMode::Draining,
                 RoutingBalancerMemberModeFileValue::Disabled => GatewayMemberMode::Disabled,
             };
-            members.push(
-                GatewayMemberSpec::new(leaf.id().clone(), member.weight, leaf.networks())
-                    .with_mode(mode),
-            );
+            for name in names {
+                let leaf = parsed.leaves.get(name).expect("selector catalog leaf");
+                members.push(
+                    GatewayMemberSpec::new(leaf.id().clone(), member.weight, leaf.networks())
+                        .with_mode(mode),
+                );
+            }
         }
         let mut spec = GatewayBalancerSpec::new(strategy, members);
         spec.health = balancer.health.into_config();
@@ -3295,8 +3376,9 @@ fn insert_balancer_name(parsed: &ParsedOutbounds, name: &str) -> Result<(), Conf
 
 fn configured_routed_inbound_names(
     inbounds: &[InboundFileConfig],
-) -> Result<HashSet<String>, ConfigFileError> {
-    let mut names = HashSet::new();
+) -> Result<Vec<String>, ConfigFileError> {
+    let mut names = Vec::new();
+    let mut unique = HashSet::new();
     for inbound in inbounds {
         let name = match inbound {
             InboundFileConfig::Socks5 { name, .. }
@@ -3312,9 +3394,10 @@ fn configured_routed_inbound_names(
         let name = canonical_config_name(name)?;
         InboundId::parse(&name)
             .map_err(|error| ConfigFileError::RoutingValue(error.to_string()))?;
-        if !names.insert(name.clone()) {
+        if !unique.insert(name.clone()) {
             return Err(ConfigFileError::DuplicateInboundName(name));
         }
+        names.push(name);
     }
     Ok(names)
 }
@@ -3406,29 +3489,27 @@ fn compile_rule_set_registry(
         .map_err(|error| ConfigFileError::RuleSet(error.to_string()))
 }
 
+struct RoutingNameCatalog {
+    inbounds: Vec<String>,
+    outbounds: HashSet<String>,
+    balancers: HashSet<String>,
+    principals: Vec<super::model::L4InboundReachability>,
+}
+
 fn compile_product_policy(
     generation: u64,
     rules: Vec<RoutingRuleFileConfig>,
     default_target_resolution: Option<RoutingTargetResolutionFileValue>,
     rule_sets: &CompiledRuleSetRegistry,
-    local_inbounds: &HashSet<String>,
-    outbounds: &ParsedOutbounds,
+    catalog: &RoutingNameCatalog,
 ) -> Result<Option<ProductPolicyConfig>, ConfigFileError> {
-    if rules.is_empty() && local_inbounds.is_empty() {
+    if rules.is_empty() && catalog.inbounds.is_empty() {
         return Ok(None);
     }
 
     let rules = rules
         .into_iter()
-        .map(|rule| {
-            compile_product_route_rule(
-                rule,
-                default_target_resolution,
-                rule_sets,
-                local_inbounds,
-                outbounds,
-            )
-        })
+        .map(|rule| compile_product_route_rule(rule, default_target_resolution, rule_sets, catalog))
         .collect::<Result<Vec<_>, _>>()?;
     let policy = ProductPolicyConfig {
         generation,
@@ -3444,29 +3525,58 @@ fn compile_product_route_rule(
     rule: RoutingRuleFileConfig,
     default_target_resolution: Option<RoutingTargetResolutionFileValue>,
     rule_sets: &CompiledRuleSetRegistry,
-    local_inbounds: &HashSet<String>,
-    outbounds: &ParsedOutbounds,
+    catalog: &RoutingNameCatalog,
 ) -> Result<RouteRuleSpec, ConfigFileError> {
     let name = canonical_config_name(&rule.name)?;
     let id =
         RuleId::parse(&name).map_err(|error| ConfigFileError::RoutingValue(error.to_string()))?;
     let inbounds = rule
         .inbounds
-        .into_concrete("inbounds")?
-        .into_iter()
-        .map(|name| {
-            let name = canonical_config_name(&name)?;
-            let inbound = InboundId::parse(&name)
-                .map_err(|error| ConfigFileError::RoutingValue(error.to_string()))?;
-            if !local_inbounds.contains(inbound.as_str()) {
-                return Err(ConfigFileError::RoutingRuleMissingInbound {
-                    rule: id.as_str().to_string(),
-                    inbound: name,
-                });
-            }
-            Ok(inbound)
+        .map(|selector| {
+            selector.resolve(
+                &catalog.inbounds,
+                &format!("route {name:?} inbounds"),
+                false,
+                MAX_SELECTOR_VALUES,
+            )
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .transpose()?
+        .unwrap_or(NameSelection::All)
+        .try_map(|name| InboundId::parse(&name))
+        .map_err(|error| ConfigFileError::RoutingValue(error.to_string()))?;
+    let principals = rule
+        .principal_ids
+        .map(|selector| {
+            let mut principal_names = Vec::new();
+            let mut seen_principals = HashSet::new();
+            for scope in &catalog.principals {
+                // Explicit None disables this rule; still validate other names against
+                // the configured identity catalog without inventing an active scope.
+                if inbounds.is_none() || inbounds.contains(&scope.id) {
+                    let mut names: Vec<_> = scope
+                        .principals
+                        .iter()
+                        .map(|id| id.as_str().to_owned())
+                        .collect();
+                    names.sort();
+                    for name in names {
+                        if seen_principals.insert(name.clone()) {
+                            principal_names.push(name);
+                        }
+                    }
+                }
+            }
+            selector.resolve(
+                &principal_names,
+                &format!("route {name:?} principal_ids"),
+                true,
+                MAX_SELECTOR_VALUES,
+            )
+        })
+        .transpose()?
+        .unwrap_or(NameSelection::All)
+        .try_map(|name| PrincipalId::parse(&name))
+        .map_err(|error| ConfigFileError::RoutingValue(error.to_string()))?;
     let matcher = RouteMatchSpec {
         domain_exact: parse_route_values(rule.domain_exact, DomainName::parse)?,
         domain_suffix: parse_route_values(rule.domain_suffix, DomainName::parse)?,
@@ -3507,10 +3617,7 @@ fn compile_product_route_rule(
             })
             .collect(),
         inbounds,
-        principals: parse_route_values(
-            rule.principal_ids.into_concrete("principal_ids")?,
-            PrincipalId::parse,
-        )?,
+        principals,
         stages: rule
             .stages
             .into_iter()
@@ -3530,7 +3637,7 @@ fn compile_product_route_rule(
             let egress = match (rule.outbound, rule.balancer) {
                 (Some(name), None) => {
                     let name = canonical_config_name(&name)?;
-                    if !outbounds.leaves.contains_key(&name) {
+                    if !catalog.outbounds.contains(&name) {
                         return Err(ConfigFileError::RoutingRuleMissingOutbound {
                             rule: id.as_str().to_string(),
                             outbound: name,
@@ -3543,7 +3650,7 @@ fn compile_product_route_rule(
                 }
                 (None, Some(name)) => {
                     let name = canonical_config_name(&name)?;
-                    if !outbounds.balancers.contains_key(&name) {
+                    if !catalog.balancers.contains(&name) {
                         return Err(ConfigFileError::RoutingRuleMissingBalancer {
                             rule: id.as_str().to_string(),
                             balancer: name,
@@ -4642,12 +4749,12 @@ pub enum ConfigFileError {
     RoutingBalancerRequiresMembers(String),
     RoutingPolicy(String),
     RoutingValue(String),
+    NameSelector(String),
     RuleSet(String),
     Webhook(String),
     DnsPolicy(String),
     DnsValue(String),
     DirectBindFieldConflict,
-    RoutingRuleMissingInbound { rule: String, inbound: String },
     RoutingRuleMissingOutbound { rule: String, outbound: String },
     RoutingRuleMissingBalancer { rule: String, balancer: String },
     MissingOutboundEndpoint,
@@ -4759,6 +4866,7 @@ impl std::fmt::Display for ConfigFileError {
             }
             Self::RoutingPolicy(error) => write!(f, "{error}"),
             Self::RoutingValue(error) => write!(f, "invalid routing value: {error}"),
+            Self::NameSelector(error) => write!(f, "invalid name selector: {error}"),
             Self::RuleSet(error) => write!(f, "invalid routing rule set: {error}"),
             Self::Webhook(error) => write!(f, "invalid webhook configuration: {error}"),
             Self::DnsPolicy(error) => write!(f, "invalid DNS policy: {error}"),
@@ -4766,10 +4874,6 @@ impl std::fmt::Display for ConfigFileError {
             Self::DirectBindFieldConflict => write!(
                 f,
                 "direct outbound bind_ip cannot be combined with bind_ipv4 or bind_ipv6"
-            ),
-            Self::RoutingRuleMissingInbound { rule, inbound } => write!(
-                f,
-                "routing rule {rule:?} references missing local inbound {inbound:?}"
             ),
             Self::RoutingRuleMissingOutbound { rule, outbound } => write!(
                 f,
@@ -4843,12 +4947,12 @@ impl std::error::Error for ConfigFileError {
             | Self::RoutingBalancerRequiresMembers(_)
             | Self::RoutingPolicy(_)
             | Self::RoutingValue(_)
+            | Self::NameSelector(_)
             | Self::RuleSet(_)
             | Self::Webhook(_)
             | Self::DnsPolicy(_)
             | Self::DnsValue(_)
             | Self::DirectBindFieldConflict
-            | Self::RoutingRuleMissingInbound { .. }
             | Self::RoutingRuleMissingOutbound { .. }
             | Self::RoutingRuleMissingBalancer { .. }
             | Self::MissingOutboundEndpoint

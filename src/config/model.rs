@@ -247,7 +247,7 @@ fn validate_webhooks(node: &NodeConfig) -> Result<(), ConfigError> {
     node.webhooks
         .validate()
         .map_err(|error| ConfigError::Webhook(error.to_string()))?;
-    if !node.webhooks.is_enabled() {
+    if node.webhooks.rules.is_empty() {
         return Ok(());
     }
 
@@ -270,7 +270,11 @@ fn validate_webhooks(node: &NodeConfig) -> Result<(), ConfigError> {
     for rule in &node.webhooks.rules {
         validate_webhook_target(node, rule, &outbound_by_name, &balancers)?;
         let matcher = &rule.when;
-        for name in &matcher.outbounds {
+        for name in matcher
+            .outbounds
+            .iter()
+            .flat_map(|selection| selection.selected_values())
+        {
             if !outbound_by_name.contains_key(name.as_str()) {
                 return Err(ConfigError::Webhook(format!(
                     "rule {:?} references unknown source outbound {name:?}",
@@ -278,7 +282,11 @@ fn validate_webhooks(node: &NodeConfig) -> Result<(), ConfigError> {
                 )));
             }
         }
-        for name in &matcher.inbounds {
+        for name in matcher
+            .inbounds
+            .iter()
+            .flat_map(|selection| selection.selected_values())
+        {
             if !inbound_names.contains(name.as_str()) {
                 return Err(ConfigError::Webhook(format!(
                     "rule {:?} references unknown MPP source inbound {name:?}",
@@ -286,7 +294,11 @@ fn validate_webhooks(node: &NodeConfig) -> Result<(), ConfigError> {
                 )));
             }
         }
-        for name in &matcher.balancers {
+        for name in matcher
+            .balancers
+            .iter()
+            .flat_map(|selection| selection.selected_values())
+        {
             if !balancers.contains_key(name.as_str()) {
                 return Err(ConfigError::Webhook(format!(
                     "rule {:?} references unknown source balancer {name:?}",
@@ -439,11 +451,18 @@ fn validate_webhook_source_capabilities(
         })
         .flatten()
         .collect();
-    for path in &matcher.paths {
+    for path in matcher
+        .paths
+        .iter()
+        .flat_map(|selection| selection.selected_values())
+    {
         let found = known_paths.iter().any(|(outbound, configured_path)| {
             configured_path == path
-                && (matcher.outbounds.is_empty()
-                    || matcher.outbounds.iter().any(|name| name == outbound))
+                && (matcher.is_disabled()
+                    || matcher
+                        .outbounds
+                        .as_ref()
+                        .is_none_or(|selection| selection.contains(*outbound)))
         });
         if !found {
             return Err(ConfigError::Webhook(format!(
@@ -452,9 +471,42 @@ fn validate_webhook_source_capabilities(
             )));
         }
     }
+    let balancer_only = matcher
+        .branches
+        .iter()
+        .flat_map(|branch| &branch.events)
+        .all(|event| is_balancer_event(*event));
+    if balancer_only && !matcher.is_disabled() {
+        for outbound in matcher
+            .outbounds
+            .iter()
+            .flat_map(|selection| selection.selected_values())
+        {
+            if !node.gateway_balancers.iter().any(|balancer| {
+                matcher
+                    .balancers
+                    .as_ref()
+                    .is_none_or(|selection| selection.contains(balancer.id.as_str()))
+                    && balancer
+                        .spec
+                        .members
+                        .iter()
+                        .any(|member| member.id.as_str() == outbound)
+            }) {
+                return Err(ConfigError::Webhook(format!(
+                    "rule {:?} outbound {outbound:?} is not a member of its selected balancers",
+                    rule.name
+                )));
+            }
+        }
+    }
     validate_webhook_source_shape(matcher, &rule.name)?;
     validate_webhook_source_outbound_types(matcher, &rule.name, outbounds)?;
-    for name in &matcher.balancers {
+    for name in matcher
+        .balancers
+        .iter()
+        .flat_map(|selection| selection.selected_values())
+    {
         if !balancers.contains_key(name.as_str()) {
             return Err(ConfigError::Webhook(format!(
                 "rule {:?} references unknown balancer source {name:?}",
@@ -477,7 +529,11 @@ fn validate_webhook_source_outbound_types(
             .any(|event| is_path_event(*event) || is_carrier_or_session_event(*event))
     });
     if requires_mpp {
-        for name in &matcher.outbounds {
+        for name in matcher
+            .outbounds
+            .iter()
+            .flat_map(|selection| selection.selected_values())
+        {
             if !matches!(
                 outbounds.get(name.as_str()),
                 Some(OutboundLeafConfig::Mpp { .. })
@@ -503,41 +559,39 @@ fn validate_webhook_source_shape(
     let any = |predicate: fn(EventKind) -> bool| events.iter().any(|event| predicate(*event));
     let every = |predicate: fn(EventKind) -> bool| events.iter().all(|event| predicate(*event));
 
-    if any(is_path_event) && (!matcher.inbounds.is_empty() || !matcher.balancers.is_empty()) {
+    if any(is_path_event) && (matcher.inbounds.is_some() || matcher.balancers.is_some()) {
         return Err(ConfigError::Webhook(format!(
             "rule {rule_name:?} path events cannot use inbound or balancer source selectors"
         )));
     }
-    if !matcher.paths.is_empty() && !every(|event| is_path_event(event) || is_carrier_event(event))
-    {
+    if matcher.paths.is_some() && !every(|event| is_path_event(event) || is_carrier_event(event)) {
         return Err(ConfigError::Webhook(format!(
             "rule {rule_name:?} paths selector requires only path or client carrier events"
         )));
     }
-    if !matcher.inbounds.is_empty()
+    if matcher.inbounds.is_some()
         && !every(|event| is_carrier_event(event) || is_session_event(event))
     {
         return Err(ConfigError::Webhook(format!(
             "rule {rule_name:?} inbounds selector requires only server carrier or session events"
         )));
     }
-    if !matcher.inbounds.is_empty() && (!matcher.outbounds.is_empty() || !matcher.paths.is_empty())
-    {
+    if matcher.inbounds.is_some() && (matcher.outbounds.is_some() || matcher.paths.is_some()) {
         return Err(ConfigError::Webhook(format!(
             "rule {rule_name:?} cannot combine inbound and outbound/path source selectors"
         )));
     }
-    if !matcher.balancers.is_empty() && !every(is_balancer_event) {
+    if matcher.balancers.is_some() && !every(is_balancer_event) {
         return Err(ConfigError::Webhook(format!(
             "rule {rule_name:?} balancers selector requires only balancer events"
         )));
     }
-    if any(is_balancer_event) && (!matcher.paths.is_empty() || !matcher.inbounds.is_empty()) {
+    if any(is_balancer_event) && (matcher.paths.is_some() || matcher.inbounds.is_some()) {
         return Err(ConfigError::Webhook(format!(
             "rule {rule_name:?} balancer events cannot use path or inbound source selectors"
         )));
     }
-    if !matcher.outbounds.is_empty()
+    if matcher.outbounds.is_some()
         && !every(|event| {
             is_path_event(event) || is_carrier_or_session_event(event) || is_balancer_event(event)
         })
@@ -556,7 +610,7 @@ fn validate_webhook_source_shape(
     Ok(())
 }
 
-fn is_path_event(event: EventKind) -> bool {
+pub(super) fn is_path_event(event: EventKind) -> bool {
     matches!(
         event,
         EventKind::PathStateChanged
@@ -566,7 +620,7 @@ fn is_path_event(event: EventKind) -> bool {
     )
 }
 
-fn is_carrier_or_session_event(event: EventKind) -> bool {
+pub(super) fn is_carrier_or_session_event(event: EventKind) -> bool {
     is_carrier_event(event) || is_session_event(event)
 }
 
@@ -586,7 +640,7 @@ fn is_session_event(event: EventKind) -> bool {
     )
 }
 
-fn is_balancer_event(event: EventKind) -> bool {
+pub(super) fn is_balancer_event(event: EventKind) -> bool {
     matches!(
         event,
         EventKind::BalancerMemberChanged | EventKind::BalancerProbeCompleted
@@ -635,11 +689,10 @@ fn template_field_available(
         EventKind::SessionStateChanged | EventKind::SessionPeerAddressesChanged
     );
     let client_carrier = carrier_event
-        && matcher.inbounds.is_empty()
-        && (!matcher.outbounds.is_empty() || !matcher.paths.is_empty());
-    let client_session =
-        session_event && matcher.inbounds.is_empty() && !matcher.outbounds.is_empty();
-    let server_event = (carrier_event || session_event) && !matcher.inbounds.is_empty();
+        && matcher.inbounds.is_none()
+        && (matcher.outbounds.is_some() || matcher.paths.is_some());
+    let client_session = session_event && matcher.inbounds.is_none() && matcher.outbounds.is_some();
+    let server_event = (carrier_event || session_event) && matcher.inbounds.is_some();
     let balancer_event = is_balancer_event(event);
     let probe_event = matches!(
         event,
@@ -831,6 +884,9 @@ fn validate_webhook_dependency_cycle(
     outbounds: &HashMap<&str, &OutboundLeafConfig>,
     balancers: &HashMap<&str, &GatewayBalancerConfig>,
 ) -> Result<(), ConfigError> {
+    if rule.when.is_disabled() {
+        return Ok(());
+    }
     let transition_driven = rule.when.branches.iter().any(|branch| {
         branch
             .events
@@ -854,19 +910,31 @@ fn validate_webhook_dependency_cycle(
                     | EventKind::SessionPeerAddressesChanged
             )
         })
-    }) && rule.when.inbounds.is_empty();
+    }) && rule.when.inbounds.is_none();
     let observed_outbounds: HashSet<&str> = if !observes_client_outbound {
         HashSet::new()
-    } else if rule.when.outbounds.is_empty() {
+    } else {
         node.outbounds
             .iter()
             .filter_map(|leaf| match leaf {
-                OutboundLeafConfig::Mpp { id, .. } => Some(id.as_str()),
-                OutboundLeafConfig::Local { .. } => None,
+                OutboundLeafConfig::Mpp { id, config }
+                    if rule
+                        .when
+                        .outbounds
+                        .as_ref()
+                        .is_none_or(|selection| selection.contains(id.as_str()))
+                        && rule.when.paths.as_ref().is_none_or(|selection| {
+                            config
+                                .paths
+                                .iter()
+                                .any(|path| selection.contains(path.name.as_str()))
+                        }) =>
+                {
+                    Some(id.as_str())
+                }
+                _ => None,
             })
             .collect()
-    } else {
-        rule.when.outbounds.iter().map(String::as_str).collect()
     };
     let compiled_dns = node
         .dns_policy
@@ -956,15 +1024,26 @@ fn validate_webhook_dependency_cycle(
         .branches
         .iter()
         .any(|branch| branch.events.iter().any(|event| is_balancer_event(*event)));
-    let observed_balancers = if !observes_balancers {
+    let observed_balancers: Vec<_> = if !observes_balancers {
         Vec::new()
-    } else if rule.when.balancers.is_empty() {
+    } else {
         node.gateway_balancers
             .iter()
+            .filter(|balancer| {
+                rule.when
+                    .balancers
+                    .as_ref()
+                    .is_none_or(|selection| selection.contains(balancer.id.as_str()))
+                    && rule.when.outbounds.as_ref().is_none_or(|selection| {
+                        balancer
+                            .spec
+                            .members
+                            .iter()
+                            .any(|member| selection.contains(member.id.as_str()))
+                    })
+            })
             .map(|balancer| balancer.id.as_str())
             .collect()
-    } else {
-        rule.when.balancers.iter().map(String::as_str).collect()
     };
     if observed_balancers
         .iter()
@@ -1122,12 +1201,12 @@ fn validate_product_policy_targets(
     Ok(())
 }
 
-struct L4InboundReachability {
-    id: InboundId,
+pub(super) struct L4InboundReachability {
+    pub(super) id: InboundId,
     is_mpp: bool,
     has_source: bool,
     networks: NetworkSet,
-    principals: HashSet<PrincipalId>,
+    pub(super) principals: HashSet<PrincipalId>,
 }
 
 fn validate_product_policy_reachability(
@@ -1138,7 +1217,7 @@ fn validate_product_policy_reachability(
 ) -> Result<(), ConfigError> {
     let inbounds = l4_inbound_reachability(node)?;
     for rule in &policy.routes {
-        for selected in &rule.matcher.inbounds {
+        for selected in rule.matcher.inbounds.selected_values() {
             if !inbounds.iter().any(|inbound| &inbound.id == selected) {
                 return Err(ConfigError::ProductPolicy(format!(
                     "route {} references unavailable L4 inbound {}",
@@ -1146,7 +1225,19 @@ fn validate_product_policy_reachability(
                 )));
             }
         }
-        for principal in &rule.matcher.principals {
+        for principal in rule.matcher.principals.selected_values() {
+            if rule.matcher.is_disabled() {
+                if !inbounds
+                    .iter()
+                    .any(|inbound| inbound.principals.contains(principal))
+                {
+                    return Err(ConfigError::ProductPolicy(format!(
+                        "route {} references unavailable principal {}",
+                        rule.id, principal
+                    )));
+                }
+                continue;
+            }
             if !inbounds.iter().any(|inbound| {
                 route_selects_inbound(rule, inbound)
                     && route_can_match_inbound_network(rule, inbound)
@@ -1160,6 +1251,9 @@ fn validate_product_policy_reachability(
             }
         }
 
+        if rule.matcher.is_disabled() {
+            continue;
+        }
         if !inbounds
             .iter()
             .any(|inbound| route_can_match_inbound(rule, inbound))
@@ -1221,7 +1315,9 @@ fn validate_product_policy_reachability(
     Ok(())
 }
 
-fn l4_inbound_reachability(node: &NodeConfig) -> Result<Vec<L4InboundReachability>, ConfigError> {
+pub(super) fn l4_inbound_reachability(
+    node: &NodeConfig,
+) -> Result<Vec<L4InboundReachability>, ConfigError> {
     let anonymous = PrincipalId::parse("anonymous")
         .map_err(|error| ConfigError::ProductPolicy(error.to_string()))?;
     let mut inbounds = Vec::with_capacity(node.local_ingresses.len() + node.servers.len());
@@ -1290,7 +1386,7 @@ fn l4_inbound_reachability(node: &NodeConfig) -> Result<Vec<L4InboundReachabilit
 }
 
 fn route_selects_inbound(rule: &RouteRuleSpec, inbound: &L4InboundReachability) -> bool {
-    rule.matcher.inbounds.is_empty() || rule.matcher.inbounds.contains(&inbound.id)
+    rule.matcher.inbounds.contains(&inbound.id)
 }
 
 fn route_can_match_inbound_source(rule: &RouteRuleSpec, inbound: &L4InboundReachability) -> bool {
@@ -1311,12 +1407,10 @@ fn route_can_match_inbound(rule: &RouteRuleSpec, inbound: &L4InboundReachability
     route_selects_inbound(rule, inbound)
         && route_can_match_inbound_source(rule, inbound)
         && route_can_match_inbound_network(rule, inbound)
-        && (rule.matcher.principals.is_empty()
-            || rule
-                .matcher
-                .principals
-                .iter()
-                .any(|principal| inbound.principals.contains(principal)))
+        && inbound
+            .principals
+            .iter()
+            .any(|principal| rule.matcher.principals.contains(principal))
         && !inbound.principals.is_empty()
 }
 
@@ -1686,11 +1780,17 @@ impl NodeConfig {
             .product_policy
             .iter()
             .flat_map(|policy| &policy.routes)
+            .filter(|rule| !rule.matcher.is_disabled())
             .filter_map(|rule| rule.action.dns_plan().cloned())
             .collect::<Vec<_>>();
         if self.webhooks.is_enabled() {
             let compiled_for_selection = self.dns_policy.compile()?;
-            for rule in &self.webhooks.rules {
+            for rule in self
+                .webhooks
+                .rules
+                .iter()
+                .filter(|rule| !rule.when.is_disabled())
+            {
                 if let Some(domain) = webhook_domain_host(&rule.target.url.host)
                     && webhook_target_resolves_domain_locally(&rule.target, self)
                 {
@@ -1742,7 +1842,12 @@ impl NodeConfig {
         let mut active_outbounds = HashSet::new();
         let mut active_balancers = HashSet::new();
         if let Some(policy) = &self.product_policy {
-            for egress in policy.routes.iter().filter_map(|rule| rule.action.egress()) {
+            for egress in policy
+                .routes
+                .iter()
+                .filter(|rule| !rule.matcher.is_disabled())
+                .filter_map(|rule| rule.action.egress())
+            {
                 match egress {
                     EgressAction::Outbound(id) => {
                         active_outbounds.insert(id.clone());
@@ -1754,7 +1859,12 @@ impl NodeConfig {
                 }
             }
         }
-        for rule in &self.webhooks.rules {
+        for rule in self
+            .webhooks
+            .rules
+            .iter()
+            .filter(|rule| !rule.when.is_disabled())
+        {
             match &rule.target.egress {
                 EgressRef::Outbound(id) => {
                     active_outbounds.insert(id.clone());

@@ -1,4 +1,5 @@
 use super::{EventKind, WebhookTarget};
+use crate::product::NameSelection;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
@@ -45,7 +46,7 @@ impl Default for WebhookConfig {
 
 impl WebhookConfig {
     pub fn is_enabled(&self) -> bool {
-        !self.rules.is_empty()
+        self.rules.iter().any(|rule| !rule.when.is_disabled())
     }
 
     pub fn validate(&self) -> Result<(), WebhookValidationError> {
@@ -163,14 +164,25 @@ fn instant_addition_is_safe(duration: Duration) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct EventMatcher {
     pub branches: Vec<EventMatcherBranch>,
-    pub outbounds: Vec<String>,
-    pub inbounds: Vec<String>,
-    pub balancers: Vec<String>,
-    pub paths: Vec<String>,
+    pub outbounds: Option<NameSelection<String>>,
+    pub inbounds: Option<NameSelection<String>>,
+    pub balancers: Option<NameSelection<String>>,
+    pub paths: Option<NameSelection<String>>,
     pub transports: Vec<String>,
 }
 
 impl EventMatcher {
+    pub fn is_disabled(&self) -> bool {
+        [
+            &self.outbounds,
+            &self.inbounds,
+            &self.balancers,
+            &self.paths,
+        ]
+        .iter()
+        .any(|selection| selection.as_ref().is_some_and(NameSelection::is_none))
+    }
+
     pub fn matches(&self, kind: EventKind, envelope: &Value) -> bool {
         self.matches_sources(envelope)
             && self
@@ -180,14 +192,14 @@ impl EventMatcher {
     }
 
     fn matches_sources(&self, envelope: &Value) -> bool {
-        matches_any(
+        matches_name_source(
             &self.outbounds,
             string_at(envelope, &["path", "outbound"])
                 .or_else(|| string_at(envelope, &["outbound", "name"]))
                 .or_else(|| string_at(envelope, &["member", "outbound"])),
-        ) && matches_any(&self.inbounds, string_at(envelope, &["inbound", "name"]))
-            && matches_any(&self.balancers, string_at(envelope, &["balancer", "name"]))
-            && matches_any(&self.paths, string_at(envelope, &["path", "name"]))
+        ) && matches_name_source(&self.inbounds, string_at(envelope, &["inbound", "name"]))
+            && matches_name_source(&self.balancers, string_at(envelope, &["balancer", "name"]))
+            && matches_name_source(&self.paths, string_at(envelope, &["path", "name"]))
             && matches_any(
                 &self.transports,
                 string_at(envelope, &["carrier", "transport"]).or_else(|| {
@@ -247,6 +259,12 @@ pub struct WebhookRule {
     pub interval: Option<Duration>,
     pub target: WebhookTarget,
     pub delivery: DeliveryPolicy,
+}
+
+fn matches_name_source(expected: &Option<NameSelection<String>>, actual: Option<&str>) -> bool {
+    expected
+        .as_ref()
+        .is_none_or(|selection| actual.is_some_and(|value| selection.contains(value)))
 }
 
 fn matches_any(expected: &[String], actual: Option<&str>) -> bool {
@@ -380,8 +398,8 @@ mod tests {
                     ..EventMatcherBranch::default()
                 },
             ],
-            outbounds: vec!["edge".into()],
-            paths: vec!["wan".into()],
+            outbounds: Some(vec!["edge".into()].into()),
+            paths: Some(vec!["wan".into()].into()),
             ..EventMatcher::default()
         };
         let down = json!({

@@ -12,7 +12,9 @@ mod gateway;
 mod identity;
 mod routing;
 mod rule_set;
+mod selection;
 mod tun_l3;
+pub(crate) use flow::MAX_POLICY_ID_BYTES;
 
 pub use acl::{
     AuthorizedDomainTarget, AuthorizedResolution, AuthorizedTarget, PreResolutionDecision,
@@ -71,6 +73,7 @@ pub use rule_set::{
     MAX_RULE_SETS, RULE_SET_SCHEMA_VERSION, RULE_SET_SIGNATURE_CONTEXT, RuleSetError, RuleSetId,
     RuleSetPublisher, RuleSetPublisherCatalog, RuleSetPublisherId, VerifiedRuleSet,
 };
+pub use selection::{NameSelection, SelectedNames};
 pub use tun_l3::{
     TunL3AddressPlan, TunL3AllocationSpec, TunL3PeerAllocation, TunL3PlanError, TunL3ServerSpec,
 };

@@ -231,6 +231,32 @@ fn health_reports_desired_active_and_running_revisions() {
     );
 }
 
+#[test]
+fn validation_reports_effective_name_selections_without_persisting_or_expanding_the_document() {
+    let (_directory, path, target, control) = target();
+    let original = fs::read(&path).unwrap();
+    let revision = control.store().revision();
+    for (selector, expected, active) in [
+        ("\"local-*\"", serde_json::json!(["local-socks"]), true),
+        ("[]", serde_json::json!([]), false),
+        ("[\"*\"]", serde_json::json!("*"), true),
+    ] {
+        let document = CONFIG_A.replace(
+            "name = \"default\"",
+            &format!("name = \"default\"\ninbounds = {selector}"),
+        );
+        let response = target
+            .validate_config_document(document.as_bytes())
+            .unwrap();
+        let rule = &response["name_selections"]["routing"][0];
+        assert_eq!(rule["inbounds"], expected);
+        assert_eq!(rule["active"], active);
+        assert_eq!(rule["principal_ids"], "*");
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(control.store().revision(), revision);
+    }
+}
+
 #[tokio::test]
 async fn apply_is_cas_persistent_and_requests_a_generation_reload() {
     let (_directory, path, target, control) = target();

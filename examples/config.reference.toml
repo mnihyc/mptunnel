@@ -722,10 +722,17 @@
 #
 # Match fields are strict: domain exact/suffix/keyword/regex or signed sets,
 # destination/source CIDRs, destination/source ports, TCP/UDP, named inbound,
-# principal ID, and pre/post-resolution stage. Nonempty categories are ANDed;
+# principal ID, and pre/post-resolution stage. Match categories are ANDed;
 # values inside one category are ORed. Unknown fields fail configuration load.
-# Omitted `inbounds` or `principal_ids` means any; scalar `"*"` is an
-# equivalent explicit spelling. A concrete name must exist and be reachable.
+# Omitted `inbounds` or `principal_ids` means any; `"*"` or `["*"]` is explicit
+# all. `[]` selects nothing and makes the rule inactive. A scalar name is a
+# one-term list. Names/patterns in a list are ORed; separate filters are ANDed.
+# `*` matches zero or more characters, `?` one, over the whole canonical name.
+# Example: inbounds = ["lan-*", "phone-?"]. Dots are literal.
+# Patterns resolve once per configuration generation; every nonempty term must
+# match configured names. Overlap is deduplicated; `*` must appear alone.
+# A concrete name must exist and be reachable. Single-object references such
+# as outbound, balancer, dns_policy and credential_id remain exact names.
 # An unauthenticated local proxy, fixed-forward, or TUN-L4 flow has principal
 # `anonymous`. An authenticated proxy uses its selected `local_users`
 # principal, and an MPP inbound uses the authenticated credential principal.
@@ -1013,8 +1020,11 @@
 # freshness_ttl_s = 30
 # members = [
 #   { outbound = "edge-mpp", weight = 3, mode = "enabled" },
-#   { outbound = "edge-mpp-secondary", weight = 1, mode = "enabled" },
+#   { outbounds = "edge-mpp-*", weight = 1, mode = "enabled" },
 # ]
+# Each entry uses outbound for one exact name or outbounds for a selected group.
+# Weight/mode apply to each selected leaf. Expansion preserves term order and
+# outbound declaration order. Empty groups and repeated membership are rejected.
 # health = { failure_threshold = 3, recovery_threshold = 2, initial_backoff_s = 1,
 #            maximum_backoff_s = 60 }
 # stickiness = { key = "destination", ttl_s = 60, capacity = 4096 }
@@ -1070,6 +1080,9 @@
 # [webhooks.rules.when]
 # outbounds = ["edge-mpp"]
 # paths = ["path-1", "path-2"]
+# Name filters also accept patterns: outbounds = "edge-*", paths = "path-?".
+# Omission adds no source constraint; `*` requires that source field; [] makes
+# the rule inactive. Paths are resolved within the selected outbound catalog.
 # transports = ["tcp", "quic"]
 # interval_s = 60
 # [[webhooks.rules.when.any]]

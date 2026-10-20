@@ -290,8 +290,25 @@ Every L4 inbound, including an MPP listener, enters one ordered
 `[[routing.rules]]` table. The first matching rule wins. A normal rule names
 exactly one `outbound` or `balancer`, which implies ordinary allow; a final
 catch-all is optional because unmatched traffic rejects. Omitted `inbounds` or
-`principal_ids` means any, and scalar `"*"` is the equivalent explicit form.
-Concrete selector names must exist and be reachable from that rule.
+`principal_ids` means any. Explicit `[]` selects nothing and makes the rule
+inactive; `"*"` or `["*"]` explicitly selects all. A scalar name is equivalent
+to a one-name list. Name selectors accept `*` for zero or more characters and
+`?` for exactly one character, matching the whole canonical name. For example,
+`inbounds = ["lan-*", "phone-?"]` selects the union of those matches.
+Dots are literal; regular expressions and filesystem glob syntax are not used.
+Each nonempty term must match configured names within its scope. Overlapping
+filter matches are deduplicated; `"*"` must appear alone. Concrete names must
+be reachable from that rule. An inactive rule still validates its names, targets
+and other configuration, but creates no routing or DNS work.
+
+Patterns resolve when a complete configuration is loaded or reloaded. Their
+concrete IDs remain fixed for that generation; adding a definition requires a
+new validated configuration. Runtime matching uses these IDs, without evaluating
+patterns. An omitted field uses its own default: routing filters are unrestricted,
+while peer-diagnostics permissions are denied. Single-object references such as
+`outbound`, `balancer`, `dns_policy`, credential bindings and `manual_outbound`
+name exact objects. Domain, address, port and transport conditions retain their
+own typed match syntax.
 Unauthenticated local proxy, fixed-forward, and TUN-L4 flows use principal
 `anonymous`; authenticated proxy users and MPP peers use their configured
 principal IDs.
@@ -462,6 +479,12 @@ or mixed-version fields fail with a configuration error.
 Balancer strategies are `manual`, `ordered-failover`, `round-robin`, `random`,
 `weighted-random`, `least-latency`, and `least-load`. Members may start
 `enabled`, `draining`, or `disabled`; only enabled members receive new flows.
+Each member entry uses either `outbound = "edge-a"` for one exact object or
+`outbounds = ["edge-*"]` for a selected group. The group's `weight` and `mode`
+apply to each resolved outbound. Expansion preserves selector-term order and
+outbound declaration order within each pattern, including for ordered failover.
+Repeated membership across entries, empty member groups and nested balancers
+are rejected. `manual_outbound` always names one exact member.
 Optional destination or principal stickiness is bounded by both TTL and entry
 capacity. Active probes require a literal IP TCP target and run under one
 process-wide concurrency bound. Least-latency uses only fresh end-to-end
@@ -886,7 +909,12 @@ All data and controls are authenticated under `/api/v4/`:
   or the corresponding `mpp_inbound` service.
 - `POST /api/v4/config/validate` accepts one bounded UTF-8
   `application/toml` document, validates it and its referenced material, and
-  returns its revision without writing or reloading.
+  returns its revision and `name_selections` without writing or reloading.
+  The latter reports resolved routing, webhook, diagnostic-principal and balancer
+  selections. `"*"` means all, `[]` means none, and arrays contain concrete names;
+  `null` in a webhook source field means that filter was omitted. Rule `active`
+  indicates whether an explicit empty name filter disables it. The original
+  configuration expressions remain unchanged when the document is persisted.
 - `POST /api/v4/config/apply` accepts the same complete document and exactly
   one `If-Match: sha256:...` revision from `GET /api/v4/config`. It persists
   only when the desired revision still matches.
@@ -1090,9 +1118,13 @@ remain clickable and keyboard accessible on mobile.
 
 Peer diagnostics have two endpoint controls. On an MPP outbound,
 `allow_peer_diagnostics = true` permits its authenticated peer. On an MPP
-inbound, `peer_diagnostics_principal_ids = ["..."]` permits only the listed
-authenticated principals, while the scalar `"*"` permits all of them; omission
-denies. The management-global `allow_peer_diagnostics = true` (or
+inbound, `peer_diagnostics_principal_ids = ["..."]` permits selected authenticated
+principals. A scalar name or name pattern is accepted, for example `"family-*"`;
+patterns resolve against that inbound's active accepted credentials at load or
+reload. Those concrete permissions remain fixed until a new configuration is
+activated. `"*"` or `["*"]` permits every authenticated principal, including those
+admitted by later credential-authority updates. Omission or `[]` denies.
+The management-global `allow_peer_diagnostics = true` (or
 `--management-allow-peer-diagnostics`) unconditionally permits every
 authenticated peer on every MPP endpoint regardless of those endpoint
 controls. Permissions are independent of the local HTTP listener and default

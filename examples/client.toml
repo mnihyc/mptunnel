@@ -113,7 +113,7 @@ target_resolution = "as-is"
 # together with `private-direct` above to opt in.
 # [[routing.rules]]
 # name = "bypass-v2ray-private-literals"
-# inbounds = ["local-mixed"]
+# inbounds = "local-mixed"
 # destination_cidrs = [
 #   "0.0.0.0/8",
 #   "10.0.0.0/8",
@@ -145,7 +145,7 @@ target_resolution = "as-is"
 # `remote-mpp` hop; the server independently authorizes its actual egress.
 [[routing.rules]]
 name = "delegate-literal-targets"
-inbounds = ["local-mixed"]
+inbounds = "local-mixed"
 destination_cidrs = ["0.0.0.0/0", "::/0"]
 decision = "allow-restricted"
 outbound = "remote-mpp"

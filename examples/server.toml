@@ -58,7 +58,7 @@ paths = [
 # performance = { optional_reinjection_budget_percent = 20, quic_loss_compensation_percent = 5 }
 # Omission denies incoming peer diagnostics. Use a concrete list of accepted
 # principal IDs, or the scalar "*" for every authenticated principal.
-# peer_diagnostics_principal_ids = ["home"]
+# peer_diagnostics_principal_ids = "home"
 
 [inbounds.security]
 credential_ids = ["home-client"]
@@ -133,8 +133,8 @@ target_resolution = "full-resolve"
 # still rejects restricted addresses when they become known.
 # [[routing.rules]]
 # name = "allow-home-network"
-# inbounds = ["mpp-listener"]
-# principal_ids = ["home"]
+# inbounds = "mpp-listener"
+# principal_ids = "home"
 # Replace the sample ULA /48 with the prefix assigned to your internal network.
 # destination_cidrs = ["192.168.0.0/16", "fd12:3456:789a::/48"]
 # decision = "allow-restricted"
@@ -163,7 +163,7 @@ outbound = "direct-egress"
 # name = "peer-session-state"
 # [webhooks.rules.when]
 # events = ["session.state_changed"]
-# inbounds = ["mpp-listener"]
+# inbounds = "mpp-listener"
 # [webhooks.rules.target]
 # url = "https://notify.example.net/sessions"
 # outbound = "direct-egress"
@@ -172,7 +172,7 @@ outbound = "direct-egress"
 # name = "peer-addresses"
 # [webhooks.rules.when]
 # events = ["session.peer_addresses_changed"]
-# inbounds = ["mpp-listener"]
+# inbounds = "mpp-listener"
 # initial = false
 # changed = ["ip"]
 # [webhooks.rules.target]

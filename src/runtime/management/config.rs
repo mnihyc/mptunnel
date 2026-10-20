@@ -7,7 +7,7 @@
 use super::ManagementTarget;
 use super::http::ManagementHttpError;
 use crate::config::{AppConfig, CommandConfig, ConfigRevision, ConfigStoreError};
-use crate::product::CredentialAuthority;
+use crate::product::{CredentialAuthority, NameSelection};
 use serde_json::{Value, json};
 
 #[derive(Debug)]
@@ -54,7 +54,8 @@ impl ManagementTarget {
         Ok(json!({
             "valid": true,
             "revision": candidate.revision().to_string(),
-            "activation": "determined-on-apply"
+            "activation": "determined-on-apply",
+            "name_selections": candidate_name_selections(candidate.config())
         }))
     }
 
@@ -243,6 +244,64 @@ impl ManagementTarget {
         if let Some(control) = self.config_control() {
             control.request_reload();
         }
+    }
+}
+
+// Explicit candidate inspection only: do not expand or serialize policy
+// inventories in the periodic status/traffic path.
+fn candidate_name_selections(config: &AppConfig) -> Value {
+    let CommandConfig::Node(node) = &config.command;
+    let routing: Vec<_> = node
+        .product_policy
+        .iter()
+        .flat_map(|policy| &policy.routes)
+        .map(|rule| {
+            json!({
+                "name": rule.id.as_str(), "active": !rule.matcher.is_disabled(),
+                "inbounds": selection_json(&rule.matcher.inbounds, |id| id.as_str()),
+                "principal_ids": selection_json(&rule.matcher.principals, |id| id.as_str()),
+            })
+        })
+        .collect();
+    let webhooks: Vec<_> = node.webhooks.rules.iter().map(|rule| json!({
+        "name": rule.name, "active": !rule.when.is_disabled(),
+        "outbounds": rule.when.outbounds.as_ref().map(|s| selection_json(s, String::as_str)),
+        "inbounds": rule.when.inbounds.as_ref().map(|s| selection_json(s, String::as_str)),
+        "balancers": rule.when.balancers.as_ref().map(|s| selection_json(s, String::as_str)),
+        "paths": rule.when.paths.as_ref().map(|s| selection_json(s, String::as_str)),
+    })).collect();
+    let diagnostics: Vec<_> = node
+        .servers
+        .iter()
+        .map(|server| {
+            let selected = match &server.peer_diagnostics_principals {
+                crate::config::PeerDiagnosticsPrincipalPolicy::All => json!("*"),
+                crate::config::PeerDiagnosticsPrincipalPolicy::Deny => json!([]),
+                crate::config::PeerDiagnosticsPrincipalPolicy::Selected(ids) => {
+                    json!(ids.iter().map(|id| id.as_str()).collect::<Vec<_>>())
+                }
+            };
+            json!({"inbound": server.name, "principal_ids": selected})
+        })
+        .collect();
+    let balancers: Vec<_> = node.gateway_balancers.iter().map(|balancer| json!({
+        "name": balancer.id.as_str(),
+        "outbounds": balancer.spec.members.iter().map(|member| member.id.as_str()).collect::<Vec<_>>()
+    })).collect();
+    json!({"routing": routing, "webhooks": webhooks, "peer_diagnostics": diagnostics, "balancers": balancers})
+}
+
+fn selection_json<T>(selection: &NameSelection<T>, name: impl Fn(&T) -> &str) -> Value {
+    match selection {
+        NameSelection::All => json!("*"),
+        NameSelection::None => json!([]),
+        NameSelection::Selected(_) => json!(
+            selection
+                .selected_values()
+                .iter()
+                .map(name)
+                .collect::<Vec<_>>()
+        ),
     }
 }
 

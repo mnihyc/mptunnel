@@ -148,8 +148,8 @@ fn matcher(rule_set: Arc<VerifiedRuleSet>) -> RouteMatchSpec {
         destination_ports: vec![PortRange::single(443)],
         source_ports: vec![PortRange::new(40_000, 50_000).expect("range")],
         networks: vec![Network::Tcp],
-        inbounds: vec![InboundId::parse("socks").expect("inbound")],
-        principals: vec![PrincipalId::parse("alice").expect("principal")],
+        inbounds: vec![InboundId::parse("socks").expect("inbound")].into(),
+        principals: vec![PrincipalId::parse("alice").expect("principal")].into(),
         ..RouteMatchSpec::default()
     }
 }

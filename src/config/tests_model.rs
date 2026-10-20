@@ -13,7 +13,7 @@ fn webhook_matcher(event: EventKind) -> crate::webhook::EventMatcher {
 #[test]
 fn webhook_source_selectors_reject_fields_absent_from_session_and_node_events() {
     let mut session_paths = webhook_matcher(EventKind::SessionStateChanged);
-    session_paths.paths.push("wan".to_owned());
+    session_paths.paths = Some(vec!["wan".to_owned()].into());
     assert!(validate_webhook_source_shape(&session_paths, "test").is_err());
 
     let mut session_transports = webhook_matcher(EventKind::SessionPeerAddressesChanged);
@@ -21,7 +21,7 @@ fn webhook_source_selectors_reject_fields_absent_from_session_and_node_events() 
     assert!(validate_webhook_source_shape(&session_transports, "test").is_err());
 
     let mut node_inbounds = webhook_matcher(EventKind::NodeStateChanged);
-    node_inbounds.inbounds.push("server".to_owned());
+    node_inbounds.inbounds = Some(vec!["server".to_owned()].into());
     assert!(validate_webhook_source_shape(&node_inbounds, "test").is_err());
 }
 
@@ -39,7 +39,7 @@ fn webhook_carrier_and_session_outbound_sources_must_be_mpp() {
         EventKind::SessionStateChanged,
     ] {
         let mut matcher = webhook_matcher(event);
-        matcher.outbounds.push("native".to_owned());
+        matcher.outbounds = Some(vec!["native".to_owned()].into());
         validate_webhook_source_shape(&matcher, "test").expect("selector has valid shape");
         assert!(validate_webhook_source_outbound_types(&matcher, "test", &outbounds).is_err());
     }
@@ -48,7 +48,7 @@ fn webhook_carrier_and_session_outbound_sources_must_be_mpp() {
 #[test]
 fn webhook_address_metadata_templates_are_limited_to_carrier_address_events() {
     let mut matcher = webhook_matcher(EventKind::CarrierAddressChanged);
-    matcher.outbounds.push("edge".to_owned());
+    matcher.outbounds = Some(vec!["edge".to_owned()].into());
     for field in ["change.skipped_revisions", "change.coalesced"] {
         assert!(template_field_is_known(field));
         assert!(template_field_available(

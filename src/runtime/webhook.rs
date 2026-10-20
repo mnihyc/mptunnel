@@ -464,7 +464,7 @@ impl WebhookRuntime {
         config
             .validate()
             .map_err(|error| crate::runtime::RuntimeError::ProductPolicy(error.to_string()))?;
-        if config.rules.is_empty() {
+        if !config.is_enabled() {
             return Ok(Self {
                 shared: None,
                 publisher: EventPublisher::default(),
@@ -718,7 +718,7 @@ impl Shared {
 
 fn interest_mask(config: &WebhookConfig) -> [u64; 1] {
     let mut mask = [0u64; 1];
-    for rule in &config.rules {
+    for rule in config.rules.iter().filter(|rule| !rule.when.is_disabled()) {
         for branch in &rule.when.branches {
             for kind in &branch.events {
                 mask[*kind as usize / 64] |= 1u64 << (*kind as usize % 64);
@@ -1028,6 +1028,7 @@ async fn run_worker(
         .rules
         .iter()
         .enumerate()
+        .filter(|(_, rule)| !rule.when.is_disabled())
         .filter_map(|(index, rule)| rule.interval.map(|interval| (index, interval)))
         .collect::<Vec<_>>();
     let mut next_intervals = interval_rules
@@ -1901,6 +1902,28 @@ mod tests {
         sweep_source_events(&shared);
         assert_eq!(shared.stats.pending_deliveries.load(Ordering::Relaxed), 1);
         assert_eq!(shared.state.lock().unwrap().jobs[0].len(), 1);
+    }
+
+    #[tokio::test]
+    async fn explicit_empty_interval_selector_starts_no_worker_or_subscription() {
+        let shared = configured_shared(DeliveryPolicy::default(), 1);
+        let mut config = shared.config.as_ref().clone();
+        config.rules[0].when.paths = Some(crate::product::NameSelection::None);
+        config.rules[0].when.branches[0].events = vec![EventKind::PathInterval];
+        config.rules[0].interval = Some(Duration::from_secs(1));
+        assert_eq!(interest_mask(&config), [0]);
+        let registry = RuntimeOutboundRegistry::compile(
+            std::iter::empty::<crate::runtime::outbound_registry::RuntimeOutboundLeaf>(),
+            &[],
+            crate::runtime::outbound_registry::test_dns_generation(),
+        )
+        .unwrap();
+        let runtime =
+            WebhookRuntime::start(config, registry, RuntimeGenerationControl::new()).unwrap();
+        assert!(runtime.worker.is_none());
+        assert!(runtime.shared.is_none());
+        assert!(!runtime.publisher().interested(EventKind::PathInterval));
+        assert!(!runtime.stats_handle().snapshot().enabled);
     }
 
     #[test]

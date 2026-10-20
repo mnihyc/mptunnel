@@ -236,8 +236,8 @@ fn tun_udp_flow_routes_once_with_local_identity_and_effective_target() {
                     source_cidrs: vec!["10.0.0.0/8".parse().expect("CIDR")],
                     destination_ports: vec![PortRange::single(5353)],
                     networks: vec![Network::Udp],
-                    inbounds: vec![inbound.clone()],
-                    principals: vec![principal.clone()],
+                    inbounds: vec![inbound.clone()].into(),
+                    principals: vec![principal.clone()].into(),
                     ..RouteMatchSpec::default()
                 },
                 RouteAction::allow(

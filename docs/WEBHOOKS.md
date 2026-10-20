@@ -152,9 +152,32 @@ Values in ordinary filter lists are alternatives; every component listed in
 validation rejects unsupported combinations, unknown names, and templates for
 fields unavailable to the selected event families.
 
+The four name selectors (`outbounds`, `inbounds`, `balancers`, `paths`) accept
+a scalar name, a list of names/patterns, or `"*"`. A scalar is a one-term list;
+`["*"]` also means all. `*` matches zero or more characters and `?` exactly one,
+over the entire canonical name. For example, `outbounds = "edge-*"` and
+`paths = "wan-?"` resolve once against the configured outbound/path catalog.
+Path matches are scoped to the selected outbounds. For balancer events, outbound
+matches are scoped to members of the selected balancers. Unmatched terms, unsupported
+syntax and `"*"` mixed with other terms are rejected. Filter overlap is deduplicated.
+
+Omitting a source filter adds no constraint. An explicit `"*"` requires the
+event to carry that source: `outbounds = "*"` selects client-side carrier/session
+events, while `inbounds = "*"` selects server-side events. Explicit `[]` matches
+nothing and makes the rule inactive. Inactive rules retain syntax/reference
+validation but create no delivery dependencies or interval subscriptions; a
+configuration with only inactive rules starts no webhook worker. Event-state and
+transport lists retain their typed values, and target `outbound`/`balancer`
+references remain exact names.
+
+Resolved names stay fixed until configuration reload. The configuration-validation
+API exposes their effective selections while the stored TOML retains the authored
+patterns. Source capability, template context and delivery/DNS cycle checks apply
+to the resolved source scope.
+
 ## Request and templates
 
-Targets require a URL and exactly one `outbound` or `balancer` selector. The
+Targets require a URL and exactly one exact `outbound` or `balancer` reference. The
 method defaults to `POST`. Without a body setting, POST/PUT/PATCH send the
 standard JSON event envelope; GET/HEAD have no body. Set one of `json`, `form`, or `text` for a custom
 payload. Header names and the method are fixed configuration. Header values can

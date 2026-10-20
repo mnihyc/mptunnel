@@ -7,6 +7,19 @@ Product routing, DNS, ingress, outbound, and operations stay above the MPP
 Core. Protocol sequencing, delivery, recovery, scheduling, and carrier
 lifecycle stay below that boundary.
 
+Configuration compiles object-name selectors into typed `All`, `None`, or
+nonempty identity sets. Omission is resolved by the field owner: routing filters
+are unrestricted, diagnostic permissions are denied, and omitted webhook source
+fields add no source-domain requirement. Explicit `[]` is never universal.
+Simple name patterns expand once against the complete candidate catalog; the
+traffic path only compares typed identities. Single-object references remain
+exact. Validation, source/template scope, dependency analysis and route explanation
+share those semantics. Inactive rules contribute no runtime egress/DNS roots or
+webhook interval subscriptions, while their definitions still receive validation.
+Configuration persistence retains authored patterns and reload resolves them in
+the new generation. Universal diagnostic permission remains distinct from a
+frozen selection that happens to contain every current principal.
+
 ## Layer model
 
 The configured inbound protocols select one forwarding family. SOCKS5, HTTP

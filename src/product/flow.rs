@@ -8,7 +8,7 @@ use std::str::FromStr;
 
 const MAX_DOMAIN_BYTES: usize = 253;
 const MAX_AUTHORITY_BYTES: usize = 512;
-const MAX_POLICY_ID_BYTES: usize = 64;
+pub(crate) const MAX_POLICY_ID_BYTES: usize = 64;
 
 /// A canonical DNS name in lower-case IDNA ASCII form without a trailing dot.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]

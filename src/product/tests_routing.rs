@@ -137,8 +137,8 @@ fn match_categories_are_anded_and_values_are_ored() {
                     domain_suffix: vec![DomainName::parse("example").expect("domain")],
                     destination_ports: vec![PortRange::single(443), PortRange::single(8443)],
                     networks: vec![Network::Tcp],
-                    inbounds: vec![id("socks-main")],
-                    principals: vec![id("alice")],
+                    inbounds: vec![id("socks-main")].into(),
+                    principals: vec![id("alice")].into(),
                     ..RouteMatchSpec::default()
                 },
                 RouteAction::allow(

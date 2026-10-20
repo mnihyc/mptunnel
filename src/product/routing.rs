@@ -1,3 +1,4 @@
+use crate::product::NameSelection;
 use crate::product::flow::{
     FlowContext, FlowError, InboundId, Network, PrincipalId, SourceEndpoint, canonical_policy_id,
 };
@@ -156,7 +157,8 @@ impl PortRange {
 }
 
 /// Match categories are ANDed; values inside one category are ORed. Empty
-/// categories are wildcards.
+/// categories are unconstrained except typed name selections, which explicitly
+/// distinguish All, None and a nonempty set of identities.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RouteMatchSpec {
     pub domain_exact: Vec<crate::product::DomainName>,
@@ -172,12 +174,16 @@ pub struct RouteMatchSpec {
     pub destination_ports: Vec<PortRange>,
     pub source_ports: Vec<PortRange>,
     pub networks: Vec<Network>,
-    pub inbounds: Vec<InboundId>,
-    pub principals: Vec<PrincipalId>,
+    pub inbounds: NameSelection<InboundId>,
+    pub principals: NameSelection<PrincipalId>,
     pub stages: Vec<RouteStage>,
 }
 
 impl RouteMatchSpec {
+    pub const fn is_disabled(&self) -> bool {
+        self.inbounds.is_none() || self.principals.is_none()
+    }
+
     pub fn is_catch_all(&self) -> bool {
         self.domain_exact.is_empty()
             && self.domain_suffix.is_empty()
@@ -190,8 +196,8 @@ impl RouteMatchSpec {
             && self.destination_ports.is_empty()
             && self.source_ports.is_empty()
             && self.networks.is_empty()
-            && self.inbounds.is_empty()
-            && self.principals.is_empty()
+            && self.inbounds.is_all()
+            && self.principals.is_all()
             && self.stages.is_empty()
     }
 }
@@ -430,11 +436,13 @@ impl CompiledRouteTable {
         // unexpectedly resolve under AsIs. Hand-built mixed-mode tables fall
         // back to compatibility behavior for their implicit rule.
         let implicit_target_resolution = rules
-            .first()
+            .iter()
+            .find(|rule| !rule.matcher.is_disabled())
             .map(|rule| rule.action.target_resolution())
             .filter(|mode| {
                 rules
                     .iter()
+                    .filter(|rule| !rule.matcher.is_disabled())
                     .all(|rule| rule.action.target_resolution() == *mode)
             })
             .unwrap_or(TargetResolutionMode::Auto);
@@ -444,7 +452,7 @@ impl CompiledRouteTable {
         // boilerplate. Keep it after the operator's ordered rules so a stated
         // catch-all remains authoritative while an omitted one rejects.
         let mut compiled = Vec::with_capacity(rules.len() + 1);
-        let final_index = rules.len().checked_sub(1);
+        let final_index = rules.iter().rposition(|rule| !rule.matcher.is_disabled());
         for (index, rule) in rules.into_iter().enumerate() {
             if !ids.insert(rule.id.clone()) {
                 return Err(RouteCompileError::DuplicateRuleId(rule.id));
@@ -861,8 +869,8 @@ pub(crate) struct CompiledMatcher {
     destination_ports: Vec<PortRange>,
     source_ports: Vec<PortRange>,
     networks: Vec<Network>,
-    inbounds: Vec<InboundId>,
-    principals: Vec<PrincipalId>,
+    inbounds: NameSelection<InboundId>,
+    principals: NameSelection<PrincipalId>,
     stages: Vec<RouteStage>,
 }
 
@@ -882,8 +890,8 @@ impl CompiledMatcher {
             ("destination_ports", spec.destination_ports.len()),
             ("source_ports", spec.source_ports.len()),
             ("networks", spec.networks.len()),
-            ("inbounds", spec.inbounds.len()),
-            ("principals", spec.principals.len()),
+            ("inbounds", spec.inbounds.selected_values().len()),
+            ("principals", spec.principals.selected_values().len()),
             ("stages", spec.stages.len()),
         ] {
             if count > MAX_VALUES_PER_FIELD {
@@ -952,8 +960,8 @@ impl CompiledMatcher {
             destination_ports: deduplicate(spec.destination_ports),
             source_ports: deduplicate(spec.source_ports),
             networks: deduplicate(spec.networks),
-            inbounds: deduplicate(spec.inbounds),
-            principals: deduplicate(spec.principals),
+            inbounds: spec.inbounds,
+            principals: spec.principals,
             stages: deduplicate(spec.stages),
         })
     }
@@ -963,6 +971,12 @@ impl CompiledMatcher {
     }
 
     fn first_mismatch(&self, input: RouteInput<'_>) -> Option<RouteMismatch> {
+        if self.inbounds.is_none() {
+            return Some(RouteMismatch::Inbound);
+        }
+        if self.principals.is_none() {
+            return Some(RouteMismatch::Principal);
+        }
         if !self.matches_domain(input) {
             return Some(
                 if self.domain_exact.is_empty()
@@ -996,7 +1010,9 @@ impl CompiledMatcher {
             stage: RouteStage::PostResolution,
             resolved_ip: None,
         };
-        self.destination_can_match_post_resolution()
+        !self.inbounds.is_none()
+            && !self.principals.is_none()
+            && self.destination_can_match_post_resolution()
             && self.matches_domain(input)
             && self.first_mismatch_after_destination(input).is_none()
     }
@@ -1035,10 +1051,10 @@ impl CompiledMatcher {
         if !matches_eq(&self.networks, Some(input.flow().network())) {
             return Some(RouteMismatch::Network);
         }
-        if !matches_ref(&self.inbounds, Some(input.flow().inbound())) {
+        if !self.inbounds.contains(input.flow().inbound()) {
             return Some(RouteMismatch::Inbound);
         }
-        if !matches_ref(&self.principals, Some(input.flow().principal())) {
+        if !self.principals.contains(input.flow().principal()) {
             return Some(RouteMismatch::Principal);
         }
         if !matches_eq(&self.stages, Some(input.stage())) {
@@ -1258,11 +1274,6 @@ where
 
 fn matches_eq<T: PartialEq>(candidates: &[T], value: Option<T>) -> bool {
     candidates.is_empty() || value.is_some_and(|value| candidates.contains(&value))
-}
-
-fn matches_ref<T: PartialEq>(candidates: &[T], value: Option<&T>) -> bool {
-    candidates.is_empty()
-        || value.is_some_and(|value| candidates.iter().any(|candidate| candidate == value))
 }
 
 fn deduplicate<T>(values: Vec<T>) -> Vec<T>

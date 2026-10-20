@@ -731,6 +731,10 @@
 # Example: inbounds = ["lan-*", "phone-?"]. Dots are literal.
 # Patterns resolve once per configuration generation; every nonempty term must
 # match configured names. Overlap is deduplicated; `*` must appear alone.
+# Terms contain 1..=64 ASCII bytes. A name selector accepts at most 1024 terms;
+# routing and webhook filters resolve to at most 1024 distinct names per field.
+# Diagnostic selections retain the 64-principal limit; expanded balancer
+# membership retains the 256-member limit.
 # A concrete name must exist and be reachable. Single-object references such
 # as outbound, balancer, dns_policy and credential_id remain exact names.
 # An unauthenticated local proxy, fixed-forward, or TUN-L4 flow has principal

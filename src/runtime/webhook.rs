@@ -1926,6 +1926,63 @@ mod tests {
         assert!(!runtime.stats_handle().snapshot().enabled);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn inactive_interval_does_not_poll_alongside_an_active_rule() {
+        let shared = configured_shared(DeliveryPolicy::default(), 4);
+        let mut config = shared.config.as_ref().clone();
+        config.rules[0].when.branches[0].events = vec![EventKind::PathInterval];
+        config.rules[0].interval = Some(Duration::from_secs(10));
+        let mut inactive = config.rules[0].clone();
+        inactive.name = "inactive".to_owned();
+        inactive.when.paths = Some(crate::product::NameSelection::None);
+        inactive.interval = Some(Duration::from_secs(1));
+        inactive.target.egress = EgressRef::Outbound(OutboundId::parse("inactive-egress").unwrap());
+        config.rules.push(inactive);
+        // Inactive egress definitions are excluded from the runtime registry.
+        // Starting a mixed config must not resolve them eagerly.
+        let registry = RuntimeOutboundRegistry::compile(
+            std::iter::empty::<crate::runtime::outbound_registry::RuntimeOutboundLeaf>(),
+            &[],
+            crate::runtime::outbound_registry::test_dns_generation(),
+        )
+        .unwrap();
+        let generation = RuntimeGenerationControl::new();
+        generation.mark_ready();
+        let mut runtime = WebhookRuntime::start(config, registry, generation).unwrap();
+        let publisher = runtime.publisher();
+        assert!(publisher.interested(EventKind::PathInterval));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let _registration = publisher.register_interval_snapshot(
+            "path/test",
+            Arc::new(move || {
+                observed.fetch_add(1, Ordering::Relaxed);
+                // No current snapshot: isolate scheduling from delivery/network I/O.
+                None
+            }),
+        );
+        tokio::task::yield_now().await;
+        assert!(
+            runtime
+                .shared
+                .as_ref()
+                .unwrap()
+                .activated
+                .load(Ordering::Acquire)
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        tokio::time::advance(Duration::from_secs(9)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(runtime.stats_handle().snapshot().attempts, 0);
+        assert!(!runtime.stats_handle().snapshot().worker_failed);
+        runtime
+            .shutdown(tokio::time::Instant::now() + Duration::from_secs(1))
+            .await;
+    }
+
     #[test]
     fn bounded_source_batches_preserve_per_rule_fifo_until_drained() {
         let shared = configured_shared(DeliveryPolicy::default(), 32);

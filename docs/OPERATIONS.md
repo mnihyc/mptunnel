@@ -295,11 +295,19 @@ inactive; `"*"` or `["*"]` explicitly selects all. A scalar name is equivalent
 to a one-name list. Name selectors accept `*` for zero or more characters and
 `?` for exactly one character, matching the whole canonical name. For example,
 `inbounds = ["lan-*", "phone-?"]` selects the union of those matches.
-Dots are literal; regular expressions and filesystem glob syntax are not used.
+Dots are literal; repeated `*` characters are equivalent to one `*`.
+Regular expressions and filesystem glob syntax are not used.
 Each nonempty term must match configured names within its scope. Overlapping
 filter matches are deduplicated; `"*"` must appear alone. Concrete names must
 be reachable from that rule. An inactive rule still validates its names, targets
-and other configuration, but creates no routing or DNS work.
+and other configuration, but activates no egress and requests no DNS resolution.
+
+Name-selector terms contain 1–64 ASCII bytes. A selector accepts at most 1,024
+terms, and routing/webhook filters resolve to at most 1,024 distinct names per
+field. Diagnostic principal selections retain the 64-principal credential limit;
+a balancer has at most 256 members after expansion. Explicit `"*"` is represented
+as All rather than an enumerated filter; balancer membership is always expanded
+and subject to its member limit.
 
 Patterns resolve when a complete configuration is loaded or reloaded. Their
 concrete IDs remain fixed for that generation; adding a definition requires a

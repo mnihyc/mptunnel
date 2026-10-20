@@ -171,4 +171,20 @@ mod tests {
         assert!(!frozen.is_all());
         assert!(!frozen.contains("edge-later"));
     }
+
+    #[test]
+    fn syntax_and_term_limits_do_not_depend_on_deduplication_or_wildcard_kind() {
+        for value in ["", "edge.*[ab]", "edge-\\?", "edge/one", "edgé", "EDGE-A"] {
+            assert!(resolve(&[value], 4).is_err(), "{value:?}");
+        }
+        assert!(resolve(&["edge-a"; MAX_SELECTOR_VALUES], 4).is_ok());
+        assert!(resolve(&["edge-a"; MAX_SELECTOR_VALUES + 1], 4).is_err());
+        assert!(resolve(&["**", "edge-a"], 4).is_err());
+        let name = "a".repeat(MAX_POLICY_ID_BYTES);
+        let selected = NameSelectorFileValue::Scalar("?".repeat(MAX_POLICY_ID_BYTES))
+            .resolve(std::slice::from_ref(&name), "boundary", false, 1)
+            .unwrap();
+        assert_eq!(selected.selected_values(), &[name]);
+        assert!(resolve(&[&"*".repeat(MAX_POLICY_ID_BYTES + 1)], 4).is_err());
+    }
 }

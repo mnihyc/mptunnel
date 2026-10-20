@@ -2180,17 +2180,6 @@ impl WebhookWhenFileConfig {
             }
             _ => {}
         }
-        let requires_mpp = branches
-            .iter()
-            .flat_map(|branch| &branch.events)
-            .any(|event| {
-                super::model::is_path_event(*event)
-                    || super::model::is_carrier_or_session_event(*event)
-            });
-        let balancer_only = branches
-            .iter()
-            .flat_map(|branch| &branch.events)
-            .all(|event| super::model::is_balancer_event(*event));
         let balancers = self
             .balancers
             .map(|selector| {
@@ -2206,33 +2195,15 @@ impl WebhookWhenFileConfig {
                 )
             })
             .transpose()?;
-        let member_scope: HashSet<_> = node
-            .gateway_balancers
-            .iter()
-            .filter(|balancer| {
-                balancers.as_ref().is_none_or(|selection| {
-                    selection.is_none() || selection.contains(balancer.id.as_str())
-                })
-            })
-            .flat_map(|balancer| {
-                balancer
-                    .spec
-                    .members
-                    .iter()
-                    .map(|member| member.id.as_str())
-            })
-            .collect();
-        let outbound_names: Vec<_> = node
-            .outbounds
-            .iter()
-            .filter(|outbound| !requires_mpp || matches!(outbound, OutboundLeafConfig::Mpp { .. }))
-            .filter(|outbound| {
-                !balancer_only
-                    || balancers.as_ref().is_some_and(NameSelection::is_none)
-                    || member_scope.contains(outbound.id().as_str())
-            })
-            .map(|outbound| outbound.id().as_str().to_owned())
-            .collect();
+        let outbound_names: Vec<_> = super::model::webhook_source_outbound_names(
+            &node.outbounds,
+            &node.gateway_balancers,
+            &branches,
+            balancers.as_ref(),
+        )
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
         let inbounds = self
             .inbounds
             .map(|selector| {

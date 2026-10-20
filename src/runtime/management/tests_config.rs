@@ -17,6 +17,7 @@ static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const TEST_CREDENTIAL_FILE: &str = "edge-credential.key";
 const TEST_MANAGEMENT_TOKEN_FILE: &str = "management-token.key";
 const TEST_CERTIFICATE_FILE: &str = "edge-certificate.pem";
+const TEST_PRIVATE_KEY_FILE: &str = "edge-private-key.pem";
 
 const CONFIG_A: &str = r#"
 [[credentials]]
@@ -155,11 +156,16 @@ fn target_from_document(
         b"different-operator-token",
     )
     .expect("write referenced management token");
-    let rcgen::CertifiedKey { cert, .. } =
+    let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["mptunnel.test".to_string()])
             .expect("generate management config test certificate");
     fs::write(directory.0.join(TEST_CERTIFICATE_FILE), cert.pem())
         .expect("write management config test certificate");
+    fs::write(
+        directory.0.join(TEST_PRIVATE_KEY_FILE),
+        signing_key.serialize_pem(),
+    )
+    .expect("write management config test private key");
     fs::write(&path, document).expect("write canonical config");
     let (store, _) = CanonicalConfigStore::open(path.clone()).expect("open canonical config");
     let control = RuntimeConfigControl::new(Arc::new(store));
@@ -254,6 +260,120 @@ fn validation_reports_effective_name_selections_without_persisting_or_expanding_
         assert_eq!(rule["principal_ids"], "*");
         assert_eq!(fs::read(&path).unwrap(), original);
         assert_eq!(control.store().revision(), revision);
+    }
+}
+
+#[tokio::test]
+async fn principal_expansion_requires_reload_while_unchanged_selections_allow_live_authority_update()
+ {
+    use crate::outbound::OutboundConfig;
+    use crate::product::PrincipalId;
+
+    // Independently exercise changes to routing, diagnostic permissions, and
+    // the existing live-authority surface. A nonmatching principal must not
+    // widen a frozen selection just because its credential becomes admissible.
+    for (route, diagnostics, added_principal, reload) in [
+        ("home-*", "*", "home-next", true),
+        ("*", "home-*", "home-next", true),
+        ("*", "*", "home-next", false),
+        ("home-*", "home-*", "other-next", false),
+    ] {
+        let original = format!(
+            r#"
+[[credentials]]
+credential_id = "first"
+principal_id = "home-first"
+secret = {{ from = "file", path = "{TEST_CREDENTIAL_FILE}" }}
+[[inbounds]]
+name = "server"
+protocol = "mpp"
+paths = [{{ name = "listen", endpoint = "tcp://127.0.0.1:7443" }}]
+peer_diagnostics_principal_ids = "{diagnostics}"
+[inbounds.security]
+credential_ids = ["first"]
+tls_certificate_chain = {{ from = "file", path = "{TEST_CERTIFICATE_FILE}" }}
+tls_private_key = {{ from = "file", path = "{TEST_PRIVATE_KEY_FILE}" }}
+[[outbounds]]
+name = "native"
+protocol = "direct"
+[[routing.rules]]
+name = "permitted"
+principal_ids = "{route}"
+outbound = "native"
+"#
+        );
+        let (_directory, path, mut target, control) = target_from_document(&original);
+        let active = control.store().current_config();
+        let CommandConfig::Node(active_node) = &active.command;
+        let server = &active_node.servers[0];
+        let mut runtime = crate::runtime::node::server::new_identity_runtime(
+            server.paths.iter().map(|path| path.spec.clone()).collect(),
+            OutboundConfig::Direct,
+            Duration::from_secs(1),
+            server.security.clone(),
+            Default::default(),
+            active.resources,
+        );
+        runtime.paths.peer_diagnostics_principals = server.peer_diagnostics_principals.clone();
+        target.clients.clear();
+        target.servers.push(runtime.paths);
+
+        let candidate = format!(
+            r#"[[credentials]]
+credential_id = "next"
+principal_id = "{added_principal}"
+secret = {{ from = "raw", value = "abcdefghijklmnopqrstuvwxyz012345" }}
+{}"#,
+            original.replace(
+                "credential_ids = [\"first\"]",
+                "credential_ids = [\"first\", \"next\"]"
+            ),
+        );
+        let before = control.runtime_revision();
+        let outcome = target
+            .apply_config_document(before, candidate.as_bytes())
+            .expect("apply principal candidate");
+        assert_eq!(
+            outcome.request_reload, reload,
+            "{route}/{diagnostics}/{added_principal}"
+        );
+        assert_eq!(outcome.pending_activation, reload);
+        assert_eq!(fs::read_to_string(&path).unwrap(), candidate);
+        assert_eq!(
+            target.servers[0]
+                .credential_admission
+                .authority()
+                .credentials()
+                .len(),
+            if reload { 1 } else { 2 },
+            "new authority cannot activate ahead of an expanded policy"
+        );
+        assert_eq!(control.runtime_revision() == before, reload);
+        assert_eq!(
+            outcome.response["activation"],
+            if reload {
+                "pending-generation-reload"
+            } else {
+                "live-update"
+            }
+        );
+        let principal = PrincipalId::parse(added_principal).unwrap();
+        if !reload {
+            assert_eq!(
+                target.servers[0]
+                    .peer_diagnostics_principals
+                    .allows(&principal),
+                diagnostics == "*",
+            );
+            let CommandConfig::Node(current) = control.store().current_config().command;
+            assert_eq!(
+                current.product_policy.unwrap().routes[0]
+                    .matcher
+                    .principals
+                    .contains(&principal),
+                route == "*",
+            );
+        }
     }
 }
 

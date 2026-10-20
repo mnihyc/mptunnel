@@ -26,22 +26,23 @@ fn webhook_source_selectors_reject_fields_absent_from_session_and_node_events() 
 }
 
 #[test]
-fn webhook_carrier_and_session_outbound_sources_must_be_mpp() {
+fn webhook_path_carrier_and_session_outbound_sources_must_be_mpp() {
     let native = OutboundLeafConfig::Local {
         id: OutboundId::parse("native").expect("outbound ID"),
         config: OutboundConfig::Direct,
         connect_timeout: Duration::from_secs(10),
     };
-    let outbounds = HashMap::from([("native", &native)]);
+    let outbounds = [native];
 
     for event in [
+        EventKind::PathStateChanged,
         EventKind::CarrierStateChanged,
         EventKind::SessionStateChanged,
     ] {
         let mut matcher = webhook_matcher(event);
         matcher.outbounds = Some(vec!["native".to_owned()].into());
         validate_webhook_source_shape(&matcher, "test").expect("selector has valid shape");
-        assert!(validate_webhook_source_outbound_types(&matcher, "test", &outbounds).is_err());
+        assert!(validate_webhook_source_outbound_scope(&matcher, "test", &outbounds, &[]).is_err());
     }
 }
 

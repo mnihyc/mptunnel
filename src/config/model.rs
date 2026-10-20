@@ -5,7 +5,7 @@ use crate::product::{
     BalancerId, CompiledDnsPolicy, CredentialAuthority, CredentialRecord, DnsActivation,
     DnsCompileError, DnsEgressSpec, DnsPlanId, DnsPlanSpec, DnsPolicySpec, DnsUpstreamEndpoint,
     DnsUpstreamId, DnsUpstreamSpec, EgressAction, GatewayBalancer, GatewayBalancerSpec, InboundId,
-    Network, NetworkSet, OutboundId, PrincipalId, ProductAdmissionConfig,
+    NameSelection, Network, NetworkSet, OutboundId, PrincipalId, ProductAdmissionConfig,
     ProductAdmissionConfigError, ProductPolicyCompileError, ProductPolicyGeneration, RouteRuleSpec,
     SecurityPolicyError, TargetResolutionMode,
 };
@@ -13,7 +13,7 @@ use crate::product::{
 use crate::product::{CredentialCatalog, CredentialId, SharedSecret};
 use crate::transport::PathSpec;
 use crate::transport::encrypted::{TcpClientTlsConfig, TcpServerTlsConfig};
-use crate::webhook::{EventKind, WebhookConfig, WebhookRule, WebhookTarget};
+use crate::webhook::{EventKind, EventMatcherBranch, WebhookConfig, WebhookRule, WebhookTarget};
 use ipnet::IpNet;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -306,7 +306,7 @@ fn validate_webhooks(node: &NodeConfig) -> Result<(), ConfigError> {
                 )));
             }
         }
-        validate_webhook_source_capabilities(node, rule, &outbound_by_name, &balancers)?;
+        validate_webhook_source_capabilities(node, rule)?;
         validate_webhook_template_context(rule)?;
         validate_webhook_dependency_cycle(node, rule, &outbound_by_name, &balancers)?;
     }
@@ -433,8 +433,6 @@ fn validate_webhook_target<'a>(
 fn validate_webhook_source_capabilities(
     node: &NodeConfig,
     rule: &WebhookRule,
-    outbounds: &HashMap<&str, &OutboundLeafConfig>,
-    balancers: &HashMap<&str, &GatewayBalancerConfig>,
 ) -> Result<(), ConfigError> {
     let matcher = &rule.when;
     let known_paths: HashSet<_> = node
@@ -471,77 +469,84 @@ fn validate_webhook_source_capabilities(
             )));
         }
     }
-    let balancer_only = matcher
-        .branches
+    validate_webhook_source_shape(matcher, &rule.name)?;
+    validate_webhook_source_outbound_scope(
+        matcher,
+        &rule.name,
+        &node.outbounds,
+        &node.gateway_balancers,
+    )
+}
+
+/// Event branches are alternatives: a name is eligible if any selected event
+/// family can expose it. Keep file expansion and typed-model validation on this
+/// same catalog so a glob cannot silently lose sources accepted by explicit All.
+pub(super) fn webhook_source_outbound_names<'a>(
+    outbounds: &'a [OutboundLeafConfig],
+    balancers: &[GatewayBalancerConfig],
+    branches: &[EventMatcherBranch],
+    selected_balancers: Option<&NameSelection<String>>,
+) -> Vec<&'a str> {
+    let observes_mpp = branches
         .iter()
         .flat_map(|branch| &branch.events)
-        .all(|event| is_balancer_event(*event));
-    if balancer_only && !matcher.is_disabled() {
-        for outbound in matcher
-            .outbounds
-            .iter()
-            .flat_map(|selection| selection.selected_values())
-        {
-            if !node.gateway_balancers.iter().any(|balancer| {
-                matcher
-                    .balancers
-                    .as_ref()
+        .any(|event| is_path_event(*event) || is_carrier_or_session_event(*event));
+    let observes_balancer = branches
+        .iter()
+        .flat_map(|branch| &branch.events)
+        .any(|event| is_balancer_event(*event));
+    // An explicitly empty parent disables the rule. Its other terms must still
+    // name configured objects, without requiring membership in an empty group.
+    let inactive_parent = selected_balancers.is_some_and(NameSelection::is_none);
+    let members: HashSet<_> = balancers
+        .iter()
+        .filter(|balancer| {
+            observes_balancer
+                && selected_balancers
                     .is_none_or(|selection| selection.contains(balancer.id.as_str()))
-                    && balancer
-                        .spec
-                        .members
-                        .iter()
-                        .any(|member| member.id.as_str() == outbound)
-            }) {
-                return Err(ConfigError::Webhook(format!(
-                    "rule {:?} outbound {outbound:?} is not a member of its selected balancers",
-                    rule.name
-                )));
-            }
-        }
-    }
-    validate_webhook_source_shape(matcher, &rule.name)?;
-    validate_webhook_source_outbound_types(matcher, &rule.name, outbounds)?;
+        })
+        .flat_map(|balancer| {
+            balancer
+                .spec
+                .members
+                .iter()
+                .map(|member| member.id.as_str())
+        })
+        .collect();
+    outbounds
+        .iter()
+        .filter(|outbound| {
+            (observes_mpp && matches!(outbound, OutboundLeafConfig::Mpp { .. }))
+                || (observes_balancer
+                    && (inactive_parent || members.contains(outbound.id().as_str())))
+        })
+        .map(|outbound| outbound.id().as_str())
+        .collect()
+}
+
+fn validate_webhook_source_outbound_scope(
+    matcher: &crate::webhook::EventMatcher,
+    rule_name: &str,
+    outbounds: &[OutboundLeafConfig],
+    balancers: &[GatewayBalancerConfig],
+) -> Result<(), ConfigError> {
+    let eligible: HashSet<_> = webhook_source_outbound_names(
+        outbounds,
+        balancers,
+        &matcher.branches,
+        matcher.balancers.as_ref(),
+    )
+    .into_iter()
+    .collect();
     for name in matcher
-        .balancers
+        .outbounds
         .iter()
         .flat_map(|selection| selection.selected_values())
     {
-        if !balancers.contains_key(name.as_str()) {
+        if !eligible.contains(name.as_str()) {
             return Err(ConfigError::Webhook(format!(
-                "rule {:?} references unknown balancer source {name:?}",
-                rule.name
+                "rule {rule_name:?} outbound {name:?} is not a source of its selected events and balancers"
             )));
-        }
-    }
-    Ok(())
-}
-
-fn validate_webhook_source_outbound_types(
-    matcher: &crate::webhook::EventMatcher,
-    rule_name: &str,
-    outbounds: &HashMap<&str, &OutboundLeafConfig>,
-) -> Result<(), ConfigError> {
-    let requires_mpp = matcher.branches.iter().any(|branch| {
-        branch
-            .events
-            .iter()
-            .any(|event| is_path_event(*event) || is_carrier_or_session_event(*event))
-    });
-    if requires_mpp {
-        for name in matcher
-            .outbounds
-            .iter()
-            .flat_map(|selection| selection.selected_values())
-        {
-            if !matches!(
-                outbounds.get(name.as_str()),
-                Some(OutboundLeafConfig::Mpp { .. })
-            ) {
-                return Err(ConfigError::Webhook(format!(
-                    "rule {rule_name:?} path, carrier, and session events require MPP source outbound {name:?}"
-                )));
-            }
         }
     }
     Ok(())
@@ -610,7 +615,7 @@ fn validate_webhook_source_shape(
     Ok(())
 }
 
-pub(super) fn is_path_event(event: EventKind) -> bool {
+fn is_path_event(event: EventKind) -> bool {
     matches!(
         event,
         EventKind::PathStateChanged
@@ -620,7 +625,7 @@ pub(super) fn is_path_event(event: EventKind) -> bool {
     )
 }
 
-pub(super) fn is_carrier_or_session_event(event: EventKind) -> bool {
+fn is_carrier_or_session_event(event: EventKind) -> bool {
     is_carrier_event(event) || is_session_event(event)
 }
 
@@ -640,7 +645,7 @@ fn is_session_event(event: EventKind) -> bool {
     )
 }
 
-pub(super) fn is_balancer_event(event: EventKind) -> bool {
+fn is_balancer_event(event: EventKind) -> bool {
     matches!(
         event,
         EventKind::BalancerMemberChanged | EventKind::BalancerProbeCompleted

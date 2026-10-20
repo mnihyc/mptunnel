@@ -525,5 +525,103 @@ members = [{ outbound = "edge-a" }]
                 .to_string()
                 .contains("matches no configured names")
         );
+        let inactive = node(&wrong_scope.replace("balancers = \"delivery\"", "balancers = []"));
+        assert!(!inactive.webhooks.is_enabled());
+        assert!(
+            !inactive
+                .compile_active_graph()
+                .unwrap()
+                .contains_balancer(&BalancerId::parse("delivery").unwrap())
+        );
     }
+}
+
+#[test]
+fn mixed_webhook_globs_cover_the_union_of_real_event_source_families() {
+    let webhook = r#"
+[[webhooks.rules]]
+name = "mixed-sources"
+[webhooks.rules.when]
+outbounds = "edge-*"
+[[webhooks.rules.when.any]]
+events = ["path.state_changed"]
+[[webhooks.rules.when.any]]
+events = ["balancer.member_changed", "balancer.probe_completed"]
+[webhooks.rules.target]
+url = "http://127.0.0.1:18000/hook"
+outbound = "notify"
+"#;
+    let catalog = r#"
+[[outbounds]]
+name = "edge-native"
+protocol = "direct"
+[routing]
+[[routing.balancers]]
+name = "watched"
+strategy = "round-robin"
+members = [{ outbound = "edge-native" }]
+"#;
+    let document = mpp_document(webhook, "")
+        .replace("[routing]", catalog)
+        .replace(
+            "name = \"local-egress\"\ninbounds = \"local\"\noutbound = \"notify\"",
+            r#"name = "native-egress"
+inbounds = "local"
+domain_exact = ["native.example"]
+balancer = "watched"
+[[routing.rules]]
+name = "local-egress"
+inbounds = "local"
+outbound = "edge-a""#,
+        );
+    let wildcard = node(&document);
+    let active = wildcard.compile_active_graph().unwrap();
+    assert!(active.contains_balancer(&BalancerId::parse("watched").unwrap()));
+    assert!(active.contains_outbound(&OutboundId::parse("edge-a").unwrap()));
+    let all = node(&document.replace("outbounds = \"edge-*\"", "outbounds = \"*\""));
+    let native_event = json!({"balancer":{"name":"watched"},"member":{"outbound":"edge-native"}});
+    for event in [
+        EventKind::BalancerMemberChanged,
+        EventKind::BalancerProbeCompleted,
+    ] {
+        assert!(all.webhooks.rules[0].when.matches(event, &native_event));
+        assert!(
+            wildcard.webhooks.rules[0]
+                .when
+                .matches(event, &native_event),
+            "a valid native member must not disappear because another OR branch observes MPP paths"
+        );
+    }
+    let path_event = json!({"path":{"name":"wan-a","outbound":"edge-a"}});
+    assert!(
+        wildcard.webhooks.rules[0]
+            .when
+            .matches(EventKind::PathStateChanged, &path_event)
+    );
+    let explicit = node(&document.replace(
+        "outbounds = \"edge-*\"",
+        "outbounds = [\"edge-b\", \"edge-a\", \"edge-native\"]",
+    ));
+    assert_eq!(
+        wildcard.webhooks.rules[0].when,
+        explicit.webhooks.rules[0].when
+    );
+    let nonmember = document.replace("outbounds = \"edge-*\"", "outbounds = \"notify\"");
+    assert!(
+        load_config_toml_str(&nonmember)
+            .unwrap_err()
+            .to_string()
+            .contains("matches no configured names"),
+        "a native outbound outside the balancer catalog cannot emit either selected family"
+    );
+    let self_delivery = document.replace(
+        "url = \"http://127.0.0.1:18000/hook\"\noutbound = \"notify\"",
+        "url = \"http://127.0.0.1:18000/hook\"\nbalancer = \"watched\"",
+    );
+    assert!(
+        load_config_toml_str(&self_delivery)
+            .unwrap_err()
+            .to_string()
+            .contains("dependency")
+    );
 }

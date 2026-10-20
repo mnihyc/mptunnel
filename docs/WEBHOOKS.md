@@ -157,9 +157,15 @@ a scalar name, a list of names/patterns, or `"*"`. A scalar is a one-term list;
 `["*"]` also means all. `*` matches zero or more characters and `?` exactly one,
 over the entire canonical name. For example, `outbounds = "edge-*"` and
 `paths = "wan-?"` resolve once against the configured outbound/path catalog.
-Path matches are scoped to the selected outbounds. For balancer events, outbound
-matches are scoped to members of the selected balancers. Unmatched terms, unsupported
-syntax and `"*"` mixed with other terms are rejected. Filter overlap is deduplicated.
+Path matches are scoped to the selected outbounds. Balancer-only rules scope
+outbound matches to members of the selected balancers. When alternative branches
+select both MPP events and balancer events, the outbound catalog is the union of
+MPP outbounds and balancer members, including native members. Each name need only
+be a possible source of one selected event family. Source fields must still exist
+for every selected family; for example, a shared `paths` filter cannot accompany
+a balancer-event branch. Unmatched terms, unsupported syntax and `"*"` mixed with
+other terms are rejected. Filter overlap is deduplicated. Each selector accepts
+at most 1,024 terms of 1–64 ASCII bytes and resolves to at most 1,024 distinct names.
 
 Omitting a source filter adds no constraint. An explicit `"*"` requires the
 event to carry that source: `outbounds = "*"` selects client-side carrier/session

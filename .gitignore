@@ -2,6 +2,7 @@
 /lab/benchmarks/target
 /crates/quinn-proto/target
 /crates/quinn/target
+/crates/tokio/target
 /.tmp
 __pycache__/
 *.py[cod]

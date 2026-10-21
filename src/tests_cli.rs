@@ -10,31 +10,69 @@ struct TestTlsMaterial {
     transport_secret: std::path::PathBuf,
 }
 
+impl TestTlsMaterial {
+    fn in_directory(directory: &std::path::Path) -> Self {
+        Self {
+            certificate: directory.join("certificate.pem"),
+            private_key: directory.join("private-key.pem"),
+            credential: directory.join("credential.key"),
+            transport_secret: directory.join("transport-secret.key"),
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        [
+            &self.certificate,
+            &self.private_key,
+            &self.credential,
+            &self.transport_secret,
+        ]
+        .iter()
+        .all(|path| path.is_file())
+    }
+}
+
+fn write_test_tls_material(directory: &std::path::Path) -> TestTlsMaterial {
+    std::fs::create_dir_all(directory).expect("create CLI-test TLS directory");
+    let material = TestTlsMaterial::in_directory(directory);
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["mptunnel.test".to_string()])
+            .expect("generate CLI-test TLS identity");
+    std::fs::write(&material.certificate, cert.pem()).expect("write CLI-test certificate");
+    std::fs::write(&material.private_key, signing_key.serialize_pem())
+        .expect("write CLI-test private key");
+    std::fs::write(&material.credential, b"0123456789abcdef0123456789abcdef")
+        .expect("write CLI-test credential");
+    std::fs::write(
+        &material.transport_secret,
+        b"transport-secret-32-bytes-value!",
+    )
+    .expect("write CLI-test transport secret");
+    material
+}
+
 fn test_tls_material() -> &'static TestTlsMaterial {
     static MATERIAL: std::sync::OnceLock<TestTlsMaterial> = std::sync::OnceLock::new();
     MATERIAL.get_or_init(|| {
-        let directory =
-            std::env::temp_dir().join(format!("mptunnel-cli-test-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).expect("create CLI-test TLS directory");
-        let rcgen::CertifiedKey { cert, signing_key } =
-            rcgen::generate_simple_self_signed(vec!["mptunnel.test".to_string()])
-                .expect("generate CLI-test TLS identity");
-        let certificate = directory.join("certificate.pem");
-        let private_key = directory.join("private-key.pem");
-        let credential = directory.join("credential.key");
-        let transport_secret = directory.join("transport-secret.key");
-        std::fs::write(&certificate, cert.pem()).expect("write CLI-test certificate");
-        std::fs::write(&private_key, signing_key.serialize_pem())
-            .expect("write CLI-test private key");
-        std::fs::write(&credential, b"0123456789abcdef0123456789abcdef")
-            .expect("write CLI-test credential");
-        std::fs::write(&transport_secret, b"transport-secret-32-bytes-value!")
-            .expect("write CLI-test transport secret");
-        TestTlsMaterial {
-            certificate,
-            private_key,
-            credential,
-            transport_secret,
+        // A static is never dropped, so per-process material would outlive every
+        // run. Publish one complete identity by atomic rename and reuse it.
+        let directory = std::env::temp_dir().join("mptunnel-cli-test-material");
+        let published = TestTlsMaterial::in_directory(&directory);
+        if published.is_complete() {
+            return published;
+        }
+        let staging =
+            std::env::temp_dir().join(format!("mptunnel-cli-test-material.{}", std::process::id()));
+        let staged = write_test_tls_material(&staging);
+        if std::fs::rename(&staging, &directory).is_ok() {
+            return published;
+        }
+        // Another process published first; keep this copy only if that one is damaged.
+        if published.is_complete() {
+            let _ = std::fs::remove_dir_all(&staging);
+            published
+        } else {
+            staged
         }
     })
 }

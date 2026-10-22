@@ -2521,6 +2521,7 @@ where
                     remotes,
                     send_stream,
                     &state.recovery.path_open_suppressions,
+                    None,
                     &mut state.recovery.pending_additional_path_opens,
                     &additional_path_open_tx,
                 );
@@ -2595,10 +2596,13 @@ where
                     // branch advances unrelated stall/topology clocks.
                     continue;
                 }
-                let persistent_product_stall = state
+                // A persistent stall has already spent one complete interval
+                // since the last attempt; opens pending since then are stale.
+                let persistent_product_stall_since = state
                     .progress
                     .last_product_stall_attempt_at
-                    .is_some_and(|attempted_at| attempted_at >= stall_progress_anchor);
+                    .filter(|attempted_at| *attempted_at >= stall_progress_anchor);
+                let persistent_product_stall = persistent_product_stall_since.is_some();
                 let queued_existing_tail_reinjection = sender.enqueue_tail_reinjection(
                     sender_queue,
                     context,
@@ -2621,6 +2625,7 @@ where
                         remotes,
                         send_stream,
                         &state.recovery.path_open_suppressions,
+                        persistent_product_stall_since,
                         &mut state.recovery.pending_additional_path_opens,
                         &additional_path_open_tx,
                     );
@@ -2698,6 +2703,7 @@ where
                         remotes,
                         send_stream,
                         &state.recovery.path_open_suppressions,
+                        persistent_product_stall_since,
                         &mut state.recovery.pending_additional_path_opens,
                         &additional_path_open_tx,
                     );

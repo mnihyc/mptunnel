@@ -687,6 +687,7 @@ async fn recovery_open_on_a_frozen_pending_slot_keeps_its_startup_ordinal() {
         &remotes,
         &send_stream,
         &ClientRelayPathOpenSuppressions::default(),
+        None,
         &mut pending,
         &result_tx,
     ));
@@ -1282,6 +1283,7 @@ async fn recovery_open_adds_one_unattached_path_to_an_existing_set() {
         &remotes,
         &send_stream,
         &ClientRelayPathOpenSuppressions::default(),
+        None,
         &mut pending,
         &result_tx,
     ));
@@ -1335,6 +1337,92 @@ async fn recovery_open_adds_one_unattached_path_to_an_existing_set() {
             .all(|path| path.stream.lane == TrafficClass::Throughput),
         "a completed open inherits current request demand, not its captured lane"
     );
+}
+
+#[tokio::test]
+async fn persistent_stall_staggers_past_a_stale_pending_recovery_open() {
+    let context = ClientPathContext::new(
+        [
+            "tcp://127.0.0.1:11174?max-tcp-carriers=1",
+            "quic://127.0.0.1:11175?initial-srtt-s=0.02&initial-rate-mbps=500",
+            "tcp://127.0.0.1:11176?max-tcp-carriers=1&initial-srtt-s=0.08&initial-rate-mbps=500",
+        ]
+        .into_iter()
+        .map(|path| path.parse::<PathSpec>().expect("test path"))
+        .collect(),
+        ClientSecurityConfig::for_test(
+            SharedSecret::new(b"0123456789abcdef0123456789abcdef".to_vec()).expect("secret"),
+        ),
+        ResourceLimits::default(),
+    )
+    .expect("client context");
+    let stream_id = StreamId(3);
+    let (commands, _receivers) = reliable_path_command_channels(1);
+    let (remotes, _remote_input) = ReliableRelayRemoteSet::new(
+        OpenedRemoteStream::pending(
+            test_stream(
+                stream_id,
+                UnderlayProtocol::Tcp,
+                0,
+                commands,
+                TrafficClass::Latency,
+            ),
+            0,
+        ),
+        4,
+    );
+    let mut startup = singleton_return_plan(&remotes);
+    let send_stream = ReliableSendStream::new(stream_id, context.mux_limits);
+    let spec = ReliableRelayOpenSpec::new(
+        TargetAddr::Ip("127.0.0.1:9".parse().expect("test target")),
+        TrafficClass::Latency,
+    );
+    let suppressions = ClientRelayPathOpenSuppressions::default();
+    let mut pending = HashMap::new();
+    let (result_tx, _result_rx) = mpsc::channel(4);
+    let mut spawn = |superseded_before, pending: &mut HashMap<_, _>| {
+        spawn_reliable_relay_recovery_path_open(
+            &context,
+            &spec,
+            &mut startup,
+            ReliableRelayPathLanes::same(TrafficClass::Latency),
+            &remotes,
+            &send_stream,
+            &suppressions,
+            superseded_before,
+            pending,
+            &result_tx,
+        )
+    };
+
+    let before_first_open = Instant::now() - Duration::from_millis(1);
+    assert!(spawn(None, &mut pending), "the first stall opens one path");
+    assert_eq!(pending.len(), 1);
+    let first = *pending.keys().next().expect("first recovery open");
+    assert!(
+        !spawn(None, &mut pending),
+        "a first stall keeps waiting for the open it already started",
+    );
+    assert!(
+        !spawn(Some(before_first_open), &mut pending),
+        "an open younger than the persistent interval still holds the stream",
+    );
+    assert_eq!(pending.len(), 1);
+
+    assert!(
+        spawn(Some(Instant::now()), &mut pending),
+        "an open that outlived one persistent interval releases the next path",
+    );
+    assert_eq!(pending.len(), 2);
+    assert!(
+        pending.contains_key(&first),
+        "the stale open keeps its claim"
+    );
+    assert!(
+        !spawn(Some(Instant::now()), &mut pending),
+        "attached and pending carrier members bound the stagger",
+    );
+    cancel_pending_additional_path_opens(stream_id, &mut pending);
 }
 
 #[test]
@@ -1487,6 +1575,7 @@ async fn stale_additional_path_result_cannot_consume_replacement_open() {
         RelayAdditionalPathOpenTask {
             generation: current_generation,
             startup_ordinal: None,
+            spawned_at: Instant::now(),
             startup_expected_instance: None,
             #[cfg(feature = "lab-diagnostics")]
             lane: TrafficClass::Throughput,
@@ -1536,6 +1625,7 @@ async fn completed_open_cleanup_cannot_hold_actor_past_accepted_copy_deadline() 
         RelayAdditionalPathOpenTask {
             generation: current_generation,
             startup_ordinal: None,
+            spawned_at: Instant::now(),
             startup_expected_instance: None,
             #[cfg(feature = "lab-diagnostics")]
             lane: TrafficClass::Throughput,
@@ -1771,6 +1861,7 @@ async fn withdrawn_startup_preserves_terminal_result_before_and_after_publicatio
             RelayAdditionalPathOpenTask {
                 generation,
                 startup_ordinal: Some(1),
+                spawned_at: Instant::now(),
                 startup_expected_instance: None,
                 #[cfg(feature = "lab-diagnostics")]
                 lane: TrafficClass::Latency,
@@ -1852,6 +1943,7 @@ async fn withdrawn_startup_remains_owned_until_logical_drop_without_cancelling_o
             RelayAdditionalPathOpenTask {
                 generation: next_relay_additional_path_open_generation(),
                 startup_ordinal: Some(1),
+                spawned_at: Instant::now(),
                 startup_expected_instance: None,
                 #[cfg(feature = "lab-diagnostics")]
                 lane: TrafficClass::Latency,
@@ -1863,6 +1955,7 @@ async fn withdrawn_startup_remains_owned_until_logical_drop_without_cancelling_o
             RelayAdditionalPathOpenTask {
                 generation: next_relay_additional_path_open_generation(),
                 startup_ordinal: None,
+                spawned_at: Instant::now(),
                 startup_expected_instance: None,
                 #[cfg(feature = "lab-diagnostics")]
                 lane: TrafficClass::Latency,

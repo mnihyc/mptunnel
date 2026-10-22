@@ -705,6 +705,7 @@ impl RelayAdditionalPathOpenResult {
 pub(super) struct RelayAdditionalPathOpenTask {
     generation: RelayAdditionalPathOpenGeneration,
     startup_ordinal: Option<u8>,
+    spawned_at: Instant,
     #[cfg(test)]
     startup_expected_instance: Option<CarrierPathInstanceId>,
     #[cfg(feature = "lab-diagnostics")]
@@ -776,6 +777,7 @@ impl BlockedWriteOpenTestIngress {
                 RelayAdditionalPathOpenTask {
                     generation: pending_generation,
                     startup_ordinal,
+                    spawned_at: Instant::now(),
                     startup_expected_instance,
                     #[cfg(feature = "lab-diagnostics")]
                     lane: TrafficClass::Latency,
@@ -886,6 +888,12 @@ pub(super) fn spawn_reliable_relay_additional_path_opens(
     ))
 }
 
+/// Opens one more recovery path for a stalled stream. A pending open spawned
+/// at or before `superseded_before` has already outlived one complete stall
+/// interval without restoring progress; it keeps its own claim but no longer
+/// holds the stream away from the next ranked path. Each call adds at most one
+/// open, and attached or pending carrier members are never candidates, so the
+/// stagger stays bounded by the configured carrier members.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_reliable_relay_recovery_path_open(
     context: &ClientPathContext,
@@ -895,10 +903,14 @@ pub(super) fn spawn_reliable_relay_recovery_path_open(
     remotes: &ReliableRelayRemoteSet,
     send_stream: &ReliableSendStream,
     path_open_suppressions: &ClientRelayPathOpenSuppressions,
+    superseded_before: Option<Instant>,
     pending: &mut HashMap<RelayPathKey, RelayAdditionalPathOpenTask>,
     result_tx: &mpsc::Sender<RelayAdditionalPathOpenResult>,
 ) -> bool {
-    if !reliable_relay_should_open_recovery_path(remotes) || !pending.is_empty() {
+    let pending_open_holds_stream = pending.values().any(|task| {
+        superseded_before.is_none_or(|superseded_before| task.spawned_at > superseded_before)
+    });
+    if !reliable_relay_should_open_recovery_path(remotes) || pending_open_holds_stream {
         return false;
     }
     let payload_bytes =
@@ -1073,6 +1085,7 @@ fn spawn_reliable_relay_path_opens(
             RelayAdditionalPathOpenTask {
                 generation,
                 startup_ordinal: candidate.startup_ordinal,
+                spawned_at: Instant::now(),
                 #[cfg(test)]
                 startup_expected_instance: candidate.startup_expected_instance,
                 #[cfg(feature = "lab-diagnostics")]

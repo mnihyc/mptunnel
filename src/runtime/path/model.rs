@@ -143,20 +143,6 @@ pub(in crate::runtime) fn health_observations(
         .collect()
 }
 
-pub(in crate::runtime) fn path_records_have_schedulable_alternative(
-    records: &[ClientPathHealthRecord],
-    failed_index: usize,
-    now: Instant,
-) -> bool {
-    records.iter().enumerate().any(|(index, record)| {
-        index != failed_index
-            && !matches!(
-                record.observation_at(now).state,
-                SchedulerPathState::Failed | SchedulerPathState::Draining
-            )
-    })
-}
-
 pub(in crate::runtime) fn path_observation_is_idle_for_probe(
     observation: ClientPathObservation,
 ) -> bool {

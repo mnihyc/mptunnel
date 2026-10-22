@@ -373,13 +373,33 @@ impl ClientPathHealth {
         self.tcp.iter().enumerate()
     }
 
-    pub(in crate::runtime) fn tcp_records_have_schedulable_alternative(
+    /// A failure may fence `failed` only while another configured path of
+    /// either underlay holds a live carrier that can take new work. Reliable
+    /// streams and datagram associations schedule over TCP and QUIC carriers
+    /// alike, so a sole QUIC path beside live TCP paths still earns its
+    /// failure cooldown, and the session never fences its last live carrier.
+    pub(in crate::runtime) fn has_schedulable_alternative(
         &self,
-        excluded_index: usize,
+        failed: RelayPathKey,
         now: Instant,
     ) -> bool {
-        self.tcp_records_with_indices().any(|(index, record)| {
-            index != excluded_index
+        let tcp = self.tcp.iter().enumerate().map(|(index, record)| {
+            let key = RelayPathKey {
+                underlay: UnderlayProtocol::Tcp,
+                index,
+            };
+            (key, record)
+        });
+        let udp = self.udp.iter().enumerate().map(|(index, record)| {
+            let key = RelayPathKey {
+                underlay: UnderlayProtocol::Udp,
+                index,
+            };
+            (key, record)
+        });
+        tcp.chain(udp).any(|(key, record)| {
+            key != failed
+                && record.has_live_authenticated_carrier()
                 && !matches!(
                     record.observation_at(now).state,
                     SchedulerPathState::Failed | SchedulerPathState::Draining

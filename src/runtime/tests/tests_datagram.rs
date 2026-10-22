@@ -1086,6 +1086,16 @@ fn endpoint_only_tcp_realtime_datagrams_preserve_configured_order() {
         vec![0, 1]
     );
 
+    // A repeated failure fences path 0 only beside a live alternative carrier;
+    // the probe sample above is not authenticated carrier readiness.
+    context.health().lock().expect("health lock").tcp[1].mutate_eligibility(|record| {
+        record.install_tcp_peer_usage(
+            PathId(1),
+            next_carrier_path_instance_id(),
+            0,
+            PathUsage::Available,
+        );
+    });
     context.mark_tcp_path_failure(0);
     assert_eq!(
         context.ordered_tcp_path_indices(TrafficClass::RealtimeDatagram, PATH_OPEN_SCORE_BYTES),
@@ -1116,6 +1126,16 @@ fn endpoint_only_tcp_startup_validates_order_before_noisy_probe_scores() {
         vec![0, 1]
     );
 
+    // A repeated failure fences path 0 only beside a live alternative carrier;
+    // the probe sample above is not authenticated carrier readiness.
+    context.health().lock().expect("health lock").tcp[1].mutate_eligibility(|record| {
+        record.install_tcp_peer_usage(
+            PathId(1),
+            next_carrier_path_instance_id(),
+            0,
+            PathUsage::Available,
+        );
+    });
     context.mark_tcp_path_failure(0);
     assert_eq!(
         context.ordered_tcp_path_indices(TrafficClass::Latency, PATH_OPEN_SCORE_BYTES),

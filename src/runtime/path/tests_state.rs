@@ -2,6 +2,7 @@ use super::*;
 use crate::config::{ClientPathConfig, ResourceLimits, SharedSecret};
 use crate::ingress::ProxyAuthConfig;
 use crate::model::path::next_carrier_path_instance_id;
+use crate::scheduler::PathState as SchedulerPathState;
 
 fn tcp_path_instance(index: usize, id: u64) -> RelayPathInstance {
     RelayPathInstance {
@@ -760,5 +761,112 @@ fn request_tcp_capacity_budget_tracks_session_path_and_campaign_spend() {
     assert_eq!(
         tcp_campaign.remaining_bytes(path_share),
         path_share - train_bytes
+    );
+}
+
+fn mixed_path_failure_test_context() -> ClientPathContext {
+    let security = ClientSecurityConfig::for_test(
+        SharedSecret::new(b"0123456789abcdef0123456789abcdef".to_vec())
+            .expect("mixed failure test secret"),
+    );
+    ClientPathContext::new(
+        vec![
+            "tcp://127.0.0.1:12790"
+                .parse::<PathSpec>()
+                .expect("mixed failure TCP path"),
+            "quic://127.0.0.1:12791"
+                .parse::<PathSpec>()
+                .expect("mixed failure QUIC path"),
+        ],
+        security,
+        ResourceLimits::default(),
+    )
+    .expect("mixed failure test context")
+}
+
+fn scheduled_path_state(context: &ClientPathContext, key: RelayPathKey) -> SchedulerPathState {
+    context
+        .state
+        .health()
+        .lock()
+        .expect("client path health lock")
+        .path_record(key)
+        .expect("configured path record")
+        .observation_at(Instant::now())
+        .state
+}
+
+#[test]
+fn sole_quic_path_failures_cool_down_beside_a_live_tcp_carrier() {
+    let context = mixed_path_failure_test_context();
+    let quic = RelayPathKey {
+        underlay: UnderlayProtocol::Udp,
+        index: 0,
+    };
+    context.install_relay_path_instance_for_test(tcp_path_instance(0, 1));
+
+    assert!(
+        context
+            .state
+            .mark_udp_path_establishment_failure_if_current(0, None)
+    );
+    assert_eq!(
+        scheduled_path_state(&context, quic),
+        SchedulerPathState::Suspect,
+        "one establishment failure is only a suspicion",
+    );
+    assert!(
+        context
+            .state
+            .mark_udp_path_establishment_failure_if_current(0, None)
+    );
+    assert_eq!(
+        scheduled_path_state(&context, quic),
+        SchedulerPathState::Failed,
+        "a repeated failure cools down while another underlay carries work",
+    );
+}
+
+#[test]
+fn path_failures_never_fence_the_last_live_carrier() {
+    let context = mixed_path_failure_test_context();
+    let quic = RelayPathKey {
+        underlay: UnderlayProtocol::Udp,
+        index: 0,
+    };
+    for _ in 0..2 {
+        assert!(
+            context
+                .state
+                .mark_udp_path_establishment_failure_if_current(0, None)
+        );
+    }
+    assert_eq!(
+        scheduled_path_state(&context, quic),
+        SchedulerPathState::Suspect,
+        "a configured TCP path without a live carrier is no alternative",
+    );
+
+    let tcp = tcp_path_instance(0, 2);
+    context.install_relay_path_instance_for_test(tcp);
+    assert!(
+        context
+            .state
+            .mark_path_instance_data_plane_failure(tcp.key, tcp.path_instance_id)
+    );
+    assert!(
+        context
+            .state
+            .mark_udp_path_establishment_failure_if_current(0, None)
+    );
+    assert_eq!(
+        scheduled_path_state(&context, quic),
+        SchedulerPathState::Suspect,
+        "a carrier that lost its data plane is no alternative",
+    );
+    assert_eq!(
+        scheduled_path_state(&context, tcp.key),
+        SchedulerPathState::Suspect,
+        "the lost TCP carrier keeps its path schedulable without a live QUIC carrier",
     );
 }

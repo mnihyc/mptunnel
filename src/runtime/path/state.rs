@@ -13,7 +13,7 @@ use super::health::{ClientPathHealth, ClientPathHealthRecord, RelayPathLoadOwner
 use super::model::PathDeliveryStats;
 use super::model::{
     ClientPathObservation, UdpDatagramPathObservation, path_observation_is_idle_for_probe,
-    path_record_failure_cooldown, path_records_have_schedulable_alternative,
+    path_record_failure_cooldown,
 };
 #[cfg(test)]
 use super::proof::PathProofObservation;
@@ -362,8 +362,13 @@ impl ClientPathState {
             .expect("client carrier lifecycle lock");
         let now = Instant::now();
         let mut health = self.health.lock().expect("client path health lock");
-        let has_schedulable_alternative =
-            path_records_have_schedulable_alternative(&health.udp, index, now);
+        let has_schedulable_alternative = health.has_schedulable_alternative(
+            RelayPathKey {
+                underlay: UnderlayProtocol::Udp,
+                index,
+            },
+            now,
+        );
         let marked = health.udp.get_mut(index).is_some_and(|record| {
             record.mutate_eligibility(|record| {
                 record.mark_data_plane_failure(path_instance_id, now, has_schedulable_alternative)
@@ -415,8 +420,13 @@ impl ClientPathState {
             .expect("client carrier lifecycle lock");
         let now = Instant::now();
         let mut health = self.health.lock().expect("client path health lock");
-        let has_schedulable_alternative =
-            path_records_have_schedulable_alternative(&health.udp, index, now);
+        let has_schedulable_alternative = health.has_schedulable_alternative(
+            RelayPathKey {
+                underlay: UnderlayProtocol::Udp,
+                index,
+            },
+            now,
+        );
         let Some(current) = health.udp.get_mut(index) else {
             return false;
         };
@@ -600,8 +610,13 @@ impl ClientPathState {
                 .expect("client carrier lifecycle lock");
             let now = Instant::now();
             let mut health = self.health.lock().expect("client path health lock");
-            let has_schedulable_alternative =
-                health.tcp_records_have_schedulable_alternative(index, now);
+            let has_schedulable_alternative = health.has_schedulable_alternative(
+                RelayPathKey {
+                    underlay: UnderlayProtocol::Tcp,
+                    index,
+                },
+                now,
+            );
             let record = health
                 .tcp
                 .get_mut(index)
@@ -692,14 +707,7 @@ impl ClientPathState {
             .expect("client carrier lifecycle lock");
         let now = Instant::now();
         let mut health = self.health.lock().expect("client path health lock");
-        let has_schedulable_alternative = match key.underlay {
-            UnderlayProtocol::Tcp => {
-                health.tcp_records_have_schedulable_alternative(key.index, now)
-            }
-            UnderlayProtocol::Udp => {
-                path_records_have_schedulable_alternative(&health.udp, key.index, now)
-            }
-        };
+        let has_schedulable_alternative = health.has_schedulable_alternative(key, now);
         let Some(current) = health.path_record_mut(key) else {
             return false;
         };
@@ -1561,8 +1569,13 @@ impl ClientPathContext {
     pub(in crate::runtime) fn mark_tcp_path_failure(&self, index: usize) {
         let now = Instant::now();
         let mut health = self.state.health.lock().expect("client path health lock");
-        let has_schedulable_alternative =
-            health.tcp_records_have_schedulable_alternative(index, now);
+        let has_schedulable_alternative = health.has_schedulable_alternative(
+            RelayPathKey {
+                underlay: UnderlayProtocol::Tcp,
+                index,
+            },
+            now,
+        );
         if let Some(current) = health.tcp_record_mut(index) {
             current.mutate_eligibility(|current| {
                 current.mark_failure(now, has_schedulable_alternative);
@@ -1711,8 +1724,13 @@ impl ClientPathContext {
     pub(in crate::runtime) fn mark_udp_path_failure(&self, index: usize) {
         let now = Instant::now();
         let mut health = self.state.health.lock().expect("client path health lock");
-        let has_schedulable_alternative =
-            path_records_have_schedulable_alternative(&health.udp, index, now);
+        let has_schedulable_alternative = health.has_schedulable_alternative(
+            RelayPathKey {
+                underlay: UnderlayProtocol::Udp,
+                index,
+            },
+            now,
+        );
         if let Some(current) = health.udp.get_mut(index) {
             current.mutate_eligibility(|current| {
                 current.mark_failure(now, has_schedulable_alternative);

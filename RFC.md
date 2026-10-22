@@ -1864,6 +1864,13 @@ one conflicting with an earlier FIN. Data MUST NOT extend past an accepted
 final offset. Otherwise FIN remains pending until contiguous delivery reaches
 it. Matching duplicate FINs are idempotent.
 
+An endpoint that repeats its terminal FIN, for example once after its send
+queue drains, SHOULD send the repeat on a live attachment other than the one
+that carried the first FIN whenever another is admissible. The receiver may
+already have retired that attachment, such as the loser of an initial-open
+race, and discarded the frames in flight on it. With one live attachment the
+repeat uses it.
+
 `STREAM_DETACH(stream_id)` removes only the attachment on the carrier carrying
 the frame. It also refuses a pending `OPEN_STREAM` on that carrier without
 terminating an existing logical stream or any sibling attachment. It is not an
@@ -3696,6 +3703,10 @@ source, absent Product authority, or actual source exhaustion MUST retain normal
 native application-limited classification; retained demand alone MUST NOT forge
 supply, clear a mark, or change pacing. The native driver's existing datagram
 budget spans these inline handoffs instead of restarting for each producer poll.
+Coupled actors also share the driver task's cooperative scheduling budget, so
+the driver MUST NOT offer them in a fixed order: each pass starts one position
+after the previous pass's start, and every signaled actor reaches the front of
+a pass within one rotation instead of waiting behind long-lived producers.
 
 This coupling moves the whole existing ordinary actor, including partial writes,
 command priority and receive arbitration; it does not grant a second transaction

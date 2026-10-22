@@ -44,6 +44,12 @@ struct Source {
 pub(super) struct TransmitSources {
     receiver: mpsc::UnboundedReceiver<TransmitSource>,
     sources: Vec<Source>,
+    /// First position of the next pass. All sources share one driver turn and
+    /// its cooperative budget; a fixed start would spend that budget on the
+    /// oldest registrations first and could starve a late source for as long
+    /// as earlier ones stay busy. Rotating the start gives every signaled
+    /// source the front of the turn in round-robin order.
+    cursor: usize,
 }
 
 impl fmt::Debug for TransmitSources {
@@ -60,6 +66,7 @@ impl TransmitSources {
         Self {
             receiver,
             sources: Vec::new(),
+            cursor: 0,
         }
     }
 
@@ -95,10 +102,18 @@ impl TransmitSources {
         self.sources.is_empty()
     }
 
-    /// Poll each signaled source at most once, with no native mutex held.
+    /// Poll each signaled source at most once, with no native mutex held,
+    /// starting from a position that advances by one every pass.
     pub(super) fn poll_ready(&mut self, cx: &mut Context<'_>) {
-        let mut index = 0;
-        while index < self.sources.len() {
+        let len = self.sources.len();
+        if len == 0 {
+            return;
+        }
+        let start = self.cursor % len;
+        self.cursor = start + 1;
+        let mut completed = Vec::new();
+        for step in 0..len {
+            let index = (start + step) % len;
             let source = &mut self.sources[index];
             {
                 let mut driver = source.wake.driver.lock("transmit_source_driver");
@@ -106,21 +121,22 @@ impl TransmitSources {
                     *driver = Some(cx.waker().clone());
                 }
             }
-            let complete = if source.wake.ready.swap(false, Ordering::AcqRel) {
+            if source.wake.ready.swap(false, Ordering::AcqRel) {
                 let waker = Waker::from(source.wake.clone());
-                source
+                if source
                     .future
                     .as_mut()
                     .poll(&mut Context::from_waker(&waker))
                     .is_ready()
-            } else {
-                false
-            };
-            if complete {
-                self.sources.swap_remove(index);
-            } else {
-                index += 1;
+                {
+                    completed.push(index);
+                }
             }
+        }
+        // Highest index first keeps every pending swap_remove index valid.
+        completed.sort_unstable_by(|left, right| right.cmp(left));
+        for index in completed {
+            self.sources.swap_remove(index);
         }
     }
 
@@ -132,3 +148,7 @@ impl TransmitSources {
         self.sources.clear();
     }
 }
+
+#[cfg(test)]
+#[path = "tests_transmit_source.rs"]
+mod tests;

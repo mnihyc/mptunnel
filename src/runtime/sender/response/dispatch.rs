@@ -387,6 +387,31 @@ pub(super) fn emit_response_frame_from_sender_service(
     reinjection_cause: Option<RelaySendCause>,
     reinjection_service_model: Option<ResponseReinjectionServiceModel<'_>>,
 ) -> Result<ResponseFrameEmitOutcome, RuntimeError> {
+    emit_response_frame_from_sender_service_avoiding(
+        stream,
+        frame,
+        lane,
+        emit_mode,
+        reason,
+        reinjection_cause,
+        reinjection_service_model,
+        None,
+    )
+}
+
+/// Emits like `emit_response_frame_from_sender_service`, preferring an output
+/// other than `avoid_path` whenever another admissible output exists.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_response_frame_from_sender_service_avoiding(
+    stream: &ReliablePathStream,
+    frame: Frame,
+    lane: TrafficClass,
+    emit_mode: CarrierEmitMode,
+    reason: &'static str,
+    reinjection_cause: Option<RelaySendCause>,
+    reinjection_service_model: Option<ResponseReinjectionServiceModel<'_>>,
+    avoid_path: Option<CarrierPathKey>,
+) -> Result<ResponseFrameEmitOutcome, RuntimeError> {
     let reinjection = reinjection_cause.is_some();
     if matches!(frame, Frame::StreamData { .. }) && !reinjection {
         return Err(RuntimeError::Protocol(
@@ -444,9 +469,18 @@ pub(super) fn emit_response_frame_from_sender_service(
             })
         }
         ReliablePathStreamOutput::Switchable(binding) => {
-            let avoid_outputs = reinjection_cause.map_or_else(Vec::new, |cause| {
+            let mut avoid_outputs = reinjection_cause.map_or_else(Vec::new, |cause| {
                 response_reinjection_avoid_outputs(binding, &frame, cause)
             });
+            if let Some(avoid_path) = avoid_path {
+                avoid_outputs.extend(
+                    binding
+                        .sender_path_targets(lane, reliable_stream_frame_accounted_bytes(&frame))
+                        .iter()
+                        .filter(|target| target.observation.key == avoid_path)
+                        .map(|target| (target.observation.key, target.observation.incarnation)),
+                );
+            }
             let mut last_error = None;
             loop {
                 let Some(target) = select_switchable_response_target(

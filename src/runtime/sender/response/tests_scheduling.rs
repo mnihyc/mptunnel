@@ -1850,6 +1850,43 @@ fn path_failure_prefers_measured_survivor_but_preserves_liveness_fallback() {
 }
 
 #[test]
+fn terminal_fin_replay_prefers_an_output_other_than_the_first_fin() {
+    let quic = response_target(0, UnderlayProtocol::Udp, 20.0, 0, 16 * 1024 * 1024, false);
+    let tcp = response_target(1, UnderlayProtocol::Tcp, 60.0, 0, 16 * 1024 * 1024, false);
+    let fin = Frame::StreamFin {
+        stream_id: StreamId(9),
+        final_offset: 1024,
+    };
+    let select_fin = |targets: &[ResponseSenderPathTarget], avoid: &[ResponseOutputIdentity]| {
+        select_response_frame_path(
+            targets,
+            TrafficClass::Latency,
+            &fin,
+            CarrierEmitMode::StreamOrdered,
+            avoid,
+            None,
+        )
+        .map(|target| target.observation.key)
+    };
+    let first_fin_output = [(quic.observation.key, quic.observation.incarnation)];
+
+    assert_eq!(
+        select_fin(&[quic.clone(), tcp.clone()], &[]),
+        Some(quic.observation.key)
+    );
+    assert_eq!(
+        select_fin(&[quic.clone(), tcp.clone()], &first_fin_output),
+        Some(tcp.observation.key),
+        "the replay does not share fate with the output that carried the first FIN"
+    );
+    assert_eq!(
+        select_fin(std::slice::from_ref(&quic), &first_fin_output),
+        Some(quic.observation.key),
+        "a sole live output still carries the replay"
+    );
+}
+
+#[test]
 fn tcp_and_quic_paths_share_one_completion_time_decision() {
     let tcp = response_target(0, UnderlayProtocol::Tcp, 80.0, 0, 16 * 1024 * 1024, true);
     let quic = response_target(1, UnderlayProtocol::Udp, 5.0, 0, 16 * 1024 * 1024, false);

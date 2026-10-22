@@ -848,6 +848,75 @@ fn critical_reinjection_preempts_later_original_data() {
     ));
 }
 
+fn dispatch_terminal_fin(
+    fixture: &ResponseAcquisitionFixture,
+    sender: &mut ServerResponseSenderService,
+    send_stream: &mut ReliableSendStream,
+) -> CarrierPathKey {
+    sender.enqueue_final_control_frame(Frame::StreamFin {
+        stream_id: StreamId(31),
+        final_offset: send_stream.next_offset(),
+    });
+    sender
+        .dispatch_next(
+            &fixture.stream,
+            send_stream,
+            TrafficClass::Throughput,
+            fixture.limits,
+        )
+        .expect("FIN dispatch")
+        .selected_path
+        .expect("FIN output")
+}
+
+fn received_terminal_fin(fixture: &mut ResponseAcquisitionFixture, path: CarrierPathKey) -> bool {
+    let receivers = if path == fixture.owner {
+        &mut fixture.owner_receivers
+    } else if path == fixture.first_additional {
+        &mut fixture.first_receivers
+    } else {
+        &mut fixture.second_receivers
+    };
+    std::iter::from_fn(|| try_recv_reliable_path_command(receivers)).any(|command| {
+        matches!(
+            command,
+            ReliablePathCommand::SendFrame(Frame::StreamFin { .. })
+        )
+    })
+}
+
+#[test]
+fn terminal_fin_replay_leaves_the_output_that_carried_the_first_fin() {
+    let mut fixture = response_acquisition_fixture(8);
+    let mut sender = ServerResponseSenderService::new(SessionId(31), StreamId(31));
+    let mut send_stream = ReliableSendStream::new(StreamId(31), fixture.limits);
+    // Earlier work keeps the additional outputs slower than the owner even
+    // after the owner has carried the first FIN.
+    for commands in [&fixture.first_commands, &fixture.second_commands] {
+        commands
+            .try_enqueue_stream_ordered_frame(
+                Frame::StreamData {
+                    stream_id: StreamId(999),
+                    offset: 0,
+                    payload: Bytes::from(vec![0x42; 16 * 1024]),
+                },
+                TrafficClass::Throughput,
+            )
+            .expect("queue earlier response data");
+    }
+
+    let first = dispatch_terminal_fin(&fixture, &mut sender, &mut send_stream);
+    assert_eq!(first, fixture.owner);
+    assert!(received_terminal_fin(&mut fixture, first));
+    let replay = dispatch_terminal_fin(&fixture, &mut sender, &mut send_stream);
+
+    assert_ne!(
+        replay, first,
+        "the replay must reach the requester even if it retired the first FIN's output"
+    );
+    assert!(received_terminal_fin(&mut fixture, replay));
+}
+
 #[test]
 fn large_queued_payload_is_dispatched_in_bounded_chunks() {
     let limits = MuxLimits::default();

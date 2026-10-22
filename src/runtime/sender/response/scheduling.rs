@@ -611,7 +611,10 @@ pub(super) fn select_response_frame_path_for_extent(
         )
     };
 
-    let prefer_distinct = reinjection_cause.is_some() && !avoid_outputs.is_empty();
+    // Callers name outputs to avoid only when a distinct path is the point:
+    // reinjection of a live range, or a terminal replay that must not share
+    // fate with the output that carried the first FIN.
+    let prefer_distinct = !avoid_outputs.is_empty();
     let require_distinct = (matches!(
         reinjection_cause,
         Some(

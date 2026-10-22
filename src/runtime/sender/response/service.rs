@@ -7,8 +7,9 @@
 use super::dispatch::emit_planned_response_data_frame;
 use super::dispatch::{
     ResponseReinjectionServiceModel, emit_response_frame_from_sender_service,
-    response_frame_has_carrier_credit, select_observed_switchable_response_target_for_extent,
-    select_switchable_response_target, select_switchable_response_target_for_extent,
+    emit_response_frame_from_sender_service_avoiding, response_frame_has_carrier_credit,
+    select_observed_switchable_response_target_for_extent, select_switchable_response_target,
+    select_switchable_response_target_for_extent,
 };
 #[cfg(test)]
 use super::multipath::plan_response_data_payload_with_data_ack_outstanding_impl;
@@ -222,6 +223,11 @@ pub(in crate::runtime) struct ServerResponseSenderService {
     pub(in crate::runtime::sender) optional_reinjection: OptionalReinjectionLedger,
     live_owner_frontier_floor: LiveOwnerFrontierFloorEpoch,
     stale_response_recovery_generation: u64,
+    /// Output that carried this stream's first FIN. The terminal replay
+    /// prefers another live output: a requester may already have retired the
+    /// first one (for example a losing initial-open attachment) and discarded
+    /// frames in flight on it, and nothing later would resend the FIN.
+    terminal_fin_path: Option<CarrierPathKey>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -900,6 +906,7 @@ impl ServerResponseSenderService {
             optional_reinjection: OptionalReinjectionLedger::default(),
             live_owner_frontier_floor: LiveOwnerFrontierFloorEpoch::default(),
             stale_response_recovery_generation: 0,
+            terminal_fin_path: None,
         }
     }
 
@@ -1788,7 +1795,8 @@ impl ServerResponseSenderService {
                 } else {
                     (TrafficClass::Control, CarrierEmitMode::Classified)
                 };
-                emit_response_frame_from_sender_service(
+                let terminal_fin = matches!(frame, Frame::StreamFin { .. });
+                let outcome = emit_response_frame_from_sender_service_avoiding(
                     path_stream,
                     frame.clone(),
                     carrier_lane,
@@ -1796,7 +1804,12 @@ impl ServerResponseSenderService {
                     "control",
                     None,
                     None,
-                )?
+                    self.terminal_fin_path.filter(|_| terminal_fin),
+                )?;
+                if terminal_fin && self.terminal_fin_path.is_none() {
+                    self.terminal_fin_path = outcome.selected_path;
+                }
+                outcome
             }
             ReliableWorkClass::Data => match emit_response_frame_from_sender_service(
                 path_stream,

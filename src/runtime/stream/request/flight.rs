@@ -8,7 +8,9 @@ mod index;
 use self::index::{FlightBuckets, FlightRangeIndex};
 use super::state::RequestProductQualificationReceipt;
 use crate::model::path::{RelayPathInstance, RelayPathKey};
-use crate::model::timing::{ReliableDataAckGapTiming, reliable_data_ack_gap_timing};
+use crate::model::timing::{
+    OrderedCarrierCustodyMark, ReliableDataAckGapTiming, reliable_data_ack_gap_timing,
+};
 use crate::model::work::{
     CarrierWorkKind, RangeRecoveryState, ReliableFlightSpan, ReliableLiveOwnerFrontier,
     flight_evidence_segments, flight_interval_bytes, reliable_live_owner_uniform_frontier,
@@ -507,6 +509,16 @@ impl RequestFlightLedger {
             .is_some_and(|(instance, _)| instance == owner)
     }
 
+    #[cfg(test)]
+    pub(in crate::runtime) fn observe_original_recovery_timing_for_range(
+        &mut self,
+        range: OffsetRange,
+        owner_snapshot: impl FnMut(RelayPathInstance) -> Option<PathSnapshot>,
+    ) -> Option<ReliableDataAckGapTiming> {
+        self.observe_recovery_timing_with_view(range, owner_snapshot, None)
+            .map(|(timing, _)| timing)
+    }
+
     /// Observes clocks only for Original assignments covering this exact range.
     ///
     /// The caller supplies current exact-owner evidence from one coherent
@@ -517,11 +529,13 @@ impl RequestFlightLedger {
     /// ACK fragments retain their full assignment extent. Initializing or
     /// tightening one fragment synchronizes its siblings inside that extent,
     /// including siblings outside the queried range, but never other assignments.
-    pub(in crate::runtime) fn observe_original_recovery_timing_for_range(
+    /// Also returns the latest FIFO end of the assignments when all were
+    /// claimed on one ordered carrier instance.
+    pub(in crate::runtime) fn observe_original_recovery_clock_for_range(
         &mut self,
         range: OffsetRange,
         owner_snapshot: impl FnMut(RelayPathInstance) -> Option<PathSnapshot>,
-    ) -> Option<ReliableDataAckGapTiming> {
+    ) -> Option<(ReliableDataAckGapTiming, Option<OrderedCarrierCustodyMark>)> {
         self.observe_recovery_timing_with_view(range, owner_snapshot, None)
     }
 
@@ -532,6 +546,7 @@ impl RequestFlightLedger {
         owner_snapshot: impl FnMut(RelayPathInstance) -> Option<PathSnapshot>,
     ) -> Option<ReliableDataAckGapTiming> {
         self.observe_recovery_timing_with_view(range, owner_snapshot, Some(view))
+            .map(|(timing, _)| timing)
     }
 
     fn observe_recovery_timing_with_view(
@@ -539,7 +554,7 @@ impl RequestFlightLedger {
         range: OffsetRange,
         mut owner_snapshot: impl FnMut(RelayPathInstance) -> Option<PathSnapshot>,
         view: Option<&RequestRecoveryOwnershipView>,
-    ) -> Option<ReliableDataAckGapTiming> {
+    ) -> Option<(ReliableDataAckGapTiming, Option<OrderedCarrierCustodyMark>)> {
         if range.is_empty() {
             return None;
         }
@@ -575,6 +590,19 @@ impl RequestFlightLedger {
             return None;
         }
 
+        let custody = assignments
+            .iter()
+            .map(|assignment| assignment.owner_custody)
+            .reduce(|left, right| match (left, right) {
+                (Some(left), Some(right)) if left.instance == right.instance => {
+                    Some(OrderedCarrierCustodyMark {
+                        instance: left.instance,
+                        fifo_end: left.fifo_end.max(right.fifo_end),
+                    })
+                }
+                _ => None,
+            })
+            .flatten();
         let mut aggregate = None::<ReliableDataAckGapTiming>;
         for assignment in assignments {
             let observed = reliable_data_ack_gap_timing(
@@ -598,7 +626,7 @@ impl RequestFlightLedger {
                 },
             });
         }
-        aggregate
+        aggregate.map(|timing| (timing, custody))
     }
 
     fn retain_original_timing(
@@ -681,12 +709,30 @@ impl RequestFlightLedger {
         self.record_original_frame_instance_with_evidence(instance, frame, true, None)
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) fn record_original_frame_instance_with_evidence(
         &mut self,
         instance: RelayPathInstance,
         frame: &Frame,
         evidence_eligible: bool,
         qualification: Option<RequestProductQualificationReceipt>,
+    ) -> usize {
+        self.record_original_frame_instance_with_custody(
+            instance,
+            frame,
+            evidence_eligible,
+            qualification,
+            None,
+        )
+    }
+
+    pub(in crate::runtime) fn record_original_frame_instance_with_custody(
+        &mut self,
+        instance: RelayPathInstance,
+        frame: &Frame,
+        evidence_eligible: bool,
+        qualification: Option<RequestProductQualificationReceipt>,
+        owner_custody: Option<OrderedCarrierCustodyMark>,
     ) -> usize {
         self.record_product_frame(
             instance,
@@ -695,6 +741,7 @@ impl RequestFlightLedger {
             evidence_eligible,
             qualification,
             None,
+            owner_custody,
         )
         .0
     }
@@ -726,9 +773,11 @@ impl RequestFlightLedger {
             false,
             None,
             Some(suppression_interval),
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_product_frame(
         &mut self,
         instance: RelayPathInstance,
@@ -737,6 +786,7 @@ impl RequestFlightLedger {
         evidence_eligible: bool,
         qualification: Option<RequestProductQualificationReceipt>,
         reinjection_suppression_interval: Option<Duration>,
+        owner_custody: Option<OrderedCarrierCustodyMark>,
     ) -> (usize, Option<Instant>) {
         let Some((offset, end, bytes)) = reliable_stream_frame_extent(frame) else {
             return (0, None);
@@ -766,6 +816,7 @@ impl RequestFlightLedger {
             qualification,
             reinjection_suppression_deadline,
             original_recovery_timing: None,
+            owner_custody,
         });
         if kind.is_original_transmission() {
             self.original_data_in_flight_bytes = self
@@ -1727,6 +1778,9 @@ struct RequestFlight {
     /// Original-only owner clocks, first observed by authoritative-gap service.
     /// All retained fragments of one exact assignment share identical minima.
     original_recovery_timing: Option<ReliableDataAckGapTiming>,
+    /// OriginalData's end in its ordered carrier's FIFO when it was claimed
+    /// inside that writer's imminent transaction.
+    owner_custody: Option<OrderedCarrierCustodyMark>,
 }
 
 #[cfg(test)]

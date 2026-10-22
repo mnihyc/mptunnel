@@ -59,6 +59,7 @@ struct FlightState {
     evidence_eligible: bool,
     qualification_receipt: Option<crate::model::product_qualification::ProductQualificationReceipt>,
     reinjection_suppression_deadline: Option<Instant>,
+    owner_custody: Option<crate::model::timing::OrderedCarrierCustodyMark>,
 }
 
 fn flight_state(flight: CarrierPathFlight) -> FlightState {
@@ -76,6 +77,7 @@ fn flight_state(flight: CarrierPathFlight) -> FlightState {
         evidence_eligible: flight.evidence_eligible,
         qualification_receipt: flight.qualification_receipt,
         reinjection_suppression_deadline: flight.reinjection_suppression_deadline,
+        owner_custody: flight.owner_custody,
     }
 }
 

@@ -31,7 +31,8 @@ use tokio::sync::{Notify, mpsc, watch};
 
 type TcpPeerServiceValue = Option<(
     CarrierPathInstanceId,
-    super::tcp::peer_service::TcpPeerServiceSnapshot,
+    Option<super::tcp::peer_service::TcpPeerServiceSnapshot>,
+    super::tcp::peer_service::TcpPeerCustody,
 )>;
 
 // Bounded, traffic-class-separated transfer from carrier-neutral scheduling to TCP or
@@ -978,8 +979,9 @@ impl ReliablePathCommandReceivers {
         &self,
         instance: CarrierPathInstanceId,
         snapshot: Option<super::tcp::peer_service::TcpPeerServiceSnapshot>,
+        custody: super::tcp::peer_service::TcpPeerCustody,
     ) {
-        let next = snapshot.map(|snapshot| (instance, snapshot));
+        let next = Some((instance, snapshot, custody));
         self.tcp_peer_service.send_if_modified(|current| {
             if *current == next {
                 return false;
@@ -1319,8 +1321,9 @@ impl ReliablePathCommandSender {
         &self,
         instance: CarrierPathInstanceId,
         snapshot: Option<super::tcp::peer_service::TcpPeerServiceSnapshot>,
+        custody: super::tcp::peer_service::TcpPeerCustody,
     ) {
-        let next = snapshot.map(|snapshot| (instance, snapshot));
+        let next = Some((instance, snapshot, custody));
         self.tcp_peer_service.send_if_modified(|current| {
             if *current == next {
                 return false;
@@ -1341,8 +1344,18 @@ impl ReliablePathCommandSender {
     ) -> Option<super::tcp::peer_service::TcpPeerServiceSnapshot> {
         self.tcp_peer_service
             .borrow()
-            .filter(|(id, _)| *id == instance)
-            .map(|(_, snapshot)| snapshot)
+            .filter(|(id, _, _)| *id == instance)
+            .and_then(|(_, snapshot, _)| snapshot)
+    }
+
+    pub(in crate::runtime) fn tcp_peer_custody(
+        &self,
+        instance: CarrierPathInstanceId,
+    ) -> Option<super::tcp::peer_service::TcpPeerCustody> {
+        self.tcp_peer_service
+            .borrow()
+            .filter(|(id, _, _)| *id == instance)
+            .map(|(_, _, custody)| custody)
     }
 
     pub(in crate::runtime) fn with_peer_timing(

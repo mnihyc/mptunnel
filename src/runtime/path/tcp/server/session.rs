@@ -287,6 +287,7 @@ impl ServerTcpPathSession {
                 self.commands_tx.publish_tcp_peer_service(
                     self.path_registration.path_instance_id(),
                     self.evidence.peer_service.snapshot(),
+                    self.evidence.peer_service.custody(),
                 );
                 let peer_handoff = self.evidence.peer_service.allows_handoff();
                 let may_handoff = peer_handoff && self.writer.allows_original_handoff()?;
@@ -893,6 +894,7 @@ impl ServerTcpPathSession {
                 self.commands_tx.publish_tcp_peer_service(
                     self.path_registration.path_instance_id(),
                     self.evidence.peer_service.snapshot(),
+                    self.evidence.peer_service.custody(),
                 );
                 Ok(ServerTcpFrameDisposition::Continue)
             }

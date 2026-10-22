@@ -207,6 +207,11 @@ impl ClientTcpPathSessionRuntime {
         else {
             return;
         };
+        if observation.retransmission_advanced() == Some(true) {
+            connection
+                .peer_service
+                .record_native_repair(std::time::Instant::now());
+        }
         #[cfg(feature = "lab-diagnostics")]
         {
             let bytes_in_flight = observation.bytes_in_flight().unwrap_or(0);

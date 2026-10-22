@@ -1539,7 +1539,14 @@ async fn request_ordinary_writer_failure_replans_around_a_and_commits_same_tier_
     assert!(authority.has_headroom());
 
     controller
-        .record_emitted_frame(&context, b, &pending, RelaySendCause::StreamData, None)
+        .record_emitted_frame(
+            &context,
+            b,
+            &pending,
+            RelaySendCause::StreamData,
+            None,
+            None,
+        )
         .expect("B receipt and flight commit before carrier publication");
     let b_position = remotes
         .paths

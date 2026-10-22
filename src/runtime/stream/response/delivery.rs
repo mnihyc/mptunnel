@@ -20,7 +20,8 @@ use crate::model::requalification::StreamPathQualification;
 use crate::model::response::CarrierPathFlightDebt;
 use crate::model::revision::StateRevision;
 use crate::model::timing::{
-    ReliableDataAckGapTiming, reliable_data_ack_gap_timing, reliable_data_retransmission_interval,
+    OrderedCarrierCustodyMark, ReliableDataAckGapTiming, reliable_data_ack_gap_timing,
+    reliable_data_retransmission_interval,
 };
 #[cfg(test)]
 use crate::model::work::ambiguous_flight_intervals;
@@ -79,6 +80,9 @@ pub(in crate::runtime) struct CarrierPathFlight {
     pub(super) qualification_receipt: Option<ProductQualificationReceipt>,
     /// Frozen from the selected carrier's exact snapshot at command commit.
     pub(super) reinjection_suppression_deadline: Option<Instant>,
+    /// OriginalData's end in its ordered carrier's FIFO at claim, so that
+    /// carrier's custody, not a reorder threshold, decides its recovery.
+    pub(super) owner_custody: Option<OrderedCarrierCustodyMark>,
 }
 
 /// Complete initialized clock inputs of a uniquely supported Original range.
@@ -556,6 +560,15 @@ impl ResponseProductFlightLedger {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn mark_original_custody_for_test(&mut self, mark: OrderedCarrierCustodyMark) {
+        for flight in self.flights.values_mut().flatten() {
+            if flight.kind == CarrierWorkKind::OriginalData {
+                flight.owner_custody = Some(mark);
+            }
+        }
+    }
 }
 
 /// Current retained head and the contiguous part whose assignments are all due.
@@ -595,6 +608,7 @@ impl CarrierPathFlight {
             reinjection_suppression_deadline: reinjection_suppression_interval
                 .and_then(|interval| sent_at.checked_add(interval))
                 .or(reinjection_suppression_interval.map(|_| sent_at)),
+            owner_custody: None,
         }
     }
 
@@ -1955,11 +1969,27 @@ impl ResponseStreamBinding {
         };
         let max_quantum_bytes = u64::try_from(reliable_relay_buffer_len(self.mux_limits))
             .map_err(|_| RuntimeError::SenderServiceBlocked)?;
-        let (key, output_incarnation, configured_slot, evidence_eligible, qualification_receipt) = {
+        let (
+            key,
+            output_incarnation,
+            configured_slot,
+            evidence_eligible,
+            qualification_receipt,
+            owner_custody,
+        ) = {
             let entry = outputs
                 .entries
                 .get_mut(target_index)
                 .expect("validated response output index");
+            // The writer claims this frame for its imminent transaction right
+            // after publishing custody, so the published FIFO end is exact.
+            let owner_custody = (entry.key.underlay == UnderlayProtocol::Tcp)
+                .then(|| entry.commands.tcp_peer_custody(entry.path_instance_id))
+                .flatten()
+                .map(|custody| OrderedCarrierCustodyMark {
+                    instance: entry.path_instance_id,
+                    fifo_end: custody.sent_bytes.saturating_add(bytes as u64),
+                });
             let evidence_eligible = !entry.qualification.stale_for_original_data();
             let qualification_receipt = if evidence_eligible {
                 entry
@@ -1987,6 +2017,7 @@ impl ResponseStreamBinding {
                 entry.configured_slot,
                 evidence_eligible,
                 qualification_receipt,
+                owner_custody,
             )
         };
         outputs.original_data_in_flight_bytes = outputs
@@ -2011,6 +2042,7 @@ impl ResponseStreamBinding {
                     evidence_eligible,
                     qualification_receipt,
                     reinjection_suppression_deadline: None,
+                    owner_custody,
                 },
             );
         // Keep path counters and the exact range ledger in one published model
@@ -2333,6 +2365,17 @@ impl ResponseStreamBinding {
     }
 
     #[cfg(test)]
+    pub(in crate::runtime) fn mark_original_custody_for_test(
+        &self,
+        mark: OrderedCarrierCustodyMark,
+    ) {
+        self.flights
+            .lock()
+            .expect("server reliable stream flight lock")
+            .mark_original_custody_for_test(mark);
+    }
+
+    #[cfg(test)]
     fn record_product_flight(
         &self,
         key: CarrierPathKey,
@@ -2593,6 +2636,7 @@ impl ResponseStreamBinding {
                 evidence_eligible,
                 qualification_receipt,
                 reinjection_suppression_deadline,
+                owner_custody: None,
             },
         );
         // The generation becomes visible only after the matching exact range.
@@ -2763,6 +2807,25 @@ impl ResponseStreamBinding {
         drop(flights);
         drop(outputs);
         frontier
+    }
+
+    /// Current custody published by the exact ordered carrier instance that
+    /// still backs this live output.
+    pub(in crate::runtime) fn output_tcp_peer_custody(
+        &self,
+        identity: ServerReinjectionOutputIdentity,
+        mark: OrderedCarrierCustodyMark,
+    ) -> Option<crate::runtime::path::tcp::peer_service::TcpPeerCustody> {
+        let outputs = self
+            .outputs
+            .lock()
+            .expect("server reliable stream binding lock");
+        let entry = outputs.entries.iter().find(|entry| {
+            entry.key == identity.key
+                && entry.incarnation == identity.incarnation
+                && entry.path_instance_id == mark.instance
+        })?;
+        entry.commands.tcp_peer_custody(mark.instance)
     }
 
     /// First uncopied prefix only; raw accepted debt survives expiry and detach.
@@ -2980,13 +3043,29 @@ impl ResponseStreamBinding {
         })
     }
 
-    /// Preserve each assignment's first observed clocks, including all ACK
-    /// fragments of that assignment. Only supplied owner snapshots are read.
+    #[cfg(test)]
     pub(in crate::runtime) fn observe_prepared_recovery_timing(
         &self,
         range: OffsetRange,
-        mut snapshot: impl FnMut(ServerReinjectionOutputIdentity) -> Option<PathSnapshot>,
+        snapshot: impl FnMut(ServerReinjectionOutputIdentity) -> Option<PathSnapshot>,
     ) -> Option<(ReliableDataAckGapTiming, u64)> {
+        self.observe_prepared_recovery_clock(range, snapshot)
+            .map(|(timing, boundary, _)| (timing, boundary))
+    }
+
+    /// Preserve each assignment's first observed clocks, including all ACK
+    /// fragments of that assignment. Only supplied owner snapshots are read.
+    /// The custody mark is the latest FIFO end of all assignments when every
+    /// one was claimed on the same ordered carrier instance.
+    pub(in crate::runtime) fn observe_prepared_recovery_clock(
+        &self,
+        range: OffsetRange,
+        mut snapshot: impl FnMut(ServerReinjectionOutputIdentity) -> Option<PathSnapshot>,
+    ) -> Option<(
+        ReliableDataAckGapTiming,
+        u64,
+        Option<OrderedCarrierCustodyMark>,
+    )> {
         if range.is_empty() {
             return None;
         }
@@ -3022,6 +3101,19 @@ impl ResponseStreamBinding {
         if covered_until < range.end {
             return None;
         }
+        let custody = assignments
+            .iter()
+            .map(|assignment| assignment.owner_custody)
+            .reduce(|left, right| match (left, right) {
+                (Some(left), Some(right)) if left.instance == right.instance => {
+                    Some(OrderedCarrierCustodyMark {
+                        instance: left.instance,
+                        fifo_end: left.fifo_end.max(right.fifo_end),
+                    })
+                }
+                _ => None,
+            })
+            .flatten();
         let mut aggregate = None::<ReliableDataAckGapTiming>;
         for assignment in assignments {
             let observed = reliable_data_ack_gap_timing(
@@ -3061,7 +3153,7 @@ impl ResponseStreamBinding {
                 None => retained,
             });
         }
-        aggregate.map(|timing| (timing, boundary))
+        aggregate.map(|timing| (timing, boundary, custody))
     }
 
     /// Observes assignment clocks independently of an appendable scoring range.

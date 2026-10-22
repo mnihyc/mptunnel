@@ -27,7 +27,8 @@ use crate::model::multipath::{
 use crate::model::path::{RelayPathInstance, RelayPathKey};
 use crate::model::requalification::StreamRequalificationProbe;
 use crate::model::timing::{
-    ReliableDataAckGapTiming, reliable_data_ack_gap_timing_for_assignments,
+    OrderedCarrierCustody, OrderedCarrierCustodyMark, ReliableDataAckGapTiming,
+    ordered_custody_bulk_regime, reliable_data_ack_gap_timing_for_assignments,
     reliable_data_retransmission_interval,
 };
 use crate::model::work::{
@@ -1186,9 +1187,9 @@ impl RequestSenderService {
                     &avoid,
                     &observation,
                 );
-            let Some(timing) = self
+            let Some((timing, custody_mark)) = self
                 .multipath
-                .observe_original_recovery_timing_for_range(scored, |_| model.original_path_timing)
+                .observe_original_recovery_clock_for_range(scored, |_| model.original_path_timing)
             else {
                 return result;
             };
@@ -1196,16 +1197,51 @@ impl RequestSenderService {
                 .gaps()
                 .iter()
                 .any(|gap| gap.start <= scored.start && gap.end >= scored.end);
-            let deadline = if proven && !credit_frontier {
-                timing
+            // The ordered owner's custody says whether in-transit bytes need
+            // repair; a later ACK behind a progressing FIFO is reordering.
+            // In the bulk regime a copy displaces this stream's own fresh
+            // data, so progressing custody is the authority. A short or
+            // completing transfer keeps the time-threshold race unless the
+            // owner has delivered or stalled. Credit-frontier repair keeps
+            // its own fallback authority.
+            let owner = frontier.owners[0];
+            let owner_custody = custody_mark
+                .filter(|mark| !credit_frontier && mark.instance == owner.path_instance_id)
+                .and_then(|mark| {
+                    remotes
+                        .paths
+                        .iter()
+                        .find(|remote| remote.instance() == owner)?
+                        .stream
+                        .tcp_peer_custody(mark.instance)?
+                        .project(
+                            timing.assignment_at,
+                            mark.fifo_end,
+                            reliable_data_retransmission_interval(
+                                Some(UnderlayProtocol::Tcp),
+                                model.original_path_timing,
+                            ),
+                            observed_at,
+                        )
+                });
+            let deadline = match owner_custody.filter(|custody| {
+                ordered_custody_bulk_regime(lane, sender_queue.data_bytes())
+                    || !matches!(custody, OrderedCarrierCustody::Progressing { .. })
+            }) {
+                Some(custody) => timing.custody_deadline(
+                    model.reinjection_completion,
+                    custody,
+                    proven,
+                    observed_at,
+                ),
+                None if proven && !credit_frontier => timing
                     .target_deadline(
                         model.reinjection_completion,
                         model.owner_completion,
                         observed_at,
                     )
-                    .unwrap_or(timing.fallback_at)
-            } else {
-                timing.fallback_at
+                    .unwrap_or(timing.fallback_at),
+                None => timing.fallback_at,
             };
             if deadline > observed_at {
                 result.next_deadline = Some(
@@ -2492,12 +2528,26 @@ impl RequestSenderService {
                 .commit_prepared_data(frame)
                 .map_err(RequestFrameAdmissionError::Source)?;
         }
+        // Only a prepared claim inside the TCP writer's imminent transaction
+        // has an exact FIFO end; a queued command can follow later markers.
+        let owner_custody = (source_commit.is_some()
+            && instance.key.underlay == UnderlayProtocol::Tcp)
+            .then(|| remotes.paths.get(position))
+            .flatten()
+            .filter(|remote| remote.instance() == instance)
+            .and_then(|remote| remote.stream.tcp_peer_custody(instance.path_instance_id))
+            .zip(crate::protocol::frame::reliable_stream_frame_extent(frame))
+            .map(|(custody, (_, _, bytes))| OrderedCarrierCustodyMark {
+                instance: instance.path_instance_id,
+                fifo_end: custody.sent_bytes.saturating_add(bytes as u64),
+            });
         let (payload_bytes, accepted_copy_deadline) = match self.multipath.record_emitted_frame(
             context,
             instance,
             frame,
             cause,
             reinjection_target_snapshot,
+            owner_custody,
         ) {
             Ok(recorded) => recorded,
             Err(_) => {

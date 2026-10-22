@@ -30,7 +30,8 @@ use crate::model::capacity::adaptive_reliable_relay_reinjection_bytes;
 use crate::model::multipath::{LiveOwnerFrontierFloorEpoch, OptionalReinjectionLedger};
 use crate::model::path::CarrierPathKey;
 use crate::model::timing::{
-    ReliableDataAckGapTiming, reliable_data_ack_gap_timing_for_assignments,
+    OrderedCarrierCustody, ReliableDataAckGapTiming, ordered_custody_bulk_regime,
+    reliable_data_ack_gap_timing_for_assignments, reliable_data_retransmission_interval,
 };
 use crate::model::work::{
     ReliableReinjectionTargetWork, ReliableWorkClass, flight_interval_bytes,
@@ -464,8 +465,8 @@ impl ServerResponseSenderService {
                         && target.observation.incarnation == owner.incarnation
                 })
                 .map(response_completion_snapshot);
-            let Some((timing, boundary)) =
-                binding.observe_prepared_recovery_timing(scored, |identity| {
+            let Some((timing, boundary, custody_mark)) =
+                binding.observe_prepared_recovery_clock(scored, |identity| {
                     targets
                         .iter()
                         .find(|target| {
@@ -567,12 +568,33 @@ impl ServerResponseSenderService {
                 })
                 .filter(|score| score.eta_ms.is_finite())
                 .map(|score| Duration::from_secs_f64(score.eta_ms.max(0.0) / 1_000.0));
-            let deadline = if proven && !credit_frontier {
-                timing
+            // The ordered owner's custody says whether in-transit bytes need
+            // repair; a later ACK behind a progressing FIFO is reordering.
+            // In the bulk regime a copy displaces this stream's own fresh
+            // data, so progressing custody is the authority. A short or
+            // completing transfer keeps the time-threshold race unless the
+            // owner has delivered or stalled. Credit-frontier repair keeps
+            // its own fallback authority.
+            let owner_custody = custody_mark.filter(|_| !credit_frontier).and_then(|mark| {
+                binding.output_tcp_peer_custody(owner, mark)?.project(
+                    timing.assignment_at,
+                    mark.fifo_end,
+                    reliable_data_retransmission_interval(
+                        Some(crate::protocol::UnderlayProtocol::Tcp),
+                        owner_snapshot,
+                    ),
+                    observed_at,
+                )
+            });
+            let deadline = match owner_custody.filter(|custody| {
+                ordered_custody_bulk_regime(lane, self.data_bytes())
+                    || !matches!(custody, OrderedCarrierCustody::Progressing { .. })
+            }) {
+                Some(custody) => timing.custody_deadline(completion, custody, proven, observed_at),
+                None if proven && !credit_frontier => timing
                     .target_deadline(completion, owner_completion, observed_at)
-                    .unwrap_or(timing.fallback_at)
-            } else {
-                timing.fallback_at
+                    .unwrap_or(timing.fallback_at),
+                None => timing.fallback_at,
             };
             // Only a not-yet-due completion needs speculative authority.
             // Raw historical copy debt cannot grant traversal past a spent head.

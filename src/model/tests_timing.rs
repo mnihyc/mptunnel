@@ -347,3 +347,129 @@ fn datagram_response_opportunity_preserves_startup_pair_and_existing_floors() {
         "tiny pairs retain the existing 1ms SRTT and timer granularity floors"
     );
 }
+
+fn custody_timing(assignment_at: Instant) -> ReliableDataAckGapTiming {
+    ReliableDataAckGapTiming {
+        assignment_at,
+        loss_at: Some(assignment_at + Duration::from_millis(250)),
+        fallback_at: assignment_at + Duration::from_millis(350),
+    }
+}
+
+#[test]
+fn progressing_ordered_owner_keeps_reordered_bytes_past_both_epochs() {
+    let assignment_at = Instant::now();
+    let timing = custody_timing(assignment_at);
+    let progress_at = assignment_at + Duration::from_millis(390);
+    let custody = OrderedCarrierCustody::Progressing {
+        base: Duration::from_millis(20),
+        progress_at,
+        grace: Duration::from_millis(60),
+        lapses_at: progress_at + Duration::from_millis(350),
+    };
+    let now = assignment_at + Duration::from_millis(400);
+    // A loaded alternate cannot beat a FIFO that confirms this range next,
+    // even after the reorder threshold and the owner's age-based fallback.
+    let deadline = timing.custody_deadline(Some(Duration::from_millis(150)), custody, true, now);
+    assert!(deadline > now, "no repair while custody is progressing");
+    assert_eq!(
+        deadline,
+        progress_at + Duration::from_millis(60 + 150 - 20),
+        "re-evaluate when continued silence would let the alternate win",
+    );
+    assert_eq!(
+        timing.custody_deadline(Some(Duration::from_millis(150)), custody, false, now),
+        deadline,
+        "without a later ACK the same custody authority applies",
+    );
+    assert_eq!(
+        timing.custody_deadline(None, custody, true, now),
+        progress_at + Duration::from_millis(350),
+        "no target: only a custody lapse can change the decision",
+    );
+}
+
+#[test]
+fn ordered_owner_silence_or_slow_projection_restores_repair() {
+    let assignment_at = Instant::now();
+    let timing = custody_timing(assignment_at);
+    let progress_at = assignment_at + Duration::from_millis(10);
+    let slow = OrderedCarrierCustody::Progressing {
+        base: Duration::from_millis(900),
+        progress_at,
+        grace: Duration::from_millis(40),
+        lapses_at: progress_at + Duration::from_millis(350),
+    };
+    let early = assignment_at + Duration::from_millis(100);
+    assert_eq!(
+        timing.custody_deadline(Some(Duration::from_millis(150)), slow, true, early),
+        timing.loss_at.unwrap(),
+        "a slow owner pace still lets the faster alternate race at the loss boundary",
+    );
+    assert_eq!(
+        timing.custody_deadline(Some(Duration::from_millis(150)), slow, false, early),
+        timing.fallback_at,
+        "without a later ACK the race starts at the owner fallback",
+    );
+    let quiet = OrderedCarrierCustody::Progressing {
+        base: Duration::from_millis(20),
+        progress_at,
+        grace: Duration::from_millis(40),
+        lapses_at: progress_at + Duration::from_millis(350),
+    };
+    let silent_for = assignment_at + Duration::from_millis(260);
+    assert_eq!(
+        timing.custody_deadline(Some(Duration::from_millis(150)), quiet, true, silent_for),
+        timing.loss_at.unwrap(),
+        "silence beyond the receipt grace grows the owner projection",
+    );
+    assert_eq!(
+        timing.custody_deadline(
+            Some(Duration::from_millis(150)),
+            OrderedCarrierCustody::Stalled,
+            true,
+            early
+        ),
+        timing.loss_at.unwrap(),
+    );
+    assert_eq!(
+        timing.custody_deadline(
+            Some(Duration::from_millis(150)),
+            OrderedCarrierCustody::Stalled,
+            false,
+            early
+        ),
+        timing.fallback_at,
+        "stalled custody restores exactly the time-threshold epochs",
+    );
+}
+
+#[test]
+fn delivered_ordered_custody_waits_one_interval_for_its_data_ack() {
+    let assignment_at = Instant::now();
+    let timing = custody_timing(assignment_at);
+    let now = assignment_at + Duration::from_millis(300);
+    assert_eq!(
+        timing.custody_deadline(
+            Some(Duration::ZERO),
+            OrderedCarrierCustody::Delivered,
+            true,
+            now
+        ),
+        assignment_at + Duration::from_millis(700),
+    );
+}
+
+#[test]
+fn custody_bulk_regime_needs_the_bulk_lane_and_waiting_source() {
+    use crate::scheduler::TrafficClass;
+    assert!(ordered_custody_bulk_regime(TrafficClass::Throughput, 1));
+    assert!(
+        !ordered_custody_bulk_regime(TrafficClass::Throughput, 0),
+        "a drained source is completing"
+    );
+    assert!(
+        !ordered_custody_bulk_regime(TrafficClass::Latency, 1 << 20),
+        "interactive transfers keep their completion race"
+    );
+}

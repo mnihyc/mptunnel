@@ -106,6 +106,12 @@ fn confirm(service: &mut TcpPeerService, marker: &Frame, at: Instant) {
     assert!(service.acknowledge(*path_id, *proof_id, payload.len() as u32, at));
 }
 
+/// Custody projects only sustained backlog; model that horizon directly.
+fn sustain(service: &mut TcpPeerService) {
+    service.busy_round_start = 0;
+    service.round_count = service.round_count.max(SUSTAINED_BUSY_ROUNDS);
+}
+
 fn write_quantum(service: &mut TcpPeerService, at: Instant) -> Frame {
     service.record_original_source_backlog(true);
     service.record_written(
@@ -408,7 +414,12 @@ fn delayed_receipt_burst_adds_bounded_supply_and_old_peaks_age_by_flight() {
     }
     let peak_window = service.window;
     let peak_rate = service.rate_bps;
-    let pipe = (peak_rate * service.min_rtt.unwrap().as_secs_f64() / 8.0 * 2.0).ceil() as u64;
+    let gain = if service.sustained() {
+        PEER_SUSTAINED_PIPE_GAIN
+    } else {
+        PEER_BURST_PIPE_GAIN
+    };
+    let pipe = (peak_rate * service.min_rtt.unwrap().as_secs_f64() / 8.0 * gain).ceil() as u64;
     assert!(
         peak_window > pipe,
         "ordered receipt bursts require supply beyond propagation BDP"
@@ -632,5 +643,148 @@ fn carrier_supply_does_not_borrow_one_streams_receive_window() {
             .per_output_product_limit_bytes,
         limits.max_stream_window_bytes,
         "logical stream admission remains independently bounded",
+    );
+}
+
+#[test]
+fn custody_vouches_for_queued_bytes_and_lapses_only_on_silence() {
+    let mut service = TcpPeerService::new(MuxLimits::default());
+    let start = Instant::now();
+    let first = write_quantum(&mut service, start);
+    assert_eq!(service.custody().confirmed_marker_at, None);
+    let claimed_at = start + Duration::from_millis(1);
+    let fifo_end = service.sent + service.quantum;
+    let second = write_quantum(&mut service, claimed_at + Duration::from_micros(10));
+    let interval = Duration::from_millis(300);
+    assert_eq!(
+        service
+            .custody()
+            .project(claimed_at, fifo_end, interval, claimed_at),
+        None,
+        "before a timed receipt legacy timing remains in force",
+    );
+    let receipt_at = start + Duration::from_millis(60);
+    confirm(&mut service, &first, receipt_at);
+    assert_eq!(
+        service
+            .custody()
+            .project(claimed_at, fifo_end, interval, receipt_at),
+        None,
+        "a burst after idleness keeps the speculative race"
+    );
+    sustain(&mut service);
+    let custody = service.custody();
+    assert_eq!(custody.confirmed_marker_at, Some(start));
+    assert_eq!(custody.progress_at, Some(receipt_at));
+    assert!(custody.pace_bps > 0.0 && custody.pace_bps <= service.rate_bps);
+    let now = start + Duration::from_millis(70);
+    let Some(OrderedCarrierCustody::Progressing {
+        base,
+        progress_at,
+        grace,
+        lapses_at,
+    }) = custody.project(claimed_at, fifo_end, interval, now)
+    else {
+        panic!("a progressing FIFO vouches for its queued Original");
+    };
+    assert_eq!(progress_at, receipt_at);
+    assert_eq!(grace, custody.min_rtt.unwrap());
+    assert_eq!(lapses_at, receipt_at + interval);
+    let drain = Duration::from_secs_f64(service.quantum as f64 * 8.0 / custody.pace_bps);
+    let floor = (claimed_at + grace).saturating_duration_since(now);
+    assert_eq!(base, drain.max(floor));
+    assert_eq!(
+        custody.project(claimed_at, fifo_end, interval, receipt_at + interval),
+        Some(OrderedCarrierCustody::Stalled),
+        "silence for the recovery interval revokes custody",
+    );
+    confirm(&mut service, &second, start + Duration::from_millis(80));
+    assert_eq!(
+        service.custody().project(
+            claimed_at,
+            fifo_end,
+            interval,
+            start + Duration::from_millis(81)
+        ),
+        Some(OrderedCarrierCustody::Delivered),
+        "a marker taken after the claim proves the peer read the Original",
+    );
+}
+
+#[test]
+fn custody_abstains_while_the_socket_repairs_native_loss() {
+    let mut service = TcpPeerService::new(MuxLimits::default());
+    let start = Instant::now();
+    let first = write_quantum(&mut service, start);
+    let claimed_at = start + Duration::from_millis(1);
+    let fifo_end = service.sent + service.quantum;
+    write_quantum(&mut service, claimed_at + Duration::from_micros(10));
+    confirm(&mut service, &first, start + Duration::from_millis(60));
+    sustain(&mut service);
+    let interval = Duration::from_millis(300);
+    let now = start + Duration::from_millis(70);
+    assert!(matches!(
+        service
+            .custody()
+            .project(claimed_at, fifo_end, interval, now),
+        Some(OrderedCarrierCustody::Progressing { .. })
+    ));
+    service.record_native_repair(start + Duration::from_millis(65));
+    assert_eq!(
+        service
+            .custody()
+            .project(claimed_at, fifo_end, interval, now),
+        None,
+        "receipts cannot project bytes queued behind a loss repair"
+    );
+    assert!(matches!(
+        service.custody().project(
+            claimed_at,
+            fifo_end,
+            interval,
+            start + Duration::from_millis(65) + interval
+        ),
+        Some(OrderedCarrierCustody::Stalled)
+    ));
+    service.record_native_repair(start + Duration::from_millis(355));
+    assert_eq!(
+        service.custody().project(
+            claimed_at,
+            fifo_end,
+            interval,
+            start + Duration::from_millis(361)
+        ),
+        Some(OrderedCarrierCustody::Stalled),
+        "a stall during repair still restores the epochs promptly"
+    );
+}
+
+#[test]
+fn custody_needs_fresh_service_after_an_idle_restart() {
+    let mut service = TcpPeerService::new(MuxLimits::default());
+    let start = Instant::now();
+    let first = write_quantum(&mut service, start);
+    confirm(&mut service, &first, start + Duration::from_millis(60));
+    assert!(service.custody().pace_bps > 0.0);
+    // A brief catch-up keeps the measured pace.
+    write_quantum(&mut service, start + Duration::from_millis(61));
+    assert!(service.custody().pace_bps > 0.0);
+    let mut idle = TcpPeerService::new(MuxLimits::default());
+    let marker = write_quantum(&mut idle, start);
+    confirm(&mut idle, &marker, start + Duration::from_millis(60));
+    let restart = start + Duration::from_secs(2);
+    let claimed_at = restart + Duration::from_micros(1);
+    let fifo_end = idle.sent + idle.quantum;
+    write_quantum(&mut idle, claimed_at + Duration::from_micros(1));
+    assert_eq!(idle.custody().pace_bps, 0.0);
+    assert_eq!(
+        idle.custody().project(
+            claimed_at,
+            fifo_end,
+            Duration::from_millis(300),
+            restart + Duration::from_millis(5)
+        ),
+        None,
+        "a restarted window is not served at the previous burst's pace"
     );
 }

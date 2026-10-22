@@ -137,6 +137,159 @@ fn later_reported_gap_can_use_faster_alternate_at_loss_boundary_before_fallback(
 }
 
 #[test]
+fn bulk_ordered_owner_custody_replaces_reorder_and_age_repair() {
+    use crate::model::timing::OrderedCarrierCustodyMark;
+    use crate::runtime::path::tcp::peer_service::TcpPeerCustody;
+    let mut fixture = credit_frontier_fixture(8193, Duration::ZERO);
+    qualify_reported_target(&mut fixture);
+    let mut ack = AuthoritativeStreamAckSnapshot::default();
+    let end = fixture.stream.next_offset();
+    report_response_ack(
+        &mut fixture,
+        &mut ack,
+        Some(4096),
+        OffsetRange { start: 8192, end },
+    );
+    let lane = TrafficClass::Throughput;
+    let targets = fixture.binding.sender_path_targets(lane, 4096);
+    let target = credit_frontier_target(&fixture.binding, 2);
+    let owner = credit_frontier_target(&fixture.binding, 0);
+    let range = OffsetRange {
+        start: 4096,
+        end: 8192,
+    };
+    fixture
+        .binding
+        .mark_original_custody_for_test(OrderedCarrierCustodyMark {
+            instance: owner.path_instance_id,
+            fifo_end: 8192,
+        });
+    let (timing, _) = fixture
+        .binding
+        .observe_prepared_recovery_timing(range, |identity| {
+            targets
+                .iter()
+                .find(|t| {
+                    t.observation.key == identity.key
+                        && t.observation.incarnation == identity.incarnation
+                })
+                .map(response_completion_snapshot)
+        })
+        .unwrap();
+    let loss_at = timing.loss_at.unwrap();
+    let progressing = |now: Instant| TcpPeerCustody {
+        sent_bytes: 16_384,
+        delivered_bytes: 4096,
+        progress_at: Some(now - Duration::from_millis(1)),
+        confirmed_marker_at: timing.assignment_at.checked_sub(Duration::from_millis(1)),
+        pace_bps: 100_000_000.0,
+        min_rtt: Some(Duration::from_millis(10)),
+        native_repair_at: None,
+        sustained: true,
+    };
+    fixture.receivers[0].publish_tcp_peer_service(
+        owner.path_instance_id,
+        None,
+        progressing(loss_at),
+    );
+    assert!(
+        fixture
+            .sender
+            .next_prepared_recovery(
+                &fixture.binding,
+                &fixture.stream,
+                &ack,
+                lane,
+                &targets,
+                &[target],
+                loss_at,
+            )
+            .candidate
+            .is_some(),
+        "a drained source keeps the completion race at the loss boundary"
+    );
+    fixture.receivers[0].publish_tcp_peer_service(
+        owner.path_instance_id,
+        None,
+        TcpPeerCustody {
+            confirmed_marker_at: Some(timing.assignment_at + Duration::from_micros(1)),
+            ..progressing(loss_at)
+        },
+    );
+    assert!(
+        fixture
+            .sender
+            .next_prepared_recovery(
+                &fixture.binding,
+                &fixture.stream,
+                &ack,
+                lane,
+                &targets,
+                &[target],
+                loss_at,
+            )
+            .candidate
+            .is_none(),
+        "bytes the peer already read are never raced, even at completion"
+    );
+    fixture
+        .sender
+        .enqueue_data_for_lane(Bytes::from(vec![7; 4096]), lane);
+    let publish = |custody| {
+        fixture.receivers[0].publish_tcp_peer_service(owner.path_instance_id, None, custody)
+    };
+    let observe = |now| {
+        fixture
+            .sender
+            .next_prepared_recovery(
+                &fixture.binding,
+                &fixture.stream,
+                &ack,
+                lane,
+                &targets,
+                &[target],
+                now,
+            )
+            .candidate
+    };
+    for now in [
+        loss_at,
+        timing.fallback_at,
+        timing.fallback_at + Duration::from_secs(5),
+    ] {
+        publish(progressing(now));
+        assert!(
+            observe(now).is_none(),
+            "a later ACK and the assignment's age are not loss while its FIFO progresses"
+        );
+    }
+    let stalled_at = timing.assignment_at + Duration::from_secs(3);
+    publish(TcpPeerCustody {
+        progress_at: Some(timing.assignment_at),
+        ..progressing(stalled_at)
+    });
+    let due = observe(stalled_at).expect("custody lapses after an RTO of silence");
+    assert!(
+        fixture.frames.contains(&due.frame),
+        "repair resumes on the stalled owner's own ranges"
+    );
+    let delivered = TcpPeerCustody {
+        confirmed_marker_at: Some(timing.assignment_at + Duration::from_micros(1)),
+        ..progressing(timing.fallback_at)
+    };
+    publish(delivered);
+    assert!(
+        observe(timing.fallback_at).is_none(),
+        "read by the peer: only its Data ACK is outstanding"
+    );
+    let backstop = timing.fallback_at + (timing.fallback_at - timing.assignment_at);
+    assert!(
+        observe(backstop).is_some(),
+        "a missing Data ACK still recovers"
+    );
+}
+
+#[test]
 fn model_trial_reported_frontier_response_partial_ack_and_stale_identity_revoke_apply() {
     for change in [
         "interior_ack",

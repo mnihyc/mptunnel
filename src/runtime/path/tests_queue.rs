@@ -20,19 +20,19 @@ async fn tcp_peer_service_publication_wakes_before_poll_and_fences_incarnations(
         outstanding_bytes: 524_288,
     };
     let mut changes = commands.tcp_peer_service_changes();
-    receiver.publish_tcp_peer_service(old, Some(sample));
+    receiver.publish_tcp_peer_service(old, Some(sample), Default::default());
     assert!(
         futures::poll!(Box::pin(changes.changed())).is_ready(),
         "publication before first poll is retained"
     );
     assert_eq!(commands.tcp_peer_service(old), Some(sample));
     assert_eq!(commands.tcp_peer_service(successor), None);
-    receiver.publish_tcp_peer_service(old, Some(sample));
+    receiver.publish_tcp_peer_service(old, Some(sample), Default::default());
     assert!(
         !changes.has_changed().unwrap(),
         "unchanged snapshots must not create work"
     );
-    commands.publish_tcp_peer_service(successor, Some(sample));
+    commands.publish_tcp_peer_service(successor, Some(sample), Default::default());
     assert!(futures::poll!(Box::pin(changes.changed())).is_ready());
     assert_eq!(commands.tcp_peer_service(old), None);
     assert_eq!(commands.tcp_peer_service(successor), Some(sample));
@@ -40,7 +40,7 @@ async fn tcp_peer_service_publication_wakes_before_poll_and_fences_incarnations(
         outstanding_bytes: 0,
         ..sample
     };
-    commands.publish_tcp_peer_service(successor, Some(drained));
+    commands.publish_tcp_peer_service(successor, Some(drained), Default::default());
     assert!(
         futures::poll!(Box::pin(changes.changed())).is_ready(),
         "receipt changes are an independent wake authority"

@@ -46,7 +46,8 @@ use crate::model::request_evidence::{
     request_path_rate_coverage_floor_bytes,
 };
 use crate::model::timing::{
-    ReliableDataAckGapTiming, reliable_data_retransmission_interval, reliable_path_stale_interval,
+    OrderedCarrierCustodyMark, ReliableDataAckGapTiming, reliable_data_retransmission_interval,
+    reliable_path_stale_interval,
 };
 use crate::model::work::{
     RangeRecoveryState, ReliableLiveOwnerFrontier, ReliableReinjectionTargetWork,
@@ -2060,14 +2061,14 @@ impl RequestMultipathController {
         self.request.flights.recovery_ownership_view(horizon)
     }
 
-    pub(super) fn observe_original_recovery_timing_for_range(
+    pub(super) fn observe_original_recovery_clock_for_range(
         &mut self,
         range: OffsetRange,
         owner_snapshot: impl FnMut(RelayPathInstance) -> Option<PathSnapshot>,
-    ) -> Option<ReliableDataAckGapTiming> {
+    ) -> Option<(ReliableDataAckGapTiming, Option<OrderedCarrierCustodyMark>)> {
         self.request
             .flights
-            .observe_original_recovery_timing_for_range(range, owner_snapshot)
+            .observe_original_recovery_clock_for_range(range, owner_snapshot)
     }
 
     pub(super) fn observe_original_recovery_timing_in_view(
@@ -2845,6 +2846,7 @@ impl RequestMultipathController {
         frame: &Frame,
         cause: RelaySendCause,
         reinjection_target_snapshot: Option<PathSnapshot>,
+        owner_custody: Option<OrderedCarrierCustodyMark>,
     ) -> Result<(usize, Option<Instant>), ProductQualificationAdmissionError> {
         if cause.is_reinjection() {
             if let Some((start, end, _)) = reliable_stream_frame_extent(frame) {
@@ -2883,11 +2885,12 @@ impl RequestMultipathController {
                 .request
                 .requalification
                 .stale_for_original_data(instance);
-            let recorded = self.record_original_frame_with_qualification(
+            let recorded = self.record_original_frame_with_custody(
                 instance,
                 frame,
                 evidence_eligible,
                 context.mux_limits,
+                owner_custody,
             )?;
             Ok((recorded, None))
         }
@@ -2896,12 +2899,30 @@ impl RequestMultipathController {
     /// Starts and tags qualification metadata before installing exact Product
     /// ownership. The caller already owns the serialized stream transaction
     /// and publishes the reserved carrier command only after this returns.
+    #[cfg(test)]
     fn record_original_frame_with_qualification(
         &mut self,
         instance: RelayPathInstance,
         frame: &Frame,
         evidence_eligible: bool,
         mux_limits: MuxLimits,
+    ) -> Result<usize, ProductQualificationAdmissionError> {
+        self.record_original_frame_with_custody(
+            instance,
+            frame,
+            evidence_eligible,
+            mux_limits,
+            None,
+        )
+    }
+
+    fn record_original_frame_with_custody(
+        &mut self,
+        instance: RelayPathInstance,
+        frame: &Frame,
+        evidence_eligible: bool,
+        mux_limits: MuxLimits,
+        owner_custody: Option<OrderedCarrierCustodyMark>,
     ) -> Result<usize, ProductQualificationAdmissionError> {
         let Some((start, end, _)) = reliable_stream_frame_extent(frame) else {
             return Ok(0);
@@ -2922,11 +2943,12 @@ impl RequestMultipathController {
         Ok(self
             .request
             .flights
-            .record_original_frame_instance_with_evidence(
+            .record_original_frame_instance_with_custody(
                 instance,
                 frame,
                 evidence_eligible,
                 qualification,
+                owner_custody,
             ))
     }
 

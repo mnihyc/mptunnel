@@ -555,6 +555,7 @@ async fn run_client_tcp_path_session_active(
         commands.publish_tcp_peer_service(
             connection.path_instance_id,
             connection.peer_service.snapshot(),
+            connection.peer_service.custody(),
         );
         if may_publish_original
             && native_handoff_allowed

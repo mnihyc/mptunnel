@@ -194,6 +194,111 @@ impl ReliableDataAckGapTiming {
         }
         Some(self.fallback_at)
     }
+
+    /// Recovery epoch for an Original whose owner is an ordered carrier with
+    /// known custody. Bytes behind a progressing FIFO are queued, not lost, so
+    /// a later Data ACK alone is reordering evidence. A copy may launch at the
+    /// usual epoch (the loss boundary after a later ACK, else the fallback)
+    /// only when the alternate beats the owner's own projection; otherwise
+    /// the owner's custody is the authority until progress stops. Stalled
+    /// custody restores the time-threshold epoch. Delivered custody waits one
+    /// more recovery interval for its Data ACK before allowing repair.
+    pub(crate) fn custody_deadline(
+        self,
+        alternate_completion: Option<Duration>,
+        custody: OrderedCarrierCustody,
+        later_ack: bool,
+        observed_at: Instant,
+    ) -> Instant {
+        let epoch = match self.loss_at {
+            Some(loss_at) if later_ack => loss_at.min(self.fallback_at),
+            _ => self.fallback_at,
+        };
+        match custody {
+            OrderedCarrierCustody::Stalled => epoch,
+            OrderedCarrierCustody::Delivered => self
+                .fallback_at
+                .checked_add(
+                    self.fallback_at
+                        .saturating_duration_since(self.assignment_at),
+                )
+                .unwrap_or(self.fallback_at),
+            OrderedCarrierCustody::Progressing {
+                base,
+                progress_at,
+                grace,
+                lapses_at,
+            } => {
+                let Some(alternate) = alternate_completion else {
+                    return lapses_at;
+                };
+                // Without further progress the owner's projection grows with
+                // the silence beyond its normal receipt spacing.
+                let owner = |at: Instant| {
+                    base.saturating_add(
+                        at.saturating_duration_since(progress_at)
+                            .saturating_sub(grace),
+                    )
+                };
+                let launch = observed_at.max(epoch);
+                if launch
+                    .checked_add(alternate)
+                    .zip(observed_at.checked_add(owner(observed_at)))
+                    .is_some_and(|(alternate, owner)| alternate < owner)
+                {
+                    return epoch;
+                }
+                // Earliest instant at which continued silence lets the
+                // alternate win; progress republishes custody before then.
+                let crossing = progress_at
+                    .checked_add(grace.saturating_add(alternate.saturating_sub(base)))
+                    .unwrap_or(lapses_at);
+                lapses_at.min(crossing.max(epoch))
+            }
+        }
+    }
+}
+
+/// What the owning ordered carrier can vouch for one in-transit Original.
+/// The carrier's peer-prefix account, not a Data ACK time threshold, owns
+/// whether bytes it accepted are still being served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OrderedCarrierCustody {
+    /// The carrier confirmed a marker taken after the assignment was claimed:
+    /// the peer read these bytes; only their Data ACK is outstanding.
+    Delivered,
+    /// Bytes remain outstanding and no progress was confirmed within the
+    /// carrier's own recovery interval; custody no longer vouches.
+    Stalled,
+    /// Progressing: `base` projects the assignment's confirmation from its
+    /// FIFO position and current pace; silence longer than `grace` after
+    /// `progress_at` extends it; custody lapses at `lapses_at`.
+    Progressing {
+        base: Duration,
+        progress_at: Instant,
+        grace: Duration,
+        lapses_at: Instant,
+    },
+}
+
+/// Progressing custody owns repair only in a stream's bulk regime: the
+/// stream holds the sustained-bulk lane (MPP's demand classifier, RFC 8684
+/// 3.9.2 style) and fresh source is waiting, so a copy would displace bulk
+/// data. Interactive or completing transfers keep the time-threshold race:
+/// their completion latency depends on the hole.
+pub(crate) fn ordered_custody_bulk_regime(
+    lane: crate::scheduler::TrafficClass,
+    waiting_source_bytes: usize,
+) -> bool {
+    lane.is_bulk() && waiting_source_bytes > 0
+}
+
+/// One Original's end position in an ordered carrier's FIFO, fenced by the
+/// exact physical instance whose byte counters define that position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OrderedCarrierCustodyMark {
+    pub(crate) instance: super::path::CarrierPathInstanceId,
+    pub(crate) fifo_end: u64,
 }
 
 /// One peer-round-trip opportunity for an already-created datagram response.

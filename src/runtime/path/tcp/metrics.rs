@@ -188,7 +188,6 @@ impl TcpNativeObservation {
 
     /// Reports a native recovery edge without assigning meaning to the
     /// platform-specific retransmission counter's unit.
-    #[cfg(any(feature = "lab-diagnostics", test))]
     pub(in crate::runtime) fn retransmission_advanced(self) -> Option<bool> {
         self.retransmission_advanced
     }

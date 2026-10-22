@@ -289,6 +289,9 @@ impl ServerTcpEvidenceState {
         context
             .reliable_streams
             .record_native_delivery(path_registration, observation.native_delivery());
+        if observation.retransmission_advanced() == Some(true) {
+            self.peer_service.record_native_repair(Instant::now());
+        }
         #[cfg(feature = "lab-diagnostics")]
         {
             if observation.retransmission_advanced() == Some(true) {

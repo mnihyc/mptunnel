@@ -19,12 +19,13 @@ use crate::runtime::error::RuntimeError;
 #[cfg(feature = "lab-diagnostics")]
 use crate::runtime::path::commands::reliable_path_command_writer_run_bytes;
 use crate::runtime::path::commands::{
-    ReliablePathCarrierTerminalCause, ReliablePathCommand, ReliablePathCommandReceivers,
-    ReliablePathCommandSender, recv_reliable_path_command, recv_reliable_path_command_during_drain,
-    reliable_path_command_pending_bytes, reliable_path_command_writer_run_budget_bytes,
-    reliable_path_command_writer_run_budget_items, reliable_path_frame_requires_capacity_command,
+    RELIABLE_PATH_FEEDBACK_COALESCE_FRAMES, ReliablePathCarrierTerminalCause, ReliablePathCommand,
+    ReliablePathCommandReceivers, ReliablePathCommandSender, recv_reliable_path_command,
+    recv_reliable_path_command_during_drain, reliable_path_command_pending_bytes,
+    reliable_path_command_writer_run_budget_bytes, reliable_path_command_writer_run_budget_items,
+    reliable_path_feedback_frame, reliable_path_frame_requires_capacity_command,
     reliable_path_receivers_closed, try_coalesce_reliable_path_writer_run,
-    try_recv_reliable_path_command,
+    try_recv_reliable_path_command, try_recv_reliable_path_feedback_command,
 };
 use crate::runtime::path::input::PendingMailboxFrame;
 use crate::runtime::path::prepared::PreparedOriginalClaim;
@@ -1245,7 +1246,30 @@ impl ServerTcpPathSession {
                         sent_bytes = sent_bytes.saturating_add(writer_run_bytes);
                         sent_items = sent_items.saturating_add(1);
                     }
+                    let feedback = reliable_path_feedback_frame(&frame);
                     self.writer.stage_transaction_frame(frame)?;
+                    // Feedback snapshots already queued behind this one share
+                    // its protected write instead of one syscall each.
+                    let mut staged = 1;
+                    while POLL_READY && feedback && staged < RELIABLE_PATH_FEEDBACK_COALESCE_FRAMES
+                    {
+                        match try_recv_reliable_path_feedback_command(&mut self.commands_rx) {
+                            Some(Ok((frame, bytes))) => {
+                                writer_pending_bytes = writer_pending_bytes
+                                    .checked_add(bytes)
+                                    .ok_or(RuntimeError::Protocol(
+                                        "server TCP writer transaction byte overflow",
+                                    ))?;
+                                self.writer.stage_coalesced_feedback_frame(frame)?;
+                                staged += 1;
+                            }
+                            Some(Err(command)) => {
+                                next_command = Some(command);
+                                break;
+                            }
+                            None => break,
+                        }
+                    }
                     if matches!(
                         self.commit_transaction_respecting_deferred_input(
                             &mut writer_pending_bytes,
@@ -1255,9 +1279,13 @@ impl ServerTcpPathSession {
                     ) {
                         return Ok(ServerTcpSessionDisposition::Stop);
                     }
-                    // One ordinary frame is one irreversible transaction. Return
-                    // to the actor so priority and lifecycle lanes arbitrate the
-                    // next head after the exact commit boundary.
+                    // One ordinary frame (or one feedback batch) is one
+                    // irreversible transaction. A head already taken while
+                    // coalescing was queued before any input deferred during
+                    // this write; it is the actor's next arbitration.
+                    if next_command.is_some() {
+                        continue;
+                    }
                     break;
                 }
                 #[cfg(test)]

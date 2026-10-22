@@ -1622,3 +1622,72 @@ async fn typed_server_datagram_retirement_refuses_queued_custody_and_releases_by
     receiver.release_pending_command_bytes(reliable_path_command_pending_bytes(&ping));
     assert!(commands.terminal_signal().cause().is_none());
 }
+
+#[tokio::test]
+async fn queued_feedback_joins_its_head_and_any_other_head_is_returned_unchanged() {
+    let (commands, mut receivers) = reliable_path_command_channels(8);
+    let ack = |stream: u64| Frame::StreamAck {
+        stream_id: StreamId(stream),
+        scope_start: None,
+        ranges: vec![crate::protocol::OffsetRange { start: 0, end: 1 }],
+    };
+    for frame in [
+        ack(1),
+        Frame::StreamMaxData {
+            stream_id: StreamId(1),
+            max_offset: 4096,
+        },
+        Frame::PathProofAck {
+            path_id: PathId(3),
+            proof_id: 9,
+            payload_bytes: 8,
+        },
+    ] {
+        commands
+            .send_control(ReliablePathCommand::SendFrame(frame))
+            .await
+            .unwrap();
+    }
+    commands
+        .send_control(ReliablePathCommand::CloseStream(StreamId(2)))
+        .await
+        .unwrap();
+    commands
+        .send_control(ReliablePathCommand::SendFrame(ack(3)))
+        .await
+        .unwrap();
+    let mut joined = Vec::new();
+    let stopped = loop {
+        match super::try_recv_reliable_path_feedback_command(&mut receivers) {
+            Some(Ok((frame, bytes))) => {
+                assert_eq!(
+                    bytes,
+                    super::reliable_path_frame_pacing_bytes(&frame),
+                    "every joined frame keeps its own queue charge"
+                );
+                joined.push(frame);
+            }
+            other => break other,
+        }
+    };
+    assert_eq!(joined.len(), 3);
+    assert!(joined.iter().all(super::reliable_path_feedback_frame));
+    // The lifecycle head that stopped coalescing comes back unchanged as the
+    // next head; later feedback stays queued behind it in order.
+    assert!(matches!(
+        stopped,
+        Some(Err(ReliablePathCommand::CloseStream(StreamId(2))))
+    ));
+    assert!(matches!(
+        try_recv_reliable_path_command(&mut receivers),
+        Some(ReliablePathCommand::SendFrame(Frame::StreamAck {
+            stream_id: StreamId(3),
+            ..
+        }))
+    ));
+    assert!(!super::reliable_path_feedback_frame(&Frame::StreamData {
+        stream_id: StreamId(1),
+        offset: 0,
+        payload: Bytes::from_static(b"x"),
+    }));
+}

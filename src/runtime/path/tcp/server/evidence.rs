@@ -433,6 +433,12 @@ impl ServerTcpEvidenceState {
         self.peer_service.record_written(frame, Instant::now());
     }
 
+    /// Proof correlation for a transaction whose peer-prefix bytes were
+    /// already accounted when its marker was sealed into the same write.
+    pub(in crate::runtime::path::tcp) fn record_sent_proof(&mut self, frame: &Frame) {
+        self.path_proofs.record_sent_frame(frame);
+    }
+
     pub(in crate::runtime::path::tcp) fn handle_path_proof_data(
         &self,
         path_id: PathId,

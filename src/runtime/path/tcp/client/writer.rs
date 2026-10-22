@@ -24,10 +24,12 @@ use crate::runtime::error::RuntimeError;
 #[cfg(feature = "lab-diagnostics")]
 use crate::runtime::path::commands::reliable_path_command_writer_run_bytes;
 use crate::runtime::path::commands::{
-    ClientTcpOpenedDatagramAttachment, ReliablePathCommand, ReliablePathCommandReceivers,
-    reliable_path_command_pending_bytes, reliable_path_command_writer_run_budget_bytes,
-    reliable_path_command_writer_run_budget_items, reliable_path_frame_requires_capacity_command,
+    ClientTcpOpenedDatagramAttachment, RELIABLE_PATH_FEEDBACK_COALESCE_FRAMES, ReliablePathCommand,
+    ReliablePathCommandReceivers, reliable_path_command_pending_bytes,
+    reliable_path_command_writer_run_budget_bytes, reliable_path_command_writer_run_budget_items,
+    reliable_path_feedback_frame, reliable_path_frame_requires_capacity_command,
     try_coalesce_reliable_path_writer_run, try_recv_reliable_path_command,
+    try_recv_reliable_path_feedback_command,
 };
 #[cfg(test)]
 use crate::runtime::path::commands::{TcpCapacityProbeCommand, reliable_path_writer_frame_queue};
@@ -236,11 +238,34 @@ pub(in crate::runtime::path::tcp) async fn handle_connected_client_tcp_command_r
                 writer_pending_bytes = writer_pending_bytes.checked_add(pending_bytes).ok_or(
                     RuntimeError::Protocol("client TCP writer transaction byte overflow"),
                 )?;
+                let feedback = reliable_path_feedback_frame(&frame);
                 pending_frames.push(frame);
                 #[cfg(feature = "lab-diagnostics")]
                 {
                     sent_bytes = sent_bytes.saturating_add(writer_run_bytes);
                     sent_items = sent_items.saturating_add(1);
+                }
+                // Feedback snapshots already queued behind this one share its
+                // protected write instead of one syscall each.
+                while POLL_ADDITIONAL
+                    && feedback
+                    && pending_frames.len() < RELIABLE_PATH_FEEDBACK_COALESCE_FRAMES
+                {
+                    match try_recv_reliable_path_feedback_command(commands) {
+                        Some(Ok((frame, bytes))) => {
+                            writer_pending_bytes = writer_pending_bytes.checked_add(bytes).ok_or(
+                                RuntimeError::Protocol(
+                                    "client TCP writer transaction byte overflow",
+                                ),
+                            )?;
+                            pending_frames.push(frame);
+                        }
+                        Some(Err(command)) => {
+                            next_command = Some(command);
+                            break;
+                        }
+                        None => break,
+                    }
                 }
                 commit_client_tcp_command_frame_transaction(
                     connection,
@@ -254,8 +279,12 @@ pub(in crate::runtime::path::tcp) async fn handle_connected_client_tcp_command_r
                     &mut deferred_frame,
                 )
                 .await?;
-                // One ordinary frame is one irreversible transaction. Return
-                // to the actor so all lanes arbitrate the next command head.
+                // One ordinary frame (or one feedback batch) is one
+                // irreversible transaction. Return to the actor so all lanes
+                // arbitrate the next head, unless coalescing already took it.
+                if next_command.is_some() {
+                    continue;
+                }
                 break;
             }
             #[cfg(test)]

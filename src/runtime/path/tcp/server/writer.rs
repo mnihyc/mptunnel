@@ -96,6 +96,25 @@ impl ServerTcpWriter {
         Ok(())
     }
 
+    /// Joins an already-queued feedback snapshot to an open all-feedback
+    /// transaction. Lifecycle and data frames keep one-frame transactions.
+    pub(in crate::runtime::path::tcp) fn stage_coalesced_feedback_frame(
+        &mut self,
+        frame: Frame,
+    ) -> Result<(), RuntimeError> {
+        let feedback = crate::runtime::path::commands::reliable_path_feedback_frame;
+        if self.pending_frames.is_empty()
+            || !feedback(&frame)
+            || !self.pending_frames.iter().all(feedback)
+        {
+            return Err(RuntimeError::Protocol(
+                "server TCP transaction can coalesce only feedback frames",
+            ));
+        }
+        self.pending_frames.push(frame);
+        Ok(())
+    }
+
     /// Flushes one structural transaction and only then publishes sent-frame
     /// evidence. An ambiguous write or flush leaves the ledger intact for the
     /// terminal actor drop; it must never be retried on this carrier.
@@ -114,6 +133,20 @@ impl ServerTcpWriter {
                 self.pending_frames.len() == 1 && evidence.lab_can_track_wire_frame(frame)
             })
             .map(|_| (self.framed.wire_bytes_written(), std::time::Instant::now()));
+        // Seal the peer-prefix marker into the same protected write: one
+        // syscall and TCP segment train instead of a trailing tiny record.
+        // Peer-prefix bytes are charged before the write; a failed or
+        // ambiguous write retires this carrier together with that account.
+        let frames = self.pending_frames.len();
+        let now = std::time::Instant::now();
+        for frame in &self.pending_frames {
+            evidence.peer_service.record_written(frame, now);
+        }
+        if let Some(path_id) = self.peer_path_id
+            && let Some(marker) = evidence.peer_service.take_marker(path_id, now)
+        {
+            self.pending_frames.push(marker);
+        }
         let commit = async {
             self.framed.write_frames(&self.pending_frames).await?;
             self.framed.flush().await
@@ -130,16 +163,8 @@ impl ServerTcpWriter {
                         started,
                     );
                 }
-                for frame in &self.pending_frames {
-                    evidence.record_sent_frame(frame);
-                }
-                if let Some(path_id) = self.peer_path_id
-                    && let Some(marker) = evidence
-                        .peer_service
-                        .take_marker(path_id, std::time::Instant::now())
-                    && !self.write_frame(&marker).await?
-                {
-                    return Ok(false);
+                for frame in &self.pending_frames[..frames] {
+                    evidence.record_sent_proof(frame);
                 }
                 self.pending_frames.clear();
                 Ok(true)

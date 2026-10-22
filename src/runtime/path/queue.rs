@@ -2699,6 +2699,38 @@ pub(in crate::runtime) fn try_recv_reliable_path_command(
     }
 }
 
+/// Frames whose content is an idempotent snapshot of receiver state: Data ACK,
+/// receive credit and path-prefix receipts. Several such snapshots queued at
+/// once may share one protected write; each still keeps its own frame.
+pub(in crate::runtime) fn reliable_path_feedback_frame(frame: &Frame) -> bool {
+    matches!(
+        frame,
+        Frame::StreamAck { .. } | Frame::StreamMaxData { .. } | Frame::PathProofAck { .. }
+    )
+}
+
+/// Feedback frames joined to one transaction. Feedback is published per
+/// changed fact and per attachment, so one data arrival can queue several;
+/// a bound keeps one write from deferring lifecycle lanes for long.
+pub(in crate::runtime) const RELIABLE_PATH_FEEDBACK_COALESCE_FRAMES: usize = 64;
+
+/// Next already-ready priority command after a feedback head. Feedback joins
+/// the open transaction (`Ok`); any other command is returned unchanged as the
+/// caller's next head (`Err`), so lane order is exactly what the actor's next
+/// arbitration would have produced.
+pub(in crate::runtime) fn try_recv_reliable_path_feedback_command(
+    receivers: &mut ReliablePathCommandReceivers,
+) -> Option<Result<(Frame, usize), ReliablePathCommand>> {
+    let command = try_recv_reliable_path_priority_command(receivers)?;
+    let pending_bytes = reliable_path_command_pending_bytes(&command);
+    Some(match command {
+        ReliablePathCommand::SendFrame(frame) if reliable_path_feedback_frame(&frame) => {
+            Ok((frame, pending_bytes))
+        }
+        command => Err(command),
+    })
+}
+
 pub(in crate::runtime) fn try_recv_reliable_path_priority_command(
     receivers: &mut ReliablePathCommandReceivers,
 ) -> Option<ReliablePathCommand> {

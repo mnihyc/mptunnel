@@ -4026,8 +4026,23 @@ instantaneous observed delivery burst.
 
 Before a prepared acquisition, reserve its maximum writer quantum against:
 
-    clamp(2 * rate_bytes_per_second * minimum_rtt_seconds + extra_receipt_bytes,
+    clamp(G * rate_bytes_per_second * minimum_rtt_seconds + extra_receipt_bytes,
           startup_floor_bytes, path_flight_ceiling_bytes)
+
+`G` is 2 during a burst and 5/4 once backlog is sustained. A busy period
+starts when payload is written with no bytes outstanding at least one minimum
+RTT after the last confirmed progress; it is a burst until four further
+flight rounds complete. BBR leaves startup after three rounds without growth,
+and one more round measures service at the reached rate. During a burst the
+carrier's native and relay windows are still restarting, and the extra pipe
+lets the burst finish on the carriers it started on instead of spilling onto
+slower ones. Once sustained, one measured pipe keeps the ordered carrier busy;
+the additional quarter absorbs rate-estimate and RTT jitter, and receipt
+bursts are covered by the separate aggregation term. A larger multiple is not
+a pacing safety margin there: this supply is released unpaced into the
+carrier, so every byte beyond the pipe waits in a terminating relay or
+bottleneck queue in front of latency-sensitive frames sharing the carrier. A
+persistent RTT rise is adopted through the higher-baseline promotion below.
 
 The startup floor is 512 KiB capped by the configured aggregate carrier
 `max_path_flight_bytes`. The reserved quantum is at most 64 KiB, the configured
@@ -4060,6 +4075,17 @@ datagrams, other traffic, native retransmission or reverse-path queues. It
 costs service time and can cause periodic pauses. Native loss detection and
 existing path failure/requalification remain authoritative; neither an expired
 minimum nor a silent receipt can declare delivery or manufacture healthy state.
+
+The actor also publishes its custody facts with the same identity: cumulative
+written and confirmed prefix bytes, the instant of the latest confirmed
+progress (or of the start of the current busy period), the issuance instant of
+the newest confirmed proof token, the current service pace (the latest
+sample, including source-limited ones, bounded by the capacity estimate), the
+minimum RTT, the latest native observation that saw the socket retransmit, and
+whether the current busy period is sustained. A writer issues a token after the frames of its transaction and
+claims and writes an OriginalData before issuing any later token, so a
+confirmed token issued after an Original's claim proves the peer read that
+Original. Section 15.2.4 uses these facts.
 
 Changed physical service snapshots publish with exact carrier identity and a
 notification subscribed before observation. Advisory rank evaluates aggregate
@@ -4156,7 +4182,8 @@ authority. Without a current measured alternate there is no pre-fallback
 target-bound candidate; the independent owner fallback remains retained.
 
 At or after `fallback_at`, an eligible measured distinct alternate may perform
-bounded repair without an owner-completion comparison. Crossing `fallback_at`
+bounded repair without an owner-completion comparison, except where an ordered
+carrier's custody (Section 15.2.4) owns the decision. Crossing `fallback_at`
 does not prove native failure or relax any exact Product or native bound. These
 loss and fallback comparisons are
 scheduling hints; they do not cap native rate, ordinary Product placement, or
@@ -4988,6 +5015,51 @@ preference, inferred bottleneck identity, new timer, threshold or concurrency
 cap selects this authority. Its intended benefit is earlier contiguous
 delivery and released credit; comparative acceptance must include those
 events, ordinary service, latency and the additional traffic/resource cost.
+
+#### 15.2.4 Ordered-carrier custody (TCP owners)
+
+A Data ACK that proves a gap behind bytes still queued on a progressing ordered
+carrier is reordering evidence, not loss evidence: the carrier delivers its
+bytes in order and its peer-prefix account (Section 15.1.2) owns whether
+accepted bytes are still being served. A sender MAY therefore replace the
+loss and fallback epochs above with the owner's custody for a candidate whose
+every participating OriginalData assignment was claimed inside the same exact
+TCP writer's imminent transaction. Each such assignment records its exact
+carrier instance and the FIFO end of its bytes (published written prefix plus
+the frame's payload). A queued command can trail later tokens and records no
+position. Credit-frontier repair (Section 15.2.3), QUIC owners and assignments
+without a position keep the epochs above.
+
+At evaluation, with the owner's current custody facts, the latest assignment
+claim instant `c`, the FIFO end `e`, the owner's recovery interval `R` and the
+current instant `now`:
+
+- **Delivered**: a confirmed token was issued after `c`. Repair waits until
+  `fallback_at + (fallback_at - assignment_epoch)` for the Data ACK.
+- **Stalled**: no confirmed progress for `R` while bytes are outstanding, as a
+  TCP retransmission timer restarts on each advancing ACK. The loss epoch
+  (after a later ACK) or the fallback epoch applies.
+- **Abstain**: no bytes are outstanding; no timed receipt exists yet; the
+  current busy period is still a burst (Section 15.1.2: native and relay
+  windows are restarting, so neither the previous period's pace nor the first
+  receipts project it, and a copy competes only with the burst's own
+  completion); or the socket was seen retransmitting within `R` (receipts
+  cannot project bytes queued behind a native loss repair). The epochs above
+  apply unchanged.
+- **Progressing**: otherwise. The owner projection is
+  `base = max((e - confirmed) / pace, c + min_rtt - now)`, growing by any
+  silence beyond one minimum RTT after the latest progress.
+
+Progressing custody owns the decision only in a stream's bulk regime: the
+sustained-bulk lane (`Throughput`) with fresh source waiting, where a copy
+displaces that stream's own data. There a candidate is offered at its epoch
+only when the alternate's current completion beats the owner projection;
+otherwise the sender re-evaluates when continued silence would let the
+alternate win, or when custody lapses. Interactive or completing transfers keep
+the epochs above, except that Delivered and Stalled still apply.
+
+Custody grants no Product, native or publication authority. It only declines
+or advances an optional repair opportunity; every bound above still applies.
 
 ### 15.3 Datagram retry
 

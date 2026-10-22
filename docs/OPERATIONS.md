@@ -1415,7 +1415,11 @@ positive partial ACK ranges may extend established state but cannot infer an
 omission. Fragmented request feedback waits until one original-carrier RTO/PTO
 from the exact OriginalData assignment epoch. Response feedback may use a
 later-ACK TCP 5/4-SRTT or QUIC 9/8-SRTT time threshold; ACK silence waits that
-carrier's RTO/PTO. Accepted recovery retains immutable cause and repeat-delay
+carrier's RTO/PTO. A bulk stream's Original on a progressing TCP carrier is
+instead governed by that carrier's ordered custody (RFC 15.2.4): no copy while
+the carrier keeps confirming progress and no alternate would finish first; the
+time thresholds return when the carrier stalls or its socket is repairing
+loss, and apply throughout a burst until its backlog is sustained. Accepted recovery retains immutable cause and repeat-delay
 observations, but they are distinct. Eligible Product-queue acceptance may
 record a directional live-owner frontier-floor epoch `G_s`; `G_s` is a
 non-gating observation and an otherwise due cause remains actionable while it

@@ -203,7 +203,12 @@ immediate. A complete Data ACK establishes gaps; positive partial ACK ranges
 may extend that state but cannot infer omitted ranges. Fragmented request
 feedback waits until one owner RTO/PTO from the exact OriginalData assignment
 epoch. Response feedback may use a later-ACK TCP 5/4-SRTT or QUIC 9/8-SRTT
-time threshold, while ACK silence waits the owner RTO/PTO. Accepted recovery
+time threshold, while ACK silence waits the owner RTO/PTO. For a bulk stream
+whose Original sits on a progressing TCP carrier, that carrier's ordered
+custody (its confirmed peer prefix, pace and silence) decides instead: a later
+ACK behind its FIFO is reordering, and repair waits until the carrier stalls,
+is repairing native loss, or an alternate would demonstrably finish first. A
+burst that has not yet become sustained keeps the time thresholds. Accepted recovery
 retains immutable cause clocks. Acceptance of eligible live-owner work into the
 Product queue may record a directional frontier-floor successor epoch `G_s`;
 `G_s` is a non-gating observation and wake, so an otherwise due cause remains
@@ -315,9 +320,13 @@ it. The bounded correlation table preserves early receipts and the newest tail.
 It stores metadata without another payload inventory. Confirmation proves peer
 ingress, not ordered application delivery or stream qualification.
 
-Prepared acquisition reserves one maximum writer quantum against twice the
-recent payload service rate times the minimum receipt RTT, plus measured receipt
-aggregation. The target is bounded by the existing startup floor and configured
+Prepared acquisition reserves one maximum writer quantum against a multiple of
+the recent payload service rate times the minimum receipt RTT, plus measured
+receipt aggregation. A burst after idleness gets two pipes so it finishes on the
+carriers it started on while their windows restart; after four flight rounds of
+continuous backlog the multiple drops to 5/4, because the supply is unpaced and
+anything beyond one pipe would stand in relay and bottleneck queues ahead of
+interactive frames on the same carrier. The target is bounded by the existing startup floor and configured
 aggregate carrier flight limit. Product and native bounds still apply. Recovery
 selected inside that acquisition shares the supply condition; independently
 admitted actor recovery may exceed the target and remains physically charged.

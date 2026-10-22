@@ -224,9 +224,10 @@ pub(in crate::runtime) struct ServerResponseSenderService {
     live_owner_frontier_floor: LiveOwnerFrontierFloorEpoch,
     stale_response_recovery_generation: u64,
     /// Output that carried this stream's first FIN. The terminal replay
-    /// prefers another live output: a requester may already have retired the
-    /// first one (for example a losing initial-open attachment) and discarded
-    /// frames in flight on it, and nothing later would resend the FIN.
+    /// avoids it in favor of the requester's latest ingress, else any other
+    /// live output: a requester may already have retired the first one (for
+    /// example a losing initial-open attachment) and discarded frames in
+    /// flight on it, and nothing later would resend the FIN.
     terminal_fin_path: Option<CarrierPathKey>,
 }
 

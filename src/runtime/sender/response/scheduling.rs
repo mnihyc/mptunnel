@@ -507,6 +507,15 @@ pub(super) fn select_response_frame_path_for_extent(
         reinjection_cause.is_some_and(RelaySendCause::is_persistent_ack_gap_reinjection);
     let exact_reinjection_target =
         reinjection_cause.and_then(RelaySendCause::response_reinjection_target);
+    // Feedback answers on the requester's latest ingress. So does a repeated
+    // terminal FIN (a FIN naming outputs to avoid without a reinjection
+    // cause): that is the attachment the requester demonstrably still reads.
+    let answers_requester = reinjection_cause.is_none()
+        && match frame {
+            Frame::StreamAck { .. } | Frame::StreamMaxData { .. } => true,
+            Frame::StreamFin { .. } => !avoid_outputs.is_empty(),
+            _ => false,
+        };
     let can_enqueue = |target: &&ResponseSenderPathTarget, require_product_drain: bool| {
         if reinjection_cause.is_some() {
             return target.can_enqueue_reinjection_frame(frame)
@@ -556,8 +565,7 @@ pub(super) fn select_response_frame_path_for_extent(
                 Some((target, score.eta_ms))
             });
 
-        if reinjection_cause.is_none()
-            && matches!(frame, Frame::StreamAck { .. } | Frame::StreamMaxData { .. })
+        if answers_requester
             && let Some((target, _)) = candidates
                 .clone()
                 .find(|(target, _)| target.observation.is_request_feedback)

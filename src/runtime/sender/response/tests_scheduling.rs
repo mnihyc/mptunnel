@@ -1852,7 +1852,8 @@ fn path_failure_prefers_measured_survivor_but_preserves_liveness_fallback() {
 #[test]
 fn terminal_fin_replay_prefers_an_output_other_than_the_first_fin() {
     let quic = response_target(0, UnderlayProtocol::Udp, 20.0, 0, 16 * 1024 * 1024, false);
-    let tcp = response_target(1, UnderlayProtocol::Tcp, 60.0, 0, 16 * 1024 * 1024, false);
+    let other_quic = response_target(2, UnderlayProtocol::Udp, 25.0, 0, 16 * 1024 * 1024, false);
+    let ingress = response_target(1, UnderlayProtocol::Tcp, 60.0, 0, 16 * 1024 * 1024, true);
     let fin = Frame::StreamFin {
         stream_id: StreamId(9),
         final_offset: 1024,
@@ -1868,19 +1869,28 @@ fn terminal_fin_replay_prefers_an_output_other_than_the_first_fin() {
         )
         .map(|target| target.observation.key)
     };
-    let first_fin_output = [(quic.observation.key, quic.observation.incarnation)];
+    let identity = |target: &ResponseSenderPathTarget| {
+        [(target.observation.key, target.observation.incarnation)]
+    };
+    let all = [quic.clone(), other_quic.clone(), ingress.clone()];
 
     assert_eq!(
-        select_fin(&[quic.clone(), tcp.clone()], &[]),
-        Some(quic.observation.key)
+        select_fin(&all, &[]),
+        Some(quic.observation.key),
+        "the first FIN follows completion time"
     );
     assert_eq!(
-        select_fin(&[quic.clone(), tcp.clone()], &first_fin_output),
-        Some(tcp.observation.key),
-        "the replay does not share fate with the output that carried the first FIN"
+        select_fin(&all, &identity(&quic)),
+        Some(ingress.observation.key),
+        "the replay answers on the requester's latest ingress, not the next fastest output"
     );
     assert_eq!(
-        select_fin(std::slice::from_ref(&quic), &first_fin_output),
+        select_fin(&all, &identity(&ingress)),
+        Some(quic.observation.key),
+        "when the first FIN used that ingress, the replay takes the fastest other output"
+    );
+    assert_eq!(
+        select_fin(std::slice::from_ref(&quic), &identity(&quic)),
         Some(quic.observation.key),
         "a sole live output still carries the replay"
     );

@@ -908,10 +908,21 @@ fn terminal_fin_replay_leaves_the_output_that_carried_the_first_fin() {
     let first = dispatch_terminal_fin(&fixture, &mut sender, &mut send_stream);
     assert_eq!(first, fixture.owner);
     assert!(received_terminal_fin(&mut fixture, first));
+    // The requester's request data arrived on the second additional output.
+    let ingress = fixture
+        .binding
+        .sender_path_targets(TrafficClass::Throughput, 0)
+        .into_iter()
+        .find(|target| target.observation.key == fixture.second_additional)
+        .expect("second additional output");
+    assert!(fixture.binding.record_request_feedback_ingress(
+        fixture.second_additional,
+        ingress.observation.path_instance_id,
+    ));
     let replay = dispatch_terminal_fin(&fixture, &mut sender, &mut send_stream);
 
-    assert_ne!(
-        replay, first,
+    assert_eq!(
+        replay, fixture.second_additional,
         "the replay must reach the requester even if it retired the first FIN's output"
     );
     assert!(received_terminal_fin(&mut fixture, replay));

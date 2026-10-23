@@ -13,7 +13,7 @@ use super::{
     StreamHalf, ThinRetransmits,
 };
 use crate::{
-    Dir, MAX_STREAM_COUNT, Side, StreamId, TransportError, VarInt,
+    Dir, Instant, MAX_STREAM_COUNT, Side, StreamId, TransportError, VarInt,
     coding::BufMutExt,
     connection::stats::FrameStats,
     frame::{self, FrameStruct, StreamMetaVec},
@@ -650,6 +650,17 @@ impl StreamsState {
         }
     }
 
+    /// [`Self::received_ack_of`], recording when the stream's bytes were
+    /// acknowledged for its native delivery account.
+    pub(crate) fn received_ack_of_at(&mut self, frame: frame::StreamMeta, now: Instant) {
+        if frame.offsets.start < frame.offsets.end {
+            if let Some(Some(stream)) = self.send.get_mut(&frame.id) {
+                stream.acked_at = Some(now);
+            }
+        }
+        self.received_ack_of(frame);
+    }
+
     pub(crate) fn received_ack_of(&mut self, frame: frame::StreamMeta) {
         let mut entry = match self.send.entry(frame.id) {
             hash_map::Entry::Vacant(_) => return,
@@ -681,6 +692,17 @@ impl StreamsState {
         entry.remove_entry();
         self.stream_freed(id, StreamHalf::Send);
         self.events.push_back(StreamEvent::Finished { id });
+    }
+
+    /// [`Self::retransmit`], recording when the stream's bytes were declared
+    /// lost for its native delivery account.
+    pub(crate) fn retransmit_at(&mut self, frame: frame::StreamMeta, now: Instant) {
+        if frame.offsets.start < frame.offsets.end {
+            if let Some(Some(stream)) = self.send.get_mut(&frame.id) {
+                stream.lost_at = Some(now);
+            }
+        }
+        self.retransmit(frame);
     }
 
     pub(crate) fn retransmit(&mut self, frame: frame::StreamMeta) {

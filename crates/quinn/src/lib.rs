@@ -69,10 +69,10 @@ pub use proto::{
     ClientConfig, ClosedStream, ConfigError, ConnectError, ConnectionClose, ConnectionError,
     ConnectionId, ConnectionIdGenerator, ConnectionStats, DatagramBatchCharge, Dir, EcnCodepoint,
     EndpointConfig, FrameStats, FrameType, IdleTimeout, MtuDiscoveryConfig, NoneTokenLog,
-    NoneTokenStore, PathStats, SendStreamProgress, ServerConfig, Side, StdSystemTime, StreamId,
-    TimeSource, TokenLog, TokenMemoryCache, TokenReuseError, TokenStore, Transmit, TransportConfig,
-    TransportErrorCode, UdpStats, ValidationTokenConfig, VarInt, VarIntBoundsExceeded, Written,
-    congestion, crypto, timed_datagram_batch_charge,
+    NoneTokenStore, PathStats, SendStreamDelivery, SendStreamProgress, ServerConfig, Side,
+    StdSystemTime, StreamId, TimeSource, TokenLog, TokenMemoryCache, TokenReuseError, TokenStore,
+    Transmit, TransportConfig, TransportErrorCode, UdpStats, ValidationTokenConfig, VarInt,
+    VarIntBoundsExceeded, Written, congestion, crypto, timed_datagram_batch_charge,
 };
 #[cfg(feature = "qlog")]
 pub use proto::{QlogConfig, QlogStream};
@@ -97,7 +97,9 @@ pub use crate::runtime::SmolRuntime;
 pub use crate::runtime::TokioRuntime;
 pub use crate::runtime::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPoller, default_runtime};
 pub use crate::send_stream::{SendStream, StoppedError, WriteError};
-pub use crate::send_stream_observer::{SendStreamObservationError, SendStreamObserver};
+pub use crate::send_stream_observer::{
+    SendStreamCustody, SendStreamObservationError, SendStreamObserver,
+};
 
 mod send_stream_observer;
 

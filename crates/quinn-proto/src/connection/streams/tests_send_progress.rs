@@ -1,7 +1,10 @@
 //! Actual STREAM frame producer checks; no ACK or invented progress publication.
 
 use super::*;
-use crate::{connection::State as ConnState, connection::Streams, SendStream, SendStreamProgress};
+use crate::{
+    connection::State as ConnState, connection::Streams, Duration, Instant, SendStream,
+    SendStreamDelivery, SendStreamProgress,
+};
 
 fn fixture(window: u32) -> (StreamsState, StreamId, StreamId) {
     let mut state = StreamsState::new(
@@ -164,4 +167,44 @@ fn send_progress_reset_and_observer_removal_do_not_change_native_service() {
     assert_eq!(frames[0].id, other);
     assert_eq!(snapshot(&mut state, other).first_unpacketized, 128);
     assert!(state.poll().is_none());
+}
+
+#[test]
+fn delivery_progress_follows_the_contiguous_acknowledged_prefix() {
+    let (mut state, id, _) = fixture(4096);
+    with_sender(&mut state, id, |sender| {
+        assert_eq!(sender.write(&[7; 3000]), Ok(3000));
+    });
+    let delivery = |state: &mut StreamsState| {
+        with_sender(state, id, |sender| sender.delivery_progress().unwrap())
+    };
+    assert_eq!(
+        delivery(&mut state),
+        SendStreamDelivery {
+            accepted_end: 3000,
+            ..SendStreamDelivery::default()
+        }
+    );
+    let mut packet = Vec::new();
+    let mut frames = Vec::new();
+    while snapshot(&mut state, id).first_unpacketized < 3000 {
+        packet.clear();
+        frames.extend(state.write_stream_frames(&mut packet, 1200, true));
+    }
+    assert!(frames.len() >= 3, "{frames:?}");
+    let start = Instant::now();
+    // A later frame's acknowledgement is progress, not a contiguous prefix.
+    state.received_ack_of_at(frames[1].clone(), start);
+    let gap = delivery(&mut state);
+    assert_eq!(gap.acked_end, 0);
+    assert_eq!(gap.acked_at, Some(start));
+    let lost = start + Duration::from_millis(5);
+    state.retransmit_at(frames[0].clone(), lost);
+    assert_eq!(delivery(&mut state).lost_at, Some(lost));
+    let repaired = lost + Duration::from_millis(5);
+    state.received_ack_of_at(frames[0].clone(), repaired);
+    let prefix = delivery(&mut state);
+    assert_eq!(prefix.acked_end, frames[1].offsets.end);
+    assert_eq!(prefix.acked_at, Some(repaired));
+    assert_eq!(prefix.lost_at, Some(lost));
 }

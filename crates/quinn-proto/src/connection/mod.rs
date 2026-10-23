@@ -92,7 +92,8 @@ pub use streams::StreamsState;
 use streams::StreamsState;
 pub use streams::{
     Chunks, ClosedStream, FinishError, ReadError, ReadableError, RecvStream, SendStream,
-    SendStreamProgress, ShouldTransmit, StreamEvent, Streams, WriteError, Written,
+    SendStreamDelivery, SendStreamProgress, ShouldTransmit, StreamEvent, Streams, WriteError,
+    Written,
 };
 
 mod timer;
@@ -1528,6 +1529,11 @@ impl Connection {
         self.path.rtt.get()
     }
 
+    /// Minimum round-trip time observed on the current path
+    pub fn min_rtt(&self) -> Duration {
+        self.path.rtt.min()
+    }
+
     /// Current state of this connection's congestion controller, for debugging purposes
     pub fn congestion_state(&self) -> &dyn Controller {
         self.path.congestion.as_ref()
@@ -2007,7 +2013,7 @@ impl Connection {
         }
 
         for frame in info.stream_frames {
-            self.streams.received_ack_of(frame);
+            self.streams.received_ack_of_at(frame, now);
         }
 
         current_controller_owned.then_some(time_sent)
@@ -2188,7 +2194,7 @@ impl Connection {
                 self.remove_in_flight(&info);
                 self.discard_packet_metadata(packet, pn_space, &info, false);
                 for frame in info.stream_frames {
-                    self.streams.retransmit(frame);
+                    self.streams.retransmit_at(frame, now);
                 }
                 self.spaces[pn_space].pending |= info.retransmits;
                 self.path.mtud.on_non_probe_lost(packet, info.size);

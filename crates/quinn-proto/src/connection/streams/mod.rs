@@ -9,7 +9,7 @@ use tracing::trace;
 
 use super::spaces::{Retransmits, ThinRetransmits};
 use crate::{
-    Dir, StreamId, VarInt,
+    Dir, Instant, StreamId, VarInt,
     connection::streams::state::{get_or_insert_recv, get_or_insert_send},
     frame,
 };
@@ -223,6 +223,29 @@ impl<'a> SendStream<'a> {
                 accepted_end: 0,
                 first_unpacketized: 0,
             }),
+            _ => Err(ClosedStream { _private: () }),
+        }
+    }
+
+    /// Snapshot what the peer acknowledged of this stream's accepted bytes.
+    ///
+    /// Offsets include any protocol adapter headers. Acknowledgement is native
+    /// receipt by the peer, not application delivery. A reset/removed stream
+    /// is closed, as for [`Self::packetization_progress`].
+    pub fn delivery_progress(&self) -> Result<SendStreamDelivery, ClosedStream> {
+        if self.id.initiator() != self.state.side
+            && self.id.index() >= self.state.next_remote[self.id.dir() as usize]
+        {
+            return Err(ClosedStream { _private: () });
+        }
+        match self.state.send.get(&self.id) {
+            Some(Some(stream)) if !stream.is_reset() => Ok(SendStreamDelivery {
+                accepted_end: stream.pending.offset(),
+                acked_end: stream.pending.acked_end(),
+                acked_at: stream.acked_at,
+                lost_at: stream.lost_at,
+            }),
+            Some(None) => Ok(SendStreamDelivery::default()),
             _ => Err(ClosedStream { _private: () }),
         }
     }
@@ -520,6 +543,19 @@ pub struct SendStreamProgress {
     ///
     /// Retransmission and acknowledgement do not advance this cursor.
     pub first_unpacketized: u64,
+}
+
+/// Native delivery account of one send stream: what the peer acknowledged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SendStreamDelivery {
+    /// End of all bytes accepted by this native stream, including adapter headers.
+    pub accepted_end: u64,
+    /// End of the contiguous prefix the peer acknowledged.
+    pub acked_end: u64,
+    /// Latest instant an ACK acknowledged bytes of this stream.
+    pub acked_at: Option<Instant>,
+    /// Latest instant bytes of this stream were declared lost.
+    pub lost_at: Option<Instant>,
 }
 
 /// Application events about streams

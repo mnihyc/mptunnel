@@ -47,7 +47,8 @@ pub use crate::connection::{
     ActivePathSnapshot, ActivePathSnapshotRef, Chunk, Chunks, ClosedStream, Connection,
     ConnectionError, ConnectionStats, DatagramBatchCharge, DatagramCapacitySnapshot, Datagrams,
     Event, FinishError, FrameStats, PathStats, ReadError, ReadableError, RecvStream, RttEstimator,
-    SendDatagramBatchError, SendDatagramError, SendStream, SendStreamProgress, ShouldTransmit,
+    SendDatagramBatchError, SendDatagramError, SendStream, SendStreamDelivery,
+    SendStreamProgress, ShouldTransmit,
     StreamEvent, Streams, UdpStats, WriteError, Written, timed_datagram_batch_charge,
 };
 #[cfg(feature = "qlog")]

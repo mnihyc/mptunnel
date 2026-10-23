@@ -2,7 +2,9 @@
 
 use std::{future::Future, pin::pin, sync::Arc};
 
-use proto::{ClosedStream, ConnectionError, Dir, SendStreamProgress, StreamId, VarInt};
+use proto::{
+    ClosedStream, ConnectionError, Dir, SendStreamDelivery, SendStreamProgress, StreamId, VarInt,
+};
 use thiserror::Error;
 use tokio::sync::Notify;
 
@@ -52,6 +54,20 @@ impl SendStreamObserver {
             &mut self.conn.state.lock("send_stream_progress"),
             self.stream,
         )
+    }
+
+    /// Return what the peer acknowledged of this stream, with the connection's
+    /// minimum RTT, read under one connection lock.
+    ///
+    /// Acknowledgement is native receipt by the peer QUIC stack, not delivery
+    /// to the peer application.
+    pub fn custody(&self) -> Result<SendStreamCustody, SendStreamObservationError> {
+        let mut state = self.conn.state.lock("send_stream_custody");
+        let delivery = delivery(&mut state, self.stream)?;
+        Ok(SendStreamCustody {
+            delivery,
+            min_rtt: state.inner.min_rtt(),
+        })
     }
 
     /// Wait for this send half to stop, reset, finish, or lose its connection.
@@ -158,6 +174,24 @@ fn progress(
         return Err(SendStreamObservationError::Stopped(reason));
     }
     Ok(sender.packetization_progress()?)
+}
+
+fn delivery(
+    state: &mut State,
+    stream: StreamId,
+) -> Result<SendStreamDelivery, SendStreamObservationError> {
+    // The same lifetime checks as packetization progress.
+    progress(state, stream)?;
+    Ok(state.inner.send_stream(stream).delivery_progress()?)
+}
+
+/// One native custody observation of a send stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendStreamCustody {
+    /// What the peer acknowledged of this stream.
+    pub delivery: SendStreamDelivery,
+    /// Minimum round-trip time of the connection's current path.
+    pub min_rtt: crate::Duration,
 }
 
 /// Failure to observe one established native send-stream lifetime.

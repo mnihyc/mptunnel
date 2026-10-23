@@ -200,6 +200,12 @@ impl SendBuffer {
         self.unsent
     }
 
+    /// End of the contiguous prefix the peer acknowledged. Acknowledged ranges
+    /// beyond a gap stay retained until the gap is acknowledged.
+    pub(super) fn acked_end(&self) -> u64 {
+        self.offset - self.unacked_len as u64
+    }
+
     /// Whether all sent data has been acknowledged
     pub(super) fn is_fully_acked(&self) -> bool {
         self.unacked_len == 0

@@ -527,7 +527,7 @@ fn queued_repair_holds_while_native_owner_custody_vouches() {
 fn tcp_owner_custody_never_holds_queued_repair() {
     use crate::model::timing::OrderedCarrierCustodyMark;
     use crate::runtime::path::custody::CarrierCustody;
-    let mut fixture = credit_frontier_fixture(8193, Duration::ZERO);
+    let fixture = credit_frontier_fixture(8193, Duration::ZERO);
     let owner = credit_frontier_target(&fixture.binding, 0);
     assert_eq!(owner.key.underlay, UnderlayProtocol::Tcp);
     let range = OffsetRange {

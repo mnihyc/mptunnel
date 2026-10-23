@@ -524,6 +524,59 @@ fn queued_repair_holds_while_native_owner_custody_vouches() {
 }
 
 #[test]
+fn tcp_owner_custody_never_holds_queued_repair() {
+    use crate::model::timing::OrderedCarrierCustodyMark;
+    use crate::runtime::path::custody::CarrierCustody;
+    let mut fixture = credit_frontier_fixture(8193, Duration::ZERO);
+    let owner = credit_frontier_target(&fixture.binding, 0);
+    assert_eq!(owner.key.underlay, UnderlayProtocol::Tcp);
+    let range = OffsetRange {
+        start: 4096,
+        end: 8192,
+    };
+    fixture
+        .binding
+        .mark_original_custody_for_test(OrderedCarrierCustodyMark {
+            instance: owner.path_instance_id,
+            fifo_end: 8192,
+        });
+    let now = Instant::now() + Duration::from_millis(50);
+    let progressing = CarrierCustody {
+        sent_bytes: 16_384,
+        delivered_bytes: 4096,
+        progress_at: Some(now - Duration::from_millis(1)),
+        confirmed_marker_at: None,
+        pace_bps: 100_000_000.0,
+        min_rtt: Some(Duration::from_millis(10)),
+        native_repair_at: None,
+        sustained: true,
+    };
+    // A TCP carrier's peer prefix spans buffers it cannot see into (split
+    // L7 paths): the queued repairs keep their time thresholds.
+    fixture.receivers[0].publish_tcp_peer_service(owner.path_instance_id, None, progressing);
+    assert_eq!(
+        fixture
+            .binding
+            .custody_hold_until(range, TrafficClass::Throughput, 4096, now),
+        None
+    );
+    fixture.receivers[0].publish_tcp_peer_service(
+        owner.path_instance_id,
+        None,
+        CarrierCustody {
+            delivered_bytes: 8192,
+            ..progressing
+        },
+    );
+    assert_eq!(
+        fixture
+            .binding
+            .custody_hold_until(range, TrafficClass::Throughput, 0, now),
+        None
+    );
+}
+
+#[test]
 fn model_trial_reported_frontier_response_partial_ack_and_stale_identity_revoke_apply() {
     for change in [
         "interior_ack",

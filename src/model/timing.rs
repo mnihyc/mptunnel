@@ -293,6 +293,16 @@ pub(crate) fn ordered_custody_bulk_regime(
     lane.is_bulk() && waiting_source_bytes > 0
 }
 
+/// Custody holds optional repair and prices an alternate by its own FIFO only
+/// where it is exact: a native QUIC stream, whose custody is its own bytes
+/// acknowledged by the peer's transport with no intermediary. A TCP carrier's
+/// peer-prefix custody spans kernel and relay buffers it cannot see into
+/// (split L7 paths), so a TCP owner keeps the queued repairs' time thresholds
+/// and the scheduler's completion estimate for an alternate.
+pub(crate) fn ordered_custody_owns_repair(owner: UnderlayProtocol) -> bool {
+    owner == UnderlayProtocol::Udp
+}
+
 /// Until when custody holds an in-transit range back from optional repair
 /// (RFC 15.2.4): Delivered bytes until one more recovery interval after the
 /// owner's fallback, a Progressing FIFO in the bulk regime until custody

@@ -21,7 +21,7 @@ use crate::model::response::CarrierPathFlightDebt;
 use crate::model::revision::StateRevision;
 use crate::model::timing::{
     OrderedCarrierCustodyMark, ReliableDataAckGapTiming, ordered_custody_bulk_regime,
-    ordered_custody_hold_until, reliable_data_ack_gap_timing,
+    ordered_custody_hold_until, ordered_custody_owns_repair, reliable_data_ack_gap_timing,
     reliable_data_retransmission_interval,
 };
 #[cfg(test)]
@@ -2894,6 +2894,9 @@ impl ResponseStreamBinding {
                 }
             }
             let ((key, incarnation), mark) = owner.zip(mark)?;
+            if !ordered_custody_owns_repair(key.underlay) {
+                return None;
+            }
             let entry = outputs.entries.iter().find(|entry| {
                 entry.key == key
                     && entry.incarnation == incarnation

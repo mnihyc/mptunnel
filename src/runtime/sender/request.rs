@@ -28,7 +28,7 @@ use crate::model::path::{RelayPathInstance, RelayPathKey};
 use crate::model::requalification::StreamRequalificationProbe;
 use crate::model::timing::{
     OrderedCarrierCustody, OrderedCarrierCustodyMark, ReliableDataAckGapTiming,
-    ordered_custody_bulk_regime, ordered_custody_hold_until,
+    ordered_custody_bulk_regime, ordered_custody_hold_until, ordered_custody_owns_repair,
     reliable_data_ack_gap_timing_for_assignments, reliable_data_retransmission_interval,
 };
 use crate::model::work::{
@@ -501,6 +501,9 @@ impl RequestSenderService {
         now: Instant,
     ) -> Option<Instant> {
         let (owner, mark, claimed_at) = self.multipath.original_custody_for_range(range)?;
+        if !ordered_custody_owns_repair(owner.key.underlay) {
+            return None;
+        }
         let interval = reliable_data_retransmission_interval(
             Some(owner.key.underlay),
             context.reliable_path_snapshot_for_instance(owner),
@@ -1264,26 +1267,32 @@ impl RequestSenderService {
             }) {
                 Some(custody) => {
                     // An ordered alternate queues the copy behind its own FIFO,
-                    // as the owner's projection does: compare like with like.
+                    // as an exact owner's projection does: compare like with
+                    // like. A TCP owner keeps the scheduler's estimate.
                     let completion = match (custody, model.reinjection_target) {
-                        (OrderedCarrierCustody::Progressing { .. }, Some((target, _))) => remotes
-                            .paths
-                            .iter()
-                            .find(|remote| remote.instance() == target.instance)
-                            .and_then(|remote| {
-                                remote
-                                    .stream
-                                    .carrier_custody(target.instance.path_instance_id)
-                            })
-                            .and_then(|fifo| {
-                                fifo.append_completion(flight_interval_bytes(
-                                    scored.start,
-                                    scored.end,
-                                ) as u64)
-                            })
-                            .zip(model.reinjection_completion)
-                            .map(|(fifo, eta)| fifo.max(eta))
-                            .or(model.reinjection_completion),
+                        (OrderedCarrierCustody::Progressing { .. }, Some((target, _)))
+                            if ordered_custody_owns_repair(owner.key.underlay) =>
+                        {
+                            remotes
+                                .paths
+                                .iter()
+                                .find(|remote| remote.instance() == target.instance)
+                                .and_then(|remote| {
+                                    remote
+                                        .stream
+                                        .carrier_custody(target.instance.path_instance_id)
+                                })
+                                .and_then(|fifo| {
+                                    fifo.append_completion(flight_interval_bytes(
+                                        scored.start,
+                                        scored.end,
+                                    )
+                                        as u64)
+                                })
+                                .zip(model.reinjection_completion)
+                                .map(|(fifo, eta)| fifo.max(eta))
+                                .or(model.reinjection_completion)
+                        }
                         _ => model.reinjection_completion,
                     };
                     timing.custody_deadline(completion, custody, proven, observed_at)

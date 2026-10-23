@@ -473,3 +473,48 @@ fn custody_bulk_regime_needs_the_bulk_lane_and_waiting_source() {
         "interactive transfers keep their completion race"
     );
 }
+
+#[test]
+fn custody_holds_repair_only_for_exact_native_owners() {
+    assert!(ordered_custody_owns_repair(UnderlayProtocol::Udp));
+    assert!(!ordered_custody_owns_repair(UnderlayProtocol::Tcp));
+    let claimed_at = Instant::now();
+    let interval = Duration::from_millis(100);
+    let now = claimed_at + Duration::from_millis(50);
+    assert_eq!(
+        ordered_custody_hold_until(
+            OrderedCarrierCustody::Delivered,
+            claimed_at,
+            interval,
+            false,
+            now
+        ),
+        Some(claimed_at + interval * 2),
+        "delivered bytes wait one interval past the fallback"
+    );
+    let progressing = OrderedCarrierCustody::Progressing {
+        base: Duration::from_millis(30),
+        progress_at: now,
+        grace: Duration::from_millis(10),
+        lapses_at: now + interval,
+    };
+    assert_eq!(
+        ordered_custody_hold_until(progressing, claimed_at, interval, true, now),
+        Some(now + interval)
+    );
+    assert_eq!(
+        ordered_custody_hold_until(progressing, claimed_at, interval, false, now),
+        None,
+        "outside the bulk regime the time thresholds race"
+    );
+    assert_eq!(
+        ordered_custody_hold_until(
+            OrderedCarrierCustody::Stalled,
+            claimed_at,
+            interval,
+            true,
+            now
+        ),
+        None
+    );
+}

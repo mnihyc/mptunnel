@@ -5093,13 +5093,22 @@ displaces that stream's own data. There a candidate is offered at its epoch
 only when the alternate's current completion beats the owner projection. An
 ordered alternate with custody facts completes the copy no sooner than its own
 projection of it, appended behind every byte that FIFO already holds, at its
-pace, so the owner and the alternate are compared alike;
-otherwise the sender re-evaluates when continued silence would let the
-alternate win, or when custody lapses. Interactive or completing transfers keep
+pace, so the owner and the alternate are compared alike, when the owner's
+custody is exact (below); otherwise the scheduler's completion estimate for
+the alternate applies. The sender re-evaluates when continued silence would
+let the alternate win, or when custody lapses. Interactive or completing transfers keep
 the epochs above, except that Delivered and Stalled still apply.
 
-Custody is one decision per range, not one per repair path, and the same in
-both sending directions. While it holds a range (Delivered until its
+Custody is exact when the owner is a native QUIC stream: its facts are that
+stream's own bytes acknowledged by the peer's transport, with no intermediary.
+A TCP carrier's peer prefix spans kernel and relay buffers it cannot see into;
+on split (L7 relay) paths its FIFO projection can understate how long a hole
+stays open, and holding repair on it delayed interactive transfers beside a
+bulk download. Only exact custody prices an alternate by its FIFO and holds
+the queued repairs below; a TCP owner keeps their time thresholds.
+
+Exact custody is one decision per range, not one per repair path, and the
+same in both sending directions. While it holds a range (Delivered until its
 backstop; Progressing in the bulk regime until it lapses), the separately
 clocked queued repair of that range (persistent ACK-gap repair, retained-
 frontier tail repair, and the request direction's stall-driven live tail

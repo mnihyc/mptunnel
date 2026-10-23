@@ -32,7 +32,8 @@ use crate::model::multipath::{LiveOwnerFrontierFloorEpoch, OptionalReinjectionLe
 use crate::model::path::CarrierPathKey;
 use crate::model::timing::{
     OrderedCarrierCustody, ReliableDataAckGapTiming, ordered_custody_bulk_regime,
-    reliable_data_ack_gap_timing_for_assignments, reliable_data_retransmission_interval,
+    ordered_custody_owns_repair, reliable_data_ack_gap_timing_for_assignments,
+    reliable_data_retransmission_interval,
 };
 use crate::model::work::{
     ReliableReinjectionTargetWork, ReliableWorkClass, flight_interval_bytes,
@@ -596,22 +597,28 @@ impl ServerResponseSenderService {
             }) {
                 Some(custody) => {
                     // An ordered alternate queues the copy behind its own FIFO,
-                    // as the owner's projection does: compare like with like.
+                    // as an exact owner's projection does: compare like with
+                    // like. A TCP owner keeps the scheduler's estimate.
                     let completion = match (custody, target.as_ref()) {
-                        (OrderedCarrierCustody::Progressing { .. }, Some(target)) => binding
-                            .output_fifo_custody(ServerReinjectionOutputIdentity {
-                                key: target.observation.key,
-                                incarnation: target.observation.incarnation,
-                            })
-                            .and_then(|fifo| {
-                                fifo.append_completion(flight_interval_bytes(
-                                    scored.start,
-                                    scored.end,
-                                ) as u64)
-                            })
-                            .zip(completion)
-                            .map(|(fifo, eta)| fifo.max(eta))
-                            .or(completion),
+                        (OrderedCarrierCustody::Progressing { .. }, Some(target))
+                            if ordered_custody_owns_repair(owner.key.underlay) =>
+                        {
+                            binding
+                                .output_fifo_custody(ServerReinjectionOutputIdentity {
+                                    key: target.observation.key,
+                                    incarnation: target.observation.incarnation,
+                                })
+                                .and_then(|fifo| {
+                                    fifo.append_completion(flight_interval_bytes(
+                                        scored.start,
+                                        scored.end,
+                                    )
+                                        as u64)
+                                })
+                                .zip(completion)
+                                .map(|(fifo, eta)| fifo.max(eta))
+                                .or(completion)
+                        }
                         _ => completion,
                     };
                     timing.custody_deadline(completion, custody, proven, observed_at)

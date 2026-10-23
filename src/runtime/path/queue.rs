@@ -32,7 +32,7 @@ use tokio::sync::{Notify, mpsc, watch};
 type TcpPeerServiceValue = Option<(
     CarrierPathInstanceId,
     Option<super::tcp::peer_service::TcpPeerServiceSnapshot>,
-    super::tcp::peer_service::TcpPeerCustody,
+    super::custody::CarrierCustody,
 )>;
 
 // Bounded, traffic-class-separated transfer from carrier-neutral scheduling to TCP or
@@ -979,7 +979,7 @@ impl ReliablePathCommandReceivers {
         &self,
         instance: CarrierPathInstanceId,
         snapshot: Option<super::tcp::peer_service::TcpPeerServiceSnapshot>,
-        custody: super::tcp::peer_service::TcpPeerCustody,
+        custody: super::custody::CarrierCustody,
     ) {
         let next = Some((instance, snapshot, custody));
         self.tcp_peer_service.send_if_modified(|current| {
@@ -1321,7 +1321,7 @@ impl ReliablePathCommandSender {
         &self,
         instance: CarrierPathInstanceId,
         snapshot: Option<super::tcp::peer_service::TcpPeerServiceSnapshot>,
-        custody: super::tcp::peer_service::TcpPeerCustody,
+        custody: super::custody::CarrierCustody,
     ) {
         let next = Some((instance, snapshot, custody));
         self.tcp_peer_service.send_if_modified(|current| {
@@ -1348,14 +1348,38 @@ impl ReliablePathCommandSender {
             .and_then(|(_, snapshot, _)| snapshot)
     }
 
-    pub(in crate::runtime) fn tcp_peer_custody(
+    /// Payload position after every StreamData byte this exact carrier FIFO
+    /// accepted for writing: the TCP carrier's published written prefix, or
+    /// the QUIC stream writer's staged and written payload.
+    pub(in crate::runtime) fn carrier_fifo_position(
         &self,
         instance: CarrierPathInstanceId,
-    ) -> Option<super::tcp::peer_service::TcpPeerCustody> {
+    ) -> Option<u64> {
+        self.tcp_peer_service
+            .borrow()
+            .filter(|(id, _, _)| *id == instance)
+            .map(|(_, _, custody)| custody.sent_bytes)
+            .or_else(|| {
+                self.native_commitment()
+                    .map(|commitment| commitment.fifo_position())
+            })
+    }
+
+    /// Current custody of this exact carrier FIFO: published by a TCP
+    /// carrier, or observed from a QUIC stream's native acknowledgements.
+    pub(in crate::runtime) fn carrier_custody(
+        &self,
+        instance: CarrierPathInstanceId,
+        now: std::time::Instant,
+    ) -> Option<super::custody::CarrierCustody> {
         self.tcp_peer_service
             .borrow()
             .filter(|(id, _, _)| *id == instance)
             .map(|(_, _, custody)| custody)
+            .or_else(|| {
+                self.native_commitment()
+                    .and_then(|commitment| commitment.carrier_custody(now))
+            })
     }
 
     pub(in crate::runtime) fn with_peer_timing(

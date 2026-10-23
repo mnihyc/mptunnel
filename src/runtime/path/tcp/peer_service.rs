@@ -4,9 +4,9 @@
 use crate::model::capacity::{
     MAX_RELIABLE_SERVICE_QUANTUM_BYTES, RELIABLE_STREAM_STARTUP_PRODUCT_WINDOW_BYTES,
 };
-use crate::model::timing::OrderedCarrierCustody;
 use crate::mux::MuxLimits;
 use crate::protocol::{Frame, PathId};
+use crate::runtime::path::custody::CarrierCustody;
 use crate::runtime::path::proof::allocated_path_proof_data_frame;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -15,96 +15,6 @@ use std::time::{Duration, Instant};
 pub(in crate::runtime) struct TcpPeerServiceSnapshot {
     pub(in crate::runtime) rate_bps: f64,
     pub(in crate::runtime) outstanding_bytes: u64,
-}
-
-/// The ordered carrier's custody of written bytes. Recovery projects an
-/// in-transit Original from these facts instead of reading cross-carrier
-/// reordering as loss. Published before the first rate sample as well.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(in crate::runtime) struct TcpPeerCustody {
-    /// Lifetime StreamData payload bytes written in carrier FIFO order.
-    pub(in crate::runtime) sent_bytes: u64,
-    /// Ordered prefix of `sent_bytes` whose reading the peer confirmed.
-    pub(in crate::runtime) delivered_bytes: u64,
-    /// Latest confirmed progress, or the start of the current busy period.
-    pub(in crate::runtime) progress_at: Option<Instant>,
-    /// Instant the newest confirmed marker was taken. A marker follows its
-    /// transaction's frames, and the writer claims and writes a frame before
-    /// taking any later marker, so every claim made earlier has been read.
-    pub(in crate::runtime) confirmed_marker_at: Option<Instant>,
-    /// Latest delivery-rate sample, bounded by `rate_bps`; zero before the
-    /// first timed receipt.
-    pub(in crate::runtime) pace_bps: f64,
-    pub(in crate::runtime) min_rtt: Option<Duration>,
-    /// Latest native observation that saw this socket retransmit. Bytes
-    /// queued behind a loss repair are not served at the receipt pace.
-    pub(in crate::runtime) native_repair_at: Option<Instant>,
-    /// Backlog has lasted the sustained horizon since the last idle restart.
-    pub(in crate::runtime) sustained: bool,
-}
-
-impl TcpPeerCustody {
-    pub(in crate::runtime) fn outstanding_bytes(self) -> u64 {
-        self.sent_bytes.saturating_sub(self.delivered_bytes)
-    }
-
-    /// Projects an Original claimed at `claimed_at` whose bytes end at FIFO
-    /// position `fifo_end`. `interval` is the carrier's recovery interval
-    /// (RFC 6298 RTO over its peer-prefix timing): silence that long while
-    /// bytes are outstanding means the carrier no longer vouches for them,
-    /// as a TCP sender restarts its RTO timer on every advancing ACK. `None`
-    /// keeps legacy timing before the first timed receipt.
-    pub(in crate::runtime) fn project(
-        self,
-        claimed_at: Instant,
-        fifo_end: u64,
-        interval: Duration,
-        now: Instant,
-    ) -> Option<OrderedCarrierCustody> {
-        if self.confirmed_marker_at.is_some_and(|at| at > claimed_at) {
-            return Some(OrderedCarrierCustody::Delivered);
-        }
-        if self.outstanding_bytes() == 0 {
-            return None;
-        }
-        let progress_at = self.progress_at?;
-        let lapses_at = progress_at.checked_add(interval)?;
-        if now >= lapses_at {
-            return Some(OrderedCarrierCustody::Stalled);
-        }
-        // A progressing carrier that is repairing native loss cannot project
-        // its FIFO from receipts: the hole's own retransmission is invisible
-        // to them. Abstain within one recovery interval of the last repair;
-        // a stall above still counts. A burst after idleness keeps main's
-        // speculative race: its windows are still restarting and the copy
-        // competes only with the burst's own completion.
-        if !self.sustained
-            || self
-                .native_repair_at
-                .is_some_and(|at| now.saturating_duration_since(at) < interval)
-        {
-            return None;
-        }
-        let min_rtt = self.min_rtt?;
-        if self.pace_bps <= 0.0 {
-            return None;
-        }
-        // Ordered service reaches this Original after every byte ahead of it.
-        // No byte is confirmed sooner than one base round trip after its claim.
-        let ahead = fifo_end.saturating_sub(self.delivered_bytes);
-        let drain = Duration::try_from_secs_f64(ahead as f64 * 8.0 / self.pace_bps).ok()?;
-        let floor = claimed_at
-            .checked_add(min_rtt)
-            .map_or(Duration::ZERO, |at| at.saturating_duration_since(now));
-        Some(OrderedCarrierCustody::Progressing {
-            base: drain.max(floor),
-            progress_at,
-            // A backlogged FIFO confirms markers continuously; one base round
-            // trip of silence is already a carrier-level recovery event.
-            grace: min_rtt,
-            lapses_at,
-        })
-    }
 }
 
 #[cfg(test)]
@@ -574,8 +484,8 @@ impl TcpPeerService {
         })
     }
 
-    pub(in crate::runtime) fn custody(&self) -> TcpPeerCustody {
-        TcpPeerCustody {
+    pub(in crate::runtime) fn custody(&self) -> CarrierCustody {
+        CarrierCustody {
             sent_bytes: self.sent,
             delivered_bytes: self.delivered,
             progress_at: self.delivered_at,

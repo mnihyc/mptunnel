@@ -1,6 +1,7 @@
 //! Exact peer-prefix custody, supply and sampling lifecycle.
 
 use super::*;
+use crate::model::timing::OrderedCarrierCustody;
 use crate::protocol::StreamId;
 use bytes::Bytes;
 

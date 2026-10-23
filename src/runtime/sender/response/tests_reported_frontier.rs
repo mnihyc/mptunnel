@@ -139,7 +139,7 @@ fn later_reported_gap_can_use_faster_alternate_at_loss_boundary_before_fallback(
 #[test]
 fn bulk_ordered_owner_custody_replaces_reorder_and_age_repair() {
     use crate::model::timing::OrderedCarrierCustodyMark;
-    use crate::runtime::path::tcp::peer_service::TcpPeerCustody;
+    use crate::runtime::path::custody::CarrierCustody;
     let mut fixture = credit_frontier_fixture(8193, Duration::ZERO);
     qualify_reported_target(&mut fixture);
     let mut ack = AuthoritativeStreamAckSnapshot::default();
@@ -177,7 +177,7 @@ fn bulk_ordered_owner_custody_replaces_reorder_and_age_repair() {
         })
         .unwrap();
     let loss_at = timing.loss_at.unwrap();
-    let progressing = |now: Instant| TcpPeerCustody {
+    let progressing = |now: Instant| CarrierCustody {
         sent_bytes: 16_384,
         delivered_bytes: 4096,
         progress_at: Some(now - Duration::from_millis(1)),
@@ -211,7 +211,7 @@ fn bulk_ordered_owner_custody_replaces_reorder_and_age_repair() {
     fixture.receivers[0].publish_tcp_peer_service(
         owner.path_instance_id,
         None,
-        TcpPeerCustody {
+        CarrierCustody {
             confirmed_marker_at: Some(timing.assignment_at + Duration::from_micros(1)),
             ..progressing(loss_at)
         },
@@ -264,7 +264,7 @@ fn bulk_ordered_owner_custody_replaces_reorder_and_age_repair() {
         );
     }
     let stalled_at = timing.assignment_at + Duration::from_secs(3);
-    publish(TcpPeerCustody {
+    publish(CarrierCustody {
         progress_at: Some(timing.assignment_at),
         ..progressing(stalled_at)
     });
@@ -273,7 +273,7 @@ fn bulk_ordered_owner_custody_replaces_reorder_and_age_repair() {
         fixture.frames.contains(&due.frame),
         "repair resumes on the stalled owner's own ranges"
     );
-    let delivered = TcpPeerCustody {
+    let delivered = CarrierCustody {
         confirmed_marker_at: Some(timing.assignment_at + Duration::from_micros(1)),
         ..progressing(timing.fallback_at)
     };
@@ -285,6 +285,158 @@ fn bulk_ordered_owner_custody_replaces_reorder_and_age_repair() {
     let backstop = timing.fallback_at + (timing.fallback_at - timing.assignment_at);
     assert!(
         observe(backstop).is_some(),
+        "a missing Data ACK still recovers"
+    );
+}
+
+#[test]
+fn bulk_native_owner_custody_replaces_reorder_and_age_repair() {
+    use crate::model::timing::OrderedCarrierCustodyMark;
+    use crate::runtime::path::native_commitment::tests::fixture as native_fixture;
+    use quinn::{SendStreamCustody, SendStreamDelivery, SendStreamProgress};
+    let mut fixture =
+        credit_frontier_fixture_with_owner(UnderlayProtocol::Udp, 8193, Duration::ZERO);
+    let (commitment, native) = native_fixture();
+    fixture.receivers[0]
+        .bind_native_commitment(commitment.clone())
+        .unwrap();
+    qualify_reported_target(&mut fixture);
+    let mut ack = AuthoritativeStreamAckSnapshot::default();
+    let end = fixture.stream.next_offset();
+    report_response_ack(
+        &mut fixture,
+        &mut ack,
+        Some(4096),
+        OffsetRange { start: 8192, end },
+    );
+    let lane = TrafficClass::Throughput;
+    let targets = fixture.binding.sender_path_targets(lane, 4096);
+    let target = credit_frontier_target(&fixture.binding, 2);
+    let owner_instance = fixture
+        .binding
+        .output_path_instance_for_test(CarrierPathKey {
+            underlay: UnderlayProtocol::Udp,
+            path_id: PathId(0),
+        })
+        .expect("QUIC owner output");
+    let range = OffsetRange {
+        start: 4096,
+        end: 8192,
+    };
+    // The owner's stream wrote two earlier transactions and then both
+    // Originals, each with 64 native bytes of framing. The second Original
+    // ends at payload position 2 MiB + 8 KiB.
+    let earlier = || Frame::StreamData {
+        stream_id: StreamId(55),
+        offset: 0,
+        payload: Bytes::from(vec![0; 1 << 20]),
+    };
+    let mut native_end = 0;
+    for frame in [
+        earlier(),
+        earlier(),
+        fixture.frames[0].clone(),
+        fixture.frames[1].clone(),
+    ] {
+        let Frame::StreamData { payload, .. } = &frame else {
+            unreachable!()
+        };
+        native_end += payload.len() as u64 + 64;
+        native.publish(Ok(SendStreamProgress {
+            accepted_end: native_end,
+            first_unpacketized: native_end,
+        }));
+        commitment.record_written(std::slice::from_ref(&frame));
+    }
+    let fifo_end = (2 << 20) + 8192;
+    fixture
+        .binding
+        .mark_original_custody_for_test(OrderedCarrierCustodyMark {
+            instance: owner_instance,
+            fifo_end,
+        });
+    let (timing, _) = fixture
+        .binding
+        .observe_prepared_recovery_timing(range, |identity| {
+            targets
+                .iter()
+                .find(|t| {
+                    t.observation.key == identity.key
+                        && t.observation.incarnation == identity.incarnation
+                })
+                .map(response_completion_snapshot)
+        })
+        .unwrap();
+    let loss_at = timing.loss_at.unwrap();
+    let acknowledged = |acked_end: u64, acked_at: Instant| SendStreamCustody {
+        delivery: SendStreamDelivery {
+            accepted_end: native_end,
+            acked_end,
+            acked_at: Some(acked_at),
+            lost_at: None,
+        },
+        min_rtt: Duration::from_millis(10),
+    };
+    let observe = |fixture: &CreditFrontierFixture, now: Instant| {
+        fixture
+            .sender
+            .next_prepared_recovery(
+                &fixture.binding,
+                &fixture.stream,
+                &ack,
+                lane,
+                &targets,
+                &[target],
+                now,
+            )
+            .candidate
+    };
+    // Two native acknowledgements a sample apart measure the stream's pace.
+    let first_ack = loss_at - Duration::from_millis(30);
+    native.publish_custody(acknowledged((1 << 20) + 64, first_ack));
+    observe(&fixture, first_ack);
+    native.publish_custody(acknowledged(
+        (2 << 20) + 128,
+        first_ack + Duration::from_millis(20),
+    ));
+    let progressing = |now: Instant| acknowledged((2 << 20) + 128, now - Duration::from_millis(1));
+    native.publish_custody(progressing(loss_at));
+    assert!(
+        observe(&fixture, loss_at).is_some(),
+        "a drained source keeps the completion race at the loss boundary"
+    );
+    fixture
+        .sender
+        .enqueue_data_for_lane(Bytes::from(vec![7; 4096]), lane);
+    for now in [
+        loss_at,
+        timing.fallback_at,
+        timing.fallback_at + Duration::from_secs(5),
+    ] {
+        native.publish_custody(progressing(now));
+        assert!(
+            observe(&fixture, now).is_none(),
+            "a later ACK and the assignment's age are not loss while the stream progresses"
+        );
+    }
+    let stalled_at = timing.fallback_at + Duration::from_secs(8);
+    native.publish_custody(acknowledged(
+        (2 << 20) + 128,
+        timing.fallback_at + Duration::from_secs(5),
+    ));
+    let due = observe(&fixture, stalled_at).expect("custody lapses after a PTO of silence");
+    assert!(
+        fixture.frames.contains(&due.frame),
+        "repair resumes on the stalled owner's own ranges"
+    );
+    native.publish_custody(acknowledged(native_end, timing.fallback_at));
+    assert!(
+        observe(&fixture, timing.fallback_at).is_none(),
+        "natively acknowledged: only its Data ACK is outstanding"
+    );
+    let backstop = timing.fallback_at + (timing.fallback_at - timing.assignment_at);
+    assert!(
+        observe(&fixture, backstop).is_some(),
         "a missing Data ACK still recovers"
     );
 }

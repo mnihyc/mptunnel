@@ -1,0 +1,243 @@
+//! Custody of written bytes on one ordered carrier FIFO.
+//!
+//! An ordered carrier delivers its accepted bytes in order and repairs its own
+//! losses, so whether an in-transit Original still needs an MPP copy is a fact
+//! of that carrier, not of a Data ACK time threshold. A TCP carrier publishes
+//! these facts from its peer-prefix proof tokens (one FIFO per carrier). A
+//! QUIC send stream derives them from native acknowledgements of its own
+//! stream (one FIFO per stream attachment).
+
+use crate::model::timing::OrderedCarrierCustody;
+use crate::protocol::Frame;
+use quinn::SendStreamCustody;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+/// The ordered carrier's custody of written bytes. Recovery projects an
+/// in-transit Original from these facts instead of reading cross-carrier
+/// reordering as loss. Published before the first rate sample as well.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(in crate::runtime) struct CarrierCustody {
+    /// Lifetime StreamData payload bytes written in carrier FIFO order.
+    pub(in crate::runtime) sent_bytes: u64,
+    /// Ordered prefix of `sent_bytes` whose reading the peer confirmed.
+    pub(in crate::runtime) delivered_bytes: u64,
+    /// Latest confirmed progress, or the start of the current busy period.
+    pub(in crate::runtime) progress_at: Option<Instant>,
+    /// Instant the newest confirmed marker was taken. A marker follows its
+    /// transaction's frames, and the writer claims and writes a frame before
+    /// taking any later marker, so every claim made earlier has been read.
+    pub(in crate::runtime) confirmed_marker_at: Option<Instant>,
+    /// Latest delivery-rate sample, bounded by `rate_bps`; zero before the
+    /// first timed receipt.
+    pub(in crate::runtime) pace_bps: f64,
+    pub(in crate::runtime) min_rtt: Option<Duration>,
+    /// Latest native observation that saw this socket retransmit. Bytes
+    /// queued behind a loss repair are not served at the receipt pace.
+    pub(in crate::runtime) native_repair_at: Option<Instant>,
+    /// Backlog has lasted the sustained horizon since the last idle restart.
+    pub(in crate::runtime) sustained: bool,
+}
+
+impl CarrierCustody {
+    pub(in crate::runtime) fn outstanding_bytes(self) -> u64 {
+        self.sent_bytes.saturating_sub(self.delivered_bytes)
+    }
+
+    /// Projects an Original claimed at `claimed_at` whose bytes end at FIFO
+    /// position `fifo_end`. `interval` is the carrier's recovery interval
+    /// (RFC 6298 RTO over its peer-prefix timing, or the QUIC PTO): silence
+    /// that long while bytes are outstanding means the carrier no longer
+    /// vouches for them, as a TCP sender restarts its RTO timer on every
+    /// advancing ACK. `None` keeps legacy timing before the first timed receipt.
+    pub(in crate::runtime) fn project(
+        self,
+        claimed_at: Instant,
+        fifo_end: u64,
+        interval: Duration,
+        now: Instant,
+    ) -> Option<OrderedCarrierCustody> {
+        if self.delivered_bytes >= fifo_end
+            || self.confirmed_marker_at.is_some_and(|at| at > claimed_at)
+        {
+            return Some(OrderedCarrierCustody::Delivered);
+        }
+        if self.outstanding_bytes() == 0 {
+            return None;
+        }
+        let progress_at = self.progress_at?;
+        let lapses_at = progress_at.checked_add(interval)?;
+        if now >= lapses_at {
+            return Some(OrderedCarrierCustody::Stalled);
+        }
+        // A progressing carrier that is repairing native loss cannot project
+        // its FIFO from receipts: the hole's own retransmission is invisible
+        // to them. Abstain within one recovery interval of the last repair;
+        // a stall above still counts. A burst after idleness keeps main's
+        // speculative race: its windows are still restarting and the copy
+        // competes only with the burst's own completion.
+        if !self.sustained
+            || self
+                .native_repair_at
+                .is_some_and(|at| now.saturating_duration_since(at) < interval)
+        {
+            return None;
+        }
+        let min_rtt = self.min_rtt?;
+        if self.pace_bps <= 0.0 {
+            return None;
+        }
+        // Ordered service reaches this Original after every byte ahead of it.
+        // No byte is confirmed sooner than one base round trip after its claim.
+        let ahead = fifo_end.saturating_sub(self.delivered_bytes);
+        let drain = Duration::try_from_secs_f64(ahead as f64 * 8.0 / self.pace_bps).ok()?;
+        let floor = claimed_at
+            .checked_add(min_rtt)
+            .map_or(Duration::ZERO, |at| at.saturating_duration_since(now));
+        Some(OrderedCarrierCustody::Progressing {
+            base: drain.max(floor),
+            progress_at,
+            // A backlogged FIFO confirms markers continuously; one base round
+            // trip of silence is already a carrier-level recovery event.
+            grace: min_rtt,
+            lapses_at,
+        })
+    }
+}
+
+/// Minimum RTTs of uninterrupted backlog before a native stream's busy period
+/// is sustained: the TCP peer service's four completed flight rounds, counted
+/// in base round trips because a native stream has no proof-token rounds.
+const NATIVE_SUSTAINED_BUSY_ROUNDS: u32 = 4;
+
+/// Payload custody of one exclusive native FIFO (a QUIC send stream).
+///
+/// The writer stages StreamData payload as it enters the stream's next
+/// transaction and records each written transaction's native end. Native
+/// acknowledgement of a transaction's end then confirms its payload prefix.
+/// Offsets differ between the two spaces (MPP framing and adapter headers
+/// are native bytes only); transactions are the exact correspondence.
+#[derive(Debug, Default)]
+pub(in crate::runtime) struct NativeFifoCustody {
+    /// StreamData payload in the writer's current, not yet written transaction.
+    staged: u64,
+    /// Lifetime StreamData payload written to the native stream.
+    sent: u64,
+    /// Written transactions beyond the acknowledged prefix:
+    /// (native end, payload end).
+    written: VecDeque<(u64, u64)>,
+    delivered: u64,
+    /// Start of the current busy period (payload outstanding).
+    busy_since: Option<Instant>,
+    /// Start of the current delivery-rate sample: (payload delivered, instant).
+    sample_start: Option<(u64, Instant)>,
+    pace_bps: f64,
+}
+
+impl NativeFifoCustody {
+    /// Payload position after every byte the writer has staged or written.
+    /// A claim made inside the writer's imminent transaction ends at this
+    /// position plus its own payload.
+    pub(in crate::runtime) fn fifo_position(&self) -> u64 {
+        self.sent.saturating_add(self.staged)
+    }
+
+    /// The writer added `frame` to its current transaction.
+    pub(in crate::runtime) fn stage(&mut self, frame: &Frame, now: Instant) {
+        let Frame::StreamData { payload, .. } = frame else {
+            return;
+        };
+        self.begin_payload(now);
+        self.staged = self.staged.saturating_add(payload.len() as u64);
+    }
+
+    /// `frames` were written and the stream's accepted end is now `native_end`.
+    pub(in crate::runtime) fn record_written(
+        &mut self,
+        frames: &[Frame],
+        native_end: u64,
+        now: Instant,
+    ) {
+        let payload = frames
+            .iter()
+            .map(|frame| match frame {
+                Frame::StreamData { payload, .. } => payload.len() as u64,
+                _ => 0,
+            })
+            .sum::<u64>();
+        if payload == 0 {
+            return;
+        }
+        // A transaction written without staging is still FIFO payload.
+        self.begin_payload(now);
+        self.staged = self.staged.saturating_sub(payload);
+        self.sent = self.sent.saturating_add(payload);
+        self.written.push_back((native_end, self.sent));
+    }
+
+    fn begin_payload(&mut self, now: Instant) {
+        if self.fifo_position() == self.delivered {
+            // An idle restart: native windows restart after idleness, so the
+            // previous busy period's pace does not project this one.
+            self.busy_since = Some(now);
+            self.sample_start = None;
+            self.pace_bps = 0.0;
+        }
+    }
+
+    /// Applies one native observation and returns the stream's custody.
+    pub(in crate::runtime) fn observe(
+        &mut self,
+        native: SendStreamCustody,
+        now: Instant,
+    ) -> CarrierCustody {
+        let delivery = native.delivery;
+        let before = self.delivered;
+        while let Some(&(native_end, payload_end)) = self.written.front() {
+            if native_end > delivery.acked_end {
+                break;
+            }
+            self.delivered = payload_end;
+            self.written.pop_front();
+        }
+        let min_rtt = (!native.min_rtt.is_zero()).then_some(native.min_rtt);
+        if self.delivered > before
+            && let Some(acked_at) = delivery.acked_at
+        {
+            match self.sample_start {
+                Some((start, at)) => {
+                    let elapsed = acked_at.saturating_duration_since(at);
+                    if min_rtt.is_some_and(|min_rtt| elapsed >= min_rtt) {
+                        self.pace_bps =
+                            (self.delivered - start) as f64 * 8.0 / elapsed.as_secs_f64();
+                        self.sample_start = Some((self.delivered, acked_at));
+                    }
+                }
+                None => self.sample_start = Some((self.delivered, acked_at)),
+            }
+        }
+        if self.fifo_position() == self.delivered {
+            self.busy_since = None;
+        }
+        let sustained = self
+            .busy_since
+            .zip(min_rtt)
+            .is_some_and(|(since, min_rtt)| {
+                now.saturating_duration_since(since) >= min_rtt * NATIVE_SUSTAINED_BUSY_ROUNDS
+            });
+        CarrierCustody {
+            sent_bytes: self.fifo_position(),
+            delivered_bytes: self.delivered,
+            progress_at: delivery.acked_at.max(self.busy_since),
+            confirmed_marker_at: None,
+            pace_bps: self.pace_bps,
+            min_rtt,
+            native_repair_at: delivery.lost_at,
+            sustained,
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "tests_custody.rs"]
+mod tests;

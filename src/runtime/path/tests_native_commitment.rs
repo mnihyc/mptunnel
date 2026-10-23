@@ -11,6 +11,7 @@ use tokio::sync::Notify;
 #[derive(Debug)]
 pub(in crate::runtime) struct ControlledObserver {
     state: Mutex<Result<SendStreamProgress, SendStreamObservationError>>,
+    custody: Mutex<quinn::SendStreamCustody>,
     snapshots: AtomicUsize,
     changed: Notify,
     paused_snapshot: Mutex<Option<SnapshotPause>>,
@@ -26,6 +27,10 @@ impl ControlledObserver {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(Ok(progress(0, 0))),
+            custody: Mutex::new(quinn::SendStreamCustody {
+                delivery: quinn::SendStreamDelivery::default(),
+                min_rtt: std::time::Duration::ZERO,
+            }),
             snapshots: AtomicUsize::new(0),
             changed: Notify::new(),
             paused_snapshot: Mutex::new(None),
@@ -54,6 +59,16 @@ impl ControlledObserver {
     ) {
         *self.state.lock().unwrap() = value;
         self.changed.notify_waiters();
+    }
+
+    /// Native acknowledgement facts; the stream's lifetime follows `state`.
+    pub(super) fn custody(&self) -> Result<quinn::SendStreamCustody, SendStreamObservationError> {
+        self.state.lock().unwrap().clone()?;
+        Ok(*self.custody.lock().unwrap())
+    }
+
+    pub(in crate::runtime) fn publish_custody(&self, custody: quinn::SendStreamCustody) {
+        *self.custody.lock().unwrap() = custody;
     }
 
     pub(in crate::runtime) fn snapshot_count(&self) -> usize {

@@ -144,6 +144,13 @@ impl UdpPathSendStream {
         Ok(commitment)
     }
 
+    /// The writer added `frame` to its imminent transaction on this FIFO.
+    pub(super) fn stage_custody(&self, frame: &Frame) {
+        if let Some(commitment) = &self.native_commitment {
+            commitment.stage(frame);
+        }
+    }
+
     pub(super) fn request_stream_id(&self) -> u64 {
         self.stream.request_stream_id()
     }
@@ -545,6 +552,9 @@ async fn udp_path_write_frames(
 ) -> Result<(), RuntimeError> {
     ensure_quic_data_plane_frames(frames)?;
     quic_transport::write_frames(&mut send.stream, frames, codec_limits).await?;
+    if let Some(commitment) = &send.native_commitment {
+        commitment.record_written(frames);
+    }
     Ok(())
 }
 

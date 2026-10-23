@@ -1213,12 +1213,12 @@ impl RequestSenderService {
                         .iter()
                         .find(|remote| remote.instance() == owner)?
                         .stream
-                        .tcp_peer_custody(mark.instance)?
+                        .carrier_custody(mark.instance, observed_at)?
                         .project(
                             timing.assignment_at,
                             mark.fifo_end,
                             reliable_data_retransmission_interval(
-                                Some(UnderlayProtocol::Tcp),
+                                Some(owner.key.underlay),
                                 model.original_path_timing,
                             ),
                             observed_at,
@@ -2528,18 +2528,22 @@ impl RequestSenderService {
                 .commit_prepared_data(frame)
                 .map_err(RequestFrameAdmissionError::Source)?;
         }
-        // Only a prepared claim inside the TCP writer's imminent transaction
-        // has an exact FIFO end; a queued command can follow later markers.
-        let owner_custody = (source_commit.is_some()
-            && instance.key.underlay == UnderlayProtocol::Tcp)
+        // Only a prepared claim inside the writer's imminent transaction has
+        // an exact FIFO end; a queued command can follow later markers.
+        let owner_custody = source_commit
+            .is_some()
             .then(|| remotes.paths.get(position))
             .flatten()
             .filter(|remote| remote.instance() == instance)
-            .and_then(|remote| remote.stream.tcp_peer_custody(instance.path_instance_id))
+            .and_then(|remote| {
+                remote
+                    .stream
+                    .carrier_fifo_position(instance.path_instance_id)
+            })
             .zip(crate::protocol::frame::reliable_stream_frame_extent(frame))
-            .map(|(custody, (_, _, bytes))| OrderedCarrierCustodyMark {
+            .map(|(position, (_, _, bytes))| OrderedCarrierCustodyMark {
                 instance: instance.path_instance_id,
-                fifo_end: custody.sent_bytes.saturating_add(bytes as u64),
+                fifo_end: position.saturating_add(bytes as u64),
             });
         let (payload_bytes, accepted_copy_deadline) = match self.multipath.record_emitted_frame(
             context,

@@ -968,13 +968,30 @@ impl ReliablePathStreamHandle {
         }
     }
 
-    /// The ordered carrier's custody of written bytes (sent/confirmed FIFO).
-    pub(in crate::runtime) fn tcp_peer_custody(
+    /// Payload position after every StreamData byte the ordered carrier FIFO
+    /// accepted for writing.
+    pub(in crate::runtime) fn carrier_fifo_position(
         &self,
         instance: crate::model::path::CarrierPathInstanceId,
-    ) -> Option<crate::runtime::path::tcp::peer_service::TcpPeerCustody> {
+    ) -> Option<u64> {
         match &self.output {
-            ReliablePathStreamOutput::Fixed(fixed) => fixed.commands().tcp_peer_custody(instance),
+            ReliablePathStreamOutput::Fixed(fixed) => {
+                fixed.commands().carrier_fifo_position(instance)
+            }
+            ReliablePathStreamOutput::Switchable(_) => None,
+        }
+    }
+
+    /// The ordered carrier's custody of written bytes (sent/confirmed FIFO).
+    pub(in crate::runtime) fn carrier_custody(
+        &self,
+        instance: crate::model::path::CarrierPathInstanceId,
+        now: std::time::Instant,
+    ) -> Option<crate::runtime::path::custody::CarrierCustody> {
+        match &self.output {
+            ReliablePathStreamOutput::Fixed(fixed) => {
+                fixed.commands().carrier_custody(instance, now)
+            }
             ReliablePathStreamOutput::Switchable(_) => None,
         }
     }

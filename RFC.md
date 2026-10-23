@@ -5028,25 +5028,47 @@ cap selects this authority. Its intended benefit is earlier contiguous
 delivery and released credit; comparative acceptance must include those
 events, ordinary service, latency and the additional traffic/resource cost.
 
-#### 15.2.4 Ordered-carrier custody (TCP owners)
+#### 15.2.4 Ordered-carrier custody (TCP and QUIC owners)
 
 A Data ACK that proves a gap behind bytes still queued on a progressing ordered
 carrier is reordering evidence, not loss evidence: the carrier delivers its
-bytes in order and its peer-prefix account (Section 15.1.2) owns whether
-accepted bytes are still being served. A sender MAY therefore replace the
-loss and fallback epochs above with the owner's custody for a candidate whose
-every participating OriginalData assignment was claimed inside the same exact
-TCP writer's imminent transaction. Each such assignment records its exact
-carrier instance and the FIFO end of its bytes (published written prefix plus
-the frame's payload). A queued command can trail later tokens and records no
-position. Credit-frontier repair (Section 15.2.3), QUIC owners and assignments
-without a position keep the epochs above.
+bytes in order and repairs its own losses, and its delivery account owns
+whether accepted bytes are still being served. A sender MAY therefore replace
+the loss and fallback epochs above with the owner's custody for a candidate
+whose every participating OriginalData assignment was claimed inside the same
+exact writer's imminent transaction. Each such assignment records its exact
+carrier instance and the FIFO end of its bytes: the payload position after
+every StreamData byte that FIFO accepted before it, plus the frame's payload.
+A queued command can trail later tokens and records no position.
+Credit-frontier repair (Section 15.2.3) and assignments without a position
+keep the epochs above.
+
+The FIFO and its delivery account depend on the owner's carrier:
+
+- **TCP**: the carrier connection is one FIFO for every stream on it. Its
+  peer-prefix account (Section 15.1.2) publishes the written prefix, the
+  confirmed prefix and the other facts below.
+- **QUIC**: each stream attachment's native send stream is its own FIFO. Its
+  writer counts StreamData payload as frames enter the next transaction, so a
+  claim's FIFO end includes every earlier frame of that transaction, and
+  records the native end of each written transaction. Native acknowledgement
+  of a transaction's end confirms its payload prefix; MPP framing and adapter
+  headers are native bytes only, so transactions are the exact correspondence.
+  Progress is the latest native acknowledgement of that stream's bytes (or the
+  start of its busy period), the pace is the stream's own confirmed-prefix rate
+  sampled over at least one minimum RTT, the native repair instant is the
+  latest loss the native stack declared on the stream, the minimum RTT is the
+  connection's, and a busy period is sustained after four minimum RTTs of
+  uninterrupted backlog. Confirmation is native receipt by the peer's QUIC
+  stack, not proof that the peer endpoint read the bytes; the Delivered
+  backstop below bounds a lagging reader.
 
 At evaluation, with the owner's current custody facts, the latest assignment
-claim instant `c`, the FIFO end `e`, the owner's recovery interval `R` and the
-current instant `now`:
+claim instant `c`, the FIFO end `e`, the owner's recovery interval `R` (its RTO,
+or its PTO for QUIC) and the current instant `now`:
 
-- **Delivered**: a confirmed token was issued after `c`. Repair waits until
+- **Delivered**: the confirmed prefix reaches `e`, or a confirmed token was
+  issued after `c`. Repair waits until
   `fallback_at + (fallback_at - assignment_epoch)` for the Data ACK.
 - **Stalled**: no confirmed progress for `R` while bytes are outstanding, as a
   TCP retransmission timer restarts on each advancing ACK. The loss epoch
@@ -5055,7 +5077,7 @@ current instant `now`:
   current busy period is still a burst (Section 15.1.2: native and relay
   windows are restarting, so neither the previous period's pace nor the first
   receipts project it, and a copy competes only with the burst's own
-  completion); or the socket was seen retransmitting within `R` (receipts
+  completion); or the native carrier repaired loss within `R` (receipts
   cannot project bytes queued behind a native loss repair). The epochs above
   apply unchanged.
 - **Progressing**: otherwise. The owner projection is

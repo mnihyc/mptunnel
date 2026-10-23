@@ -1981,14 +1981,16 @@ impl ResponseStreamBinding {
                 .entries
                 .get_mut(target_index)
                 .expect("validated response output index");
-            // The writer claims this frame for its imminent transaction right
-            // after publishing custody, so the published FIFO end is exact.
-            let owner_custody = (entry.key.underlay == UnderlayProtocol::Tcp)
-                .then(|| entry.commands.tcp_peer_custody(entry.path_instance_id))
-                .flatten()
-                .map(|custody| OrderedCarrierCustodyMark {
+            // The writer claims this frame for its imminent transaction after
+            // accounting every payload byte ahead of it, so the FIFO end is
+            // exact: a TCP carrier publishes its written prefix first, and a
+            // QUIC stream writer stages its transaction's earlier frames.
+            let owner_custody = entry
+                .commands
+                .carrier_fifo_position(entry.path_instance_id)
+                .map(|position| OrderedCarrierCustodyMark {
                     instance: entry.path_instance_id,
-                    fifo_end: custody.sent_bytes.saturating_add(bytes as u64),
+                    fifo_end: position.saturating_add(bytes as u64),
                 });
             let evidence_eligible = !entry.qualification.stale_for_original_data();
             let qualification_receipt = if evidence_eligible {
@@ -2373,6 +2375,20 @@ impl ResponseStreamBinding {
             .lock()
             .expect("server reliable stream flight lock")
             .mark_original_custody_for_test(mark);
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn output_path_instance_for_test(
+        &self,
+        key: CarrierPathKey,
+    ) -> Option<crate::model::path::CarrierPathInstanceId> {
+        self.outputs
+            .lock()
+            .expect("server reliable stream binding lock")
+            .entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .map(|entry| entry.path_instance_id)
     }
 
     #[cfg(test)]
@@ -2809,13 +2825,14 @@ impl ResponseStreamBinding {
         frontier
     }
 
-    /// Current custody published by the exact ordered carrier instance that
-    /// still backs this live output.
-    pub(in crate::runtime) fn output_tcp_peer_custody(
+    /// Current custody of the exact ordered carrier instance that still backs
+    /// this live output.
+    pub(in crate::runtime) fn output_carrier_custody(
         &self,
         identity: ServerReinjectionOutputIdentity,
         mark: OrderedCarrierCustodyMark,
-    ) -> Option<crate::runtime::path::tcp::peer_service::TcpPeerCustody> {
+        now: Instant,
+    ) -> Option<crate::runtime::path::custody::CarrierCustody> {
         let outputs = self
             .outputs
             .lock()
@@ -2825,7 +2842,7 @@ impl ResponseStreamBinding {
                 && entry.incarnation == identity.incarnation
                 && entry.path_instance_id == mark.instance
         })?;
-        entry.commands.tcp_peer_custody(mark.instance)
+        entry.commands.carrier_custody(mark.instance, now)
     }
 
     /// First uncopied prefix only; raw accepted debt survives expiry and detach.

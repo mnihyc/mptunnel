@@ -230,6 +230,7 @@ pub(super) async fn drain_server_udp_reliable_commands(
                             sent_bytes = sent_bytes.saturating_add(
                                 crate::protocol::codec::encoded_frame_capacity_hint(&frame).max(1),
                             );
+                            send.stage_custody(&frame);
                             pending_frames.push(frame);
                             has_prepared_claim = true;
                             work.requeue();
@@ -276,6 +277,7 @@ pub(super) async fn drain_server_udp_reliable_commands(
                 ));
             }
             ReliablePathCommand::SendFrame(frame) => {
+                send.stage_custody(&frame);
                 pending_frames.push(frame);
                 pending_frame_command_bytes =
                     pending_frame_command_bytes.saturating_add(pending_bytes);

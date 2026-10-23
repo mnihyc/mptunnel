@@ -5,9 +5,14 @@
 //! Product ranges. Already claimed work keeps its ownership through the existing
 //! bounded writer operation; this component never cancels an accepted write.
 
-use quinn::{SendStreamObservationError, SendStreamObserver, SendStreamProgress};
+use super::custody::{CarrierCustody, NativeFifoCustody};
+use crate::protocol::Frame;
+use quinn::{
+    SendStreamCustody, SendStreamObservationError, SendStreamObserver, SendStreamProgress,
+};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::runtime) enum NativeCommitmentError {
@@ -46,9 +51,12 @@ impl From<SendStreamObservationError> for NativeCommitmentError {
 /// Clones share observation, not permission for concurrent writes. A captured
 /// empty FIFO is usable only while the caller preserves that writer's current
 /// Ready ownership. Opposite directions and independent FIFOs stay separate.
+/// The writer also keeps the FIFO's payload custody here, so recovery can ask
+/// the exact stream what its peer acknowledged.
 #[derive(Debug, Clone)]
 pub(in crate::runtime) struct NativeOperationCommitment {
     observer: Arc<NativeObserver>,
+    custody: Arc<Mutex<NativeFifoCustody>>,
 }
 
 #[derive(Debug)]
@@ -64,6 +72,14 @@ impl NativeObserver {
             Self::Quic(observer) => observer.snapshot(),
             #[cfg(test)]
             Self::Controlled(observer) => observer.snapshot(),
+        }
+    }
+
+    fn custody(&self) -> Result<SendStreamCustody, SendStreamObservationError> {
+        match self {
+            Self::Quic(observer) => observer.custody(),
+            #[cfg(test)]
+            Self::Controlled(observer) => observer.custody(),
         }
     }
 
@@ -122,7 +138,64 @@ impl NativeOperationCommitment {
         checked_progress(observer.snapshot())?;
         Ok(Self {
             observer: Arc::new(observer),
+            custody: Arc::default(),
         })
+    }
+
+    /// Payload position after every StreamData byte this FIFO's writer has
+    /// staged or written. Only a claim inside the writer's imminent
+    /// transaction ends exactly at this position plus its own payload.
+    pub(in crate::runtime) fn fifo_position(&self) -> u64 {
+        self.custody
+            .lock()
+            .expect("native FIFO custody")
+            .fifo_position()
+    }
+
+    /// The writer added `frame` to its imminent transaction. Native progress
+    /// is applied first, so a FIFO that drained since the last observation
+    /// starts a new busy period.
+    pub(in crate::runtime) fn stage(&self, frame: &Frame) {
+        if !matches!(frame, Frame::StreamData { .. }) {
+            return;
+        }
+        let native = self.observer.custody().ok();
+        let now = Instant::now();
+        let mut custody = self.custody.lock().expect("native FIFO custody");
+        if let Some(native) = native {
+            custody.observe(native, now);
+        }
+        custody.stage(frame, now);
+    }
+
+    /// The writer wrote `frames` as one transaction.
+    pub(in crate::runtime) fn record_written(&self, frames: &[Frame]) {
+        if !frames
+            .iter()
+            .any(|frame| matches!(frame, Frame::StreamData { .. }))
+        {
+            return;
+        }
+        // An unobservable stream has no custody to keep; recovery then keeps
+        // its time-threshold epochs.
+        let Ok(progress) = self.observer.snapshot() else {
+            return;
+        };
+        self.custody
+            .lock()
+            .expect("native FIFO custody")
+            .record_written(frames, progress.accepted_end, Instant::now());
+    }
+
+    /// What the peer acknowledged of this FIFO, as carrier custody.
+    pub(in crate::runtime) fn carrier_custody(&self, now: Instant) -> Option<CarrierCustody> {
+        let native = self.observer.custody().ok()?;
+        Some(
+            self.custody
+                .lock()
+                .expect("native FIFO custody")
+                .observe(native, now),
+        )
     }
 
     /// Capture outside Product ownership and before the final writer Ready check.

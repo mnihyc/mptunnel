@@ -12,6 +12,7 @@ pub(in crate::runtime) mod authority;
 mod carrier_inventory;
 mod client_session;
 pub(super) mod commands;
+pub(in crate::runtime) mod custody;
 mod datagram_admission;
 mod datagram_open;
 mod datagram_write;

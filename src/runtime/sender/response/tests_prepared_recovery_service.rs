@@ -17,12 +17,21 @@ struct CreditFrontierFixture {
 }
 
 fn credit_frontier_fixture(max_offset: u64, age: Duration) -> CreditFrontierFixture {
+    credit_frontier_fixture_with_owner(UnderlayProtocol::Tcp, max_offset, age)
+}
+
+/// Output 0 owns both Originals on `owner_underlay`; outputs 1 and 2 are TCP.
+fn credit_frontier_fixture_with_owner(
+    owner_underlay: UnderlayProtocol,
+    max_offset: u64,
+    age: Duration,
+) -> CreditFrontierFixture {
     let limits = MuxLimits::default();
     let lane = TrafficClass::Throughput;
     let (commands, receiver) = reliable_path_command_channels(8);
     let binding = ResponseStreamBinding::new_with_limits(
         SessionId(55),
-        UnderlayProtocol::Tcp,
+        owner_underlay,
         PathId(0),
         commands,
         lane,
@@ -44,7 +53,11 @@ fn credit_frontier_fixture(max_offset: u64, age: Duration) -> CreditFrontierFixt
     ] {
         binding.set_output_product_model_for_test(
             CarrierPathKey {
-                underlay: UnderlayProtocol::Tcp,
+                underlay: if id == 0 {
+                    owner_underlay
+                } else {
+                    UnderlayProtocol::Tcp
+                },
                 path_id: PathId(id),
             },
             rate,
@@ -58,7 +71,7 @@ fn credit_frontier_fixture(max_offset: u64, age: Duration) -> CreditFrontierFixt
         stream.send_data(Bytes::from(vec![2; 4096])).unwrap(),
     ];
     let owner = CarrierPathKey {
-        underlay: UnderlayProtocol::Tcp,
+        underlay: owner_underlay,
         path_id: PathId(0),
     };
     for frame in &frames {

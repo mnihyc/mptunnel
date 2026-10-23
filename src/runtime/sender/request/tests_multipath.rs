@@ -7645,3 +7645,95 @@ async fn active_request_retained_hole_recovers_after_partial_ack_beyond_horizon(
             .is_ok()
     );
 }
+
+#[tokio::test]
+async fn queued_request_repair_holds_while_owner_custody_vouches() {
+    use crate::model::timing::OrderedCarrierCustodyMark;
+    use crate::runtime::path::custody::CarrierCustody;
+    let mut f = PreparedCompletionFixture::new();
+    let frame = f
+        .send_stream
+        .send_data(Bytes::from(vec![0x5b; 4096]))
+        .unwrap();
+    let range = OffsetRange {
+        start: 4096,
+        end: 8192,
+    };
+    assert_eq!(
+        reliable_stream_frame_extent(&frame),
+        Some((4096, 8192, 4096))
+    );
+    let lane = TrafficClass::Throughput;
+    let now = Instant::now() + Duration::from_millis(50);
+    let hold = |f: &PreparedCompletionFixture, now: Instant, waiting: usize| {
+        f.sender
+            .custody_hold_until(&f.context, &f.remotes, range, lane, waiting, now)
+    };
+    let progressing = |now: Instant| CarrierCustody {
+        sent_bytes: 16_384,
+        delivered_bytes: 4096,
+        progress_at: Some(now - Duration::from_millis(1)),
+        confirmed_marker_at: None,
+        pace_bps: 100_000_000.0,
+        min_rtt: Some(Duration::from_millis(10)),
+        native_repair_at: None,
+        sustained: true,
+    };
+    f.owner_receivers
+        .publish_tcp_peer_service(f.owner.path_instance_id, None, progressing(now));
+    f.sender
+        .multipath
+        .record_original_frame_for_test(f.owner, &frame);
+    assert_eq!(
+        hold(&f, now, 4096),
+        None,
+        "an Original claimed without a FIFO mark keeps the epochs"
+    );
+    let mut f = PreparedCompletionFixture::new();
+    let frame = f
+        .send_stream
+        .send_data(Bytes::from(vec![0x5b; 4096]))
+        .unwrap();
+    f.sender.multipath.record_marked_original_frame_for_test(
+        f.owner,
+        &frame,
+        OrderedCarrierCustodyMark {
+            instance: f.owner.path_instance_id,
+            fifo_end: 8192,
+        },
+    );
+    assert_eq!(
+        hold(&f, now, 4096),
+        None,
+        "no published custody: the epochs decide"
+    );
+    f.owner_receivers
+        .publish_tcp_peer_service(f.owner.path_instance_id, None, progressing(now));
+    let held = hold(&f, now, 4096).expect("progressing bulk custody holds the range");
+    assert!(held > now);
+    assert_eq!(
+        hold(&f, now, 0),
+        None,
+        "a completing transfer keeps the time-threshold race"
+    );
+    assert_eq!(
+        hold(&f, held, 4096),
+        None,
+        "silence for a recovery interval lapses the hold"
+    );
+    f.owner_receivers.publish_tcp_peer_service(
+        f.owner.path_instance_id,
+        None,
+        CarrierCustody {
+            delivered_bytes: 8192,
+            ..progressing(now)
+        },
+    );
+    let delivered = hold(&f, now, 0).expect("received bytes wait for their Data ACK");
+    assert!(delivered > now);
+    assert_eq!(
+        hold(&f, delivered, 0),
+        None,
+        "a missing Data ACK still recovers"
+    );
+}

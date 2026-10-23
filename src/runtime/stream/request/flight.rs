@@ -492,6 +492,43 @@ impl RequestFlightLedger {
             .max()
     }
 
+    /// The ordered carrier custody behind `range`: every Original overlapping
+    /// it was claimed with a FIFO mark on one exact owner instance. Returns
+    /// that owner, its latest mark and its latest claim.
+    pub(in crate::runtime) fn original_custody_for_range(
+        &self,
+        range: OffsetRange,
+    ) -> Option<(RelayPathInstance, OrderedCarrierCustodyMark, Instant)> {
+        if range.is_empty() {
+            return None;
+        }
+        let mut custody = None::<(RelayPathInstance, OrderedCarrierCustodyMark, Instant)>;
+        for (_, flights) in self.flights.range(..range.end) {
+            for flight in flights
+                .iter()
+                .filter(|flight| flight.kind.is_original_transmission() && flight.end > range.start)
+            {
+                let mark = flight.owner_custody?;
+                if mark.instance != flight.instance.path_instance_id {
+                    return None;
+                }
+                custody = match custody {
+                    None => Some((flight.instance, mark, flight.sent_at)),
+                    Some((owner, _, _)) if owner != flight.instance => return None,
+                    Some((owner, current, claimed_at)) => Some((
+                        owner,
+                        OrderedCarrierCustodyMark {
+                            instance: mark.instance,
+                            fifo_end: current.fifo_end.max(mark.fifo_end),
+                        },
+                        claimed_at.max(flight.sent_at),
+                    )),
+                };
+            }
+        }
+        custody
+    }
+
     /// Stronger than attached-owner coverage: no detached Original may overlap
     /// this region. Used only to reuse a negative model within the same pass.
     pub(in crate::runtime) fn original_owner_covers_in_view(

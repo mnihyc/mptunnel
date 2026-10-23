@@ -293,6 +293,25 @@ pub(crate) fn ordered_custody_bulk_regime(
     lane.is_bulk() && waiting_source_bytes > 0
 }
 
+/// Until when custody holds an in-transit range back from optional repair
+/// (RFC 15.2.4): Delivered bytes until one more recovery interval after the
+/// owner's fallback, a Progressing FIFO in the bulk regime until custody
+/// lapses. `None` leaves the time-threshold clocks.
+pub(crate) fn ordered_custody_hold_until(
+    custody: OrderedCarrierCustody,
+    claimed_at: Instant,
+    interval: Duration,
+    bulk_regime: bool,
+    now: Instant,
+) -> Option<Instant> {
+    let until = match custody {
+        OrderedCarrierCustody::Delivered => claimed_at.checked_add(interval.saturating_mul(2))?,
+        OrderedCarrierCustody::Progressing { lapses_at, .. } if bulk_regime => lapses_at,
+        _ => return None,
+    };
+    (until > now).then_some(until)
+}
+
 /// One Original's end position in an ordered carrier's FIFO, fenced by the
 /// exact physical instance whose byte counters define that position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

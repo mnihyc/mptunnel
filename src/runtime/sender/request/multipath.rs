@@ -2082,6 +2082,13 @@ impl RequestMultipathController {
             .observe_original_recovery_timing_in_view(range, view, owner_snapshot)
     }
 
+    pub(super) fn original_custody_for_range(
+        &self,
+        range: OffsetRange,
+    ) -> Option<(RelayPathInstance, OrderedCarrierCustodyMark, Instant)> {
+        self.request.flights.original_custody_for_range(range)
+    }
+
     pub(super) fn recovery_clock_index(
         &self,
         range: OffsetRange,
@@ -4158,6 +4165,23 @@ impl RequestMultipathController {
             frame,
             evidence_eligible,
             mux_limits,
+        )
+        .expect("test OriginalData satisfies request qualification admission");
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_marked_original_frame_for_test(
+        &mut self,
+        instance: RelayPathInstance,
+        frame: &Frame,
+        mark: OrderedCarrierCustodyMark,
+    ) {
+        self.record_original_frame_with_custody(
+            instance,
+            frame,
+            true,
+            MuxLimits::default(),
+            Some(mark),
         )
         .expect("test OriginalData satisfies request qualification admission");
     }

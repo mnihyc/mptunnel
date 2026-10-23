@@ -5098,11 +5098,13 @@ otherwise the sender re-evaluates when continued silence would let the
 alternate win, or when custody lapses. Interactive or completing transfers keep
 the epochs above, except that Delivered and Stalled still apply.
 
-Custody is one decision per range, not one per repair path. While it holds a
-range (Delivered until its backstop; Progressing in the bulk regime until it
-lapses), the separately clocked queued repair of that range (persistent
-ACK-gap repair and retained-frontier tail repair) holds too, and its wake
-follows the hold; only the custody evaluation above may offer an earlier copy.
+Custody is one decision per range, not one per repair path, and the same in
+both sending directions. While it holds a range (Delivered until its
+backstop; Progressing in the bulk regime until it lapses), the separately
+clocked queued repair of that range (persistent ACK-gap repair, retained-
+frontier tail repair, and the request direction's stall-driven live tail
+repair) holds too, and its wake follows the hold; only the custody evaluation
+above may offer an earlier copy.
 
 Custody grants no Product, native or publication authority. It only declines
 or advances an optional repair opportunity; every bound above still applies.

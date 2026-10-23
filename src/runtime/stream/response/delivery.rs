@@ -20,8 +20,8 @@ use crate::model::requalification::StreamPathQualification;
 use crate::model::response::CarrierPathFlightDebt;
 use crate::model::revision::StateRevision;
 use crate::model::timing::{
-    OrderedCarrierCustody, OrderedCarrierCustodyMark, ReliableDataAckGapTiming,
-    ordered_custody_bulk_regime, reliable_data_ack_gap_timing,
+    OrderedCarrierCustodyMark, ReliableDataAckGapTiming, ordered_custody_bulk_regime,
+    ordered_custody_hold_until, reliable_data_ack_gap_timing,
     reliable_data_retransmission_interval,
 };
 #[cfg(test)]
@@ -2907,23 +2907,19 @@ impl ResponseStreamBinding {
                 reliable_data_retransmission_interval(Some(key.underlay), snapshot),
             )
         };
-        let until = match commands.carrier_custody(mark.instance)?.project(
+        let custody = commands.carrier_custody(mark.instance)?.project(
             claimed_at,
             mark.fifo_end,
             interval,
             now,
-        )? {
-            OrderedCarrierCustody::Delivered => {
-                claimed_at.checked_add(interval.saturating_mul(2))?
-            }
-            OrderedCarrierCustody::Progressing { lapses_at, .. }
-                if ordered_custody_bulk_regime(lane, waiting_source_bytes) =>
-            {
-                lapses_at
-            }
-            _ => return None,
-        };
-        (until > now).then_some(until)
+        )?;
+        ordered_custody_hold_until(
+            custody,
+            claimed_at,
+            interval,
+            ordered_custody_bulk_regime(lane, waiting_source_bytes),
+            now,
+        )
     }
 
     /// Current custody of the ordered carrier FIFO behind this live output.

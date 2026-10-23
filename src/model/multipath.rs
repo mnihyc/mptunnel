@@ -63,6 +63,13 @@ impl<I: Copy + Eq> LiveOwnerFallbackEpoch<I> {
     pub(crate) fn deadline(&self) -> Option<Instant> {
         self.deadline
     }
+
+    /// The owner's carrier custody holds this frontier until `until` (RFC
+    /// 15.2.4): the wake follows the hold. The next observation of the same
+    /// transaction restores the immutable fallback and asks custody again.
+    pub(crate) fn hold_until(&mut self, until: Instant) {
+        self.deadline = self.deadline.map(|deadline| deadline.max(until));
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

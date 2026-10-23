@@ -2831,7 +2831,6 @@ impl ResponseStreamBinding {
         &self,
         identity: ServerReinjectionOutputIdentity,
         mark: OrderedCarrierCustodyMark,
-        now: Instant,
     ) -> Option<crate::runtime::path::custody::CarrierCustody> {
         let outputs = self
             .outputs
@@ -2842,7 +2841,7 @@ impl ResponseStreamBinding {
                 && entry.incarnation == identity.incarnation
                 && entry.path_instance_id == mark.instance
         })?;
-        entry.commands.carrier_custody(mark.instance, now)
+        entry.commands.carrier_custody(mark.instance)
     }
 
     /// First uncopied prefix only; raw accepted debt survives expiry and detach.

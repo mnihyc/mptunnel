@@ -986,12 +986,9 @@ impl ReliablePathStreamHandle {
     pub(in crate::runtime) fn carrier_custody(
         &self,
         instance: crate::model::path::CarrierPathInstanceId,
-        now: std::time::Instant,
     ) -> Option<crate::runtime::path::custody::CarrierCustody> {
         match &self.output {
-            ReliablePathStreamOutput::Fixed(fixed) => {
-                fixed.commands().carrier_custody(instance, now)
-            }
+            ReliablePathStreamOutput::Fixed(fixed) => fixed.commands().carrier_custody(instance),
             ReliablePathStreamOutput::Switchable(_) => None,
         }
     }

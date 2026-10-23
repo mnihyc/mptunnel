@@ -1213,7 +1213,7 @@ impl RequestSenderService {
                         .iter()
                         .find(|remote| remote.instance() == owner)?
                         .stream
-                        .carrier_custody(mark.instance, observed_at)?
+                        .carrier_custody(mark.instance)?
                         .project(
                             timing.assignment_at,
                             mark.fifo_end,

@@ -163,7 +163,7 @@ impl NativeOperationCommitment {
         let now = Instant::now();
         let mut custody = self.custody.lock().expect("native FIFO custody");
         if let Some(native) = native {
-            custody.observe(native, now);
+            custody.observe(native);
         }
         custody.stage(frame, now);
     }
@@ -188,13 +188,13 @@ impl NativeOperationCommitment {
     }
 
     /// What the peer acknowledged of this FIFO, as carrier custody.
-    pub(in crate::runtime) fn carrier_custody(&self, now: Instant) -> Option<CarrierCustody> {
+    pub(in crate::runtime) fn carrier_custody(&self) -> Option<CarrierCustody> {
         let native = self.observer.custody().ok()?;
         Some(
             self.custody
                 .lock()
                 .expect("native FIFO custody")
-                .observe(native, now),
+                .observe(native),
         )
     }
 

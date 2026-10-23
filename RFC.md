@@ -5057,11 +5057,14 @@ The FIFO and its delivery account depend on the owner's carrier:
   Progress is the latest native acknowledgement of that stream's bytes (or the
   start of its busy period), the pace is the stream's own confirmed-prefix rate
   sampled over at least one minimum RTT, the native repair instant is the
-  latest loss the native stack declared on the stream, the minimum RTT is the
-  connection's, and a busy period is sustained after four minimum RTTs of
-  uninterrupted backlog. Confirmation is native receipt by the peer's QUIC
-  stack, not proof that the peer endpoint read the bytes; the Delivered
-  backstop below bounds a lagging reader.
+  latest loss the native stack declared on the stream, and the minimum RTT is
+  the connection's. A stream that pauses restarts no native window: the
+  congestion window and pacing belong to the connection, which the stream's
+  siblings keep busy. Its busy periods are therefore always sustained and its
+  pace carries across a pause; only its next pace sample restarts, so the
+  pause is not read as slow service. Confirmation is native receipt by the
+  peer's QUIC stack, not proof that the peer endpoint read the bytes; the
+  Delivered backstop below bounds a lagging reader.
 
 At evaluation, with the owner's current custody facts, the latest assignment
 claim instant `c`, the FIFO end `e`, the owner's recovery interval `R` (its RTO,

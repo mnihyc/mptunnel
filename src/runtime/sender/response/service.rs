@@ -583,17 +583,12 @@ impl ServerResponseSenderService {
             // owner has delivered or stalled. Credit-frontier repair keeps
             // its own fallback authority.
             let owner_custody = custody_mark.filter(|_| !credit_frontier).and_then(|mark| {
-                binding
-                    .output_carrier_custody(owner, mark, observed_at)?
-                    .project(
-                        timing.assignment_at,
-                        mark.fifo_end,
-                        reliable_data_retransmission_interval(
-                            Some(owner.key.underlay),
-                            owner_snapshot,
-                        ),
-                        observed_at,
-                    )
+                binding.output_carrier_custody(owner, mark)?.project(
+                    timing.assignment_at,
+                    mark.fifo_end,
+                    reliable_data_retransmission_interval(Some(owner.key.underlay), owner_snapshot),
+                    observed_at,
+                )
             });
             let deadline = match owner_custody.filter(|custody| {
                 ordered_custody_bulk_regime(lane, self.data_bytes())

@@ -105,11 +105,6 @@ impl CarrierCustody {
     }
 }
 
-/// Minimum RTTs of uninterrupted backlog before a native stream's busy period
-/// is sustained: the TCP peer service's four completed flight rounds, counted
-/// in base round trips because a native stream has no proof-token rounds.
-const NATIVE_SUSTAINED_BUSY_ROUNDS: u32 = 4;
-
 /// Payload custody of one exclusive native FIFO (a QUIC send stream).
 ///
 /// The writer stages StreamData payload as it enters the stream's next
@@ -117,6 +112,12 @@ const NATIVE_SUSTAINED_BUSY_ROUNDS: u32 = 4;
 /// acknowledgement of a transaction's end then confirms its payload prefix.
 /// Offsets differ between the two spaces (MPP framing and adapter headers
 /// are native bytes only); transactions are the exact correspondence.
+///
+/// Unlike a TCP carrier, a stream pausing restarts no native window: the
+/// congestion window and pacing belong to the connection, which the stream's
+/// siblings keep busy, and the stream's pace is its share of that service.
+/// Its busy periods are therefore sustained, and its pace carries across a
+/// pause; only the next pace sample restarts so it excludes the pause.
 #[derive(Debug, Default)]
 pub(in crate::runtime) struct NativeFifoCustody {
     /// StreamData payload in the writer's current, not yet written transaction.
@@ -177,20 +178,13 @@ impl NativeFifoCustody {
 
     fn begin_payload(&mut self, now: Instant) {
         if self.fifo_position() == self.delivered {
-            // An idle restart: native windows restart after idleness, so the
-            // previous busy period's pace does not project this one.
             self.busy_since = Some(now);
             self.sample_start = None;
-            self.pace_bps = 0.0;
         }
     }
 
     /// Applies one native observation and returns the stream's custody.
-    pub(in crate::runtime) fn observe(
-        &mut self,
-        native: SendStreamCustody,
-        now: Instant,
-    ) -> CarrierCustody {
+    pub(in crate::runtime) fn observe(&mut self, native: SendStreamCustody) -> CarrierCustody {
         let delivery = native.delivery;
         let before = self.delivered;
         while let Some(&(native_end, payload_end)) = self.written.front() {
@@ -219,12 +213,6 @@ impl NativeFifoCustody {
         if self.fifo_position() == self.delivered {
             self.busy_since = None;
         }
-        let sustained = self
-            .busy_since
-            .zip(min_rtt)
-            .is_some_and(|(since, min_rtt)| {
-                now.saturating_duration_since(since) >= min_rtt * NATIVE_SUSTAINED_BUSY_ROUNDS
-            });
         CarrierCustody {
             sent_bytes: self.fifo_position(),
             delivered_bytes: self.delivered,
@@ -233,7 +221,7 @@ impl NativeFifoCustody {
             pace_bps: self.pace_bps,
             min_rtt,
             native_repair_at: delivery.lost_at,
-            sustained,
+            sustained: true,
         }
     }
 }

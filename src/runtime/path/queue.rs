@@ -1370,7 +1370,6 @@ impl ReliablePathCommandSender {
     pub(in crate::runtime) fn carrier_custody(
         &self,
         instance: CarrierPathInstanceId,
-        now: std::time::Instant,
     ) -> Option<super::custody::CarrierCustody> {
         self.tcp_peer_service
             .borrow()
@@ -1378,7 +1377,7 @@ impl ReliablePathCommandSender {
             .map(|(_, _, custody)| custody)
             .or_else(|| {
                 self.native_commitment()
-                    .and_then(|commitment| commitment.carrier_custody(now))
+                    .and_then(|commitment| commitment.carrier_custody())
             })
     }
 

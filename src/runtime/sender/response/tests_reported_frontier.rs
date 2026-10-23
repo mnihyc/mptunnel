@@ -442,6 +442,88 @@ fn bulk_native_owner_custody_replaces_reorder_and_age_repair() {
 }
 
 #[test]
+fn queued_repair_holds_while_native_owner_custody_vouches() {
+    use crate::model::timing::OrderedCarrierCustodyMark;
+    use crate::runtime::path::native_commitment::tests::fixture as native_fixture;
+    use quinn::{SendStreamCustody, SendStreamDelivery, SendStreamProgress};
+    let mut fixture =
+        credit_frontier_fixture_with_owner(UnderlayProtocol::Udp, 8193, Duration::ZERO);
+    let (commitment, native) = native_fixture();
+    fixture.receivers[0]
+        .bind_native_commitment(commitment.clone())
+        .unwrap();
+    let owner_instance = fixture
+        .binding
+        .output_path_instance_for_test(CarrierPathKey {
+            underlay: UnderlayProtocol::Udp,
+            path_id: PathId(0),
+        })
+        .expect("QUIC owner output");
+    let range = OffsetRange {
+        start: 4096,
+        end: 8192,
+    };
+    let lane = TrafficClass::Throughput;
+    let hold = |now: Instant, waiting: usize| {
+        fixture
+            .binding
+            .custody_hold_until(range, lane, waiting, now)
+    };
+    let now = Instant::now() + Duration::from_millis(50);
+    assert_eq!(hold(now, 4096), None, "unmarked Originals keep the epochs");
+    let mut native_end = 0;
+    for frame in fixture.frames.iter() {
+        let Frame::StreamData { payload, .. } = frame else {
+            unreachable!()
+        };
+        native_end += payload.len() as u64 + 64;
+        native.publish(Ok(SendStreamProgress {
+            accepted_end: native_end,
+            first_unpacketized: native_end,
+        }));
+        commitment.record_written(std::slice::from_ref(frame));
+    }
+    fixture
+        .binding
+        .mark_original_custody_for_test(OrderedCarrierCustodyMark {
+            instance: owner_instance,
+            fifo_end: 8192,
+        });
+    let acknowledged = |acked_end: u64, acked_at: Instant| SendStreamCustody {
+        delivery: SendStreamDelivery {
+            accepted_end: native_end,
+            acked_end,
+            acked_at: Some(acked_at),
+            lost_at: None,
+        },
+        min_rtt: Duration::from_millis(10),
+    };
+    // The first Original is acknowledged natively; the second is in transit
+    // on a stream that keeps confirming.
+    native.publish_custody(acknowledged(4096 + 64, now - Duration::from_millis(1)));
+    let held = hold(now, 4096).expect("progressing bulk custody holds the frontier");
+    assert!(held > now);
+    assert_eq!(
+        hold(now, 0),
+        None,
+        "a completing transfer keeps the time-threshold race"
+    );
+    assert_eq!(
+        hold(held, 4096),
+        None,
+        "silence for a recovery interval lapses the hold"
+    );
+    native.publish_custody(acknowledged(native_end, now));
+    let delivered = hold(now, 0).expect("natively received bytes wait for their Data ACK");
+    assert!(delivered > now);
+    assert_eq!(
+        hold(delivered, 0),
+        None,
+        "a missing Data ACK still recovers"
+    );
+}
+
+#[test]
 fn model_trial_reported_frontier_response_partial_ack_and_stale_identity_revoke_apply() {
     for change in [
         "interior_ack",

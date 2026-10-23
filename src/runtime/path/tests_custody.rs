@@ -168,13 +168,14 @@ fn a_paused_stream_keeps_its_pace_and_restarts_its_sample() {
         "the connection kept serving siblings; the stream's share carries over"
     );
     assert!(custody.sustained);
-    // The next sample starts inside the new busy period: the pause is not
-    // counted as slow service.
+    // The pause is not counted as slow service.
     fifo.record_written(&[data(1000)], 101_100, restart);
     fifo.record_written(&[data(1000)], 102_200, restart);
     fifo.observe(native(101_100, Some(restart + ms(10))));
     let resumed = fifo.observe(native(102_200, Some(restart + ms(60))));
-    assert!((resumed.pace_bps - 1000.0 * 8.0 / 0.05).abs() < 1.0);
+    // Busy time runs from the restart, not from the previous confirmation:
+    // 2 kB over 60 ms of service.
+    assert!((resumed.pace_bps - 2000.0 * 8.0 / 0.06).abs() < 1.0);
 }
 
 #[test]

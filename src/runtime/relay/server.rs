@@ -1157,6 +1157,21 @@ fn enqueue_live_response_retained_frontier_reinjection(
         };
     };
     let scoring_range = scoring_frontier.range;
+    // The owner's carrier custody holds an in-transit frontier back from
+    // optional repair (RFC 15.2.4); the prepared repair owns any earlier copy.
+    if let Some(until) = binding.custody_hold_until(
+        scoring_range,
+        path_stream.current_lane(),
+        response_sender.data_bytes(),
+        observed_at,
+    ) {
+        return LiveResponseRetainedFrontierEnqueueOutcome {
+            frontier_limit: selection_limit,
+            blocked_frontier_offset: Some(frontier),
+            owner_fallback_deadline: Some(owner_recovery_deadline.max(until)),
+            ..LiveResponseRetainedFrontierEnqueueOutcome::default()
+        };
+    }
     let scoring_extent = flight_interval_bytes(scoring_range.start, scoring_range.end);
     let Some(scoring_frames) = exact_contiguous_retransmission_frames(send_stream, scoring_range)
     else {
@@ -1565,6 +1580,29 @@ fn evaluate_server_data_ack_reinjection(
         observation.and_then(|observation| observation.owner_completion),
         observed_at,
     );
+    // The owner's carrier custody holds an in-transit gap back from optional
+    // repair (RFC 15.2.4); the prepared repair owns any earlier copy, and this
+    // gap's wake follows the hold.
+    let custody_hold = match &path_stream.output {
+        ReliablePathStreamOutput::Switchable(binding) if candidate_gap_deadline.is_some() => {
+            first_proven_ack_gap(ranges).and_then(|(start, end)| {
+                binding.custody_hold_until(
+                    OffsetRange { start, end },
+                    relay_lane,
+                    response_sender.data_bytes(),
+                    observed_at,
+                )
+            })
+        }
+        _ => None,
+    };
+    let candidate_gap_deadline = match custody_hold {
+        Some(until) => {
+            progress.hold_until(until);
+            progress.next_reinjection_deadline()
+        }
+        None => candidate_gap_deadline,
+    };
     let measured_ready = candidate_gap_deadline.is_some_and(|deadline| observed_at >= deadline);
     let persistent_ready =
         progress.reinjection_ready(ranges, has_multipath_alternative, measured_ready)

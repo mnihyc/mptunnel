@@ -132,8 +132,8 @@ impl CarrierCustody {
 /// Unlike a TCP carrier, a stream pausing restarts no native window: the
 /// congestion window and pacing belong to the connection, which the stream's
 /// siblings keep busy, and the stream's pace is its share of that service.
-/// Its busy periods are therefore sustained, and its pace carries across a
-/// pause; only the next pace sample restarts so it excludes the pause.
+/// Its busy periods are therefore sustained, and its pace is measured over
+/// busy time only: a pause neither resets it nor counts as slow service.
 #[derive(Debug, Default)]
 pub(in crate::runtime) struct NativeFifoCustody {
     /// StreamData payload in the writer's current, not yet written transaction.
@@ -146,8 +146,11 @@ pub(in crate::runtime) struct NativeFifoCustody {
     delivered: u64,
     /// Start of the current busy period (payload outstanding).
     busy_since: Option<Instant>,
-    /// Start of the current delivery-rate sample: (payload delivered, instant).
-    sample_start: Option<(u64, Instant)>,
+    /// Latest confirmed progress.
+    progress_at: Option<Instant>,
+    /// Confirmed payload and busy time since the last pace sample.
+    sample_bytes: u64,
+    sample_busy: Duration,
     pace_bps: f64,
 }
 
@@ -195,7 +198,6 @@ impl NativeFifoCustody {
     fn begin_payload(&mut self, now: Instant) {
         if self.fifo_position() == self.delivered {
             self.busy_since = Some(now);
-            self.sample_start = None;
         }
     }
 
@@ -214,17 +216,20 @@ impl NativeFifoCustody {
         if self.delivered > before
             && let Some(acked_at) = delivery.acked_at
         {
-            match self.sample_start {
-                Some((start, at)) => {
-                    let elapsed = acked_at.saturating_duration_since(at);
-                    if min_rtt.is_some_and(|min_rtt| elapsed >= min_rtt) {
-                        self.pace_bps =
-                            (self.delivered - start) as f64 * 8.0 / elapsed.as_secs_f64();
-                        self.sample_start = Some((self.delivered, acked_at));
-                    }
+            // Busy time since the previous confirmation, or since this busy
+            // period began when the stream paused in between.
+            if let Some(since) = self.progress_at.max(self.busy_since)
+                && acked_at > since
+            {
+                self.sample_bytes += self.delivered - before;
+                self.sample_busy += acked_at - since;
+                if min_rtt.is_some_and(|min_rtt| self.sample_busy >= min_rtt) {
+                    self.pace_bps = self.sample_bytes as f64 * 8.0 / self.sample_busy.as_secs_f64();
+                    self.sample_bytes = 0;
+                    self.sample_busy = Duration::ZERO;
                 }
-                None => self.sample_start = Some((self.delivered, acked_at)),
             }
+            self.progress_at = self.progress_at.max(Some(acked_at));
         }
         if self.fifo_position() == self.delivered {
             self.busy_since = None;

@@ -591,6 +591,14 @@ impl ReliableAckGapReinjectionProgress {
         self.candidate_deadline
     }
 
+    /// The owner's carrier custody holds the gap until `until` (RFC 15.2.4):
+    /// no repair is due before then, and the retained wake follows the hold.
+    /// The next observation re-derives both clocks from the assignment.
+    pub(in crate::runtime) fn hold_until(&mut self, until: Instant) {
+        self.candidate_deadline = Some(self.candidate_deadline.map_or(until, |at| at.max(until)));
+        self.fallback_at = self.fallback_at.map(|at| at.max(until));
+    }
+
     pub(in crate::runtime) fn original_owner_recovery_deadline(&self) -> Option<Instant> {
         self.fallback_at
     }

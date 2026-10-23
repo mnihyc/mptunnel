@@ -20,7 +20,8 @@ use crate::model::requalification::StreamPathQualification;
 use crate::model::response::CarrierPathFlightDebt;
 use crate::model::revision::StateRevision;
 use crate::model::timing::{
-    OrderedCarrierCustodyMark, ReliableDataAckGapTiming, reliable_data_ack_gap_timing,
+    OrderedCarrierCustody, OrderedCarrierCustodyMark, ReliableDataAckGapTiming,
+    ordered_custody_bulk_regime, reliable_data_ack_gap_timing,
     reliable_data_retransmission_interval,
 };
 #[cfg(test)]
@@ -2842,6 +2843,87 @@ impl ResponseStreamBinding {
                 && entry.path_instance_id == mark.instance
         })?;
         entry.commands.carrier_custody(mark.instance)
+    }
+
+    /// Until when the ordered owner's custody holds `range` back from
+    /// optional repair (RFC 15.2.4): Delivered bytes until one more recovery
+    /// interval after the owner's fallback, a Progressing FIFO in the bulk
+    /// regime until custody lapses. `None` leaves the time-threshold epochs.
+    /// Every Original overlapping `range` must carry a mark on one instance.
+    pub(in crate::runtime) fn custody_hold_until(
+        &self,
+        range: OffsetRange,
+        lane: TrafficClass,
+        waiting_source_bytes: usize,
+        now: Instant,
+    ) -> Option<Instant> {
+        if range.is_empty() {
+            return None;
+        }
+        let (commands, mark, claimed_at, interval) = {
+            let outputs = self
+                .outputs
+                .lock()
+                .expect("server reliable stream binding lock");
+            let flights = self
+                .flights
+                .lock()
+                .expect("server reliable stream flight lock");
+            let mut owner = None::<(CarrierPathKey, u64)>;
+            let mut mark = None::<OrderedCarrierCustodyMark>;
+            let mut claimed_at = None::<Instant>;
+            for (_, entries) in flights.range(..range.end) {
+                for flight in entries.iter().filter(|flight| {
+                    flight.kind.is_original_transmission() && flight.end > range.start
+                }) {
+                    let flight_mark = flight.owner_custody?;
+                    let flight_owner = (flight.key, flight.output_incarnation);
+                    if owner.is_some_and(|owner| owner != flight_owner)
+                        || mark.is_some_and(|mark| mark.instance != flight_mark.instance)
+                    {
+                        return None;
+                    }
+                    owner = Some(flight_owner);
+                    mark = Some(OrderedCarrierCustodyMark {
+                        instance: flight_mark.instance,
+                        fifo_end: mark.map_or(flight_mark.fifo_end, |mark| {
+                            mark.fifo_end.max(flight_mark.fifo_end)
+                        }),
+                    });
+                    claimed_at = claimed_at.max(Some(flight.sent_at));
+                }
+            }
+            let ((key, incarnation), mark) = owner.zip(mark)?;
+            let entry = outputs.entries.iter().find(|entry| {
+                entry.key == key
+                    && entry.incarnation == incarnation
+                    && entry.path_instance_id == mark.instance
+            })?;
+            let snapshot = outputs.snapshot_for_instance(key, incarnation, lane, self.mux_limits);
+            (
+                entry.commands.clone(),
+                mark,
+                claimed_at?,
+                reliable_data_retransmission_interval(Some(key.underlay), snapshot),
+            )
+        };
+        let until = match commands.carrier_custody(mark.instance)?.project(
+            claimed_at,
+            mark.fifo_end,
+            interval,
+            now,
+        )? {
+            OrderedCarrierCustody::Delivered => {
+                claimed_at.checked_add(interval.saturating_mul(2))?
+            }
+            OrderedCarrierCustody::Progressing { lapses_at, .. }
+                if ordered_custody_bulk_regime(lane, waiting_source_bytes) =>
+            {
+                lapses_at
+            }
+            _ => return None,
+        };
+        (until > now).then_some(until)
     }
 
     /// Current custody of the ordered carrier FIFO behind this live output.

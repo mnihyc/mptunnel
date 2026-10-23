@@ -1228,12 +1228,32 @@ impl RequestSenderService {
                 ordered_custody_bulk_regime(lane, sender_queue.data_bytes())
                     || !matches!(custody, OrderedCarrierCustody::Progressing { .. })
             }) {
-                Some(custody) => timing.custody_deadline(
-                    model.reinjection_completion,
-                    custody,
-                    proven,
-                    observed_at,
-                ),
+                Some(custody) => {
+                    // An ordered alternate queues the copy behind its own FIFO,
+                    // as the owner's projection does: compare like with like.
+                    let completion = match (custody, model.reinjection_target) {
+                        (OrderedCarrierCustody::Progressing { .. }, Some((target, _))) => remotes
+                            .paths
+                            .iter()
+                            .find(|remote| remote.instance() == target.instance)
+                            .and_then(|remote| {
+                                remote
+                                    .stream
+                                    .carrier_custody(target.instance.path_instance_id)
+                            })
+                            .and_then(|fifo| {
+                                fifo.append_completion(flight_interval_bytes(
+                                    scored.start,
+                                    scored.end,
+                                ) as u64)
+                            })
+                            .zip(model.reinjection_completion)
+                            .map(|(fifo, eta)| fifo.max(eta))
+                            .or(model.reinjection_completion),
+                        _ => model.reinjection_completion,
+                    };
+                    timing.custody_deadline(completion, custody, proven, observed_at)
+                }
                 None if proven && !credit_frontier => timing
                     .target_deadline(
                         model.reinjection_completion,

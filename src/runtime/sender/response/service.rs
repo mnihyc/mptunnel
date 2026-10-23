@@ -594,7 +594,28 @@ impl ServerResponseSenderService {
                 ordered_custody_bulk_regime(lane, self.data_bytes())
                     || !matches!(custody, OrderedCarrierCustody::Progressing { .. })
             }) {
-                Some(custody) => timing.custody_deadline(completion, custody, proven, observed_at),
+                Some(custody) => {
+                    // An ordered alternate queues the copy behind its own FIFO,
+                    // as the owner's projection does: compare like with like.
+                    let completion = match (custody, target.as_ref()) {
+                        (OrderedCarrierCustody::Progressing { .. }, Some(target)) => binding
+                            .output_fifo_custody(ServerReinjectionOutputIdentity {
+                                key: target.observation.key,
+                                incarnation: target.observation.incarnation,
+                            })
+                            .and_then(|fifo| {
+                                fifo.append_completion(flight_interval_bytes(
+                                    scored.start,
+                                    scored.end,
+                                ) as u64)
+                            })
+                            .zip(completion)
+                            .map(|(fifo, eta)| fifo.max(eta))
+                            .or(completion),
+                        _ => completion,
+                    };
+                    timing.custody_deadline(completion, custody, proven, observed_at)
+                }
                 None if proven && !credit_frontier => timing
                     .target_deadline(completion, owner_completion, observed_at)
                     .unwrap_or(timing.fallback_at),

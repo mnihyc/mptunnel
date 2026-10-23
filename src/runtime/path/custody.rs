@@ -44,6 +44,22 @@ impl CarrierCustody {
         self.sent_bytes.saturating_sub(self.delivered_bytes)
     }
 
+    /// Completion of `bytes` appended to this FIFO now: behind every byte it
+    /// already holds, at its pace, and never sooner than one base round trip.
+    /// `None` before the first pace sample.
+    pub(in crate::runtime) fn append_completion(self, bytes: u64) -> Option<Duration> {
+        let min_rtt = self.min_rtt?;
+        if self.pace_bps <= 0.0 {
+            return None;
+        }
+        let ahead = self.outstanding_bytes().saturating_add(bytes);
+        Some(
+            Duration::try_from_secs_f64(ahead as f64 * 8.0 / self.pace_bps)
+                .ok()?
+                .max(min_rtt),
+        )
+    }
+
     /// Projects an Original claimed at `claimed_at` whose bytes end at FIFO
     /// position `fifo_end`. `interval` is the carrier's recovery interval
     /// (RFC 6298 RTO over its peer-prefix timing, or the QUIC PTO): silence

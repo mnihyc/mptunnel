@@ -176,3 +176,23 @@ fn a_paused_stream_keeps_its_pace_and_restarts_its_sample() {
     let resumed = fifo.observe(native(102_200, Some(restart + ms(60))));
     assert!((resumed.pace_bps - 1000.0 * 8.0 / 0.05).abs() < 1.0);
 }
+
+#[test]
+fn an_appended_copy_completes_behind_its_fifo() {
+    let start = Instant::now();
+    let mut fifo = NativeFifoCustody::default();
+    for index in 1..=10u64 {
+        fifo.record_written(&[data(10_000)], index * 10_000, start);
+    }
+    fifo.observe(native(10_000, Some(start)));
+    let custody = fifo.observe(native(60_000, Some(start + ms(100))));
+    // 50 kB per 100 ms = 4 Mbit/s with 40 kB still outstanding.
+    let copy = custody.append_completion(10_000).expect("paced FIFO");
+    assert!((copy.as_secs_f64() - 0.1).abs() < 1e-6, "{copy:?}");
+    assert_eq!(
+        custody.append_completion(0).map(|at| at >= ms(40)),
+        Some(true),
+        "never sooner than one base round trip"
+    );
+    assert_eq!(CarrierCustody::default().append_completion(1), None);
+}

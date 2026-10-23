@@ -2844,6 +2844,22 @@ impl ResponseStreamBinding {
         entry.commands.carrier_custody(mark.instance)
     }
 
+    /// Current custody of the ordered carrier FIFO behind this live output.
+    pub(in crate::runtime) fn output_fifo_custody(
+        &self,
+        identity: ServerReinjectionOutputIdentity,
+    ) -> Option<crate::runtime::path::custody::CarrierCustody> {
+        let outputs = self
+            .outputs
+            .lock()
+            .expect("server reliable stream binding lock");
+        let entry = outputs
+            .entries
+            .iter()
+            .find(|entry| entry.key == identity.key && entry.incarnation == identity.incarnation)?;
+        entry.commands.carrier_custody(entry.path_instance_id)
+    }
+
     /// First uncopied prefix only; raw accepted debt survives expiry and detach.
     pub(in crate::runtime) fn uncopied_completion_prefix(
         &self,

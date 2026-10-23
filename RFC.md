@@ -5090,7 +5090,10 @@ or its PTO for QUIC) and the current instant `now`:
 Progressing custody owns the decision only in a stream's bulk regime: the
 sustained-bulk lane (`Throughput`) with fresh source waiting, where a copy
 displaces that stream's own data. There a candidate is offered at its epoch
-only when the alternate's current completion beats the owner projection;
+only when the alternate's current completion beats the owner projection. An
+ordered alternate with custody facts completes the copy no sooner than its own
+projection of it, appended behind every byte that FIFO already holds, at its
+pace, so the owner and the alternate are compared alike;
 otherwise the sender re-evaluates when continued silence would let the
 alternate win, or when custody lapses. Interactive or completing transfers keep
 the epochs above, except that Delivered and Stalled still apply.

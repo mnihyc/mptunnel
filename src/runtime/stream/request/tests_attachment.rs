@@ -1138,7 +1138,7 @@ async fn request_membership_serializes_same_key_replacement() {
     let (overlap, _overlap_frames, _overlap_receivers) = opened_stream_at(stream_id, 0);
     assert_eq!(
         remotes
-            .try_attach_candidate(overlap)
+            .try_attach_candidate(overlap, false)
             .expect("attachment identity remains available"),
         ReliableRelayAttachOutcome::RejectedDuplicate,
         "one current attachment already owns the stable request path key",
@@ -1149,7 +1149,7 @@ async fn request_membership_serializes_same_key_replacement() {
     let (replacement, _replacement_frames, _replacement_receivers) = opened_stream_at(stream_id, 0);
     assert_eq!(
         remotes
-            .try_attach_candidate(replacement)
+            .try_attach_candidate(replacement, false)
             .expect("attachment identity remains available"),
         ReliableRelayAttachOutcome::Attached,
         "serialized predecessor removal makes the stable key vacant",
@@ -1170,7 +1170,7 @@ async fn attachment_identity_exhaustion_fails_before_request_membership_publicat
     let (last, _last_frames, _last_receivers) = opened_stream_at(stream_id, 1);
     assert_eq!(
         remotes
-            .try_attach_candidate(last)
+            .try_attach_candidate(last, false)
             .expect("MAX remains one valid exact identity"),
         ReliableRelayAttachOutcome::Attached,
     );
@@ -1181,7 +1181,7 @@ async fn attachment_identity_exhaustion_fails_before_request_membership_publicat
     let generation_before = remotes.membership_generation();
     let (rejected, _rejected_frames, mut rejected_receivers) = opened_stream_at(stream_id, 2);
     assert!(matches!(
-        remotes.try_attach_candidate(rejected),
+        remotes.try_attach_candidate(rejected, false),
         Err(RuntimeError::ExactIdentityExhausted),
     ));
     assert_eq!(remotes.path_instances(), paths_before);
@@ -1202,7 +1202,7 @@ async fn attachment_identity_exhaustion_fails_before_request_membership_publicat
 
     let (repeated, _repeated_frames, _repeated_receivers) = opened_stream_at(stream_id, 3);
     assert!(matches!(
-        remotes.try_attach_candidate(repeated),
+        remotes.try_attach_candidate(repeated, false),
         Err(RuntimeError::ExactIdentityExhausted),
     ));
     assert_eq!(remotes.path_instances(), paths_before);

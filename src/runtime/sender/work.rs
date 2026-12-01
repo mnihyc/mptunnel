@@ -97,6 +97,7 @@ pub(in crate::runtime) struct ServerBoundReinjectionBatch {
 pub(in crate::runtime) enum RelaySendCause {
     StreamData,
     StreamFin,
+    StreamFinReplay(Option<RelayPathInstance>),
     AckGapReinjection,
     PersistentAckGapReinjection,
     PersistentClientAckGapReinjection(PersistentClientAckGapBatch),
@@ -122,6 +123,7 @@ impl RelaySendCause {
         match self {
             Self::StreamData => "stream_data",
             Self::StreamFin => "stream_fin",
+            Self::StreamFinReplay(_) => "stream_fin_replay",
             Self::AckGapReinjection => "ack_gap_reinjection",
             Self::PersistentAckGapReinjection
             | Self::PersistentClientAckGapReinjection(_)
@@ -137,6 +139,10 @@ impl RelaySendCause {
             | Self::ClientStalePathReinjection { .. }
             | Self::StaleResponsePathReinjection(_) => "stale_path_reinjection",
         }
+    }
+
+    pub(in crate::runtime::sender) fn is_stream_fin(self) -> bool {
+        matches!(self, Self::StreamFin | Self::StreamFinReplay(_))
     }
 
     pub(in crate::runtime::sender) fn is_reinjection(self) -> bool {

@@ -886,10 +886,11 @@ async fn retired_attachment_discards_old_fin_data_and_fresh_attach_replays_fin()
         .expect("queue replacement FIN through the attachment helper");
     assert_eq!(
         remotes
-            .try_attach_candidate(fresh)
+            .try_attach_candidate(fresh, true)
             .expect("replacement attachment identity"),
         ReliableRelayAttachOutcome::Attached
     );
+    assert_eq!(remotes.first_fin_output, Some(remotes.paths[0].instance()));
 
     let replay = try_recv_reliable_path_priority_command(&mut receivers)
         .expect("replacement attachment must replay the terminal FIN");

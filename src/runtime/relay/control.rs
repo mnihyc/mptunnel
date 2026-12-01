@@ -3021,7 +3021,7 @@ where
                             stream_id,
                             final_offset: send_stream.next_offset(),
                         },
-                        RelaySendCause::StreamFin,
+                        RelaySendCause::StreamFinReplay(state.endpoint.peer_stream_ingress),
                     )
                 {
                     Ok(_) => {
@@ -3966,6 +3966,7 @@ where
                                     Ok(ready) => ready,
                                     Err(err) => break Err(err),
                                 };
+                                state.endpoint.peer_stream_ingress = Some(instance);
                                 if !state.endpoint.remote_open {
                                     // A matching replay may request cumulative
                                     // feedback, but cannot recreate shutdown work.
@@ -4009,6 +4010,7 @@ where
                             } if received_stream_id == stream_id
                                 && stream_data_range_already_delivered(&recv_stream, offset, payload.len()) =>
                             {
+                                state.endpoint.peer_stream_ingress = Some(instance);
                                 let mut product_guard = request_product.lock();
                                 let product = &mut *product_guard;
                                 let (sender, remotes) = (&mut product.sender, &mut product.remotes);

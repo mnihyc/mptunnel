@@ -227,7 +227,8 @@ impl ReliableRelayAttachPlan {
                     send_request_attach_control_frames(opened.stream(), self.final_offset);
                 match attach_control_result {
                     Ok(()) => {
-                        let attach_outcome = remotes.try_attach_candidate(opened)?;
+                        let attach_outcome =
+                            remotes.try_attach_candidate(opened, self.final_offset.is_some())?;
                         match attach_outcome {
                             ReliableRelayAttachOutcome::Attached => {
                                 if let Some(ordinal) = startup_ordinal {

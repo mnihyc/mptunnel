@@ -41,6 +41,8 @@ pub(super) struct ClientRelayEndpointState {
     pub(super) pending_local_fin: bool,
     pub(super) local_fin_sent: bool,
     pub(super) terminal_fin_replayed: bool,
+    /// Exact attachment on which this stream last accepted peer data or FIN.
+    pub(super) peer_stream_ingress: Option<RelayPathInstance>,
     pub(super) pending_remote_fin_offset: Option<u64>,
 }
 
@@ -210,6 +212,7 @@ impl ClientRelayState {
                 pending_local_fin: false,
                 local_fin_sent: false,
                 terminal_fin_replayed: false,
+                peer_stream_ingress: None,
                 pending_remote_fin_offset: None,
             },
             progress: ClientRelayProgressState {
@@ -331,6 +334,7 @@ pub(super) fn apply_client_stream_data_state(
     let outcome = recv_stream
         .receive_data(offset, payload)
         .map_err(RuntimeError::Stream)?;
+    state.endpoint.peer_stream_ingress = Some(instance);
     #[cfg(feature = "lab-diagnostics")]
     {
         let frontier_after = recv_stream.next_offset();

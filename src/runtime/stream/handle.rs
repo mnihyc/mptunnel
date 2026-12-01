@@ -1951,6 +1951,14 @@ impl ReliablePathStreamOutput {
         }
     }
 
+    pub(in crate::runtime) fn can_enqueue_stream_ordered_now(&self, lane: TrafficClass) -> bool {
+        match self {
+            Self::Fixed(fixed) => fixed.commands().can_enqueue_stream_ordered_frame_now(lane),
+            Self::Switchable(_) => false,
+        }
+    }
+
+    #[cfg(test)]
     pub(in crate::runtime) fn can_enqueue_lane_now(&self, lane: TrafficClass) -> bool {
         match self {
             Self::Fixed(fixed) => fixed.commands().can_enqueue_lane_now(lane),

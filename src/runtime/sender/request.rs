@@ -2178,6 +2178,9 @@ impl RequestSenderService {
             reinjection_queue,
         )?;
         let path_key = instance.key;
+        if matches!(cause, RelaySendCause::StreamFin) {
+            remotes.first_fin_output.get_or_insert(instance);
+        }
         self.record_decision(path_key, payload_bytes, &sent_frame, cause);
         Ok(RelaySendOutcome {
             path_key,
@@ -2266,7 +2269,7 @@ impl RequestSenderService {
                 }
                 return Err(RuntimeError::SenderServiceBlocked);
             }
-            let (lane, emit_mode) = if matches!(cause, RelaySendCause::StreamFin) {
+            let (lane, emit_mode) = if cause.is_stream_fin() {
                 (
                     remotes.paths[position].stream.lane,
                     CarrierEmitMode::StreamOrdered,

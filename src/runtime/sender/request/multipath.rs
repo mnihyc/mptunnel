@@ -558,8 +558,10 @@ fn relay_path_can_enqueue_frame_for_cause_now(
     frame: &Frame,
     cause: RelaySendCause,
 ) -> bool {
-    if matches!(cause, RelaySendCause::StreamFin) {
-        path.stream.output.can_enqueue_lane_now(path.stream.lane)
+    if cause.is_stream_fin() {
+        path.stream
+            .output
+            .can_enqueue_stream_ordered_now(path.stream.lane)
     } else if cause.is_reinjection() {
         path.stream.can_enqueue_reinjection_frame_now(frame)
     } else {
@@ -4308,13 +4310,47 @@ impl RequestMultipathController {
         let can_enqueue = |path: &ReliableRelayRemotePath| {
             relay_path_can_enqueue_frame_for_cause_now(path, frame, cause)
         };
+        // The first FIN already covers its output. Follow the response-side
+        // replay rule within the normal schedulable and primary/backup pool:
+        // prefer a distinct live attachment the peer uses, then any other,
+        // then the original carrier. A retired incarnation cannot steer it.
+        let terminal_preference =
+            |path: &ReliableRelayRemotePath, peer: Option<RelayPathInstance>| {
+                let instance = Some(path.instance());
+                let placement = if instance == remotes.first_fin_output {
+                    2
+                } else if instance == peer {
+                    0
+                } else {
+                    1
+                };
+                let snapshot = path_snapshot(path);
+                let schedulable = snapshot.is_some_and(|s| scheduler::path_is_schedulable(s, lane));
+                let backup = snapshot.is_some_and(scheduler::path_is_backup);
+                (!schedulable, backup, placement)
+            };
+        let terminal_tier = if let RelaySendCause::StreamFinReplay(peer) = cause {
+            remotes
+                .paths
+                .iter()
+                .filter(|path| ordinary_path_allowed(path) && can_enqueue(path))
+                .map(|path| terminal_preference(path, peer))
+                .min()
+                .map(|tier| (peer, tier))
+        } else {
+            None
+        };
+        let frame_path_allowed = |path: &ReliableRelayRemotePath| {
+            ordinary_path_allowed(path)
+                && terminal_tier.is_none_or(|(peer, tier)| terminal_preference(path, peer) == tier)
+        };
         let choose = |allow_backup: bool, prefer_avoiding: bool| {
             remotes
                 .paths
                 .iter()
                 .enumerate()
                 .filter(|(_, path)| !prefer_avoiding || !avoid_instances.contains(&path.instance()))
-                .filter(|(_, path)| ordinary_path_allowed(path))
+                .filter(|(_, path)| frame_path_allowed(path))
                 .filter(|(_, path)| can_enqueue(path))
                 .filter_map(|(position, path)| {
                     let snapshot = path_snapshot(path)?;
@@ -4354,7 +4390,7 @@ impl RequestMultipathController {
                 .paths
                 .iter()
                 .enumerate()
-                .filter(|(_, path)| ordinary_path_allowed(path))
+                .filter(|(_, path)| frame_path_allowed(path))
                 .filter(|(_, path)| can_enqueue(path))
                 .filter(|(_, path)| !prefer_avoiding || !avoid_instances.contains(&path.instance()))
                 .filter(|(_, path)| {

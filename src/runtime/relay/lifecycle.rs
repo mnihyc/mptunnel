@@ -402,7 +402,7 @@ pub(super) fn try_handle_additional_path_open_result(
                 );
                 return Ok(None);
             }
-            match remotes.try_attach_candidate(opened)? {
+            match remotes.try_attach_candidate(opened, resend_fin)? {
                 ReliableRelayAttachOutcome::Attached => {
                     // Demand may change while the open future is pending.
                     // Attachment commits to the stream owner's current output

@@ -5675,6 +5675,100 @@ async fn requalification_skips_draining_and_full_stale_attachments() {
 }
 
 #[tokio::test]
+async fn request_fin_replay_follows_exact_peer_else_distinct_live_output() {
+    let context = client_test_context_with_paths(&[
+        "tcp://127.0.0.1:10251",
+        "tcp://127.0.0.1:10252",
+        "tcp://127.0.0.1:10253",
+    ]);
+    let stream_id = StreamId(183);
+    let fin = Frame::StreamFin {
+        stream_id,
+        final_offset: 2048,
+    };
+    let (a_commands, mut a_output) = reliable_path_command_channels(8);
+    let (mut remotes, _input) = ReliableRelayRemoteSet::new(
+        opened_test_relay_stream(stream_id, 0, a_commands.clone()),
+        8,
+    );
+    consume_client_path_proof_for_test(&mut a_output);
+    let a = remotes.paths[0].instance();
+    seed_client_bulk_evidence_for_test(&context, a);
+    let mut sender = super::super::RequestSenderService::new(stream_id);
+    sender
+        .send_control_frame(
+            &context,
+            &mut remotes,
+            fin.clone(),
+            RelaySendCause::StreamFin,
+        )
+        .unwrap();
+    assert_eq!(remotes.first_fin_output, Some(a));
+    assert!(matches!(try_recv_reliable_path_command(&mut a_output),
+                     Some(ReliablePathCommand::SendFrame(frame)) if frame==fin));
+
+    let (b_commands, mut b_output) = reliable_path_command_channels(8);
+    remotes.attach_candidate(opened_test_relay_stream(stream_id, 1, b_commands));
+    consume_client_path_proof_for_test(&mut b_output);
+    let b = remotes.paths[1].instance();
+    seed_client_bulk_evidence_for_test(&context, b);
+    sender
+        .send_control_frame(
+            &context,
+            &mut remotes,
+            fin.clone(),
+            RelaySendCause::StreamFinReplay(None),
+        )
+        .unwrap();
+    assert!(matches!(try_recv_reliable_path_command(&mut b_output),
+                     Some(ReliablePathCommand::SendFrame(frame)) if frame==fin));
+    sender
+        .send_control_frame(
+            &context,
+            &mut remotes,
+            fin.clone(),
+            RelaySendCause::StreamFinReplay(Some(a)),
+        )
+        .unwrap();
+    assert!(matches!(try_recv_reliable_path_command(&mut b_output),
+                     Some(ReliablePathCommand::SendFrame(frame)) if frame==fin));
+
+    let (c_commands, mut c_output) = reliable_path_command_channels(8);
+    remotes.attach_candidate(opened_test_relay_stream(stream_id, 2, c_commands.clone()));
+    consume_client_path_proof_for_test(&mut c_output);
+    let c = remotes.paths[2].instance();
+    seed_client_bulk_evidence_for_test(&context, c);
+    sender
+        .send_control_frame(
+            &context,
+            &mut remotes,
+            fin.clone(),
+            RelaySendCause::StreamFinReplay(Some(c)),
+        )
+        .unwrap();
+    assert!(matches!(try_recv_reliable_path_command(&mut c_output),
+                     Some(ReliablePathCommand::SendFrame(frame)) if frame==fin));
+
+    // The latency queue still has room, but the FIN must reserve the ordered queue.
+    while c_commands
+        .try_enqueue_stream_ordered_frame(data_frame(stream_id, 0, 64), TrafficClass::Latency)
+        .is_ok()
+    {}
+    assert!(c_commands.can_enqueue_lane_now(TrafficClass::Latency));
+    sender
+        .send_control_frame(
+            &context,
+            &mut remotes,
+            fin.clone(),
+            RelaySendCause::StreamFinReplay(Some(c)),
+        )
+        .unwrap();
+    assert!(matches!(try_recv_reliable_path_command(&mut b_output),
+                     Some(ReliablePathCommand::SendFrame(frame)) if frame==fin));
+    assert_eq!(remotes.first_fin_output, Some(a));
+}
+
+#[tokio::test]
 async fn stale_survivor_can_finish_after_fresh_attachment_is_removed() {
     let context =
         client_test_context_with_paths(&["tcp://127.0.0.1:10251", "tcp://127.0.0.1:10252"]);
@@ -5708,7 +5802,12 @@ async fn stale_survivor_can_finish_after_fresh_attachment_is_removed() {
         final_offset: 4096,
     };
     sender
-        .send_control_frame(&context, &mut remotes, fin, RelaySendCause::StreamFin)
+        .send_control_frame(
+            &context,
+            &mut remotes,
+            fin.clone(),
+            RelaySendCause::StreamFin,
+        )
         .expect("stale payload evidence must not manufacture a session close at FIN");
     assert!(sender.request_path_is_stale(survivor));
     assert!(remotes.contains_path_instance(survivor));
@@ -5718,6 +5817,20 @@ async fn stale_survivor_can_finish_after_fresh_attachment_is_removed() {
             stream_id: actual, final_offset: 4096,
         })) if actual == stream_id
     ));
+    sender
+        .send_control_frame(
+            &context,
+            &mut remotes,
+            fin.clone(),
+            RelaySendCause::StreamFinReplay(Some(removed)),
+        )
+        .unwrap();
+    assert!(
+        matches!(try_recv_reliable_path_command(&mut first_receivers),
+                     Some(ReliablePathCommand::SendFrame(frame)) if frame==fin)
+    );
+    assert_eq!(remotes.first_fin_output, Some(survivor));
+    assert!(sender.request_path_is_stale(survivor));
 }
 
 #[tokio::test]

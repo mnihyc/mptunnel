@@ -1865,12 +1865,14 @@ final offset. Otherwise FIN remains pending until contiguous delivery reaches
 it. Matching duplicate FINs are idempotent.
 
 An endpoint that repeats its terminal FIN, for example once after its send
-queue drains, SHOULD send the repeat on the attachment where the peer's latest
-stream data, FIN or attachment arrived, the one the peer demonstrably still
-reads, and otherwise on a live attachment other than the one that carried the
-first FIN. The peer may already have retired that first attachment, such as
-the loser of an initial-open race, and discarded the frames in flight on it.
-With one live attachment the repeat uses it.
+queue drains, SHOULD use a different live attachment within its ordinary
+eligible primary or backup pool. Among these outputs, prefer the attachment
+on which the peer's latest stream data, FIN or attachment request arrived.
+The first FIN already covers its own attachment. The peer may have retired
+that attachment, such as the loser of an initial-open race, or its ordered
+carrier may still be delivering earlier work. With a single admissible
+attachment the repeat uses it. Both transmissions declare the same final
+offset over their respective ordered carrier lanes.
 
 `STREAM_DETACH(stream_id)` removes only the attachment on the carrier carrying
 the frame. It also refuses a pending `OPEN_STREAM` on that carrier without

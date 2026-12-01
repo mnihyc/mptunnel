@@ -928,6 +928,8 @@ pub(in crate::runtime) struct ReliableRelayRemoteSet {
     /// Next exact attachment incarnation, or permanent exhaustion after MAX.
     next_instance_id: Option<u64>,
     membership_generation: u64,
+    /// Receipt of the first committed request FIN, including one admitted at attachment time.
+    pub(in crate::runtime) first_fin_output: Option<RelayPathInstance>,
     desired_feedback: StreamFeedbackState,
     #[cfg(feature = "lab-diagnostics")]
     feedback_diagnostic_scope: Option<(crate::protocol::SessionId, StreamId)>,
@@ -1077,6 +1079,7 @@ impl ReliableRelayRemoteSet {
             credit: credit.clone(),
             next_instance_id: Some(0),
             membership_generation: 0,
+            first_fin_output: None,
             desired_feedback: StreamFeedbackState::default(),
             #[cfg(feature = "lab-diagnostics")]
             feedback_diagnostic_scope: None,
@@ -1646,8 +1649,20 @@ impl ReliableRelayRemoteSet {
     pub(in crate::runtime) fn try_attach_candidate(
         &mut self,
         opened: OpenedRemoteStream,
+        fin_admitted: bool,
     ) -> Result<ReliableRelayAttachOutcome, RuntimeError> {
-        self.attach_opened(opened)
+        let key = RelayPathKey {
+            underlay: opened.stream().underlay,
+            index: opened.path_index(),
+        };
+        let outcome = self.attach_opened(opened)?;
+        if fin_admitted
+            && outcome == ReliableRelayAttachOutcome::Attached
+            && self.first_fin_output.is_none()
+        {
+            self.first_fin_output = self.path_instance_for_key(key);
+        }
+        Ok(outcome)
     }
 
     fn attach_opened(

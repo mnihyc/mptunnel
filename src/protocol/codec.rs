@@ -123,9 +123,8 @@ pub fn encode_frame_into(
 
 /// Encode the MPP header and fixed fields for one StreamData payload segment.
 ///
-/// The returned prefix omits the payload bytes. This is shared by the ordinary
-/// codec and the QUIC scatter encoder so both paths apply the same payload,
-/// offset-extent, and frame-size checks before encoding the header.
+/// The returned prefix omits the payload bytes. The frame encoder uses it to
+/// check the payload, offset extent, and wire size before writing StreamData.
 pub(crate) fn encode_stream_data_prefix(
     stream_id: StreamId,
     offset: u64,

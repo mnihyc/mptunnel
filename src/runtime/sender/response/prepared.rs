@@ -18,7 +18,7 @@ use crate::runtime::relay::io::AuthoritativeStreamAckSnapshot;
 use crate::runtime::sender::queue::{ReliableRelayQueuedWorkKind, ReliableRelaySenderQueue};
 use crate::runtime::stream::response::{
     ResponseAcquisitionOutputId, ResponseDispatchTarget, ResponsePreparedNativeInputs,
-    ResponsePreparedOutput,
+    ResponsePreparedOutput, ResponseStreamBinding,
 };
 use crate::scheduler::TrafficClass;
 use bytes::Bytes;
@@ -229,6 +229,40 @@ fn arm_work_change(
     })
 }
 
+/// Accepted copies cover every retained interval on the sending side.
+/// A writer becoming ready cannot make that coverage disappear. Park on the
+/// Product publication and changes to the observed binding or flight
+/// geometry. The caller also keeps the copy deadline and invoking Native
+/// failure. The weak binding lets cancellation retire the stream.
+fn arm_covered_work_change(
+    state: &ResponseProductState,
+    binding: &Arc<ResponseStreamBinding>,
+    revision: std::num::NonZeroU64,
+    membership: u64,
+    mut updates: tokio::sync::watch::Receiver<u64>,
+) -> PreparedOriginalWait {
+    let product = arm_notify(state.prepared.work_changed.clone());
+    let binding = Arc::downgrade(binding);
+    let structural = async move {
+        while updates.changed().await.is_ok() {
+            let Some(binding) = binding.upgrade() else {
+                return;
+            };
+            if binding.output_membership_generation() != membership
+                || binding.response_recovery_revision() != Some(revision)
+            {
+                return;
+            }
+        }
+    };
+    Box::pin(async move {
+        tokio::select! {
+            () = product => {},
+            () = structural => {},
+        }
+    })
+}
+
 fn ready_outputs(outputs: &[ResponsePreparedOutput]) -> Vec<ResponseAcquisitionOutputId> {
     outputs
         .iter()
@@ -326,8 +360,18 @@ fn claim_prepared_response_data_inner(
     // Subscribe before observing membership; a replacement between capture
     // and resolution must remain a pending wake if its receipt is rejected.
     let updates = owner.binding().subscribe_updates();
+    let covered = refusal.and_then(|proof| {
+        proof
+            .coverage_revision()
+            .map(|revision| (revision, owner.binding().output_membership_generation()))
+    });
     let outputs = owner.binding().prepared_outputs();
-    let wake = arm_work_change(&state, identity, &outputs, updates);
+    let wake = match covered {
+        Some((revision, membership)) => {
+            arm_covered_work_change(&state, owner.binding(), revision, membership, updates)
+        }
+        None => arm_work_change(&state, identity, &outputs, updates),
+    };
     let Some(output) = outputs
         .iter()
         .find(|output| output.identity == identity)
@@ -382,7 +426,12 @@ fn claim_prepared_response_data_inner(
         return PreparedOriginalClaim::Empty;
     }
     if state.prepared.data_quantum_bytes != quantum || !ready.receipt().is_current() {
-        return PreparedOriginalClaim::Blocked(wake);
+        // A handover can invalidate this Ready while Native is inspected.
+        // Keep the observed copy expiry even on this early return.
+        return PreparedOriginalClaim::Blocked(prepared_wait_with_recovery_deadline(
+            wake,
+            refusal.and_then(|proof| proof.coverage_revision().map(|_| proof.wake())),
+        ));
     }
     if let Err(error) = commitments.check_selected(identity) {
         return PreparedOriginalClaim::CarrierFailed(RuntimeError::from(error));

@@ -174,6 +174,52 @@ async fn refusal_coverage_preserves_effects_with_two_existing_claims() {
 }
 
 #[tokio::test]
+async fn refusal_covered_wait_ignores_sibling_ready_and_preserves_product_and_membership_wakes() {
+    for membership_change in [false, true] {
+        let mut f = fixture(3, true, 1, TrafficClass::Throughput, false);
+        let reg = registration(&f.owner, f.selected);
+        let mut receiver = f.receivers[f.selected].take().unwrap();
+        pending(claim(&f.owner, &reg, &mut receiver));
+        let PreparedOriginalClaim::Blocked(mut wait) = claim(&f.owner, &reg, &mut receiver) else {
+            panic!("expected a reusable covered refusal");
+        };
+        assert_eq!(f.owner.lock().prepared.refusal_hits, 1);
+        let sibling = registration(&f.owner, 0).response_instance().unwrap();
+        let other = f.receivers[0]
+            .as_mut()
+            .unwrap()
+            .writer_ready_boundary(sibling.path_instance_id)
+            .unwrap();
+        assert!(other.try_consume());
+        assert!(wait.as_mut().now_or_never().is_none());
+
+        if membership_change {
+            let (commands, _receiver) = reliable_path_command_channels(8);
+            f.owner.binding().attach(
+                UnderlayProtocol::Tcp,
+                PathId(99),
+                commands,
+                TrafficClass::Throughput,
+            );
+        } else {
+            let mut product = f.owner.lock();
+            product.sender.enqueue_data_for_lane(
+                Bytes::from_static(b"next response"),
+                TrafficClass::Throughput,
+            );
+            publish_prepared_response_work(
+                &mut product,
+                &f.owner,
+                TrafficClass::Throughput,
+                4096,
+                true,
+            );
+        }
+        assert!(wait.as_mut().now_or_never().is_some());
+    }
+}
+
+#[tokio::test]
 async fn refusal_temporal_constructor_runs_once_and_failed_factory_stays_canonical() {
     for frames in [1, 2] {
         let mut f = fixture(4, false, frames, TrafficClass::Throughput, true);

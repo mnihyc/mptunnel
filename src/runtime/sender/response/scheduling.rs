@@ -471,7 +471,7 @@ pub(super) fn select_response_frame_path(
     reinjection_cause: Option<RelaySendCause>,
 ) -> Option<ResponseSenderPathTarget> {
     select_response_frame_path_for_extent(
-        targets,
+        targets.iter(),
         lane,
         frame,
         emit_mode,
@@ -479,17 +479,18 @@ pub(super) fn select_response_frame_path(
         reinjection_cause,
         crate::protocol::frame::reliable_stream_frame_accounted_bytes(frame),
     )
+    .cloned()
 }
 
-pub(super) fn select_response_frame_path_for_extent(
-    targets: &[ResponseSenderPathTarget],
+pub(super) fn select_response_frame_path_for_extent<'a>(
+    targets: impl Iterator<Item = &'a ResponseSenderPathTarget> + Clone,
     lane: TrafficClass,
     frame: &Frame,
     emit_mode: CarrierEmitMode,
     avoid_outputs: &[ResponseOutputIdentity],
     reinjection_cause: Option<RelaySendCause>,
     scoring_payload_bytes: usize,
-) -> Option<ResponseSenderPathTarget> {
+) -> Option<&'a ResponseSenderPathTarget> {
     let payload_bytes = scoring_payload_bytes;
     let ack_gap_reinjection = reinjection_cause.is_some_and(RelaySendCause::is_ack_gap_reinjection);
     let path_failure_reinjection = matches!(
@@ -532,7 +533,7 @@ pub(super) fn select_response_frame_path_for_extent(
                   require_delivery_progress: bool,
                   require_product_drain: bool| {
         let candidates = targets
-            .iter()
+            .clone()
             .filter(|target| {
                 reinjection_cause.is_none() || !target.observation.stale_for_original_data
             })
@@ -570,7 +571,7 @@ pub(super) fn select_response_frame_path_for_extent(
                 .clone()
                 .find(|(target, _)| target.observation.is_request_feedback)
         {
-            return Some(target.clone());
+            return Some(target);
         }
 
         candidates
@@ -579,7 +580,7 @@ pub(super) fn select_response_frame_path_for_extent(
                     carrier_path_key_order(left.0.observation.key, right.0.observation.key)
                 })
             })
-            .map(|(target, _)| target.clone())
+            .map(|(target, _)| target)
     };
 
     let select_for_cause = |allow_backup: bool, avoid_existing: bool| {

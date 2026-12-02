@@ -85,7 +85,5 @@ tokio = { version = "1.53.1", features = ["test-util"] }
 
 [patch.crates-io]
 tokio = { path = "crates/tokio" }
-h3 = { path = "crates/h3" }
-h3-quinn = { path = "crates/h3-quinn" }
 quinn = { path = "crates/quinn" }
 quinn-proto = { path = "crates/quinn-proto" }

@@ -174,7 +174,7 @@ impl PreparedCompletionFixture {
             &self.queue,
             &self.ack,
             lane,
-            inputs,
+            &inputs,
             ready,
             now,
         )

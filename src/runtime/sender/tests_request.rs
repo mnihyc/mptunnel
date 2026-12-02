@@ -561,7 +561,7 @@ async fn prepared_request_ready_alternate_claims_shared_prefix(stale_a: bool) {
                 &frame,
                 TrafficClass::Throughput,
                 true,
-                inputs,
+                &inputs,
             )
             .expect("current exact Native and Product observation");
         let plan = state
@@ -569,8 +569,8 @@ async fn prepared_request_ready_alternate_claims_shared_prefix(stale_a: bool) {
             .multipath
             .plan_original_claim_from_observation(
                 &context,
-                &observation,
-                &observation,
+                observation,
+                None,
                 &state.remotes,
                 &frame,
                 TrafficClass::Throughput,
@@ -746,15 +746,15 @@ async fn fenced_request_source_commit_validates_and_preserves_product_state() {
             &prepared,
             TrafficClass::Throughput,
             true,
-            inputs,
+            &inputs,
         )
         .expect("actual singleton Product observation");
     let plan = sender
         .multipath
         .plan_original_claim_from_observation(
             &context,
-            &observation,
-            &observation,
+            observation,
+            None,
             &remotes,
             &prepared,
             TrafficClass::Throughput,
@@ -5220,7 +5220,7 @@ fn prepared_competing_writer_claim_case(case: PreparedWriterClaimCase) -> (u64, 
                         &frame,
                         TrafficClass::Throughput,
                         true,
-                        inputs,
+                        &inputs,
                     )
                     .expect("actual exact current Native/attachment receipt")
             };
@@ -5230,8 +5230,8 @@ fn prepared_competing_writer_claim_case(case: PreparedWriterClaimCase) -> (u64, 
                 .multipath
                 .plan_original_claim_from_observation(
                     &context,
-                    &fresh,
-                    &fresh,
+                    fresh,
+                    None,
                     &state.remotes,
                     &frame,
                     TrafficClass::Throughput,
@@ -5546,9 +5546,14 @@ fn prepared_competing_writer_claim_case(case: PreparedWriterClaimCase) -> (u64, 
 
 #[tokio::test]
 async fn prepared_request_ready_claim_control_progresses() {
-    let (claimed, quantum) =
-        prepared_competing_writer_claim_case(PreparedWriterClaimCase::Uncontended);
+    let ((claimed, quantum), selections) = super::prepared::count_original_selections(|| {
+        prepared_competing_writer_claim_case(PreparedWriterClaimCase::Uncontended)
+    });
     assert_eq!(claimed, quantum as u64);
+    assert_eq!(
+        selections, 1,
+        "an eligible TCP writer selects and commits under one Product guard"
+    );
 }
 
 #[tokio::test]

@@ -63,6 +63,7 @@ use crate::runtime::path::authority::{
 use crate::runtime::path::commands::ReliablePathCommandSender;
 use crate::runtime::path::{
     ClientPathContext, ReliableRequestNativeShape, ReliableRequestPathBatchObservation,
+    RequestPathEvidenceScope,
 };
 use crate::runtime::stream::request::{
     RequestAckClockOperation, RequestFlightLedger, RequestPathRelease, RequestRecoveryClockIndex,
@@ -398,9 +399,8 @@ pub(super) fn observe_request_relay_scheduling_from_native_inputs(
         context,
         membership_generation,
         remote_paths,
-        payload_bytes,
-        include_bulk_admission,
-        native_inputs,
+        RequestPathEvidenceScope::for_original(payload_bytes, include_bulk_admission),
+        &native_inputs,
     )?;
     let has_nonstale_product_output =
         remote_paths
@@ -437,16 +437,14 @@ fn observe_prepared_request_relay_scheduling_from_native_inputs(
     membership_generation: u64,
     remote_paths: &[ReliableRelayRemotePath],
     lane: TrafficClass,
-    payload_bytes: usize,
-    include_bulk_admission: bool,
-    native_inputs: RequestRelayNativeInputs,
+    scope: RequestPathEvidenceScope,
+    native_inputs: &RequestRelayNativeInputs,
 ) -> Option<RequestRelaySchedulingObservation> {
     let path_evidence = observe_request_relay_path_evidence_from_native_inputs(
         context,
         membership_generation,
         remote_paths,
-        payload_bytes,
-        include_bulk_admission,
+        scope,
         native_inputs,
     )?;
     Some(project_request_relay_scheduling_observation(
@@ -465,18 +463,15 @@ fn observe_request_relay_path_evidence_from_native_inputs(
     context: &ClientPathContext,
     membership_generation: u64,
     remote_paths: &[ReliableRelayRemotePath],
-    payload_bytes: usize,
-    include_bulk_admission: bool,
-    native_inputs: RequestRelayNativeInputs,
+    scope: RequestPathEvidenceScope,
+    native_inputs: &RequestRelayNativeInputs,
 ) -> Option<ReliableRequestPathBatchObservation> {
     if !native_inputs.matches_membership(membership_generation, remote_paths) {
         return None;
     }
-    Some(context.observe_reliable_request_paths(
-        native_inputs.attached_paths,
-        payload_bytes,
-        include_bulk_admission,
-    ))
+    Some(
+        context.observe_reliable_request_paths(native_inputs.attached_paths.iter().copied(), scope),
+    )
 }
 
 /// Project one captured resource batch. Keep legacy policy before frame queue
@@ -825,6 +820,14 @@ impl RequestMultipathPlan {
         self.request_proof_expectation
     }
 
+    /// The TCP writer has no separate Native scheduling fence in this case.
+    /// Its current Product-locked selection can proceed straight to Apply.
+    pub(super) fn product_only_commit(&self, commands: &ReliablePathCommandSender) -> bool {
+        self.target.instance.key.underlay == UnderlayProtocol::Tcp
+            && self.native_authority_stamp.is_none()
+            && commands.native_rate_authority().is_none()
+    }
+
     /// Holds the exact Native activation, central generation, and coherent
     /// shape through the first irreversible Product/queue publication. A
     /// mismatch means the advisory plan is stale, not that the path failed.
@@ -972,8 +975,7 @@ impl RequestMultipathPlan {
                     },
                 )
             }),
-            0,
-            false,
+            RequestPathEvidenceScope::Attached,
         );
         let current_expectation = current
             .paths
@@ -1253,7 +1255,7 @@ impl RequestMultipathController {
         frame: &Frame,
         lane: TrafficClass,
         include_bulk_admission: bool,
-        inputs: RequestRelayNativeInputs,
+        inputs: &RequestRelayNativeInputs,
     ) -> Option<RequestRelaySchedulingObservation> {
         observe_prepared_request_relay_scheduling_from_native_inputs(
             context,
@@ -1261,8 +1263,10 @@ impl RequestMultipathController {
             remotes.membership_generation(),
             &remotes.paths,
             lane,
-            reliable_stream_frame_accounted_bytes(frame),
-            include_bulk_admission,
+            RequestPathEvidenceScope::for_original(
+                reliable_stream_frame_accounted_bytes(frame),
+                include_bulk_admission,
+            ),
             inputs,
         )
     }
@@ -1272,43 +1276,17 @@ impl RequestMultipathController {
         context: &ClientPathContext,
         remotes: &ReliableRelayRemoteSet,
         lane: TrafficClass,
-        inputs: RequestRelayNativeInputs,
+        inputs: &RequestRelayNativeInputs,
     ) -> Option<RequestRelaySchedulingObservation> {
-        let shapes = inputs.attached_paths.clone();
-        let mut observation = observe_prepared_request_relay_scheduling_from_native_inputs(
+        observe_prepared_request_relay_scheduling_from_native_inputs(
             context,
             self.stream_id,
             remotes.membership_generation(),
             &remotes.paths,
             lane,
-            PATH_OPEN_SCORE_BYTES,
-            true,
+            RequestPathEvidenceScope::PreparedRecovery,
             inputs,
-        )?;
-        for path in &mut observation.paths {
-            let Some((_, _, ReliableRequestNativeShape::Current(shape))) = shapes
-                .iter()
-                .find(|(instance, _, _)| *instance == path.instance)
-            else {
-                continue;
-            };
-            if let Some(snapshot) = path.shared_snapshot.as_mut() {
-                if !shape.srtt().is_zero() {
-                    snapshot.set_timing(crate::model::timing::PathTiming::quic(
-                        crate::model::timing::TransportTiming::new(
-                            shape.srtt().as_secs_f64() * 1_000.0,
-                            shape.rttvar().as_secs_f64() * 1_000.0,
-                        ),
-                    ));
-                }
-                snapshot.bytes_in_flight = shape.bytes_in_flight();
-                snapshot.carrier_inflight_limit_bytes = shape
-                    .congestion_window()
-                    .max(u64::from(shape.current_mtu()));
-                snapshot.app_limited = shape.app_limited();
-            }
-        }
-        Some(observation)
+        )
     }
 
     /// An already ranked recovery target, never an Original source plan.
@@ -1343,8 +1321,8 @@ impl RequestMultipathController {
     pub(super) fn plan_original_claim_from_observation(
         &self,
         context: &ClientPathContext,
-        observation: &RequestRelaySchedulingObservation,
-        authority_observation: &RequestRelaySchedulingObservation,
+        mut observation: RequestRelaySchedulingObservation,
+        authority_observation: Option<&RequestRelaySchedulingObservation>,
         remotes: &ReliableRelayRemoteSet,
         frame: &Frame,
         lane: TrafficClass,
@@ -1366,6 +1344,14 @@ impl RequestMultipathController {
                     remote.instance() == path.instance && remote.stream.product_admission_active()
                 })
         });
+        // A plan owns its snapshot. Only the two admission bits vary by tier;
+        // retain their initial values without copying carrier evidence or the
+        // configured striping inventory. Product headroom reads facts, not bits.
+        let admission_bits = observation
+            .paths
+            .iter()
+            .map(|p| (p.can_enqueue_frame, p.can_enqueue_stream_lane))
+            .collect::<SmallVec<[_; 4]>>();
         for (eligibility, stale) in [
             (RequestPathEligibility::Regular, false),
             (RequestPathEligibility::Backup, false),
@@ -1375,8 +1361,9 @@ impl RequestMultipathController {
             if stale && has_nonstale_live_path {
                 continue;
             }
-            let mut tier = observation.clone();
-            for path in &mut tier.paths {
+            for (path, &(frame_ready, stream_ready)) in
+                observation.paths.iter_mut().zip(&admission_bits)
+            {
                 let eligible = ready.contains(&path.instance)
                     && request_path_eligibility(path.shared_snapshot, lane) == eligibility
                     && self
@@ -1389,14 +1376,14 @@ impl RequestMultipathController {
                             && remote.stream.product_admission_active()
                             && payload_bytes <= remote.stream.max_frame_payload_bytes
                     });
-                path.can_enqueue_frame &= eligible;
-                path.can_enqueue_stream_lane &= eligible;
+                path.can_enqueue_frame = frame_ready && eligible;
+                path.can_enqueue_stream_lane = stream_ready && eligible;
             }
             // A rejected whole-frame Product allowance removes that exact
             // candidate for this pass only. No credit or new quantum is minted.
-            for _ in 0..tier.paths.len() {
+            for _ in 0..observation.paths.len() {
                 let Ok(plan) = self.plan_original_relay_path_send_from_observation(
-                    &tier,
+                    &observation,
                     remotes,
                     frame,
                     lane,
@@ -1415,7 +1402,7 @@ impl RequestMultipathController {
                         frame,
                         frontier_state,
                         plan.load_expectation().is_some(),
-                        authority_observation,
+                        authority_observation.unwrap_or(&observation),
                     )
                     .is_some_and(RequestOriginalDataApplyAuthority::has_headroom)
                 } else {
@@ -1424,7 +1411,11 @@ impl RequestMultipathController {
                 if allowed {
                     return Ok(plan);
                 }
-                let Some(path) = tier.paths.iter_mut().find(|path| path.instance == target) else {
+                let Some(path) = observation
+                    .paths
+                    .iter_mut()
+                    .find(|path| path.instance == target)
+                else {
                     break;
                 };
                 path.can_enqueue_frame = false;

@@ -17,6 +17,7 @@ use crate::{
     coding::BufMutExt,
     connection::stats::FrameStats,
     frame::{self, FrameStruct, StreamMetaVec},
+    range_set::RangeSet,
     transport_parameters::TransportParameters,
 };
 
@@ -82,8 +83,11 @@ pub struct StreamsState {
     /// Value of `max_remote` most recently transmitted to the peer in a `MAX_STREAMS` frame
     sent_max_remote: [u64; 2],
     /// Number of streams that we've given the peer permission to open and which aren't fully closed
-    pub(super) allocated_remote_count: [u64; 2],
-    /// Size of the desired stream flow control window. May be smaller than `allocated_remote_count`
+    pub(super) permitted_remote_count: [u64; 2],
+    /// A remote stream may be used directly, then closed before accept()
+    /// reports it. Retain only this exception to the reported-ID frontier.
+    pub(super) closed_before_accept: [RangeSet; 2],
+    /// Size of the desired stream flow control window. May be smaller than `permitted_remote_count`
     /// due to `set_max_concurrent` calls.
     max_concurrent_remote_count: [u64; 2],
     /// Whether `max_concurrent_remote_count` has ever changed
@@ -154,7 +158,7 @@ impl StreamsState {
         receive_window: VarInt,
         stream_receive_window: VarInt,
     ) -> Self {
-        let mut this = Self {
+        Self {
             side,
             send: FxHashMap::default(),
             recv: FxHashMap::default(),
@@ -163,7 +167,8 @@ impl StreamsState {
             max: [0, 0],
             max_remote: [max_remote_bi.into(), max_remote_uni.into()],
             sent_max_remote: [max_remote_bi.into(), max_remote_uni.into()],
-            allocated_remote_count: [max_remote_bi.into(), max_remote_uni.into()],
+            permitted_remote_count: [max_remote_bi.into(), max_remote_uni.into()],
+            closed_before_accept: Default::default(),
             max_concurrent_remote_count: [max_remote_bi.into(), max_remote_uni.into()],
             flow_control_adjusted: false,
             next_remote: [0, 0],
@@ -186,15 +191,7 @@ impl StreamsState {
             initial_max_stream_data_bidi_local: 0u32.into(),
             initial_max_stream_data_bidi_remote: 0u32.into(),
             receive_window_shrink_debt: 0,
-        };
-
-        for dir in Dir::iter() {
-            for i in 0..this.max_remote[dir as usize] {
-                this.insert(true, StreamId::new(!side, dir, i));
-            }
         }
-
-        this
     }
 
     pub(crate) fn set_params(&mut self, params: &TransportParameters) {
@@ -204,25 +201,40 @@ impl StreamsState {
         self.max[Dir::Bi as usize] = params.initial_max_streams_bidi.into();
         self.max[Dir::Uni as usize] = params.initial_max_streams_uni.into();
         self.received_max_data(params.initial_max_data);
-        for i in 0..self.max_remote[Dir::Bi as usize] {
-            let id = StreamId::new(!self.side, Dir::Bi, i);
-            if let Some(s) = self.send.get_mut(&id).and_then(|s| s.as_mut()) {
-                s.max_data = params.initial_max_stream_data_bidi_local.into();
-            }
+        for stream in self
+            .send
+            .iter_mut()
+            .filter(|(id, _)| id.initiator() != self.side && id.dir() == Dir::Bi)
+            .filter_map(|(_, slot)| slot.as_mut())
+        {
+            stream.max_data = params.initial_max_stream_data_bidi_local.into();
         }
     }
 
-    /// Ensure we have space for at least a full flow control window of remotely-initiated streams
-    /// to be open, and notify the peer if the window has moved
-    fn ensure_remote_streams(&mut self, dir: Dir) {
+    /// Advance the peer's numeric stream-opening credit when there is room.
+    fn update_remote_stream_credit(&mut self, dir: Dir) {
         let new_count = self.max_concurrent_remote_count[dir as usize]
-            .saturating_sub(self.allocated_remote_count[dir as usize]);
-        for i in 0..new_count {
-            let id = StreamId::new(!self.side, dir, self.max_remote[dir as usize] + i);
-            self.insert(true, id);
-        }
-        self.allocated_remote_count[dir as usize] += new_count;
+            .saturating_sub(self.permitted_remote_count[dir as usize]);
+        self.permitted_remote_count[dir as usize] += new_count;
         self.max_remote[dir as usize] += new_count;
+    }
+
+    /// Stream credit and implicit opens are numeric. Allocate only the ID
+    /// actually used. All lower IDs of this type will still be reported in
+    /// order, and neither a missing half nor a fully closed ID can be reopened.
+    pub(in crate::connection) fn materialize_remote(&mut self, id: StreamId) {
+        let dir = id.dir() as usize;
+        let index = id.index();
+        if id.initiator() == self.side
+            || index < self.next_reported_remote[dir]
+            || index >= self.max_remote[dir]
+            || self.recv.contains_key(&id)
+            || self.send.contains_key(&id)
+            || self.closed_before_accept[dir].contains(index)
+        {
+            return;
+        }
+        self.insert(true, id);
     }
 
     pub(crate) fn zero_rtt_rejected(&mut self) {
@@ -365,6 +377,9 @@ impl StreamsState {
     /// Process incoming `STOP_SENDING` frame
     #[allow(unreachable_pub)] // fuzzing only
     pub fn received_stop_sending(&mut self, id: StreamId, error_code: VarInt) {
+        if id.dir() == Dir::Bi {
+            self.materialize_remote(id);
+        }
         let max_send_data = self.max_send_data(id);
         let stream = match self
             .send
@@ -776,6 +791,7 @@ impl StreamsState {
             ));
         }
 
+        self.materialize_remote(id);
         let write_limit = self.write_limit();
         let max_send_data = self.max_send_data(id);
         if let Some(ss) = self
@@ -878,6 +894,7 @@ impl StreamsState {
             if id.index() >= limit {
                 return Err(TransportError::STREAM_LIMIT_ERROR(""));
             }
+            self.materialize_remote(id);
         }
         Ok(())
     }
@@ -890,11 +907,11 @@ impl StreamsState {
     pub(crate) fn set_max_concurrent(&mut self, dir: Dir, count: VarInt) {
         self.flow_control_adjusted = true;
         self.max_concurrent_remote_count[dir as usize] = count.into();
-        self.ensure_remote_streams(dir);
+        self.update_remote_stream_credit(dir);
     }
 
     pub(crate) fn max_concurrent(&self, dir: Dir) -> u64 {
-        self.allocated_remote_count[dir as usize]
+        self.permitted_remote_count[dir as usize]
     }
 
     pub(crate) fn set_send_window(&mut self, send_window: u64) {
@@ -971,8 +988,12 @@ impl StreamsState {
                     StreamHalf::Recv => !self.send.contains_key(&id),
                 };
             if fully_free {
-                self.allocated_remote_count[id.dir() as usize] -= 1;
-                self.ensure_remote_streams(id.dir());
+                let dir = id.dir() as usize;
+                if id.index() >= self.next_reported_remote[dir] {
+                    self.closed_before_accept[dir].insert_one(id.index());
+                }
+                self.permitted_remote_count[dir] -= 1;
+                self.update_remote_stream_credit(id.dir());
             }
         }
         if half == StreamHalf::Send {
@@ -1915,10 +1936,118 @@ mod tests {
         for _ in 0..2 {
             client.set_max_concurrent(Dir::Uni, 200u32.into());
             client.set_max_concurrent(Dir::Bi, 201u32.into());
-            assert_eq!(client.recv.len(), 200 + 201);
+            assert!(client.recv.is_empty());
+            assert!(client.send.is_empty());
             assert_eq!(client.max_remote[Dir::Uni as usize], 200);
             assert_eq!(client.max_remote[Dir::Bi as usize], 201);
         }
+    }
+
+    #[test]
+    fn implicit_remote_streams_materialize_once_and_closed_halves_stay_closed() {
+        let mut client = make(Side::Client);
+        let id = StreamId::new(Side::Server, Dir::Uni, 4);
+        let data = frame::Stream {
+            id,
+            offset: 0,
+            fin: true,
+            data: Bytes::from_static(b"x"),
+        };
+        let _ = client.received(data.clone(), 1).unwrap();
+        assert_eq!(client.next_remote[Dir::Uni as usize], 5);
+        assert_eq!(client.recv.len(), 1);
+        assert!(client.send.is_empty());
+        let mut pending = Retransmits::default();
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        let mut chunks = recv.read(true).unwrap();
+        assert_eq!(chunks.next(1).unwrap().unwrap().bytes.as_ref(), b"x");
+        assert!(chunks.next(1).unwrap().is_none());
+        let _ = chunks.finalize();
+        assert!(!client.recv.contains_key(&id));
+        assert_eq!(client.max_remote[Dir::Uni as usize], 129);
+        let _ = client.received(data, 1).unwrap();
+        assert!(!client.recv.contains_key(&id));
+        let state = ConnState::Established;
+        let mut streams = Streams {
+            state: &mut client,
+            conn_state: &state,
+        };
+        for i in 0..5 {
+            assert_eq!(
+                streams.accept(Dir::Uni),
+                Some(StreamId::new(Side::Server, Dir::Uni, i))
+            );
+        }
+        assert!(!streams.state.recv.contains_key(&id));
+        assert_eq!(streams.state.recv.len(), 4);
+        assert!(streams.state.closed_before_accept[Dir::Uni as usize].is_empty());
+        let bidi = StreamId::new(Side::Server, Dir::Bi, 2);
+        client.received_max_stream_data(bidi, 512).unwrap();
+        assert_eq!(client.next_remote[Dir::Bi as usize], 3);
+        assert_eq!(client.send.len(), 1);
+        assert_eq!(client.recv.len(), 5);
+    }
+
+    #[test]
+    fn remote_bidi_half_closure_survives_accept_and_credit_changes() {
+        let mut client = make(Side::Client);
+        let id = StreamId::new(Side::Server, Dir::Bi, 2);
+        let data = frame::Stream {
+            id,
+            offset: 0,
+            fin: true,
+            data: Bytes::from_static(b"x"),
+        };
+        let _ = client.received(data.clone(), 1).unwrap();
+        let mut pending = Retransmits::default();
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        let mut chunks = recv.read(true).unwrap();
+        assert_eq!(chunks.next(1).unwrap().unwrap().bytes.as_ref(), b"x");
+        assert!(chunks.next(1).unwrap().is_none());
+        let _ = chunks.finalize();
+
+        client.received_max_stream_data(id, 512).unwrap();
+        let _ = client.received(data.clone(), 1).unwrap();
+        assert!(!client.recv.contains_key(&id));
+        assert!(client.send.contains_key(&id));
+        let state = ConnState::Established;
+        let mut streams = Streams {
+            state: &mut client,
+            conn_state: &state,
+        };
+        for i in 0..=id.index() {
+            assert_eq!(
+                streams.accept(Dir::Bi),
+                Some(StreamId::new(Side::Server, Dir::Bi, i))
+            );
+        }
+        assert!(!client.recv.contains_key(&id));
+        client.set_max_concurrent(Dir::Bi, 2u32.into());
+        SendStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+            conn_state: &state,
+        }
+        .reset(0u32.into())
+        .unwrap();
+        client.reset_acked(id);
+        assert_eq!(client.max_remote[Dir::Bi as usize], 128);
+        assert_eq!(client.max_concurrent(Dir::Bi), 127);
+        client.set_max_concurrent(Dir::Bi, 130u32.into());
+        assert_eq!(client.max_remote[Dir::Bi as usize], 131);
+        let _ = client.received(data, 1).unwrap();
+        assert!(!client.recv.contains_key(&id));
+        assert!(!client.send.contains_key(&id));
+        assert_eq!(client.send_streams, 2);
     }
 
     #[test]

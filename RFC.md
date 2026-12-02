@@ -5005,8 +5005,12 @@ exact flight publication. It MUST preserve which branch supplied authority.
 New MAX withdraws exhausted-credit authority; it does not erase an explicitly
 reported gap. Frontier progress or a positive ACK that clips any part of `r`
 withdraws the corresponding old range proof even if `F` itself is unchanged.
-The normal prepared callback repeats the exact query under its final Native /
-Product fence. A scoped negative fact remains valid until positive Product ACK
+The prepared callback evaluates the exact query under the final Product guard.
+If the selected output requires a separate Native authority, acquire that fence
+and repeat the query after reacquiring Product. A TCP writer with Product
+continuously held from selection through Apply can use that selection directly.
+Apply must still verify the selected proof, load, eligibility, source identity
+and writer epoch. A scoped negative fact remains valid until positive Product ACK
 removes it; carrying that fact cannot replace exact retained-frame and assignment
 revalidation. Growing unrelated ACK evidence is not a new identity or a reason to
 refresh an accepted copy's deadline. Refusal leaves normal uncovered recovery

@@ -1,9 +1,10 @@
 //! Unnumbered request source is claimed only by an imminent native writer.
 
-use super::multipath::{RequestMultipathPlan, RequestRelayNativeCapture};
+use super::multipath::{RequestMultipathPlan, RequestRelayNativeCapture, RequestRelayNativeInputs};
 use super::{
-    RequestFrameAdmissionError, RequestFrameProductCommit, RequestProductState,
-    RequestQueuedSourceCommit, SharedRequestProduct,
+    RequestFrameAdmissionError, RequestFrameProductCommit, RequestPreparedRecoveryCandidate,
+    RequestPreparedRecoveryObservation, RequestProductState, RequestQueuedSourceCommit,
+    SharedRequestProduct,
 };
 use crate::model::admission::ReliableDataAckFrontierState;
 use crate::model::path::RelayPathInstance;
@@ -11,9 +12,12 @@ use crate::mux::stream::StreamError;
 use crate::protocol::{Frame, UnderlayProtocol};
 use crate::runtime::error::RuntimeError;
 use crate::runtime::path::ClientPathContext;
+use crate::runtime::path::authority::NativeCarrierSchedulingShapeSnapshot;
+use crate::runtime::path::commands::ReliablePathCommandSender;
 use crate::runtime::path::prepared::{
     PreparedNativeCommitmentInputs, PreparedOriginalClaim, PreparedOriginalRegistration,
-    prepared_wait_with_native_commitment, prepared_wait_with_recovery_deadline,
+    PreparedOriginalWait, prepared_wait_with_native_commitment,
+    prepared_wait_with_recovery_deadline,
 };
 use crate::runtime::path::writer_boundary::ReliableWriterReadyGuard;
 use crate::runtime::sender::queue::ReliableRelayQueuedWorkKind;
@@ -172,6 +176,243 @@ fn current_ready_instances(state: &RequestProductState) -> Vec<RelayPathInstance
         .collect()
 }
 
+fn selected_commands(
+    state: &RequestProductState,
+    instance: RelayPathInstance,
+) -> Option<ReliablePathCommandSender> {
+    let path = state
+        .remotes
+        .paths
+        .iter()
+        .find(|p| p.instance() == instance)?;
+    let ReliablePathStreamOutput::Fixed(output) = &path.stream.output else {
+        return None;
+    };
+    Some(output.commands().clone())
+}
+
+fn current_recovery(
+    state: &mut RequestProductState,
+    context: &ClientPathContext,
+    lane: TrafficClass,
+    inputs: &RequestRelayNativeInputs,
+) -> RequestPreparedRecoveryObservation {
+    let ready = current_ready_instances(state);
+    let RequestProductState {
+        sender,
+        remotes,
+        send_stream,
+        sender_queue,
+        last_send_ack,
+        ..
+    } = state;
+    sender.next_prepared_recovery(
+        context,
+        remotes,
+        send_stream,
+        sender_queue,
+        last_send_ack,
+        lane,
+        inputs,
+        &ready,
+        Instant::now(),
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static ORIGINAL_SELECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn count_original_selections<T>(action: impl FnOnce() -> T) -> (T, usize) {
+    let before = ORIGINAL_SELECTIONS.with(std::cell::Cell::get);
+    let value = action();
+    (
+        value,
+        ORIGINAL_SELECTIONS.with(std::cell::Cell::get) - before,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_current_original(
+    state: &mut RequestProductState,
+    context: &ClientPathContext,
+    frame: &Frame,
+    lane: TrafficClass,
+    inputs: &RequestRelayNativeInputs,
+    commitments: &PreparedNativeCommitmentInputs<RelayPathInstance>,
+    waits: &mut Vec<PreparedOriginalWait>,
+    reconcile: bool,
+) -> Option<RequestMultipathPlan> {
+    #[cfg(test)]
+    ORIGINAL_SELECTIONS.with(|count| count.set(count.get() + 1));
+    let include_bulk = lane.is_bulk()
+        && (state.remotes.paths.len() > 1
+            || frontier(state) == ReliableDataAckFrontierState::AuthoritativeGap);
+    let observation = state.sender.multipath.observe_original_claim_from_inputs(
+        context,
+        &state.remotes,
+        frame,
+        lane,
+        include_bulk,
+        inputs,
+    )?;
+    if reconcile {
+        state
+            .sender
+            .multipath
+            .reconcile_original_claim(context, &state.remotes);
+    }
+    let full_authority = if lane.is_bulk() && !include_bulk {
+        Some(state.sender.multipath.observe_original_claim_from_inputs(
+            context,
+            &state.remotes,
+            frame,
+            lane,
+            true,
+            inputs,
+        )?)
+    } else {
+        None
+    };
+    let ready = commitments.original_ready(current_ready_instances(state), waits);
+    state
+        .sender
+        .multipath
+        .plan_original_claim_from_observation(
+            context,
+            observation,
+            full_authority.as_ref(),
+            &state.remotes,
+            frame,
+            lane,
+            frontier(state),
+            &ready,
+        )
+        .ok()
+}
+
+fn commit_current_recovery(
+    state: &mut RequestProductState,
+    context: &ClientPathContext,
+    candidate: &RequestPreparedRecoveryCandidate,
+    ready: &ReliableWriterReadyGuard,
+    shape: Option<NativeCarrierSchedulingShapeSnapshot>,
+) -> Option<PreparedOriginalClaim> {
+    let RequestProductState {
+        sender,
+        remotes,
+        send_stream,
+        sender_queue,
+        ..
+    } = state;
+    match sender.commit_prepared_recovery(
+        context,
+        remotes,
+        send_stream,
+        sender_queue,
+        candidate,
+        ready,
+        shape,
+    ) {
+        Ok(_) => {
+            state.prepared.work_changed.notify_waiters();
+            Some(PreparedOriginalClaim::RecoveryQueued)
+        }
+        Err(RuntimeError::SenderServiceBlocked) => None,
+        Err(error) => {
+            record_source_error(state, error);
+            Some(PreparedOriginalClaim::Empty)
+        }
+    }
+}
+
+fn commit_current_original(
+    state: &mut RequestProductState,
+    context: &ClientPathContext,
+    instance: RelayPathInstance,
+    lane: TrafficClass,
+    plan: &RequestMultipathPlan,
+    frame: &Frame,
+    ready: &ReliableWriterReadyGuard,
+) -> Option<PreparedOriginalClaim> {
+    if plan
+        .proof_expectation()
+        .is_some_and(|proof| !context.relay_path_proof_epoch_is_current(instance.key, proof))
+    {
+        return None;
+    }
+    let request_load_claim = if let Some((_, active, latency_sensitive)) = plan.load_expectation() {
+        let claim = context.try_reserve_relay_path_load_if_unchanged(
+            instance,
+            lane,
+            active,
+            latency_sensitive,
+        )?;
+        Some(claim)
+    } else {
+        None
+    };
+    let position = plan.target_position_for_apply(&state.remotes, lane)?;
+    if !plan.target_retains_exact_eligibility(context, lane) {
+        return None;
+    }
+    // This is an imminent native action, not admission to a future Data
+    // command queue. Consuming the writer epoch cannot create W/P/E credit.
+    if !ready.try_consume() {
+        return None;
+    }
+    let RequestProductState {
+        sender,
+        sender_queue,
+        send_stream,
+        remotes,
+        ..
+    } = state;
+    let path_count = remotes.paths.len();
+    let result = sender.commit_fenced_frame_product(
+        context,
+        remotes,
+        RequestFrameProductCommit {
+            plan,
+            frame,
+            cause: RelaySendCause::StreamData,
+            position,
+            path_count,
+            reinjection_target_snapshot: None,
+            request_load_claim,
+        },
+        Some(&mut RequestQueuedSourceCommit {
+            send_stream,
+            sender_queue,
+        }),
+    );
+    match result {
+        Ok(_) => {
+            state.prepared.last_claimed_at = Some(Instant::now());
+            state.prepared.work_changed.notify_waiters();
+            Some(PreparedOriginalClaim::Claimed {
+                frame: frame.clone(),
+                source_backlogged: state.sender_queue.data_bytes() > 0,
+            })
+        }
+        Err(RequestFrameAdmissionError::Source(error)) => {
+            record_source_error(state, RuntimeError::Stream(error));
+            Some(PreparedOriginalClaim::Empty)
+        }
+        Err(RequestFrameAdmissionError::Runtime(error)) => {
+            record_source_error(state, error);
+            Some(PreparedOriginalClaim::Empty)
+        }
+        Err(
+            RequestFrameAdmissionError::ServiceBlocked
+            | RequestFrameAdmissionError::OrderedTerminalPending
+            | RequestFrameAdmissionError::SourceChanged,
+        ) => None,
+    }
+}
+
 /// Every owner acquisition is nonblocking so contention cannot park the native
 /// writer's input service. No await or Native read occurs between the final
 /// owner lock and Product commit. Refused source remains shared and unclaimed.
@@ -272,28 +513,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
     if let Err(error) = commitments.check_selected(instance) {
         return PreparedOriginalClaim::CarrierFailed(RuntimeError::from(error));
     }
-    let recovery_ready = current_ready_instances(&state);
-    let recovery = {
-        let RequestProductState {
-            sender,
-            remotes,
-            send_stream,
-            sender_queue,
-            last_send_ack,
-            ..
-        } = &mut *state;
-        sender.next_prepared_recovery(
-            context,
-            remotes,
-            send_stream,
-            sender_queue,
-            last_send_ack,
-            lane,
-            inputs.clone(),
-            &recovery_ready,
-            Instant::now(),
-        )
-    };
+    let recovery = current_recovery(&mut state, context, lane, &inputs);
     let wake = prepared_wait_with_recovery_deadline(wake, recovery.next_deadline);
     if let Some(candidate) = recovery.candidate {
         if candidate.target != instance {
@@ -309,17 +529,13 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             }
             return PreparedOriginalClaim::Blocked(wake);
         }
-        let Some(commands) = state.remotes.paths.iter().find_map(|path| {
-            if path.instance() != instance {
-                return None;
-            }
-            let ReliablePathStreamOutput::Fixed(output) = &path.stream.output else {
-                return None;
-            };
-            Some(output.commands().clone())
-        }) else {
+        let Some(commands) = selected_commands(&state, instance) else {
             return PreparedOriginalClaim::Blocked(wake);
         };
+        if candidate.plan.product_only_commit(&commands) {
+            return commit_current_recovery(&mut state, context, &candidate, ready, None)
+                .unwrap_or(PreparedOriginalClaim::Blocked(wake));
+        }
         drop(state);
         let attempt = owner.arm_claim();
         let mut other_selected = None;
@@ -344,28 +560,8 @@ pub(in crate::runtime) fn claim_prepared_request_data(
                     Some(shape) => inputs.with_fenced_target(instance, shape),
                     None => inputs,
                 };
-                let ready_instances = current_ready_instances(&state);
-                let RequestProductState {
-                    sender,
-                    remotes,
-                    send_stream,
-                    sender_queue,
-                    last_send_ack,
-                    ..
-                } = &mut *state;
-                let current = sender
-                    .next_prepared_recovery(
-                        context,
-                        remotes,
-                        send_stream,
-                        sender_queue,
-                        last_send_ack,
-                        lane,
-                        current_inputs,
-                        &ready_instances,
-                        Instant::now(),
-                    )
-                    .candidate?;
+                let current =
+                    current_recovery(&mut state, context, lane, &current_inputs).candidate?;
                 if current.target != candidate.target {
                     other_selected = state
                         .prepared
@@ -387,25 +583,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
                 {
                     return None;
                 }
-                match sender.commit_prepared_recovery(
-                    context,
-                    remotes,
-                    send_stream,
-                    sender_queue,
-                    &current,
-                    ready,
-                    shape,
-                ) {
-                    Ok(_) => {
-                        state.prepared.work_changed.notify_waiters();
-                        Some(PreparedOriginalClaim::RecoveryQueued)
-                    }
-                    Err(RuntimeError::SenderServiceBlocked) => None,
-                    Err(error) => {
-                        record_source_error(&mut state, error);
-                        Some(PreparedOriginalClaim::Empty)
-                    }
-                }
+                commit_current_recovery(&mut state, context, &current, ready, shape)
             })
             .flatten();
         if let Some(selected) = other_selected {
@@ -424,59 +602,20 @@ pub(in crate::runtime) fn claim_prepared_request_data(
     if !original_prepared || !source_matches(&mut state, &frame, lane, quantum) {
         return PreparedOriginalClaim::Blocked(wake);
     }
-    let include_bulk = lane.is_bulk()
-        && (state.remotes.paths.len() > 1
-            || frontier(&state) == ReliableDataAckFrontierState::AuthoritativeGap);
-    let Some(observation) = state.sender.multipath.observe_original_claim_from_inputs(
+    let Some(plan) = select_current_original(
+        &mut state,
         context,
-        &state.remotes,
         &frame,
         lane,
-        include_bulk,
-        inputs.clone(),
+        &inputs,
+        &commitments,
+        &mut commitment_waits,
+        true,
     ) else {
-        return PreparedOriginalClaim::Blocked(wake);
-    };
-    {
-        let RequestProductState {
-            sender, remotes, ..
-        } = &mut *state;
-        sender.multipath.reconcile_original_claim(context, remotes);
-    }
-    let full_authority = if lane.is_bulk() && !include_bulk {
-        let Some(authority) = state.sender.multipath.observe_original_claim_from_inputs(
-            context,
-            &state.remotes,
-            &frame,
-            lane,
-            true,
-            inputs.clone(),
-        ) else {
-            return PreparedOriginalClaim::Blocked(wake);
-        };
-        Some(authority)
-    } else {
-        None
-    };
-    let ready_instances =
-        commitments.original_ready(current_ready_instances(&state), &mut commitment_waits);
-    let plan = match state.sender.multipath.plan_original_claim_from_observation(
-        context,
-        &observation,
-        full_authority.as_ref().unwrap_or(&observation),
-        &state.remotes,
-        &frame,
-        lane,
-        frontier(&state),
-        &ready_instances,
-    ) {
-        Ok(plan) => plan,
-        Err(_) => {
-            return PreparedOriginalClaim::Blocked(prepared_wait_with_native_commitment(
-                wake,
-                commitment_waits,
-            ));
-        }
+        return PreparedOriginalClaim::Blocked(prepared_wait_with_native_commitment(
+            wake,
+            commitment_waits,
+        ));
     };
     if plan.target().1 != instance {
         let selected = state
@@ -494,17 +633,18 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             commitment_waits,
         ));
     }
-    let Some(commands) = state.remotes.paths.iter().find_map(|path| {
-        if path.instance() != instance {
-            return None;
-        }
-        match &path.stream.output {
-            ReliablePathStreamOutput::Fixed(output) => Some(output.commands().clone()),
-            ReliablePathStreamOutput::Switchable(_) => None,
-        }
-    }) else {
+    let Some(commands) = selected_commands(&state, instance) else {
         return PreparedOriginalClaim::Blocked(wake);
     };
+    if plan.product_only_commit(&commands) {
+        return commit_current_original(&mut state, context, instance, lane, &plan, &frame, ready)
+            .unwrap_or_else(|| {
+                PreparedOriginalClaim::Blocked(prepared_wait_with_native_commitment(
+                    wake,
+                    commitment_waits,
+                ))
+            });
+    }
     drop(state);
 
     let attempt = owner.arm_claim();
@@ -529,31 +669,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             Some(shape) => inputs.with_fenced_target(instance, shape),
             None => inputs,
         };
-        let include_bulk = lane.is_bulk()
-            && (state.remotes.paths.len() > 1
-                || frontier(&state) == ReliableDataAckFrontierState::AuthoritativeGap);
-        let recovery_ready = current_ready_instances(&state);
-        let recovery = {
-            let RequestProductState {
-                sender,
-                remotes,
-                send_stream,
-                sender_queue,
-                last_send_ack,
-                ..
-            } = &mut *state;
-            sender.next_prepared_recovery(
-                context,
-                remotes,
-                send_stream,
-                sender_queue,
-                last_send_ack,
-                lane,
-                current_inputs.clone(),
-                &recovery_ready,
-                Instant::now(),
-            )
-        };
+        let recovery = current_recovery(&mut state, context, lane, &current_inputs);
         if let Some(candidate) = recovery.candidate {
             if candidate.target != instance {
                 other_selected = state
@@ -564,70 +680,18 @@ pub(in crate::runtime) fn claim_prepared_request_data(
                     .cloned();
                 return None;
             }
-            let RequestProductState {
-                sender,
-                remotes,
-                send_stream,
-                sender_queue,
-                ..
-            } = &mut *state;
-            return match sender.commit_prepared_recovery(
-                context,
-                remotes,
-                send_stream,
-                sender_queue,
-                &candidate,
-                ready,
-                shape,
-            ) {
-                Ok(_) => {
-                    state.prepared.work_changed.notify_waiters();
-                    Some(PreparedOriginalClaim::RecoveryQueued)
-                }
-                Err(RuntimeError::SenderServiceBlocked) => None,
-                Err(error) => {
-                    record_source_error(&mut state, error);
-                    Some(PreparedOriginalClaim::Empty)
-                }
-            };
+            return commit_current_recovery(&mut state, context, &candidate, ready, shape);
         }
-        let observation = state.sender.multipath.observe_original_claim_from_inputs(
+        let current_plan = select_current_original(
+            &mut state,
             context,
-            &state.remotes,
             &frame,
             lane,
-            include_bulk,
-            current_inputs.clone(),
+            &current_inputs,
+            &commitments,
+            &mut commitment_waits,
+            false,
         )?;
-        let full_authority = if lane.is_bulk() && !include_bulk {
-            let authority = state.sender.multipath.observe_original_claim_from_inputs(
-                context,
-                &state.remotes,
-                &frame,
-                lane,
-                true,
-                current_inputs,
-            )?;
-            Some(authority)
-        } else {
-            None
-        };
-        let ready_instances =
-            commitments.original_ready(current_ready_instances(&state), &mut commitment_waits);
-        let current_plan: RequestMultipathPlan =
-            match state.sender.multipath.plan_original_claim_from_observation(
-                context,
-                &observation,
-                full_authority.as_ref().unwrap_or(&observation),
-                &state.remotes,
-                &frame,
-                lane,
-                frontier(&state),
-                &ready_instances,
-            ) {
-                Ok(plan) => plan,
-                Err(_) => return None,
-            };
         if current_plan.target().1 != instance {
             other_selected = state
                 .prepared
@@ -637,81 +701,15 @@ pub(in crate::runtime) fn claim_prepared_request_data(
                 .cloned();
             return None;
         }
-        if current_plan
-            .proof_expectation()
-            .is_some_and(|proof| !context.relay_path_proof_epoch_is_current(instance.key, proof))
-        {
-            return None;
-        }
-        let request_load_claim =
-            if let Some((_, active, latency_sensitive)) = current_plan.load_expectation() {
-                let claim = context.try_reserve_relay_path_load_if_unchanged(
-                    instance,
-                    lane,
-                    active,
-                    latency_sensitive,
-                )?;
-                Some(claim)
-            } else {
-                None
-            };
-        let position = current_plan.target_position_for_apply(&state.remotes, lane)?;
-        if !current_plan.target_retains_exact_eligibility(context, lane) {
-            return None;
-        }
-        // This is an imminent native action, not admission to a future Data
-        // command queue. Consuming the writer epoch cannot create W/P/E credit.
-        if !ready.try_consume() {
-            return None;
-        }
-        let RequestProductState {
-            sender,
-            sender_queue,
-            send_stream,
-            remotes,
-            ..
-        } = &mut *state;
-        let path_count = remotes.paths.len();
-        let result = sender.commit_fenced_frame_product(
+        commit_current_original(
+            &mut state,
             context,
-            remotes,
-            RequestFrameProductCommit {
-                plan: &current_plan,
-                frame: &frame,
-                cause: RelaySendCause::StreamData,
-                position,
-                path_count,
-                reinjection_target_snapshot: None,
-                request_load_claim,
-            },
-            Some(&mut RequestQueuedSourceCommit {
-                send_stream,
-                sender_queue,
-            }),
-        );
-        match result {
-            Ok(_) => {
-                state.prepared.last_claimed_at = Some(Instant::now());
-                state.prepared.work_changed.notify_waiters();
-                Some(PreparedOriginalClaim::Claimed {
-                    frame: frame.clone(),
-                    source_backlogged: state.sender_queue.data_bytes() > 0,
-                })
-            }
-            Err(RequestFrameAdmissionError::Source(error)) => {
-                record_source_error(&mut state, RuntimeError::Stream(error));
-                Some(PreparedOriginalClaim::Empty)
-            }
-            Err(RequestFrameAdmissionError::Runtime(error)) => {
-                record_source_error(&mut state, error);
-                Some(PreparedOriginalClaim::Empty)
-            }
-            Err(
-                RequestFrameAdmissionError::ServiceBlocked
-                | RequestFrameAdmissionError::OrderedTerminalPending
-                | RequestFrameAdmissionError::SourceChanged,
-            ) => None,
-        }
+            instance,
+            lane,
+            &current_plan,
+            &frame,
+            ready,
+        )
     });
     if let Some(selected) = other_selected {
         selected.notify();

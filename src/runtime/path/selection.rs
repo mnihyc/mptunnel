@@ -78,6 +78,25 @@ pub(in crate::runtime) struct ReliableRequestTcpPathEvidence {
     pub(in crate::runtime) rate_hint_unknown: bool,
 }
 
+/// Recovery prices already enrolled outputs. Only new bulk placement needs
+/// to rank the full configured fleet against them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum RequestPathEvidenceScope {
+    Attached,
+    PreparedRecovery,
+    BulkAdmission(usize),
+}
+
+impl RequestPathEvidenceScope {
+    pub(in crate::runtime) fn for_original(payload_bytes: usize, bulk: bool) -> Self {
+        if bulk {
+            Self::BulkAdmission(payload_bytes)
+        } else {
+            Self::Attached
+        }
+    }
+}
+
 /// Coherent request-path evidence captured under one path-state lock.
 #[derive(Debug)]
 pub(in crate::runtime) struct ReliableRequestPathBatchObservation {
@@ -734,8 +753,7 @@ impl ClientPathContext {
     pub(in crate::runtime) fn observe_reliable_request_paths<I>(
         &self,
         attached_paths: I,
-        payload_bytes: usize,
-        include_bulk_admission: bool,
+        scope: RequestPathEvidenceScope,
     ) -> ReliableRequestPathBatchObservation
     where
         I: IntoIterator<
@@ -748,7 +766,8 @@ impl ClientPathContext {
     {
         let now = Instant::now();
         let mut health = self.state.health().lock().expect("client path health lock");
-        if include_bulk_admission {
+        let qualified = scope != RequestPathEvidenceScope::Attached;
+        if qualified {
             for record in health.tcp_records_mut() {
                 record.mutate_eligibility(|record| record.maintain(now));
             }
@@ -758,24 +777,20 @@ impl ClientPathContext {
         }
         // Full configured-path vectors are needed only for multipath admission.
         // Ordinary and single-path sends sample attached records directly.
-        let bulk_observations = include_bulk_admission.then(|| {
-            (
-                health_observations(&health.tcp, now),
-                health_observations(&health.udp, now),
-            )
-        });
-        let bulk_candidates = bulk_observations
-            .as_ref()
-            .map(|(tcp, udp)| {
-                self.reliable_bulk_path_candidates_from_observations(payload_bytes, tcp, udp)
-            })
-            .unwrap_or_default();
-        let latency_pressure = bulk_observations.as_ref().is_some_and(|(_, _)| {
-            health
-                .tcp_records()
-                .chain(&health.udp)
-                .any(|observation| observation.active_latency_sensitive_flows > 0)
-        });
+        let (bulk_candidates, latency_pressure) =
+            if let RequestPathEvidenceScope::BulkAdmission(payload_bytes) = scope {
+                let tcp = health_observations(&health.tcp, now);
+                let udp = health_observations(&health.udp, now);
+                let candidates =
+                    self.reliable_bulk_path_candidates_from_observations(payload_bytes, &tcp, &udp);
+                let pressure = health
+                    .tcp_records()
+                    .chain(&health.udp)
+                    .any(|record| record.active_latency_sensitive_flows > 0);
+                (candidates, pressure)
+            } else {
+                (SmallVec::new(), false)
+            };
         let paths = attached_paths
             .into_iter()
             .map(|(instance, proof, exact_native_shape)| {
@@ -875,7 +890,7 @@ impl ClientPathContext {
                     }
                 };
                 let fresh_proof = proof.filter(|proof| {
-                    include_bulk_admission
+                    qualified
                         && observation.state == SchedulerPathState::Active
                         && !observation.manual_disabled
                         && record.path_proof_generation() == proof.proof_generation
@@ -883,9 +898,27 @@ impl ClientPathContext {
                             .successful_path_proof_acked_at(proof.proof_id, proof.attached_at, now)
                             .is_some()
                 });
+                let mut snapshot = path_snapshot(path, key.index, observation);
+                if scope == RequestPathEvidenceScope::PreparedRecovery
+                    && let ReliableRequestNativeShape::Current(shape) = exact_native_shape
+                {
+                    if !shape.srtt().is_zero() {
+                        snapshot.set_timing(crate::model::timing::PathTiming::quic(
+                            crate::model::timing::TransportTiming::new(
+                                shape.srtt().as_secs_f64() * 1000.0,
+                                shape.rttvar().as_secs_f64() * 1000.0,
+                            ),
+                        ));
+                    }
+                    snapshot.bytes_in_flight = shape.bytes_in_flight();
+                    snapshot.carrier_inflight_limit_bytes = shape
+                        .congestion_window()
+                        .max(u64::from(shape.current_mtu()));
+                    snapshot.app_limited = shape.app_limited();
+                }
                 ReliableRequestPathEvidence {
                     instance,
-                    shared_snapshot: Some(path_snapshot(path, key.index, observation)),
+                    shared_snapshot: Some(snapshot),
                     startup_snapshot: Some(path_startup_snapshot(
                         path,
                         observation.wire_path_id.unwrap_or(PathId(key.index as u16)),
@@ -899,9 +932,9 @@ impl ClientPathContext {
                             rate_hint_unknown: path.metadata.initial_rate == RateHint::Unknown,
                         }
                     }),
-                    has_bulk_model_evidence: include_bulk_admission
+                    has_bulk_model_evidence: qualified
                         && bulk_candidate_has_bulk_rate_evidence(path, observation),
-                    has_fresh_native_carrier_rate_evidence: include_bulk_admission
+                    has_fresh_native_carrier_rate_evidence: qualified
                         && fresh_proof.is_some()
                         && proof.is_some_and(|proof| {
                             bulk_candidate_has_fresh_native_carrier_rate_evidence(

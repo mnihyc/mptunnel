@@ -1036,8 +1036,9 @@ impl RequestSenderService {
     /// First offer a covered, matured frontier when unique assignment credit
     /// is exhausted or the receiver explicitly reports that exact missing head.
     /// If it cannot be offered, retain normal uncovered service.
-    /// The caller captures Native outside Product and repeats this query under
-    /// the selected Native fence before committing its exact queue reservation.
+    /// The caller captures Native outside Product. The final query and queue
+    /// reservation share one Product guard, under the selected Native fence
+    /// when that output has a separate Native authority.
     #[allow(clippy::too_many_arguments)]
     fn next_prepared_recovery(
         &mut self,
@@ -1047,7 +1048,7 @@ impl RequestSenderService {
         sender_queue: &ReliableRelaySenderQueue,
         authoritative_ack: &AuthoritativeStreamAckSnapshot,
         lane: TrafficClass,
-        inputs: RequestRelayNativeInputs,
+        inputs: &RequestRelayNativeInputs,
         ready: &[RelayPathInstance],
         observed_at: Instant,
     ) -> RequestPreparedRecoveryObservation {
@@ -1077,7 +1078,7 @@ impl RequestSenderService {
                 sender_queue,
                 authoritative_ack,
                 lane,
-                inputs.clone(),
+                inputs,
                 ready,
                 observed_at,
                 range,
@@ -1132,7 +1133,7 @@ impl RequestSenderService {
         sender_queue: &ReliableRelaySenderQueue,
         authoritative_ack: &AuthoritativeStreamAckSnapshot,
         lane: TrafficClass,
-        inputs: RequestRelayNativeInputs,
+        inputs: &RequestRelayNativeInputs,
         ready: &[RelayPathInstance],
         observed_at: Instant,
         mut range: OffsetRange,

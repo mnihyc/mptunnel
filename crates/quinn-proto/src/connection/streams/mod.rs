@@ -70,12 +70,15 @@ impl<'a> Streams<'a> {
         }
 
         let x = self.state.next_reported_remote[dir as usize];
+        let id = StreamId::new(!self.state.side, dir, x);
+        self.state.materialize_remote(id);
+        self.state.closed_before_accept[dir as usize].remove(x..x + 1);
         self.state.next_reported_remote[dir as usize] = x + 1;
         if dir == Dir::Bi {
             self.state.send_streams += 1;
         }
 
-        Some(StreamId::new(!self.state.side, dir, x))
+        Some(id)
     }
 
     #[cfg(fuzzing)]
@@ -97,7 +100,7 @@ impl<'a> Streams<'a> {
         // total opened - total closed = total opened - ( total permitted - total permitted unclosed )
         self.state.next_remote[dir as usize]
             - (self.state.max_remote[dir as usize]
-                - self.state.allocated_remote_count[dir as usize])
+                - self.state.permitted_remote_count[dir as usize])
     }
 }
 

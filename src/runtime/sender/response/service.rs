@@ -525,8 +525,7 @@ impl ServerResponseSenderService {
                 }
                 debts
             });
-            let mut available = Vec::new();
-            let mut available_copy_debts = SmallVec::<[usize; 4]>::new();
+            let mut available = SmallVec::<[(&ResponseSenderPathTarget, usize); 4]>::new();
             for (target, accepted_copy_debt) in
                 targets.iter().zip(target_copy_debts.iter().copied())
             {
@@ -548,12 +547,11 @@ impl ServerResponseSenderService {
                     mux_limits,
                 ) > 0
                 {
-                    available.push(target.clone());
-                    available_copy_debts.push(accepted_copy_debt);
+                    available.push((target, accepted_copy_debt));
                 }
             }
             let mut target = select_response_frame_path_for_extent(
-                &available,
+                available.iter().map(|&(target, _)| target),
                 lane,
                 preview,
                 CarrierEmitMode::Classified,
@@ -566,7 +564,6 @@ impl ServerResponseSenderService {
                 flight_interval_bytes(scored.start, scored.end),
             );
             let completion = target
-                .as_ref()
                 .and_then(|target| {
                     scheduler::score_path(
                         response_completion_snapshot(target),
@@ -599,7 +596,7 @@ impl ServerResponseSenderService {
                     // An ordered alternate queues the copy behind its own FIFO,
                     // as an exact owner's projection does: compare like with
                     // like. A TCP owner keeps the scheduler's estimate.
-                    let completion = match (custody, target.as_ref()) {
+                    let completion = match (custody, target) {
                         (OrderedCarrierCustody::Progressing { .. }, Some(target))
                             if ordered_custody_owns_repair(owner.key.underlay) =>
                         {
@@ -646,7 +643,7 @@ impl ServerResponseSenderService {
                 // measured bulk service. Rank ordinary admissible startup
                 // targets too, from the same captured observation.
                 target = select_response_frame_path_for_extent(
-                    &available,
+                    available.iter().map(|&(target, _)| target),
                     lane,
                     preview,
                     CarrierEmitMode::Classified,
@@ -690,10 +687,9 @@ impl ServerResponseSenderService {
                 key: target.observation.key,
                 incarnation: target.observation.incarnation,
             };
-            let snapshot = response_completion_snapshot(&target);
+            let snapshot = response_completion_snapshot(target);
             let accepted_copy_debt = available
                 .iter()
-                .zip(&available_copy_debts)
                 .find(|(candidate, _)| {
                     candidate.observation.key == identity.key
                         && candidate.observation.incarnation == identity.incarnation
@@ -771,7 +767,7 @@ impl ServerResponseSenderService {
                 early_completion_copy,
                 credit_frontier,
                 frame: frames[0].clone(),
-                target: ResponseDispatchTarget::from(&target),
+                target: ResponseDispatchTarget::from(target),
                 cause,
                 lane,
             });

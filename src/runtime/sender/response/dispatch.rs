@@ -203,18 +203,11 @@ fn select_observed_switchable_response_target_for_extent_once(
     targets: &[ResponseSenderPathTarget],
     exhausted_outputs: &[ResponseOutputIdentity],
 ) -> Option<ResponseSenderPathTarget> {
-    let targets = targets
-        .iter()
-        .filter(|target| {
-            !exhausted_outputs.contains(&(target.observation.key, target.observation.incarnation))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    if targets.is_empty() {
-        return None;
-    }
+    let targets = targets.iter().filter(|target| {
+        !exhausted_outputs.contains(&(target.observation.key, target.observation.incarnation))
+    });
     select_response_frame_path_for_extent(
-        &targets,
+        targets,
         lane,
         frame,
         emit_mode,
@@ -222,6 +215,7 @@ fn select_observed_switchable_response_target_for_extent_once(
         reinjection_cause,
         scoring_payload_bytes,
     )
+    .cloned()
 }
 
 #[cfg(feature = "lab-diagnostics")]

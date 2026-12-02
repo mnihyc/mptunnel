@@ -123,9 +123,27 @@ fn request_bulk_discovery_publishes_only_the_configured_planning_product_window(
 
     let observation = context.observe_reliable_request_paths(
         instances.map(|instance| (instance, None, ReliableRequestNativeShape::NotApplicable)),
-        PATH_OPEN_SCORE_BYTES,
-        true,
+        RequestPathEvidenceScope::BulkAdmission(PATH_OPEN_SCORE_BYTES),
     );
+    let recovery = context.observe_reliable_request_paths(
+        instances.map(|instance| (instance, None, ReliableRequestNativeShape::NotApplicable)),
+        RequestPathEvidenceScope::PreparedRecovery,
+    );
+    assert!(recovery.bulk_candidates.is_empty());
+    assert_eq!(recovery.paths.len(), observation.paths.len());
+    for (exact, full) in recovery.paths.iter().zip(&observation.paths) {
+        assert_eq!(exact.instance, full.instance);
+        assert_eq!(exact.has_bulk_model_evidence, full.has_bulk_model_evidence);
+        assert_eq!(
+            exact.has_fresh_native_carrier_rate_evidence,
+            full.has_fresh_native_carrier_rate_evidence
+        );
+        assert_eq!(exact.fresh_proof, full.fresh_proof);
+        assert_eq!(
+            exact.shared_snapshot.map(|s| s.id),
+            full.shared_snapshot.map(|s| s.id)
+        );
+    }
     let planning_product_limit =
         reliable_bulk_product_windows(context.mux_limits).per_output_product_limit_bytes;
     assert!(!observation.bulk_candidates.is_empty());
@@ -181,8 +199,7 @@ fn physical_replacement_clears_predecessor_load_and_stale_drop_cannot_release_su
     assert_eq!(successor_snapshot.active_flows, 0);
     let observation = context.observe_reliable_request_paths(
         [(successor, None, ReliableRequestNativeShape::NotApplicable)],
-        PATH_OPEN_SCORE_BYTES,
-        false,
+        RequestPathEvidenceScope::Attached,
     );
     assert_eq!(observation.paths[0].instance, successor);
     assert_eq!(

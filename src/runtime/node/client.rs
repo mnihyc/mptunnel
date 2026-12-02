@@ -16,6 +16,7 @@ use crate::runtime::ingress_runtime::{
     spawn_udp_forward_client_ingress,
 };
 use crate::runtime::path::WebhookProbeTrigger;
+use crate::runtime::path::maintenance::{CarrierMaintenance, CarrierMaintenanceSlot};
 use crate::runtime::path::tcp::group::ClientTcpMemberRetry;
 use crate::runtime::path::{ClientPathContext, ClientPathRuntimeOptions};
 use crate::runtime::product_policy::ClientIngressRouter;
@@ -216,6 +217,7 @@ pub(in crate::runtime) async fn run_path_probe_service(
     let now = tokio::time::Instant::now();
     let mut retry = vec![ClientTcpMemberRetry::new(now); context.tcp_sessions.len()];
     let mut measurements = tokio::task::JoinSet::new();
+    let mut jobs = CarrierMaintenance::default();
 
     // Preserve immediate UDP measurement while the same service establishes
     // the bounded TCP carrier target.
@@ -230,20 +232,19 @@ pub(in crate::runtime) async fn run_path_probe_service(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await;
 
-    groups
-        .reconcile(
-            &context,
-            interval,
-            &mut retry,
-            WebhookProbeTrigger::Reconcile,
-        )
-        .await;
-    reconcile_udp_carrier_owners(&context).await;
+    groups.start_maintenance(
+        &context,
+        interval,
+        &mut retry,
+        WebhookProbeTrigger::Reconcile,
+        &mut jobs,
+    );
+    start_udp_carrier_owners(&context, &mut jobs);
 
     loop {
         let maintenance_at = match (
-            groups.next_maintenance_at(&context, &retry),
-            next_udp_carrier_reconciliation_at(&context),
+            groups.next_maintenance_at(&context, &retry, &jobs),
+            next_udp_carrier_reconciliation_at(&context, &jobs),
         ) {
             (Some(left), Some(right)) => Some(left.min(right)),
             (left, right) => left.or(right),
@@ -258,19 +259,15 @@ pub(in crate::runtime) async fn run_path_probe_service(
         tokio::select! {
             changed = changes.changed() => {
                 changed.expect("TCP carrier group sender lives with path context");
-                groups
-                    .reconcile(&context, interval, &mut retry, WebhookProbeTrigger::Reconcile)
-                    .await;
+                groups.start_maintenance(&context, interval, &mut retry, WebhookProbeTrigger::Reconcile, &mut jobs);
             }
             changed = udp_changes.changed() => {
                 changed.expect("QUIC owner reconciliation sender lives with path context");
-                reconcile_udp_carrier_owners(&context).await;
+                start_udp_carrier_owners(&context, &mut jobs);
             }
             _ = &mut maintenance_timer => {
-                groups
-                    .reconcile(&context, interval, &mut retry, WebhookProbeTrigger::Reconcile)
-                    .await;
-                reconcile_udp_carrier_owners(&context).await;
+                groups.start_maintenance(&context, interval, &mut retry, WebhookProbeTrigger::Reconcile, &mut jobs);
+                start_udp_carrier_owners(&context, &mut jobs);
             }
             _ = ticker.tick() => {
                 if measurements.is_empty() {
@@ -279,9 +276,22 @@ pub(in crate::runtime) async fn run_path_probe_service(
                         probe_selected_paths(&context, probe_timeout, TcpProbeSelection::None).await;
                     });
                 }
-                groups
-                    .reconcile(&context, interval, &mut retry, WebhookProbeTrigger::Periodic)
-                    .await;
+                groups.start_maintenance(&context, interval, &mut retry, WebhookProbeTrigger::Periodic, &mut jobs);
+            }
+            completed = jobs.finish_one(), if jobs.has_pending() => {
+                if let Some((slot, failure)) = completed {
+                    if let Some(failure) = failure {
+                        ClientTcpMemberRetry::finish_rotation(&mut retry, &context, failure);
+                    }
+                    // A publication can arrive before its maintenance task settles.
+                    // Reconsider that ownership domain after releasing the job slot.
+                    match slot {
+                        CarrierMaintenanceSlot::TcpMember(_) | CarrierMaintenanceSlot::TcpGroupRotation(_) => {
+                            groups.start_maintenance(&context, interval, &mut retry, WebhookProbeTrigger::Reconcile, &mut jobs);
+                        }
+                        CarrierMaintenanceSlot::QuicOwner(_) => start_udp_carrier_owners(&context, &mut jobs),
+                    }
+                }
             }
             measurement = measurements.join_next(), if !measurements.is_empty() => {
                 if let Some(Err(error)) = measurement {
@@ -297,40 +307,38 @@ pub(in crate::runtime) async fn run_path_probe_service(
     }
 }
 
-fn next_udp_carrier_reconciliation_at(context: &ClientPathContext) -> Option<tokio::time::Instant> {
+fn next_udp_carrier_reconciliation_at(
+    context: &ClientPathContext,
+    jobs: &CarrierMaintenance,
+) -> Option<tokio::time::Instant> {
     context
         .udp_sessions
         .iter()
-        .filter_map(|session| session.reconciliation_deadline())
+        .enumerate()
+        .filter(|(index, _)| !jobs.pending(CarrierMaintenanceSlot::QuicOwner(*index)))
+        .filter_map(|(_, session)| session.reconciliation_deadline())
         .min()
 }
 
-/// Reconciles configured QUIC physical owners only. Optional measurement is
-/// intentionally absent: active Product flows, probe eligibility, and the
-/// periodic measurement ticker cannot suppress a missing owner.
-async fn reconcile_udp_carrier_owners(context: &ClientPathContext) {
+/// Pending authentication belongs to its configured physical slot. Optional
+/// measurements and another carrier's establishment cannot consume this wake.
+fn start_udp_carrier_owners(context: &ClientPathContext, jobs: &mut CarrierMaintenance) {
     if context.ensure_session_active().is_err() {
         return;
     }
     let now = tokio::time::Instant::now();
-    let mut attempts = tokio::task::JoinSet::new();
-    for session in context.udp_sessions.iter() {
-        if session
-            .reconciliation_deadline()
-            .is_some_and(|not_before| not_before <= now)
+    for (index, session) in context.udp_sessions.iter().enumerate() {
+        let slot = CarrierMaintenanceSlot::QuicOwner(index);
+        if !jobs.pending(slot)
+            && session
+                .reconciliation_deadline()
+                .is_some_and(|not_before| not_before <= now)
         {
             let session = session.clone();
-            attempts.spawn(async move { session.reconcile_connection_owner().await });
-        }
-    }
-    while let Some(attempt) = attempts.join_next().await {
-        if let Err(error) = attempt {
-            crate::observability::process_event!(
-                Warn,
-                "quic",
-                "owner_reconciliation_task_failed",
-                "QUIC carrier-owner reconciliation task failed: {error}"
-            );
+            jobs.start(slot, async move {
+                let _ = session.reconcile_connection_owner().await;
+                None
+            });
         }
     }
 }

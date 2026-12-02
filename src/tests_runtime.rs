@@ -291,6 +291,51 @@ fn tun_tcp_accept_tasks_share_the_configured_core_stream_ceiling() {
     assert_eq!(tun_tcp_flow_limit(limits), 37);
 }
 
+#[tokio::test]
+async fn carrier_maintenance_held_handshake_keeps_tcp_and_quic_vacancies_independent() {
+    use crate::runtime::path::tcp::group::ClientTcpEndpointControlState;
+
+    let held_path = reserve_tcp_path().await;
+    let listener = bind_listener(&held_path).await.expect("held TCP listener");
+    let (healthy, tcp_server) = spawn_server_path(OutboundConfig::Direct).await;
+    let (quic, quic_server) = spawn_udp_server_path(OutboundConfig::Direct).await;
+    let context = ClientPathContext::new(
+        vec![held_path, healthy, quic],
+        security(),
+        ResourceLimits::default(),
+    )
+    .expect("mixed carrier context");
+    context.set_tcp_endpoint_control(1, ClientTcpEndpointControlState::Disabled);
+    // Exclude the independent optional UDP probe. Only the configured carrier
+    // owner's reconciliation can deliver the QUIC attachment in this test.
+    context.health().lock().expect("path health").udp[0].active_flows = 1;
+    let service = tokio::spawn(crate::runtime::node::run_path_probe_service(
+        context.clone(),
+        Duration::from_secs(30),
+        Duration::from_secs(1),
+    ));
+    let (held_socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .expect("slow carrier starts")
+        .expect("TCP accept");
+    context.set_tcp_endpoint_control(1, ClientTcpEndpointControlState::Enabled);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while context.authenticated_carriers.snapshot().live_count != 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("healthy TCP and QUIC authenticate while the unrelated handshake is held");
+    assert!(context.tcp_sessions[1].is_connection_ready());
+    assert!(!context.tcp_sessions[0].is_connection_ready());
+    assert!(!service.is_finished());
+    drop(held_socket);
+    service.abort();
+    tcp_server.abort();
+    quic_server.abort();
+    let _ = tokio::join!(service, tcp_server, quic_server);
+}
+
 async fn reserve_tcp_path() -> PathSpec {
     let port = reserve_process_unique_tcp_port().await;
     format!("tcp://127.0.0.1:{port}?max-tcp-carriers=1")

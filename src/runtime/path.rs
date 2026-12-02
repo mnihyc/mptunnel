@@ -19,6 +19,7 @@ mod datagram_write;
 mod health;
 mod initial_open;
 pub(in crate::runtime) mod input;
+pub(in crate::runtime) mod maintenance;
 pub(super) mod model;
 pub(in crate::runtime) mod native_commitment;
 pub(in crate::runtime) mod peer_round_trip;

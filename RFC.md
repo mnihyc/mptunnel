@@ -1196,6 +1196,9 @@ Exact native failure removes only the failed instance and immediately wakes
 pool reconciliation. Restoration never waits for a throughput observation,
 source-address change, interface event, or application retry. Repeated
 connection attempts remain bounded by the existing establishment policy.
+An outstanding physical establishment or planned port rotation MUST leave
+other eligible member and QUIC owner vacancies independently serviceable.
+Each attempt retains its own establishment deadline and reservation.
 Operation-local stream failure, cancellation, or timeout never owns pool
 capacity and never classifies another member as failed.
 

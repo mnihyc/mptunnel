@@ -10,6 +10,9 @@ use crate::protocol::{PathId, UnderlayProtocol};
 use crate::runtime::error::RuntimeError;
 use crate::runtime::path::ClientPathContext;
 use crate::runtime::path::WebhookProbeTrigger;
+use crate::runtime::path::maintenance::{
+    CarrierMaintenance, CarrierMaintenanceSlot, FailedTcpRotation,
+};
 use crate::runtime::path::model::path_record_failure_cooldown;
 use crate::scheduler::PathState as SchedulerPathState;
 use crate::transport::TcpCarrierRange;
@@ -206,6 +209,21 @@ impl ClientTcpMemberRetry {
     fn defer_maintenance(&mut self, now: tokio::time::Instant, interval: Duration) {
         self.hop_not_before = Some(now + interval);
     }
+
+    pub(in crate::runtime) fn finish_rotation(
+        members: &mut [Self],
+        context: &ClientPathContext,
+        failure: FailedTcpRotation,
+    ) {
+        let member = &mut members[failure.member];
+        if member.endpoint_generation == failure.generation
+            && member.hop_instance == Some(failure.predecessor)
+            && context.tcp_sessions[failure.member].connection_instance_id()
+                == Some(failure.predecessor)
+        {
+            member.defer_maintenance(tokio::time::Instant::now(), failure.retry_after);
+        }
+    }
 }
 
 impl ClientTcpCarrierGroups {
@@ -368,10 +386,12 @@ impl ClientTcpCarrierGroups {
         &self,
         context: &ClientPathContext,
         retry: &[ClientTcpMemberRetry],
+        jobs: &CarrierMaintenance,
     ) -> Option<tokio::time::Instant> {
         self.iter()
             .filter(|group| {
                 !self.has_planned_replacement_overlap(group.config_index)
+                    && !jobs.pending(CarrierMaintenanceSlot::TcpGroupRotation(group.config_index))
                     && group.policy.snapshot().enabled
                     && group.members.iter().all(|path_index| {
                         context
@@ -394,12 +414,13 @@ impl ClientTcpCarrierGroups {
     /// Reconciles the bounded healthy target and planned ranged-port
     /// replacement. Every missing member is an equivalent establishment
     /// candidate and independent attempts may proceed concurrently.
-    pub(in crate::runtime) async fn reconcile(
+    pub(in crate::runtime) fn start_maintenance(
         &self,
         context: &ClientPathContext,
         retry_interval: Duration,
         retry: &mut [ClientTcpMemberRetry],
         probe_trigger: WebhookProbeTrigger,
+        jobs: &mut CarrierMaintenance,
     ) {
         if context.ensure_session_active().is_err() {
             return;
@@ -411,7 +432,6 @@ impl ClientTcpCarrierGroups {
         );
 
         let now = tokio::time::Instant::now();
-        let mut establishment_attempts = tokio::task::JoinSet::new();
         for group in self.iter() {
             let policy_snapshot = group.policy.snapshot();
             if !policy_snapshot.enabled {
@@ -447,7 +467,8 @@ impl ClientTcpCarrierGroups {
                 }
                 retry.hop_instance = None;
                 retry.hop_not_before = None;
-                if !session.can_establish() {
+                let slot = CarrierMaintenanceSlot::TcpMember(path_index);
+                if jobs.pending(slot) || !session.can_establish() {
                     continue;
                 }
                 if self.occupied(group.config_index).unwrap_or_default()
@@ -465,31 +486,18 @@ impl ClientTcpCarrierGroups {
                 retry.not_before = now + retry_interval;
                 let session = session.clone();
                 let connect_timeout = tcp_carrier_establishment_timeout(context, path_index);
-                establishment_attempts.spawn(async move {
+                jobs.start(slot, async move {
                     let deadline = tokio::time::Instant::now() + connect_timeout;
-                    session
+                    let _ = session
                         .prepare_connection_for_endpoint_generation_on_port_with_probe(
                             deadline,
                             policy_snapshot.generation,
                             None,
                             Some(probe_trigger),
                         )
-                        .await
+                        .await;
+                    None
                 });
-            }
-        }
-
-        while let Some(attempt) = establishment_attempts.join_next().await {
-            match attempt {
-                Ok(Ok(_)) | Ok(Err(_)) => {}
-                Err(error) => {
-                    crate::observability::process_event!(
-                        Warn,
-                        "tcp",
-                        "pool_reconciliation_task_failed",
-                        "TCP carrier-pool establishment task failed: {error}"
-                    );
-                }
             }
         }
 
@@ -497,10 +505,11 @@ impl ClientTcpCarrierGroups {
         // target is ready. The earliest-due member rotates first; a successful
         // replacement receives a fresh deadline, so no ordinal remains old.
         let now = tokio::time::Instant::now();
-        let mut replacement_attempts = tokio::task::JoinSet::new();
         for group in self.iter() {
+            let slot = CarrierMaintenanceSlot::TcpGroupRotation(group.config_index);
             let policy_snapshot = group.policy.snapshot();
             if !policy_snapshot.enabled
+                || jobs.pending(slot)
                 || self.has_planned_replacement_overlap(group.config_index)
                 || !group.members.iter().all(|path_index| {
                     context
@@ -590,67 +599,57 @@ impl ClientTcpCarrierGroups {
                     .position(|member| *member == path_index)
                     .expect("TCP group contains selected member");
                 let connect_timeout = tcp_carrier_establishment_timeout(context, path_index);
-                replacement_attempts.spawn(async move {
+                let Some(predecessor) = session.connection_instance_id() else {
+                    continue;
+                };
+                jobs.start(slot, async move {
                     let deadline = tokio::time::Instant::now() + connect_timeout;
-                    (
-                        path_index,
-                        member_ordinal,
-                        interval,
-                        session
-                            .replace_connection_for_endpoint_generation_with_probe(
-                                deadline,
-                                policy_snapshot.generation,
-                                remote_port,
-                                probe_trigger,
-                            )
-                            .await,
-                    )
+                    match session.replace_connection_for_endpoint_generation_with_probe(
+                        deadline, policy_snapshot.generation, remote_port, probe_trigger,
+                    ).await {
+                        Ok(replacement) => {
+                            crate::observability::process_event!(
+                                Debug, "tcp", "carrier_port_replaced",
+                                "TCP carrier changed destination port by publishing a fresh carrier before draining its predecessor; \
+                                 group={} member={} old_path_id={} new_path_id={} old_instance_id={} new_instance_id={} old_port={} new_port={}",
+                                replacement.group_index, member_ordinal, replacement.predecessor_path_id.0,
+                                replacement.successor_path_id.0, replacement.predecessor_instance_id.as_u64(),
+                                replacement.successor_instance_id.as_u64(), replacement.predecessor_port, replacement.successor_port,
+                            );
+                            None
+                        }
+                        Err(RuntimeError::NoSchedulableTcpPath) => None,
+                        Err(error) => {
+                            crate::observability::process_event!(
+                                Warn, "tcp", "port_replacement_failed", "planned TCP carrier replacement failed: {error}"
+                            );
+                            Some(FailedTcpRotation {
+                                member: path_index, generation: policy_snapshot.generation,
+                                predecessor, retry_after: interval,
+                            })
+                        }
+                    }
                 });
                 break;
             }
         }
+    }
 
-        while let Some(attempt) = replacement_attempts.join_next().await {
-            match attempt {
-                Ok((_, member_ordinal, _, Ok(replacement))) => {
-                    crate::observability::process_event!(
-                        Debug,
-                        "tcp",
-                        "carrier_port_replaced",
-                        "TCP carrier changed destination port by publishing a fresh carrier before draining its predecessor; \
-                         group={} member={} old_path_id={} new_path_id={} old_instance_id={} new_instance_id={} old_port={} new_port={}",
-                        replacement.group_index,
-                        member_ordinal,
-                        replacement.predecessor_path_id.0,
-                        replacement.successor_path_id.0,
-                        replacement.predecessor_instance_id.as_u64(),
-                        replacement.successor_instance_id.as_u64(),
-                        replacement.predecessor_port,
-                        replacement.successor_port,
-                    );
-                }
-                Ok((path_index, _, _, Err(RuntimeError::NoSchedulableTcpPath))) => {
-                    let _ = path_index;
-                }
-                Ok((path_index, _, interval, Err(error))) => {
-                    if let Some(retry) = retry.get_mut(path_index) {
-                        retry.defer_maintenance(tokio::time::Instant::now(), interval);
-                    }
-                    crate::observability::process_event!(
-                        Warn,
-                        "tcp",
-                        "port_replacement_failed",
-                        "planned TCP carrier replacement failed: {error}"
-                    );
-                }
-                Err(error) => {
-                    crate::observability::process_event!(
-                        Warn,
-                        "tcp",
-                        "port_replacement_task_failed",
-                        "planned TCP carrier replacement task failed: {error}"
-                    );
-                }
+    /// Drive a single production planning pass to completion in synchronous
+    /// test fixtures. The live path service polls completions alongside new vacancies.
+    #[cfg(test)]
+    pub(in crate::runtime) async fn reconcile(
+        &self,
+        context: &ClientPathContext,
+        retry_interval: Duration,
+        retry: &mut [ClientTcpMemberRetry],
+        probe_trigger: WebhookProbeTrigger,
+    ) {
+        let mut jobs = CarrierMaintenance::default();
+        self.start_maintenance(context, retry_interval, retry, probe_trigger, &mut jobs);
+        while jobs.has_pending() {
+            if let Some((_, Some(failure))) = jobs.finish_one().await {
+                ClientTcpMemberRetry::finish_rotation(retry, context, failure);
             }
         }
     }

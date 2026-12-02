@@ -1897,6 +1897,50 @@ fn terminal_fin_replay_prefers_an_output_other_than_the_first_fin() {
 }
 
 #[test]
+fn terminal_fin_alternate_uses_forward_service_and_keeps_feedback_and_fallback() {
+    for proven_underlay in [UnderlayProtocol::Tcp, UnderlayProtocol::Udp] {
+        let first = response_target(0, UnderlayProtocol::Udp, 5.0, 0, 16 * 1024 * 1024, false);
+        let mut ingress =
+            response_target(1, UnderlayProtocol::Udp, 10.0, 0, 16 * 1024 * 1024, true);
+        ingress.observation.product_assignment_qualified = false;
+        let mut proven = response_target(2, proven_underlay, 60.0, 0, 16 * 1024 * 1024, false);
+        let fin = Frame::StreamFin {
+            stream_id: StreamId(9),
+            final_offset: 1024,
+        };
+        let maximum = Frame::StreamMaxData {
+            stream_id: StreamId(9),
+            max_offset: 2048,
+        };
+        let avoid = [(first.observation.key, first.observation.incarnation)];
+        let choose =
+            |proven: &ResponseSenderPathTarget, frame: &Frame, avoid: &[ResponseOutputIdentity]| {
+                select_response_frame_path_for_extent(
+                    [&first, &ingress, proven].into_iter(),
+                    TrafficClass::Latency,
+                    frame,
+                    CarrierEmitMode::StreamOrdered,
+                    avoid,
+                    None,
+                    0,
+                )
+                .map(|t| t.observation.key)
+            };
+        assert_eq!(choose(&proven, &fin, &[]), Some(first.observation.key));
+        assert_eq!(
+            choose(&proven, &maximum, &[]),
+            Some(ingress.observation.key)
+        );
+        assert_eq!(choose(&proven, &fin, &avoid), Some(proven.observation.key));
+        proven.observation.stale_for_original_data = true;
+        assert_eq!(choose(&proven, &fin, &avoid), Some(ingress.observation.key));
+        proven.observation.stale_for_original_data = false;
+        proven.product_admission_active = false;
+        assert_eq!(choose(&proven, &fin, &avoid), Some(ingress.observation.key));
+    }
+}
+
+#[test]
 fn tcp_and_quic_paths_share_one_completion_time_decision() {
     let tcp = response_target(0, UnderlayProtocol::Tcp, 80.0, 0, 16 * 1024 * 1024, true);
     let quic = response_target(1, UnderlayProtocol::Udp, 5.0, 0, 16 * 1024 * 1024, false);

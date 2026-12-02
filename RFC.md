@@ -1866,8 +1866,11 @@ it. Matching duplicate FINs are idempotent.
 
 An endpoint that repeats its terminal FIN, for example once after its send
 queue drains, SHOULD use a different live attachment within its ordinary
-eligible primary or backup pool. Among these outputs, prefer the attachment
-on which the peer's latest stream data, FIN or attachment request arrived.
+eligible primary or backup pool. When alternatives have demonstrated forward
+delivery for this stream in their current attachment generation, prefer those
+with active, non-stale forward qualification. Within that set, or among the
+ordinary alternatives when none has such evidence, prefer the attachment on
+which the peer's latest stream data, FIN or attachment request arrived.
 The first FIN already covers its own attachment. The peer may have retired
 that attachment, such as the loser of an initial-open race, or its ordered
 carrier may still be delivering earlier work. With a single admissible

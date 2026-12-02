@@ -8,6 +8,11 @@ mod queue;
 mod request;
 mod response;
 mod work;
+/// Within an eligible alternate tier, spend the second FIN on demonstrated
+/// forward service when available. Peer ingress breaks ties within that tier.
+fn terminal_alternate_preference(forward_qualified: bool, peer_ingress: bool) -> (bool, bool) {
+    (!forward_qualified, !peer_ingress)
+}
 
 pub(in crate::runtime) use crate::runtime::path::prepared::PreparedOriginalClaim;
 #[cfg(not(test))]

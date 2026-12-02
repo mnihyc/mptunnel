@@ -4301,24 +4301,33 @@ impl RequestMultipathController {
         let can_enqueue = |path: &ReliableRelayRemotePath| {
             relay_path_can_enqueue_frame_for_cause_now(path, frame, cause)
         };
-        // The first FIN already covers its output. Follow the response-side
-        // replay rule within the normal schedulable and primary/backup pool:
-        // prefer a distinct live attachment the peer uses, then any other,
-        // then the original carrier. A retired incarnation cannot steer it.
+        // The first FIN already covers its exact output. The alternate uses
+        // current forward evidence from this stream and attachment generation.
         let terminal_preference =
             |path: &ReliableRelayRemotePath, peer: Option<RelayPathInstance>| {
                 let instance = Some(path.instance());
-                let placement = if instance == remotes.first_fin_output {
-                    2
-                } else if instance == peer {
-                    0
-                } else {
-                    1
-                };
+                let forward_qualified = self
+                    .request
+                    .path_states
+                    .get(path.instance())
+                    .is_some_and(|state| state.product_assignment_qualified())
+                    && !self
+                        .request
+                        .requalification
+                        .stale_for_original_data(path.instance());
+                let alternate = super::super::terminal_alternate_preference(
+                    forward_qualified,
+                    instance == peer,
+                );
                 let snapshot = path_snapshot(path);
                 let schedulable = snapshot.is_some_and(|s| scheduler::path_is_schedulable(s, lane));
                 let backup = snapshot.is_some_and(scheduler::path_is_backup);
-                (!schedulable, backup, placement)
+                (
+                    !schedulable,
+                    backup,
+                    instance == remotes.first_fin_output,
+                    alternate,
+                )
             };
         let terminal_tier = if let RelaySendCause::StreamFinReplay(peer) = cause {
             remotes

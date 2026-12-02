@@ -508,15 +508,11 @@ pub(super) fn select_response_frame_path_for_extent<'a>(
         reinjection_cause.is_some_and(RelaySendCause::is_persistent_ack_gap_reinjection);
     let exact_reinjection_target =
         reinjection_cause.and_then(RelaySendCause::response_reinjection_target);
-    // Feedback answers on the requester's latest ingress. So does a repeated
-    // terminal FIN (a FIN naming outputs to avoid without a reinjection
-    // cause): that is the attachment the requester demonstrably still reads.
     let answers_requester = reinjection_cause.is_none()
-        && match frame {
-            Frame::StreamAck { .. } | Frame::StreamMaxData { .. } => true,
-            Frame::StreamFin { .. } => !avoid_outputs.is_empty(),
-            _ => false,
-        };
+        && matches!(frame, Frame::StreamAck { .. } | Frame::StreamMaxData { .. });
+    let alternate_fin = reinjection_cause.is_none()
+        && matches!(frame, Frame::StreamFin { .. })
+        && !avoid_outputs.is_empty();
     let can_enqueue = |target: &&ResponseSenderPathTarget, require_product_drain: bool| {
         if reinjection_cause.is_some() {
             return target.can_enqueue_reinjection_frame(frame)
@@ -576,9 +572,25 @@ pub(super) fn select_response_frame_path_for_extent<'a>(
 
         candidates
             .min_by(|left, right| {
-                left.1.total_cmp(&right.1).then_with(|| {
-                    carrier_path_key_order(left.0.observation.key, right.0.observation.key)
-                })
+                let alternate_order = if alternate_fin {
+                    let preference = |target: &ResponseSenderPathTarget| {
+                        let path = &target.observation;
+                        super::super::terminal_alternate_preference(
+                            target.product_admission_active
+                                && !path.stale_for_original_data
+                                && path.product_assignment_qualified,
+                            path.is_request_feedback,
+                        )
+                    };
+                    preference(left.0).cmp(&preference(right.0))
+                } else {
+                    std::cmp::Ordering::Equal
+                };
+                alternate_order
+                    .then_with(|| left.1.total_cmp(&right.1))
+                    .then_with(|| {
+                        carrier_path_key_order(left.0.observation.key, right.0.observation.key)
+                    })
             })
             .map(|(target, _)| target)
     };

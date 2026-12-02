@@ -5749,6 +5749,42 @@ async fn request_fin_replay_follows_exact_peer_else_distinct_live_output() {
     assert!(matches!(try_recv_reliable_path_command(&mut c_output),
                      Some(ReliablePathCommand::SendFrame(frame)) if frame==fin));
 
+    // Qualify b through this stream's exact Original receipt. c remains
+    // the observed ingress, while b has demonstrated the outgoing direction.
+    let floor =
+        crate::model::capacity::reliable_path_startup_sample_limit_bytes(context.mux_limits);
+    let extent = crate::protocol::OffsetRange {
+        start: 0,
+        end: floor,
+    };
+    let receipt = sender
+        .multipath
+        .request
+        .path_states
+        .tag_admitted_original(b, floor, floor, extent)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        sender
+            .multipath
+            .request
+            .path_states
+            .release_exact_product_qualification(receipt, extent),
+        floor
+    );
+    sender
+        .send_control_frame(
+            &context,
+            &mut remotes,
+            fin.clone(),
+            RelaySendCause::StreamFinReplay(Some(c)),
+        )
+        .unwrap();
+    assert!(
+        matches!(try_recv_reliable_path_command(&mut b_output),Some(ReliablePathCommand::SendFrame(frame)) if frame==fin)
+    );
+    assert!(try_recv_reliable_path_command(&mut c_output).is_none());
+
     // The latency queue still has room, but the FIN must reserve the ordered queue.
     while c_commands
         .try_enqueue_stream_ordered_frame(data_frame(stream_id, 0, 64), TrafficClass::Latency)

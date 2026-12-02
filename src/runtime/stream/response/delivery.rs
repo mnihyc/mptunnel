@@ -304,6 +304,66 @@ pub(in crate::runtime) struct ResponseCreditFrontierProof {
     pub(in crate::runtime) reported_gap: Option<crate::runtime::relay::io::ReportedFrontierGap>,
 }
 
+/// Permission for one accepted response repair. The current Product query
+/// issues the proof; binding and flight owners validate it before consuming Ready.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum ResponseCopyAuthority {
+    Due,
+    LatencyCompletion,
+    ReportedHead {
+        gap: crate::runtime::relay::io::ReportedFrontierGap,
+        owner: ServerReinjectionOutputIdentity,
+        assignment_at: Instant,
+        expires_at: Instant,
+    },
+    CreditFrontier(ResponseCreditFrontierProof),
+}
+
+impl ResponseCopyAuthority {
+    pub(in crate::runtime) fn early_lane(&self) -> Option<TrafficClass> {
+        match self {
+            Self::LatencyCompletion => Some(TrafficClass::Latency),
+            Self::ReportedHead { .. } => Some(TrafficClass::Throughput),
+            Self::Due | Self::CreditFrontier(_) => None,
+        }
+    }
+
+    pub(in crate::runtime) fn credit_frontier(&self) -> Option<&ResponseCreditFrontierProof> {
+        match self {
+            Self::CreditFrontier(proof) => Some(proof),
+            _ => None,
+        }
+    }
+
+    /// Eligibility clocks are recomputed by the final query. Compare the
+    /// facts authorizing the range separately from those changing clocks.
+    pub(in crate::runtime) fn same_intent(&self, current: &Self) -> bool {
+        match (self, current) {
+            (Self::CreditFrontier(a), Self::CreditFrontier(b)) => {
+                a.range == b.range
+                    && a.owner == b.owner
+                    && a.owner_assignments == b.owner_assignments
+                    && a.reported_gap == b.reported_gap
+            }
+            (
+                Self::ReportedHead {
+                    gap,
+                    owner,
+                    assignment_at,
+                    ..
+                },
+                Self::ReportedHead {
+                    gap: other_gap,
+                    owner: other_owner,
+                    assignment_at: other_at,
+                    ..
+                },
+            ) => gap == other_gap && owner == other_owner && assignment_at == other_at,
+            _ => self == current,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(in crate::runtime) struct ResponseDataAckRelease {
     /// Outputs with exact, unambiguous OriginalData progress.
@@ -2125,8 +2185,7 @@ impl ResponseStreamBinding {
                 &commands,
                 current_native_shape,
                 None,
-                false,
-                None,
+                &ResponseCopyAuthority::Due,
                 || command.commit(),
             )
         };
@@ -2152,8 +2211,7 @@ impl ResponseStreamBinding {
         reinjection_debt_bytes: usize,
         current_native_shape: Option<NativeCarrierSchedulingShapeSnapshot>,
         ready: &ReliableWriterReadyGuard,
-        early_completion_copy: bool,
-        credit_frontier: Option<&ResponseCreditFrontierProof>,
+        authority: &ResponseCopyAuthority,
     ) -> Result<Instant, RuntimeError> {
         if ready.receipt().instance() != target.path_instance_id || !ready.receipt().is_current() {
             return Err(RuntimeError::SenderServiceBlocked);
@@ -2188,8 +2246,7 @@ impl ResponseStreamBinding {
             &commands,
             current_native_shape,
             Some(ready),
-            early_completion_copy,
-            credit_frontier,
+            authority,
             || command.commit(),
         )
     }
@@ -2208,19 +2265,20 @@ impl ResponseStreamBinding {
         commands: &ReliablePathCommandSender,
         current_native_shape: Option<NativeCarrierSchedulingShapeSnapshot>,
         ready: Option<&ReliableWriterReadyGuard>,
-        early_completion_copy: bool,
-        credit_frontier: Option<&ResponseCreditFrontierProof>,
+        authority: &ResponseCopyAuthority,
         commit_queue: impl FnOnce(),
     ) -> Result<Instant, RuntimeError> {
-        // Lane publication also takes lane -> outputs. Retain that order and
-        // freeze the Latency objective through the early-copy transaction.
-        let current_lane = early_completion_copy
-            .then(|| self.lane.lock().expect("server reliable stream lane lock"));
-        if early_completion_copy
-            && (lane != TrafficClass::Latency
-                || current_lane
-                    .as_ref()
-                    .is_some_and(|lane| **lane != TrafficClass::Latency))
+        // Lane publication also takes lane -> outputs. Keep the authorized
+        // traffic class current through the early-copy transaction.
+        let current_lane = authority.early_lane().map(|expected| {
+            (
+                expected,
+                self.lane.lock().expect("server reliable stream lane lock"),
+            )
+        });
+        if current_lane
+            .as_ref()
+            .is_some_and(|(expected, current)| lane != *expected || **current != *expected)
         {
             return Err(RuntimeError::SenderServiceBlocked);
         }
@@ -2299,8 +2357,7 @@ impl ResponseStreamBinding {
             CarrierWorkKind::ReinjectedData,
             Some((accepted_at, suppression_interval)),
             true,
-            early_completion_copy,
-            credit_frontier,
+            authority,
             ready,
         )?;
         commit_queue();
@@ -2424,8 +2481,7 @@ impl ResponseStreamBinding {
             kind,
             reinjection_suppression,
             false,
-            false,
-            None,
+            &ResponseCopyAuthority::Due,
             None,
         )
     }
@@ -2441,8 +2497,7 @@ impl ResponseStreamBinding {
         kind: CarrierWorkKind,
         reinjection_suppression: Option<(Instant, Duration)>,
         enforce_stable_slot_vacancy: bool,
-        early_completion_copy: bool,
-        credit_frontier: Option<&ResponseCreditFrontierProof>,
+        authority: &ResponseCopyAuthority,
         ready: Option<&ReliableWriterReadyGuard>,
     ) -> Result<(), RuntimeError> {
         let Some((offset, end, bytes)) = reliable_stream_frame_extent(frame) else {
@@ -2471,7 +2526,7 @@ impl ResponseStreamBinding {
             .flights
             .lock()
             .expect("server reliable stream flight lock");
-        if early_completion_copy || credit_frontier.is_some() {
+        if !matches!(authority, ResponseCopyAuthority::Due) {
             let frontier = reliable_live_owner_uniform_frontier(
                 range,
                 flights.range(..end).flat_map(|(start, entries)| {
@@ -2500,9 +2555,8 @@ impl ResponseStreamBinding {
             // Check and install the accepted copy under this SAME flight lock.
             // A concurrently accepted ordinary repair also spends early authority.
             if kind != CarrierWorkKind::ReinjectedData
-                || (early_completion_copy
-                    && (credit_frontier.is_some()
-                        || uncopied_completion_prefix(&flights, range) != Some(range)))
+                || (authority.early_lane().is_some()
+                    && uncopied_completion_prefix(&flights, range) != Some(range))
                 || frontier.as_ref().is_none_or(|frontier| {
                     frontier.range != range
                         || frontier.owners.len() != 1
@@ -2514,8 +2568,32 @@ impl ResponseStreamBinding {
             {
                 return Err(RuntimeError::SenderServiceBlocked);
             }
-            if let Some(proof) = credit_frontier {
-                let frontier = frontier.expect("validated exact live frontier");
+            let frontier = frontier.expect("validated exact live frontier");
+            if let ResponseCopyAuthority::ReportedHead {
+                owner,
+                assignment_at,
+                expires_at,
+                ..
+            } = authority
+                && (Instant::now() >= *expires_at
+                    || frontier.owner_assignments.as_slice() != [(*owner, *assignment_at)]
+                    || !outputs.entries[target_index]
+                        .product_qualification
+                        .qualified()
+                    || outputs.entries[target_index]
+                        .qualification
+                        .stale_for_original_data()
+                    || !outputs.entries.iter().any(|entry| {
+                        entry.key == owner.key
+                            && entry.incarnation == owner.incarnation
+                            && entry.commands.product_admission_active()
+                            && !entry.qualification.stale_for_original_data()
+                            && !entry.product_qualification.qualified()
+                    }))
+            {
+                return Err(RuntimeError::SenderServiceBlocked);
+            }
+            if let Some(proof) = authority.credit_frontier() {
                 let now = Instant::now();
                 if proof.range != range
                     || frontier.owners != [proof.owner]

@@ -123,14 +123,15 @@ fn prepared_credit_frontier_commits_covered_head_without_regranting_an_occupied_
         .candidate
         .expect("mature covered credit frontier has a vacant target");
     assert_eq!(candidate.frame, fixture.frames[0]);
-    assert!(!candidate.early_completion_copy);
+    assert!(candidate.authority.early_lane().is_none());
     assert!(
         fixture
             .binding
             .reinjection_suppression_deadline(&candidate.frame)
             .is_some()
     );
-    let proof = candidate.credit_frontier.take().unwrap();
+    let proof = std::mem::replace(&mut candidate.authority, ResponseCopyAuthority::Due);
+    assert!(matches!(proof, ResponseCopyAuthority::CreditFrontier(_)));
     let before = fixture.sender.optional_reinjection.reinjected_bytes();
     let ready = fixture.receivers[2]
         .writer_ready_boundary(identity.path_instance_id)
@@ -147,7 +148,7 @@ fn prepared_credit_frontier_commits_covered_head_without_regranting_an_occupied_
         fixture.sender.optional_reinjection.reinjected_bytes(),
         before
     );
-    candidate.credit_frontier = Some(proof);
+    candidate.authority = proof;
     fixture
         .sender
         .commit_prepared_recovery(&fixture.binding, &fixture.stream, &candidate, ready, None)
@@ -225,12 +226,10 @@ fn prepared_credit_frontier_revalidates_max_ack_and_exact_target_before_publicat
             }
             "target" => candidate.target.incarnation += 1,
             "owner" => {
-                candidate
-                    .credit_frontier
-                    .as_mut()
-                    .unwrap()
-                    .owner
-                    .incarnation += 1
+                let ResponseCopyAuthority::CreditFrontier(proof) = &mut candidate.authority else {
+                    panic!("expected a credit frontier");
+                };
+                proof.owner.incarnation += 1
             }
             _ => unreachable!(),
         }
@@ -328,7 +327,7 @@ fn prepared_credit_frontier_preserves_wake_and_later_mature_owner_recovery() {
                 "full recovery maturity opens later repair without a head ACK or stale transition",
             );
         assert_eq!(candidate.frame, fixture.frames[1]);
-        assert!(candidate.credit_frontier.is_none());
+        assert!(candidate.authority.credit_frontier().is_none());
         let ready = fixture.receivers[target as usize]
             .writer_ready_boundary(identity.path_instance_id)
             .unwrap();
@@ -666,7 +665,7 @@ fn prepared_latency_completion_uses_one_copy_before_fallback_without_changing_th
         let candidate = observation
             .candidate
             .expect("Latency can spend an early completion copy");
-        assert!(candidate.early_completion_copy);
+        assert!(candidate.authority.early_lane() == Some(TrafficClass::Latency));
         assert_eq!(candidate.frame, original);
         assert!(
             binding
@@ -764,8 +763,7 @@ fn prepared_latency_completion_uses_one_copy_before_fallback_without_changing_th
             .find(|t| t.observation.key == third)
             .unwrap();
         let stale_proposal = ResponsePreparedRecoveryCandidate {
-            early_completion_copy: true,
-            credit_frontier: None,
+            authority: ResponseCopyAuthority::LatencyCompletion,
             frame: original.clone(),
             lane,
             target: ResponseDispatchTarget::from(&third_target),

@@ -63,6 +63,207 @@ fn report_response_ack(
     update_reinjection_authoritative_ack_snapshot(state, &ack, &fixture.stream);
 }
 
+// Use the measured scheduler service interval, including its startup and
+// queued-work components. Native RTT alone is not the alternate delivery ETA.
+fn age_reported_head_to_alternate_service(fixture: &CreditFrontierFixture) {
+    let targets = fixture
+        .binding
+        .sender_path_targets(TrafficClass::Throughput, 4096);
+    let alternative = targets
+        .iter()
+        .find(|t| t.observation.key.path_id == PathId(2))
+        .unwrap();
+    let service = repair_completion(alternative, TrafficClass::Throughput, 4096).unwrap();
+    fixture.binding.age_original_flights_for_test(service);
+}
+
+#[test]
+fn reported_unqualified_head_races_once_on_a_proven_ready_output() {
+    let mut fixture = credit_frontier_fixture(8193, Duration::ZERO);
+    qualify_reported_target(&mut fixture);
+    let mut ack = AuthoritativeStreamAckSnapshot::default();
+    report_response_ack(
+        &mut fixture,
+        &mut ack,
+        None,
+        OffsetRange {
+            start: 0,
+            end: 4096,
+        },
+    );
+    let end = fixture.stream.next_offset();
+    report_response_ack(
+        &mut fixture,
+        &mut ack,
+        Some(4096),
+        OffsetRange { start: 8192, end },
+    );
+    assert_eq!(fixture.stream.data_ack_frontier(), 4096);
+    assert!(ack.reports_frontier(&fixture.stream));
+    let lane = TrafficClass::Throughput;
+    let target = credit_frontier_target(&fixture.binding, 2);
+    age_reported_head_to_alternate_service(&fixture);
+    let targets = fixture.binding.sender_path_targets(lane, 4096);
+    let query = |evidence: &AuthoritativeStreamAckSnapshot,
+                 ready: &[ResponseAcquisitionOutputId]| {
+        fixture.sender.next_prepared_recovery(
+            &fixture.binding,
+            &fixture.stream,
+            evidence,
+            lane,
+            &targets,
+            ready,
+            Instant::now(),
+        )
+    };
+    assert!(
+        query(&AuthoritativeStreamAckSnapshot::default(), &[target])
+            .candidate
+            .is_none()
+    );
+    assert!(query(&ack, &[]).candidate.is_none());
+    assert!(
+        query(&ack, &[credit_frontier_target(&fixture.binding, 1)])
+            .candidate
+            .is_none()
+    );
+    let candidate = query(&ack, &[target])
+        .candidate
+        .expect("early peer-reported head");
+    assert!(matches!(
+        candidate.authority,
+        ResponseCopyAuthority::ReportedHead { .. }
+    ));
+    assert_eq!(candidate.frame, fixture.frames[1]);
+    let ready = fixture.receivers[2]
+        .writer_ready_boundary(target.path_instance_id)
+        .unwrap();
+    let before = fixture.sender.optional_reinjection.reinjected_bytes();
+    fixture
+        .sender
+        .commit_prepared_recovery(&fixture.binding, &fixture.stream, &candidate, ready, None)
+        .unwrap();
+    assert!(!ready.receipt().is_current());
+    assert_eq!(
+        fixture.sender.optional_reinjection.reinjected_bytes() - before,
+        4096
+    );
+    assert!(
+        matches!(try_recv_reliable_path_command(&mut fixture.receivers[2]),
+        Some(ReliablePathCommand::SendFrame(frame)) if frame==candidate.frame)
+    );
+    assert_eq!(fixture.stream.data_ack_frontier(), 4096);
+    fixture
+        .binding
+        .age_reinjected_flights_for_test(Duration::from_secs(10));
+    let targets = fixture.binding.sender_path_targets(lane, 4096);
+    assert!(
+        fixture
+            .sender
+            .next_prepared_recovery(
+                &fixture.binding,
+                &fixture.stream,
+                &ack,
+                lane,
+                &targets,
+                &[target],
+                Instant::now()
+            )
+            .candidate
+            .is_none()
+    );
+}
+
+#[test]
+fn reported_head_refusals_preserve_writer_ready_and_copy_budget() {
+    for changed in ["frontier", "owner", "target", "copy", "expiry"] {
+        let mut fixture = credit_frontier_fixture(8193, Duration::ZERO);
+        qualify_reported_target(&mut fixture);
+        let mut ack = AuthoritativeStreamAckSnapshot::default();
+        report_response_ack(
+            &mut fixture,
+            &mut ack,
+            None,
+            OffsetRange {
+                start: 0,
+                end: 4096,
+            },
+        );
+        let end = fixture.stream.next_offset();
+        report_response_ack(
+            &mut fixture,
+            &mut ack,
+            Some(4096),
+            OffsetRange { start: 8192, end },
+        );
+        age_reported_head_to_alternate_service(&fixture);
+        let lane = TrafficClass::Throughput;
+        let target = credit_frontier_target(&fixture.binding, 2);
+        let targets = fixture.binding.sender_path_targets(lane, 4096);
+        let mut candidate = fixture
+            .sender
+            .next_prepared_recovery(
+                &fixture.binding,
+                &fixture.stream,
+                &ack,
+                lane,
+                &targets,
+                &[target],
+                Instant::now(),
+            )
+            .candidate
+            .unwrap();
+        let ResponseCopyAuthority::ReportedHead {
+            owner, expires_at, ..
+        } = &mut candidate.authority
+        else {
+            panic!("expected early head");
+        };
+        match changed {
+            "frontier" => report_response_ack(
+                &mut fixture,
+                &mut ack,
+                None,
+                OffsetRange {
+                    start: 4096,
+                    end: 4097,
+                },
+            ),
+            "owner" => owner.incarnation += 1,
+            "target" => candidate.target.incarnation += 1,
+            "copy" => fixture.binding.record_reinjected_flight(
+                credit_frontier_target(&fixture.binding, 1).key,
+                &candidate.frame,
+            ),
+            "expiry" => *expires_at = Instant::now(),
+            _ => unreachable!(),
+        }
+        let before = fixture.sender.optional_reinjection.reinjected_bytes();
+        let ready = fixture.receivers[2]
+            .writer_ready_boundary(target.path_instance_id)
+            .unwrap();
+        assert!(
+            fixture
+                .sender
+                .commit_prepared_recovery(
+                    &fixture.binding,
+                    &fixture.stream,
+                    &candidate,
+                    ready,
+                    None
+                )
+                .is_err(),
+            "{changed}"
+        );
+        assert!(ready.receipt().is_current(), "{changed}");
+        assert_eq!(
+            fixture.sender.optional_reinjection.reinjected_bytes(),
+            before
+        );
+        assert!(try_recv_reliable_path_command(&mut fixture.receivers[2]).is_none());
+    }
+}
+
 #[test]
 fn later_reported_gap_can_use_faster_alternate_at_loss_boundary_before_fallback() {
     let mut fixture = credit_frontier_fixture(8193, Duration::ZERO);
@@ -126,8 +327,8 @@ fn later_reported_gap_can_use_faster_alternate_at_loss_boundary_before_fallback(
         .candidate
         .expect("scoped loss and a faster qualified target allow pipelined repair");
     assert_eq!(due.frame, fixture.frames[1]);
-    assert!(!due.early_completion_copy);
-    assert!(due.credit_frontier.is_none());
+    assert!(due.authority.early_lane().is_none());
+    assert!(due.authority.credit_frontier().is_none());
     assert_eq!(fixture.stream.data_ack_frontier(), 0);
     assert!(
         targets
@@ -616,8 +817,8 @@ fn model_trial_reported_frontier_response_partial_ack_and_stale_identity_revoke_
             .unwrap();
         assert!(
             candidate
-                .credit_frontier
-                .as_ref()
+                .authority
+                .credit_frontier()
                 .unwrap()
                 .reported_gap
                 .is_some()
@@ -643,12 +844,10 @@ fn model_trial_reported_frontier_response_partial_ack_and_stale_identity_revoke_
             ),
             "frame" => candidate.frame = fixture.frames[1].clone(),
             "owner" => {
-                candidate
-                    .credit_frontier
-                    .as_mut()
-                    .unwrap()
-                    .owner
-                    .incarnation += 1
+                let ResponseCopyAuthority::CreditFrontier(proof) = &mut candidate.authority else {
+                    panic!("expected a credit frontier");
+                };
+                proof.owner.incarnation += 1
             }
             "target" => candidate.target.incarnation += 1,
             "max" => fixture
@@ -826,8 +1025,8 @@ fn model_trial_reported_frontier_response_uses_scoped_gap_not_spare_credit() {
             "model trial: mature reported head can use a vacant slot despite spare assignment credit",
         );
         assert_eq!(candidate.frame, fixture.frames[0]);
-        assert!(candidate.credit_frontier.is_some());
-        assert!(!candidate.early_completion_copy);
+        assert!(candidate.authority.credit_frontier().is_some());
+        assert!(candidate.authority.early_lane().is_none());
         fixture
             .sender
             .commit_prepared_recovery(&fixture.binding, &fixture.stream, &candidate, ready, None)

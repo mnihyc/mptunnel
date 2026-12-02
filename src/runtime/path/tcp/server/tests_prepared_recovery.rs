@@ -645,7 +645,7 @@ async fn prepared_tcp_latency_completion_reaches_peer_before_owner_fallback() {
                 query.next_deadline
             )
         });
-        assert!(candidate.early_completion_copy);
+        assert!(candidate.authority.early_lane() == Some(TrafficClass::Latency));
         assert_eq!(candidate.target.path_instance_id, b_instance);
         candidate.frame
     };

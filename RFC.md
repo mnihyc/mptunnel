@@ -4963,6 +4963,25 @@ bounds continue to apply.
 
 #### 15.2.3 Credit-blocking or receiver-reported frontier recovery
 
+A prepared response writer MAY race one previously uncopied Throughput
+quantum at the current contiguous frontier when an applied scoped peer report
+covers that exact missing range. This requires a sole live, currently
+unqualified Original owner without a positive carrier custody projection and
+a distinct, currently Product-qualified Ready output with ordinary repair
+space. The alternate must have a faster current completion projection than
+the owner. One alternate service interval must already have elapsed since the
+Original assignment, and starting the copy now must still project arrival
+before ordinary repair on that alternate would become due.
+
+The final selected Native/Product transaction re-proves the head and the
+current target. Apply checks the retained frame, exact assignment, output
+incarnations and qualification, current Throughput lane, unspent raw copy
+coverage, the service window and Ready before publishing the normal copy.
+An accepted copy spends the opportunity for those bytes across all outputs.
+Ordinary loss detection, credit-frontier recovery and new-data qualifications
+retain their respective authorities. A later suffix needs its own
+peer-confirmed head and current proof.
+
 An accepted copy's repeat interval limits duplicate traffic while native
 reliable delivery proceeds. That interval is not proof of useful service.
 When the copy and its Original share a constrained resource, global repeat

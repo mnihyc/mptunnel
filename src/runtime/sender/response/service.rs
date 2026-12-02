@@ -61,8 +61,8 @@ use crate::runtime::sender::{
     sender_reinjection_minimum_useful_attempt_bytes,
 };
 use crate::runtime::stream::response::{
-    ResponseAcquisitionOutputId, ResponseCreditFrontierProof, ResponseDispatchTarget,
-    ResponseSenderPathTarget, ResponseStreamBinding,
+    ResponseAcquisitionOutputId, ResponseCopyAuthority, ResponseCreditFrontierProof,
+    ResponseDispatchTarget, ResponseSenderPathTarget, ResponseStreamBinding,
 };
 use crate::runtime::stream::{
     ReliablePathStream, ReliablePathStreamOutput, RequalificationAttempt,
@@ -268,9 +268,7 @@ pub(in crate::runtime) struct StaleResponseRecoveryOutcome {
 /// One exact recovery candidate from caller-supplied Native observations.
 /// The final query and normal queue Apply run under Native -> Product.
 pub(in crate::runtime) struct ResponsePreparedRecoveryCandidate {
-    /// Speculative Latency authority; final admission excludes all prior copy debt.
-    pub(in crate::runtime) early_completion_copy: bool,
-    pub(in crate::runtime) credit_frontier: Option<ResponseCreditFrontierProof>,
+    pub(in crate::runtime) authority: ResponseCopyAuthority,
     pub(in crate::runtime) frame: Frame,
     pub(in crate::runtime) target: ResponseDispatchTarget,
     pub(in crate::runtime) cause: RelaySendCause,
@@ -282,6 +280,38 @@ pub(in crate::runtime) struct ResponsePreparedRecoveryObservation {
     pub(in crate::runtime) candidate: Option<ResponsePreparedRecoveryCandidate>,
     pub(in crate::runtime) next_deadline: Option<Instant>,
     pub(super) refusal: Option<ResponseRefusal>,
+}
+
+fn repair_completion(
+    target: &ResponseSenderPathTarget,
+    lane: TrafficClass,
+    bytes: usize,
+) -> Option<Duration> {
+    let score = scheduler::score_path(response_completion_snapshot(target), lane, bytes)?;
+    if !score.eta_ms.is_finite() {
+        return None;
+    }
+    Duration::try_from_secs_f64(score.eta_ms.max(0.0) / 1_000.0).ok()
+}
+
+/// The receiver is blocked now. Give the Original at least one comparable
+/// service interval and race only if the alternate can finish before ordinary
+/// repair permission. This leaves the transport loss clock intact.
+fn reported_head_window(
+    timing: ReliableDataAckGapTiming,
+    owner_completion: Option<Duration>,
+    alternate_completion: Duration,
+    now: Instant,
+) -> Option<Instant> {
+    let owner = owner_completion?;
+    if alternate_completion >= owner
+        || now.saturating_duration_since(timing.assignment_at) < alternate_completion
+    {
+        return None;
+    }
+    let ordinary_due = timing.target_deadline(Some(alternate_completion), Some(owner), now)?;
+    let expires_at = ordinary_due.checked_sub(alternate_completion)?;
+    (now < expires_at).then_some(expires_at)
 }
 
 impl ServerResponseSenderService {
@@ -466,13 +496,11 @@ impl ServerResponseSenderService {
                 .iter()
                 .any(|gap| gap.start <= scored.start && gap.end >= scored.end);
             let owner = frontier.owners[0];
-            let owner_snapshot = targets
-                .iter()
-                .find(|target| {
-                    target.observation.key == owner.key
-                        && target.observation.incarnation == owner.incarnation
-                })
-                .map(response_completion_snapshot);
+            let owner_target = targets.iter().find(|target| {
+                target.observation.key == owner.key
+                    && target.observation.incarnation == owner.incarnation
+            });
+            let owner_snapshot = owner_target.map(response_completion_snapshot);
             let Some((timing, boundary, custody_mark)) =
                 binding.observe_prepared_recovery_clock(scored, |identity| {
                     targets
@@ -563,16 +591,9 @@ impl ServerResponseSenderService {
                 }),
                 flight_interval_bytes(scored.start, scored.end),
             );
-            let completion = target
-                .and_then(|target| {
-                    scheduler::score_path(
-                        response_completion_snapshot(target),
-                        lane,
-                        flight_interval_bytes(scored.start, scored.end),
-                    )
-                })
-                .filter(|score| score.eta_ms.is_finite())
-                .map(|score| Duration::from_secs_f64(score.eta_ms.max(0.0) / 1_000.0));
+            let scored_bytes = flight_interval_bytes(scored.start, scored.end);
+            let completion =
+                target.and_then(|target| repair_completion(target, lane, scored_bytes));
             // The ordered owner's custody says whether in-transit bytes need
             // repair; a later ACK behind a progressing FIFO is reordering.
             // In the bulk regime a copy displaces this stream's own fresh
@@ -627,18 +648,56 @@ impl ServerResponseSenderService {
             };
             // Only a not-yet-due completion needs speculative authority.
             // Raw historical copy debt cannot grant traversal past a spent head.
-            let early_prefix =
-                (!credit_frontier && deadline > observed_at && lane == TrafficClass::Latency)
-                    .then(|| binding.uncopied_completion_prefix(scored))
-                    .flatten();
+            let head_race = if deadline > observed_at
+                && !credit_frontier
+                && lane == TrafficClass::Throughput
+                && proven
+                && scored.start == send_stream.data_ack_frontier()
+                && owner_custody.is_none()
+                && owner_target.is_some_and(|t| {
+                    t.product_admission_active
+                        && !t.observation.stale_for_original_data
+                        && !t.observation.product_assignment_qualified
+                }) {
+                select_response_frame_path_for_extent(
+                    available
+                        .iter()
+                        .map(|&(t, _)| t)
+                        .filter(|t| t.observation.product_assignment_qualified),
+                    lane,
+                    preview,
+                    CarrierEmitMode::Classified,
+                    &avoid,
+                    Some(RelaySendCause::PersistentAckGapReinjection),
+                    scored_bytes,
+                )
+                .and_then(|alternate| {
+                    let eta = repair_completion(alternate, lane, scored_bytes)?;
+                    let expiry = reported_head_window(timing, owner_completion, eta, observed_at)?;
+                    Some((alternate, expiry))
+                })
+            } else {
+                None
+            };
+            let early_prefix = (!credit_frontier
+                && deadline > observed_at
+                && (lane == TrafficClass::Latency || head_race.is_some()))
+            .then(|| binding.uncopied_completion_prefix(scored))
+            .flatten();
             if let Some(prefix) = early_prefix
                 && prefix.end < scored.end
             {
                 range.end = prefix.end;
                 continue;
             }
-            let early_completion_copy = early_prefix.is_some();
-            if early_completion_copy && proven {
+            let early_completion_copy = early_prefix.is_some() && lane == TrafficClass::Latency;
+            if let Some((alternate, _)) = head_race.filter(|_| early_prefix.is_some()) {
+                if boundary < scored.end {
+                    range.end = boundary;
+                    continue;
+                }
+                target = Some(alternate);
+            } else if early_completion_copy && proven {
                 // This is bounded completion authority, not an assertion of
                 // measured bulk service. Rank ordinary admissible startup
                 // targets too, from the same captured observation.
@@ -658,7 +717,7 @@ impl ServerResponseSenderService {
                         .next_deadline
                         .map_or(deadline, |old| old.min(deadline)),
                 );
-                if !early_completion_copy {
+                if early_prefix.is_none() {
                     if boundary < scored.end {
                         range.end = boundary;
                         continue;
@@ -731,7 +790,7 @@ impl ServerResponseSenderService {
             } else {
                 RelaySendCause::response_completion_tail_reinjection(identity, snapshot)
             };
-            let credit_frontier = if credit_frontier {
+            let authority = if credit_frontier {
                 let Some((start, end, _)) =
                     crate::protocol::frame::reliable_stream_frame_extent(&frames[0])
                 else {
@@ -753,19 +812,37 @@ impl ServerResponseSenderService {
                     };
                     Some(proof)
                 };
-                Some(ResponseCreditFrontierProof {
+                ResponseCopyAuthority::CreditFrontier(ResponseCreditFrontierProof {
                     range,
                     owner,
                     owner_assignments: exact.owner_assignments,
                     fallback_at: timing.fallback_at,
                     reported_gap,
                 })
+            } else if early_completion_copy {
+                ResponseCopyAuthority::LatencyCompletion
+            } else if let Some((_, expires_at)) = head_race {
+                let Some((start, end, _)) =
+                    crate::protocol::frame::reliable_stream_frame_extent(&frames[0])
+                else {
+                    return result;
+                };
+                let Some(gap) =
+                    authoritative_ack.prove_frontier_gap(send_stream, OffsetRange { start, end })
+                else {
+                    return result;
+                };
+                ResponseCopyAuthority::ReportedHead {
+                    gap,
+                    owner,
+                    assignment_at: timing.assignment_at,
+                    expires_at,
+                }
             } else {
-                None
+                ResponseCopyAuthority::Due
             };
             result.candidate = Some(ResponsePreparedRecoveryCandidate {
-                early_completion_copy,
-                credit_frontier,
+                authority,
                 frame: frames[0].clone(),
                 target: ResponseDispatchTarget::from(target),
                 cause,
@@ -791,22 +868,29 @@ impl ServerResponseSenderService {
             return Err(RuntimeError::SenderServiceBlocked);
         };
         let range = OffsetRange { start, end };
-        if candidate.credit_frontier.as_ref().is_some_and(|proof| {
-            candidate.early_completion_copy
-                || proof.reported_gap.map_or_else(
-                    || send_stream.next_offset() != send_stream.peer_max_offset(),
-                    |gap| !gap.matches_frontier(send_stream, range),
-                )
-                || start != send_stream.data_ack_frontier()
+        if candidate.authority.credit_frontier().is_some_and(|proof| {
+            proof.reported_gap.map_or_else(
+                || send_stream.next_offset() != send_stream.peer_max_offset(),
+                |gap| !gap.matches_frontier(send_stream, range),
+            ) || start != send_stream.data_ack_frontier()
                 || proof.range != range
                 || proof.fallback_at > Instant::now()
         }) {
             return Err(RuntimeError::SenderServiceBlocked);
         }
-        if (candidate.early_completion_copy
-            && (candidate.lane != TrafficClass::Latency || binding.lane() != TrafficClass::Latency))
+        if let ResponseCopyAuthority::ReportedHead {
+            gap, expires_at, ..
+        } = &candidate.authority
+            && (!gap.matches_frontier(send_stream, range) || Instant::now() >= *expires_at)
+        {
+            return Err(RuntimeError::SenderServiceBlocked);
+        }
+        if candidate
+            .authority
+            .early_lane()
+            .is_some_and(|lane| candidate.lane != lane || binding.lane() != lane)
             || self.queue.has_queued_reinjection_overlap(&candidate.frame)
-            || (candidate.credit_frontier.is_none()
+            || (candidate.authority.credit_frontier().is_none()
                 && binding
                     .reinjection_suppression_deadline(&candidate.frame)
                     .is_some())
@@ -832,8 +916,7 @@ impl ServerResponseSenderService {
             send_stream.reinjection_bytes(),
             current_native_shape,
             ready,
-            candidate.early_completion_copy,
-            candidate.credit_frontier.as_ref(),
+            &candidate.authority,
         )?;
         self.optional_reinjection
             .record_reinjection(reliable_stream_frame_accounted_bytes(&candidate.frame));

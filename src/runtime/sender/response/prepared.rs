@@ -572,21 +572,7 @@ fn claim_prepared_response_data_inner(
             // batch validity deadline is not the identity of that authority;
             // compare cause kind while retaining exact target/range checks.
             if !revalidated_recovery_frames_equal(&current.frame, &candidate.frame)
-                || current.credit_frontier.as_ref().map(|proof| {
-                    (
-                        proof.range,
-                        proof.owner,
-                        &proof.owner_assignments,
-                        proof.reported_gap,
-                    )
-                }) != candidate.credit_frontier.as_ref().map(|proof| {
-                    (
-                        proof.range,
-                        proof.owner,
-                        &proof.owner_assignments,
-                        proof.reported_gap,
-                    )
-                })
+                || !candidate.authority.same_intent(&current.authority)
                 || std::mem::discriminant(&current.cause)
                     != std::mem::discriminant(&candidate.cause)
             {

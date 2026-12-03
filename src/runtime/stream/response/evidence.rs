@@ -263,6 +263,7 @@ impl ResponseStreamBinding {
             .outputs
             .lock()
             .expect("server reliable stream binding lock");
+        outputs.prepared_membership = None;
         let entry = outputs
             .entries
             .iter_mut()

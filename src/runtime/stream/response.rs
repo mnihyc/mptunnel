@@ -258,6 +258,7 @@ impl ResponseStreamBinding {
             response_stream_open: AtomicBool::new(true),
             response_startup: Mutex::new(response_startup),
             outputs: Mutex::new(ResponseStreamOutputs {
+                prepared_membership: None,
                 next_output_incarnation: Some(2),
                 detaching: Vec::new(),
                 entries: vec![ResponseStreamOutputEntry {
@@ -338,6 +339,7 @@ impl ResponseStreamBinding {
                 .lock()
                 .expect("server reliable stream binding lock");
             self.response_stream_open.store(false, Ordering::Release);
+            outputs.prepared_membership = None;
             for entry in &mut outputs.entries {
                 entry.load_registration.deactivate();
                 entry.product_qualification.revoke();
@@ -363,6 +365,7 @@ impl ResponseStreamBinding {
             .outputs
             .lock()
             .expect("server reliable stream binding lock");
+        outputs.prepared_membership = None;
         if !self.response_stream_open.swap(false, Ordering::AcqRel) {
             return Vec::new();
         }

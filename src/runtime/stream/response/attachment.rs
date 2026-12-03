@@ -32,6 +32,7 @@ use crate::runtime::stream::feedback::{
 };
 use crate::scheduler::{PathSnapshot, TrafficClass};
 use crate::transport::RateHint;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -211,6 +212,8 @@ pub(in crate::runtime) struct ResponseStreamOutputEntry {
 }
 
 pub(in crate::runtime) struct ResponseStreamOutputs {
+    /// Captured under the same lock as entries and withdrawn at each membership change.
+    pub(super) prepared_membership: Option<Arc<[super::ResponsePreparedOutput]>>,
     /// Next exact output incarnation, or permanent exhaustion after MAX.
     pub(super) next_output_incarnation: Option<u64>,
     /// Outputs withdrawn from scheduling but still owned by the stream actor.
@@ -369,6 +372,12 @@ impl ResponseStreamBinding {
             .ok_or(RuntimeError::ExactIdentityExhausted)?;
         outputs.next_output_incarnation = incarnation.checked_add(1);
         Ok(incarnation)
+    }
+
+    pub(super) fn note_output_membership_change(&self, outputs: &mut ResponseStreamOutputs) {
+        outputs.prepared_membership = None;
+        self.output_membership_generation
+            .fetch_add(1, Ordering::AcqRel);
     }
 
     pub(in crate::runtime) fn output_membership_generation(&self) -> u64 {
@@ -866,8 +875,7 @@ impl ResponseStreamBinding {
         }
         self.response_model_generation
             .fetch_add(1, Ordering::AcqRel);
-        self.output_membership_generation
-            .fetch_add(1, Ordering::AcqRel);
+        self.note_output_membership_change(&mut outputs);
         self.note_recovery_membership_change(&outputs);
         drop(outputs);
         drop(current_lane);
@@ -949,8 +957,7 @@ impl ResponseStreamBinding {
         self.clear_request_feedback_ingress_if(key, path_instance_id);
         self.response_model_generation
             .fetch_add(1, Ordering::AcqRel);
-        self.output_membership_generation
-            .fetch_add(1, Ordering::AcqRel);
+        self.note_output_membership_change(&mut outputs);
         self.note_recovery_membership_change(&outputs);
         drop(outputs);
         self.notify_update();
@@ -1019,8 +1026,7 @@ impl ResponseStreamBinding {
             self.response_model_generation
                 .fetch_add(1, Ordering::AcqRel);
             if live_membership_changed {
-                self.output_membership_generation
-                    .fetch_add(1, Ordering::AcqRel);
+                self.note_output_membership_change(&mut outputs);
             }
             self.note_recovery_membership_change(&outputs);
             drop(outputs);

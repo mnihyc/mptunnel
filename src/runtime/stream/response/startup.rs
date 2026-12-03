@@ -376,8 +376,7 @@ impl ResponseStreamBinding {
         if !withdrawn_outputs.is_empty() {
             self.response_model_generation
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            self.output_membership_generation
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.note_output_membership_change(&mut outputs);
         }
         // Ready is published only after every omitted exact output has left
         // the schedulable set. A sender holding either lock can therefore see

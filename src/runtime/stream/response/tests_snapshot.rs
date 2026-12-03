@@ -691,6 +691,7 @@ fn newer_switchable_product_rate_changes_scalar_ranking_without_rewriting_author
         "newer exact Product completion changes scalar ranking but not configured P",
     );
     let outputs = ResponseStreamOutputs {
+        prepared_membership: None,
         next_output_incarnation: Some(2),
         detaching: Vec::new(),
         entries: vec![entry],
@@ -1679,6 +1680,7 @@ fn sole_quic_output_retains_native_exploration_after_rate_expiry_without_shrinki
     entry.local_path_metrics = Some(metrics);
     let mux_limits = MuxLimits::default();
     let outputs = ResponseStreamOutputs {
+        prepared_membership: None,
         next_output_incarnation: Some(2),
         detaching: Vec::new(),
         entries: vec![entry],
@@ -1758,6 +1760,7 @@ fn partial_udp_product_epoch_survives_for_diagnostics_without_becoming_completio
     entry.local_path_metrics = Some(metrics);
     let incarnation = entry.incarnation;
     let mut outputs = ResponseStreamOutputs {
+        prepared_membership: None,
         next_output_incarnation: Some(2),
         detaching: Vec::new(),
         entries: vec![entry],
@@ -2053,6 +2056,7 @@ fn best_live_path_uses_completion_score_including_command_queue() {
     clear.srtt_ms = Some(25.0);
     clear.delivery_samples = RELIABLE_INITIAL_WINDOW_PACKETS as u32;
     let outputs = ResponseStreamOutputs {
+        prepared_membership: None,
         next_output_incarnation: Some(2),
         detaching: Vec::new(),
         entries: vec![queued, clear],
@@ -2096,6 +2100,7 @@ fn best_live_path_uses_peer_available_before_faster_backup() {
     backup.srtt_ms = Some(1.0);
     backup.peer_usage = Some(PathUsage::Backup);
     let outputs = ResponseStreamOutputs {
+        prepared_membership: None,
         next_output_incarnation: Some(2),
         detaching: Vec::new(),
         entries: vec![backup, available],
@@ -2169,6 +2174,7 @@ fn response_source_admission_sums_only_the_exact_preferred_output_tier() {
         mux_limits,
     );
     let outputs = ResponseStreamOutputs {
+        prepared_membership: None,
         next_output_incarnation: Some(2),
         detaching: Vec::new(),
         entries,
@@ -2257,6 +2263,7 @@ fn closed_and_draining_outputs_are_excluded_from_new_product_selection() {
     draining_commands.begin_path_drain();
     drop(closed_receivers);
     let outputs = ResponseStreamOutputs {
+        prepared_membership: None,
         next_output_incarnation: Some(2),
         detaching: Vec::new(),
         entries: vec![closed, draining, live],

@@ -65,7 +65,7 @@ fn fixture(
         receivers.push(Some(receiver));
     }
     let outputs = binding.prepared_outputs();
-    for output in &outputs {
+    for output in outputs.iter() {
         if output.identity.key.underlay == UnderlayProtocol::Tcp {
             binding.set_output_product_model_for_test(output.identity.key, 40_000_000.0, 100.0);
             binding.set_output_peer_timing_for_test(output.identity.key, 100.0, 12.5);

@@ -10,6 +10,7 @@ use crate::protocol::{PathMetricDirection, UnderlayProtocol};
 use crate::runtime::path::authority::NativeCarrierSchedulingShapeSnapshot;
 use crate::runtime::path::commands::ReliablePathCommandSender;
 use crate::scheduler::TrafficClass;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -20,35 +21,41 @@ pub(in crate::runtime) struct ResponsePreparedOutput {
 }
 
 pub(in crate::runtime) struct ResponsePreparedNativeInputs {
-    outputs: Vec<(
-        ResponsePreparedOutput,
-        Option<NativeCarrierSchedulingShapeSnapshot>,
-    )>,
+    membership: Arc<[ResponsePreparedOutput]>,
+    // Kept in membership order. A TCP-only observation owns no Native shapes.
+    shapes: Vec<(usize, NativeCarrierSchedulingShapeSnapshot)>,
 }
 
 impl ResponsePreparedNativeInputs {
-    /// This is the only native read in the claim's advisory observation. The
-    /// caller has released source ownership before resolving these handles.
-    pub(in crate::runtime) fn resolve(outputs: Vec<ResponsePreparedOutput>) -> Self {
-        Self {
-            outputs: outputs
-                .into_iter()
-                .map(|output| {
-                    let shape = output
-                        .commands
-                        .native_rate_authority()
-                        .and_then(|authority| {
-                            authority
-                                .scheduling_shape_snapshot(CarrierRateAuthorityScope::new(
-                                    output.identity.path_instance_id,
-                                    PathMetricDirection::ServerToClient,
-                                ))
-                                .ok()
-                        });
-                    (output, shape)
-                })
-                .collect(),
-        }
+    /// Membership supplies exact handles. Native values belong to this particular
+    /// claim and are read only after releasing the Product owner.
+    pub(in crate::runtime) fn resolve(membership: Arc<[ResponsePreparedOutput]>) -> Self {
+        let shapes = membership
+            .iter()
+            .enumerate()
+            .filter_map(|(index, output)| {
+                let authority = output.commands.native_rate_authority()?;
+                let shape = authority
+                    .scheduling_shape_snapshot(CarrierRateAuthorityScope::new(
+                        output.identity.path_instance_id,
+                        PathMetricDirection::ServerToClient,
+                    ))
+                    .ok()?;
+                Some((index, shape))
+            })
+            .collect();
+        Self { membership, shapes }
+    }
+
+    fn shapes_in_membership_order(
+        &self,
+    ) -> impl Iterator<Item = Option<NativeCarrierSchedulingShapeSnapshot>> + '_ {
+        let mut measured = self.shapes.iter().copied().peekable();
+        (0..self.membership.len()).map(move |index| {
+            measured
+                .next_if(|(position, _)| *position == index)
+                .map(|(_, shape)| shape)
+        })
     }
 
     pub(in crate::runtime) fn replace_fenced_target(
@@ -56,10 +63,19 @@ impl ResponsePreparedNativeInputs {
         identity: ResponseAcquisitionOutputId,
         shape: NativeCarrierSchedulingShapeSnapshot,
     ) {
-        for (output, current) in &mut self.outputs {
-            if output.identity == identity {
-                *current = Some(shape);
-            }
+        let Some(index) = self
+            .membership
+            .iter()
+            .position(|output| output.identity == identity)
+        else {
+            return;
+        };
+        match self
+            .shapes
+            .binary_search_by_key(&index, |(position, _)| *position)
+        {
+            Ok(at) => self.shapes[at].1 = shape,
+            Err(at) => self.shapes.insert(at, (index, shape)),
         }
     }
 }
@@ -73,23 +89,30 @@ pub(in crate::runtime) struct ResponsePreparedObservation<'binding> {
 }
 
 impl ResponseStreamBinding {
-    /// Exact handles only: no Native acquisition or duplicate mutable model.
-    pub(in crate::runtime) fn prepared_outputs(&self) -> Vec<ResponsePreparedOutput> {
-        let outputs = self
+    /// One immutable handle list per live output membership. No scheduling,
+    /// readiness, Native shape or pricing fact belongs to this snapshot.
+    pub(in crate::runtime) fn prepared_outputs(&self) -> Arc<[ResponsePreparedOutput]> {
+        let mut outputs = self
             .outputs
             .lock()
             .expect("server reliable stream binding lock");
         if !self.response_stream_open.load(Ordering::Acquire) {
-            return Vec::new();
+            return Arc::default();
         }
-        outputs
-            .entries
-            .iter()
-            .map(|entry| ResponsePreparedOutput {
-                identity: ResponseAcquisitionOutputId::from(entry),
-                commands: entry.commands.clone(),
-            })
-            .collect()
+        let ResponseStreamOutputs {
+            entries,
+            prepared_membership,
+            ..
+        } = &mut *outputs;
+        Arc::clone(prepared_membership.get_or_insert_with(|| {
+            entries
+                .iter()
+                .map(|entry| ResponsePreparedOutput {
+                    identity: ResponseAcquisitionOutputId::from(entry),
+                    commands: entry.commands.clone(),
+                })
+                .collect()
+        }))
     }
 
     /// Re-project current Product fields from supplied Native values. A full
@@ -186,14 +209,10 @@ impl ResponseStreamBinding {
         lane: TrafficClass,
     ) -> Option<Vec<super::ResponseSenderPathTarget>> {
         if !self.response_stream_open.load(Ordering::Acquire)
-            || outputs.entries.len() != inputs.outputs.len()
-            || !outputs
-                .entries
-                .iter()
-                .zip(&inputs.outputs)
-                .all(|(entry, (captured, _))| {
-                    ResponseAcquisitionOutputId::from(entry) == captured.identity
-                })
+            || outputs
+                .prepared_membership
+                .as_ref()
+                .is_none_or(|current| !Arc::ptr_eq(current, &inputs.membership))
         {
             return None;
         }
@@ -205,9 +224,9 @@ impl ResponseStreamBinding {
         let targets = outputs
             .entries
             .iter()
-            .zip(&inputs.outputs)
+            .zip(inputs.shapes_in_membership_order())
             .filter(|(entry, _)| !entry.commands.is_closed())
-            .map(|(entry, (_, shape))| {
+            .map(|(entry, shape)| {
                 let native = entry.key.underlay == UnderlayProtocol::Udp
                     && entry.commands.native_rate_authority().is_some();
                 let snapshot = if native {
@@ -216,7 +235,7 @@ impl ResponseStreamBinding {
                         outputs.data_level_queue_bytes,
                         lane,
                         self.mux_limits,
-                        *shape,
+                        shape,
                     )
                 } else {
                     server_bulk_output_snapshot_at(
@@ -441,6 +460,41 @@ mod tests {
         (binding, key, vec![first, second])
     }
 
+    #[test]
+    fn prepared_membership_reuses_handles_and_releases_them_on_close() {
+        let (binding, _, _receivers) = two_tcp_output_binding();
+        let handles = binding.prepared_outputs();
+        let owner = Arc::downgrade(&handles);
+        assert!(Arc::ptr_eq(&handles, &binding.prepared_outputs()));
+        let inputs = ResponsePreparedNativeInputs::resolve(handles);
+        assert!(inputs.shapes.is_empty());
+        assert_eq!(
+            inputs.shapes_in_membership_order().collect::<Vec<_>>(),
+            vec![None; 2]
+        );
+        drop(inputs);
+        assert!(owner.upgrade().is_some());
+        drop(binding.begin_close());
+        assert!(owner.upgrade().is_none());
+        assert!(binding.prepared_outputs().is_empty());
+    }
+
+    #[test]
+    fn prepared_membership_accepts_current_native_shape_after_an_empty_advisory_sample() {
+        let fixture = native_response_binding_fixture(8, Some(100_000_000));
+        let mut inputs = ResponsePreparedNativeInputs::resolve(fixture.binding.prepared_outputs());
+        let (index, shape) = inputs.shapes[0];
+        let identity = inputs.membership[index].identity;
+        inputs.shapes.clear();
+        inputs.replace_fenced_target(identity, shape);
+        assert_eq!(
+            inputs.shapes_in_membership_order().nth(index),
+            Some(Some(shape))
+        );
+        inputs.replace_fenced_target(identity, shape);
+        assert_eq!(inputs.shapes.len(), 1);
+    }
+
     fn assert_same_debt(a: &ResponsePreparedObservation<'_>, b: &ResponsePreparedObservation<'_>) {
         assert_eq!(
             a.debt_projection.oldest_owner(),
@@ -605,7 +659,9 @@ mod tests {
     #[test]
     fn original_receipt_misses_after_attachment_membership_changes() {
         let (binding, _, _receivers) = two_tcp_output_binding();
-        let old_inputs = ResponsePreparedNativeInputs::resolve(binding.prepared_outputs());
+        let old_membership = binding.prepared_outputs();
+        assert!(Arc::ptr_eq(&old_membership, &binding.prepared_outputs()));
+        let old_inputs = ResponsePreparedNativeInputs::resolve(old_membership.clone());
         let prior = binding
             .observe_prepared_original(&old_inputs, TrafficClass::Throughput, 64)
             .unwrap();
@@ -627,7 +683,14 @@ mod tests {
         // The prior native inputs no longer describe full membership. Capture the
         // current exact set, then verify the old receipt falls back for its changed
         // generation and target count.
-        let current_inputs = ResponsePreparedNativeInputs::resolve(binding.prepared_outputs());
+        let current_membership = binding.prepared_outputs();
+        assert!(!Arc::ptr_eq(&old_membership, &current_membership));
+        assert!(
+            binding
+                .observe_prepared_original(&old_inputs, TrafficClass::Throughput, 64)
+                .is_none()
+        );
+        let current_inputs = ResponsePreparedNativeInputs::resolve(current_membership);
         let observed = binding
             .reobserve_prepared_original(&current_inputs, TrafficClass::Throughput, 64, prior)
             .unwrap();

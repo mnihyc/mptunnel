@@ -130,7 +130,7 @@ pub(in crate::runtime) fn publish_prepared_response_work(
                 .any(|output| registration.response_instance() == Some(output.identity))
     });
     let mut membership_changed = old_len != state.prepared.registrations.len();
-    for output in outputs {
+    for output in outputs.iter() {
         if state
             .prepared
             .registrations
@@ -146,7 +146,7 @@ pub(in crate::runtime) fn publish_prepared_response_work(
                 owner.downgrade(),
                 state.sender.stream_id(),
                 output.identity,
-                output.commands,
+                output.commands.clone(),
                 lane,
             ));
         membership_changed = true;

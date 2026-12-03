@@ -65,8 +65,8 @@ separate raw 32-byte endpoint key. The flag is optional so both peers can
 instead use TLS TCP and public QUIC Initials. Do not reuse an MPP client
 credential as this endpoint-wide key.
 
-MPTUNNEL 0.6.8 uses MPP wire version 16 and remains wire-compatible with
-0.6.0 through 0.6.7. Use matching client and server versions to receive all fixes.
+MPTUNNEL 0.6.9 uses MPP wire version 16 and remains wire-compatible with
+0.6.0 through 0.6.8. Use matching client and server versions to receive all fixes.
 When upgrading from 0.5.x or an earlier wire version, upgrade
 the client and server together before enabling traffic. A v15 endpoint rejects
 the first v16 MPP frame; there is no negotiated fallback to earlier wire versions.

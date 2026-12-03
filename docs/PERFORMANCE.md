@@ -163,6 +163,43 @@ The [complete measurements](PERFORMANCE_DETAILS.md) cover both directions,
 reversed link capacities, swapped physical links, the loss/recovery scenarios
 and comparisons with MPTUNNEL 0.5.2.
 
+### Keeping interactive connections responsive
+
+A large transfer can leave megabytes ahead of the next small reply on an
+ordered TCP carrier. If you can identify the interactive application at
+ingress, give it its own MPP outbound. Two outbounds can use the same physical
+links and server listeners while owning independent TCP connections.
+
+Start with the client example's `remote-mpp` outbound. Copy that entire block,
+including its security settings, and name the copy `interactive-mpp`. Give the
+copy two viable routes if interactive connections need to survive a link loss.
+For example, a second local proxy listener can select this outbound:
+
+```toml
+[[inbounds]]
+name = "interactive"
+protocol = "mixed"
+listen = ["127.0.0.1:1081"]
+
+[[routing.rules]]
+name = "interactive-apps"
+inbounds = "interactive"
+outbound = "interactive-mpp"
+```
+
+Place the routing rule before the default rule. Preserve any destination
+access rules required by the application. Point the interactive application
+at port 1081 and leave bulk transfers on the original listener.
+
+In two one-core Linux runs, 32 downloads and 60 small requests shared a
+300 Mbps link through two terminating proxies. Separating the requests
+reduced their p95 from 587 to 274 ms and from 585 to 226 ms. Bulk delivery
+remained between 228 and 233 Mbps. In a separate two-link run the existing
+interactive connection received all 160 probes within one second during a
+40-second loss of one route. Each additional outbound opens its own carriers.
+An explicit `allow-bulk=false` can leave a bulk stream paused when that
+carrier is its only survivor. [Client example](../examples/client.toml)
+
 ## Setup and data
 
 The two main demonstrations use a Linux MPTUNNEL 0.6.0 development build

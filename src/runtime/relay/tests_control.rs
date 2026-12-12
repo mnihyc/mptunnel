@@ -2691,9 +2691,15 @@ async fn retired_last_carrier_does_not_strand_pending_client_delivery() {
     assert_eq!(control.accepted_bytes(), b"retained");
 }
 
-#[tokio::test]
-async fn client_duplicate_committed_response_fin_does_not_reopen_fin_debt() {
-    let stream_id = StreamId(621);
+async fn response_half_closed_relay(
+    stream_id: StreamId,
+) -> (
+    tokio::io::DuplexStream,
+    tokio::task::JoinHandle<Result<PathDeliveryStats, RuntimeError>>,
+    mpsc::Sender<Result<Frame, RuntimeError>>,
+    ReliablePathCommandReceivers,
+    MuxLimits,
+) {
     let address = "127.0.0.1:9".parse().expect("test target address");
     let context = ClientPathContext::new(
         vec!["tcp://127.0.0.1:9".parse::<PathSpec>().unwrap()],
@@ -2715,7 +2721,7 @@ async fn client_duplicate_committed_response_fin_does_not_reopen_fin_debt() {
     });
     let (mut application, relay_side) = duplex(4096);
     let relay_context = context.clone();
-    let mut relay = tokio::spawn(async move {
+    let relay = tokio::spawn(async move {
         relay_migrating_tcp_stream(
             relay_side,
             &relay_context,
@@ -2769,6 +2775,130 @@ async fn client_duplicate_committed_response_fin_does_not_reopen_fin_debt() {
     }
     assert!(initial_ack_received, "shutdown must publish cumulative ACK");
 
+    (application, relay, frames_tx, receivers, limits)
+}
+
+#[tokio::test]
+async fn late_response_probe_preserves_request_after_response_eof() {
+    use crate::runtime::sender::PreparedOriginalClaim;
+
+    let stream_id = StreamId(622);
+    let (mut application, mut relay, frames, mut commands, limits) =
+        response_half_closed_relay(stream_id).await;
+    let probe = Frame::StreamRequalifyData {
+        stream_id,
+        probe_id: 7,
+        offset: 0,
+        payload: Bytes::from_static(b"x"),
+    };
+    frames.send(Ok(probe.clone())).await.unwrap();
+    frames.send(Ok(probe)).await.unwrap();
+    // The following receipt is a FIFO barrier for the replay. Only offer the
+    // next request byte once both copies have reached the relay.
+    frames
+        .send(Ok(Frame::StreamFeedbackProbe {
+            stream_id,
+            token: 0x622,
+            max_offset: reliable_stream_initial_advertised_window_bytes(
+                UnderlayProtocol::Tcp,
+                TrafficClass::Latency,
+                limits,
+            ),
+        }))
+        .await
+        .unwrap();
+    let mut receipts = 0;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let cmd = tokio::select! {
+                joined = &mut relay => panic!("late probe ended a live upload: {joined:?}"),
+                cmd = recv_reliable_path_command(&mut commands) => cmd.expect("live carrier"),
+            };
+            commands.release_pending_command_bytes(
+                crate::runtime::path::commands::reliable_path_command_pending_bytes(&cmd),
+            );
+            match cmd {
+                ReliablePathCommand::SendFrame(Frame::StreamRequalifyAck {
+                    stream_id: actual,
+                    probe_id,
+                    offset,
+                    payload_bytes,
+                }) => {
+                    assert_eq!(
+                        (actual, probe_id, offset, payload_bytes),
+                        (stream_id, 7, 0, 1)
+                    );
+                    receipts += 1;
+                    assert_eq!(receipts, 1);
+                }
+                ReliablePathCommand::SendFrame(Frame::StreamFeedbackReceipt {
+                    stream_id: actual,
+                    token: 0x622,
+                }) => {
+                    assert_eq!(actual, stream_id);
+                    assert_eq!(receipts, 1);
+                    application.write_all(b"y").await.unwrap();
+                }
+                ReliablePathCommand::PreparedOriginal(work) => {
+                    let ready = commands
+                        .writer_ready_boundary(work.path_instance_id())
+                        .unwrap();
+                    let PreparedOriginalClaim::Claimed { frame, .. } = work.try_claim(ready) else {
+                        panic!("live request writer must still be able to claim the upload");
+                    };
+                    assert_eq!(receipts, 1);
+                    assert_eq!(
+                        frame,
+                        Frame::StreamData {
+                            stream_id,
+                            offset: 0,
+                            payload: Bytes::from_static(b"y")
+                        }
+                    );
+                    break;
+                }
+                ReliablePathCommand::SendFrame(Frame::StreamAck { .. }) => {
+                    panic!("a probe cannot publish new receive progress")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("late probe ACK and subsequent upload");
+    let mut eof = [0; 1];
+    assert_eq!(application.read(&mut eof).await.unwrap(), 0);
+    relay.abort();
+}
+
+#[tokio::test]
+async fn late_response_probe_requires_matching_stream_and_delivered_extent() {
+    let stream_id = StreamId(623);
+    for (incoming, offset) in [(stream_id, 1), (StreamId(624), 0)] {
+        let (_application, relay, frames, _commands, _) =
+            response_half_closed_relay(stream_id).await;
+        frames
+            .send(Ok(Frame::StreamRequalifyData {
+                stream_id: incoming,
+                probe_id: 2,
+                offset,
+                payload: Bytes::from_static(b"x"),
+            }))
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .expect("invalid probe is terminal")
+            .unwrap();
+        assert!(matches!(result, Err(RuntimeError::Protocol(_))));
+    }
+}
+
+#[tokio::test]
+async fn client_duplicate_committed_response_fin_does_not_reopen_fin_debt() {
+    let stream_id = StreamId(621);
+    let (mut application, mut relay, frames_tx, mut receivers, limits) =
+        response_half_closed_relay(stream_id).await;
     // Keep the application write half open. FIFO delivery of the following
     // probe receipt proves that the actor has already processed the duplicate
     // FIN after its target half-close committed.

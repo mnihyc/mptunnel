@@ -3602,7 +3602,12 @@ where
                                 probe_id,
                                 offset,
                                 payload,
-                            } if received_stream_id == stream_id && state.endpoint.remote_open => {
+                            } if received_stream_id == stream_id
+                                && (state.endpoint.remote_open
+                                    || stream_data_range_already_delivered(&recv_stream, offset, payload.len())) => {
+                                // FIN may overtake a probe on another path. A receipt
+                                // for the delivered prefix is still valid after EOF
+                                // and must leave the request half alive.
                                 let mut product_guard = request_product.lock();
                                 let remotes = &mut product_guard.remotes;
                                 // This duplicate deliberately owns no DSN range and is

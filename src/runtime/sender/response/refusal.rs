@@ -131,10 +131,16 @@ impl ResponseRefusalProof {
         self.context.wake
     }
 
-    /// Complete accepted-copy coverage depends on the structural receipt.
-    /// A temporal refusal also depends on live age and TCP peer timing.
-    pub(super) fn coverage_revision(self) -> Option<NonZeroU64> {
-        self.temporal.is_none().then_some(self.context.recovery)
+    pub(super) fn recovery_revision(self) -> NonZeroU64 {
+        self.context.recovery
+    }
+
+    pub(super) fn timing_owner(self) -> Option<ServerReinjectionOutputIdentity> {
+        self.temporal
+            .map(|(_, assignment)| ServerReinjectionOutputIdentity {
+                key: assignment.key,
+                incarnation: assignment.incarnation,
+            })
     }
 
     pub(super) fn matches(

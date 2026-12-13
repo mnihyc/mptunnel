@@ -229,12 +229,11 @@ fn arm_work_change(
     })
 }
 
-/// Accepted copies cover every retained interval on the sending side.
-/// A writer becoming ready cannot make that coverage disappear. Park on the
-/// Product publication and changes to the observed binding or flight
-/// geometry. The caller also keeps the copy deadline and invoking Native
-/// failure. The weak binding lets cancellation retire the stream.
-fn arm_covered_work_change(
+/// A different writer becoming Ready cannot invalidate accepted-copy
+/// coverage or shorten an unreported TCP assignment's fallback. Subscribe
+/// to the structural owners here. Keep the exact assignment clock, deadline
+/// and invoking Native terminal separately.
+fn arm_recovery_change(
     state: &ResponseProductState,
     binding: &Arc<ResponseStreamBinding>,
     revision: std::num::NonZeroU64,
@@ -261,6 +260,26 @@ fn arm_covered_work_change(
             () = structural => {},
         }
     })
+}
+
+fn arm_assignment_clock(
+    outputs: &[ResponsePreparedOutput],
+    owner: crate::runtime::sender::ServerReinjectionOutputIdentity,
+) -> Option<PreparedOriginalWait> {
+    let output = outputs.iter().find(|output| {
+        output.identity.key == owner.key && output.identity.incarnation == owner.incarnation
+    })?;
+    let terminal = output.commands.terminal_signal();
+    if terminal.cause().is_some() {
+        return None;
+    }
+    let timing = output.commands.peer_timing_change()?;
+    Some(Box::pin(async move {
+        tokio::select! {
+            () = timing => {}
+            _ = terminal.wait() => {}
+        }
+    }))
 }
 
 fn ready_outputs(outputs: &[ResponsePreparedOutput]) -> Vec<ResponseAcquisitionOutputId> {
@@ -360,15 +379,25 @@ fn claim_prepared_response_data_inner(
     // Subscribe before observing membership; a replacement between capture
     // and resolution must remain a pending wake if its receipt is rejected.
     let updates = owner.binding().subscribe_updates();
-    let covered = refusal.and_then(|proof| {
-        proof
-            .coverage_revision()
-            .map(|revision| (revision, owner.binding().output_membership_generation()))
-    });
+    let membership = refusal.map(|_| owner.binding().output_membership_generation());
     let outputs = owner.binding().prepared_outputs();
-    let wake = match covered {
-        Some((revision, membership)) => {
-            arm_covered_work_change(&state, owner.binding(), revision, membership, updates)
+    let scoped = refusal.zip(membership).and_then(|(proof, membership)| {
+        let clock = match proof.timing_owner() {
+            Some(owner) => Some(arm_assignment_clock(&outputs, owner)?),
+            None => None,
+        };
+        Some((proof.recovery_revision(), membership, clock))
+    });
+    let wake = match scoped {
+        Some((revision, membership, clock)) => {
+            let structural =
+                arm_recovery_change(&state, owner.binding(), revision, membership, updates);
+            match clock {
+                None => structural,
+                Some(clock) => Box::pin(async move {
+                    let _ = futures::future::select(structural, clock).await;
+                }),
+            }
         }
         None => arm_work_change(&state, identity, &outputs, updates),
     };
@@ -426,11 +455,18 @@ fn claim_prepared_response_data_inner(
         return PreparedOriginalClaim::Empty;
     }
     if state.prepared.data_quantum_bytes != quantum || !ready.receipt().is_current() {
-        // A handover can invalidate this Ready while Native is inspected.
-        // Keep the observed copy expiry even on this early return.
+        // A handover can invalidate Ready during Native capture. Recheck
+        // changes between the initial proof and arming even on this exit.
+        let deadline = refusal.map(|proof| {
+            let now = Instant::now();
+            if proof.matches(&state, owner.binding(), now) {
+                proof.wake()
+            } else {
+                now
+            }
+        });
         return PreparedOriginalClaim::Blocked(prepared_wait_with_recovery_deadline(
-            wake,
-            refusal.and_then(|proof| proof.coverage_revision().map(|_| proof.wake())),
+            wake, deadline,
         ));
     }
     if let Err(error) = commitments.check_selected(identity) {

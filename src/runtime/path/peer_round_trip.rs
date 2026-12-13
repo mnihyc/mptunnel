@@ -57,6 +57,7 @@ pub(in crate::runtime) struct PeerRoundTrip {
     max_age: Duration,
     startup: PeerTiming,
     state: Mutex<Option<(PeerRoundTripObservation, PeerTiming)>>,
+    changed: std::sync::Arc<tokio::sync::Notify>,
 }
 
 /// Read-only capability carried by Product outputs. It cannot record an
@@ -67,6 +68,35 @@ pub(in crate::runtime) struct PeerRoundTripReader(std::sync::Arc<PeerRoundTrip>)
 impl PeerRoundTripReader {
     pub(in crate::runtime) fn timing_at(&self, now: Instant) -> PeerTiming {
         self.0.timing_or_prior_at(now)
+    }
+
+    /// Arm before inspecting the current sample. The consumer revalidates
+    /// its own clock after arming and never inherits a timing value here.
+    pub(super) fn changed(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut published = Box::pin(self.0.changed.clone().notified_owned());
+        published.as_mut().enable();
+        let boundary = self.0.last().and_then(|sample| {
+            let now = Instant::now();
+            if now < sample.observed_at {
+                return Some(sample.observed_at);
+            }
+            // timing_at includes max_age itself.
+            sample
+                .observed_at
+                .checked_add(self.0.max_age)?
+                .checked_add(Duration::from_nanos(1))
+                .filter(|expiry| *expiry > now)
+        });
+        async move {
+            if let Some(at) = boundary {
+                tokio::select! {
+                    () = published => {}
+                    () = tokio::time::sleep_until(at.into()) => {}
+                }
+            } else {
+                published.await;
+            }
+        }
     }
 }
 
@@ -85,6 +115,7 @@ impl PeerRoundTrip {
             max_age: interval.saturating_add(timeout),
             startup: PeerTiming::prior(startup.srtt_ms(), startup.rttvar_ms()),
             state: Mutex::new(None),
+            changed: Default::default(),
         }
     }
 
@@ -96,6 +127,7 @@ impl PeerRoundTrip {
         std::sync::Arc::new(Self {
             max_age: limits.tcp_path_heartbeat_interval + limits.tcp_path_heartbeat_timeout,
             startup: PeerTiming::prior(crate::runtime::path::model::default_path_srtt_ms(), 0.0),
+            changed: Default::default(),
             state: Mutex::new(Some((
                 PeerRoundTripObservation {
                     elapsed: Duration::from_secs_f64(srtt_ms / 1000.0),
@@ -146,6 +178,8 @@ impl PeerRoundTrip {
             },
             timing,
         ));
+        drop(state);
+        self.changed.notify_waiters();
     }
 
     pub(in crate::runtime) fn last(&self) -> Option<PeerRoundTripObservation> {
@@ -174,6 +208,47 @@ impl PeerRoundTrip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn temporal_wait_observes_valid_updates_and_the_inclusive_sample_horizon() {
+        use futures::FutureExt;
+        let timing = std::sync::Arc::new(PeerRoundTrip::new(
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            PeerTiming::prior(333.0, 0.0),
+        ));
+        let reader = timing.reader();
+        let initial = reader.changed();
+        let observed_at = Instant::now();
+        timing.record(
+            Duration::from_millis(80),
+            observed_at,
+            PeerRoundTripSource::Heartbeat,
+        );
+        assert!(
+            initial.now_or_never().is_some(),
+            "publication before first poll"
+        );
+
+        let mut expiry = Box::pin(reader.changed());
+        timing.record(
+            Duration::from_millis(1),
+            observed_at,
+            PeerRoundTripSource::PathProof,
+        );
+        timing.record(
+            Duration::ZERO,
+            Instant::now(),
+            PeerRoundTripSource::PathProof,
+        );
+        assert!(expiry.as_mut().now_or_never().is_none());
+        let horizon = observed_at + timing.max_age;
+        assert!(timing.timing_at(horizon).is_some());
+        expiry.await;
+        let now = tokio::time::Instant::now().into_std();
+        assert!(now > horizon);
+        assert!(timing.timing_at(now).is_none());
+    }
 
     #[test]
     fn peer_estimator_restarts_after_readiness_or_expiry_without_renewing_last_sample() {

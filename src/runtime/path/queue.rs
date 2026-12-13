@@ -1398,6 +1398,12 @@ impl ReliablePathCommandSender {
             .map(|timing| timing.timing_at(now))
     }
 
+    pub(in crate::runtime) fn peer_timing_change(
+        &self,
+    ) -> Option<impl Future<Output = ()> + Send + 'static> {
+        self.peer_timing.as_ref().map(|timing| timing.changed())
+    }
+
     /// Bind before publishing OPEN so pending cleanup and accepted Product work
     /// retain the same attachment lifetime. Carrier-level senders stay unbound.
     pub(in crate::runtime) fn for_new_attachment(&self, stream_id: StreamId) -> Self {

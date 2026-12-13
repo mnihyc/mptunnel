@@ -220,6 +220,104 @@ async fn refusal_covered_wait_ignores_sibling_ready_and_preserves_product_and_me
 }
 
 #[tokio::test]
+async fn temporal_wait_responds_to_the_assignment_clock_and_ignores_sibling_ready() {
+    use crate::runtime::path::peer_round_trip::PeerRoundTripSource;
+
+    let mut f = fixture(4, false, 1, TrafficClass::Throughput, true);
+    let owner = f
+        .owner
+        .binding()
+        .set_output_peer_timing_for_test(f.original, 100.0, 12.5);
+    let peer = f
+        .owner
+        .binding()
+        .set_output_peer_timing_for_test(f.copy, 100.0, 12.5);
+    let reg = registration(&f.owner, f.selected);
+    let mut receiver = f.receivers[f.selected].take().unwrap();
+    pending(claim(&f.owner, &reg, &mut receiver));
+    let PreparedOriginalClaim::Blocked(mut wait) = claim(&f.owner, &reg, &mut receiver) else {
+        panic!("one unchanged assignment must wait");
+    };
+    assert_eq!(f.owner.lock().prepared.refusal_hits, 1);
+    let sibling = registration(&f.owner, 2).response_instance().unwrap();
+    let turn = f.receivers[2]
+        .as_mut()
+        .unwrap()
+        .writer_ready_boundary(sibling.path_instance_id)
+        .unwrap();
+    assert!(turn.try_consume());
+    peer.record(
+        Duration::from_millis(20),
+        Instant::now(),
+        PeerRoundTripSource::Heartbeat,
+    );
+    assert!(
+        wait.as_mut().now_or_never().is_none(),
+        "another writer cannot shorten the owner's fallback"
+    );
+    owner.record(
+        Duration::from_millis(20),
+        Instant::now(),
+        PeerRoundTripSource::Heartbeat,
+    );
+    assert!(
+        wait.as_mut().now_or_never().is_some(),
+        "an exact peer observation may tighten the assignment"
+    );
+    assert!(
+        receiver
+            .writer_ready_boundary(reg.response_instance().unwrap().path_instance_id)
+            .unwrap()
+            .receipt()
+            .is_current()
+    );
+    let before = f.owner.lock().prepared.refusal_hits;
+    pending(claim(&f.owner, &reg, &mut receiver));
+    assert_eq!(
+        f.owner.lock().prepared.refusal_hits,
+        before,
+        "the older clock proof must not be used again"
+    );
+}
+
+#[tokio::test]
+async fn temporal_wait_keeps_owner_cancellation_publication_and_selected_native() {
+    for mode in ["owner", "product", "member", "native"] {
+        let mut f = fixture(4, false, 1, TrafficClass::Throughput, true);
+        let reg = registration(&f.owner, f.selected);
+        let mut receiver = f.receivers[f.selected].take().unwrap();
+        pending(claim(&f.owner, &reg, &mut receiver));
+        let PreparedOriginalClaim::Blocked(mut wait) = claim(&f.owner, &reg, &mut receiver) else {
+            panic!("expected a waiting assignment");
+        };
+        assert_eq!(f.owner.lock().prepared.refusal_hits, 1);
+        match mode {
+            "owner" => drop(f.receivers[1].take().unwrap()),
+            "product" => f.owner.lock().prepared.work_changed.notify_waiters(),
+            "member" => {
+                let (commands, _receiver) = reliable_path_command_channels(8);
+                f.owner.binding().attach(
+                    UnderlayProtocol::Tcp,
+                    PathId(99),
+                    commands,
+                    TrafficClass::Throughput,
+                );
+            }
+            "native" => f
+                .native
+                .as_ref()
+                .unwrap()
+                .publish(Err(quinn::SendStreamObservationError::ClosedStream)),
+            _ => unreachable!(),
+        }
+        assert!(
+            wait.as_mut().now_or_never().is_some(),
+            "{mode} before the first poll"
+        );
+    }
+}
+
+#[tokio::test]
 async fn refusal_temporal_constructor_runs_once_and_failed_factory_stays_canonical() {
     for frames in [1, 2] {
         let mut f = fixture(4, false, frames, TrafficClass::Throughput, true);

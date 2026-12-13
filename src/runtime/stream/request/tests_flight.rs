@@ -523,12 +523,16 @@ fn assert_reinjected_data_totals(
     expected_instances: &[(RelayPathInstance, usize)],
 ) {
     assert_eq!(
-        ledger.reinjected_data_in_flight_bytes_by_instance,
+        ledger
+            .reinjected_data_in_flight_bytes_by_instance
+            .iter()
+            .copied()
+            .collect::<std::collections::HashMap<_, _>>(),
         expected_instances
             .iter()
             .filter(|(_, bytes)| *bytes != 0)
             .map(|(instance, bytes)| (*instance, *bytes as u64))
-            .collect(),
+            .collect::<std::collections::HashMap<_, _>>(),
         "only exact instances with retained copies own aggregate entries"
     );
     let scanned_total = ledger

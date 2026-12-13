@@ -18,11 +18,11 @@ use crate::model::path::{
 use crate::model::request_evidence::RequestProductRateEpoch;
 use crate::mux::MuxLimits;
 use crate::protocol::{Frame, PathId, PathUsage, StreamId, UnderlayProtocol};
-use crate::runtime::path::ReliableRequestTcpPathEvidence;
 use crate::runtime::stream::request::{
     RequestAckClockOperation, RequestFlightLedger, RequestPathStates,
 };
 use crate::scheduler::{self, PathSnapshot, PathState, TrafficClass};
+use crate::transport::RateHint;
 use bytes::Bytes;
 use smallvec::SmallVec;
 use std::time::Instant;
@@ -57,20 +57,15 @@ fn observed_path(
 ) -> RequestRelayPathObservation {
     let snapshot = snapshot(instance, srtt_ms, rate_bps);
     RequestRelayPathObservation {
-        tcp_peer_service: None,
         instance,
-        can_enqueue_frame: true,
-        can_enqueue_stream_lane: true,
-        carrier_pending_bytes: None,
-        load_owned: true,
+        output: crate::runtime::path::RequestRelayOutputObservation {
+            can_enqueue_frame: true,
+            can_enqueue_stream_lane: true,
+            load_owned: true,
+            ..Default::default()
+        },
         shared_snapshot: Some(snapshot),
-        startup_snapshot: Some(snapshot),
-        tcp: (instance.key.underlay == UnderlayProtocol::Tcp).then_some(
-            ReliableRequestTcpPathEvidence {
-                startup_snapshot: snapshot,
-                rate_hint_unknown: false,
-            },
-        ),
+        initial_rate: Some(RateHint::BitsPerSecond(rate_bps as u64)),
         has_bulk_model_evidence: true,
         has_fresh_native_carrier_rate_evidence: false,
         fresh_proof: Some(RelayPathProofEpoch {
@@ -419,7 +414,7 @@ fn ordinary_data_scores_unowned_path_with_joining_flow_projection() {
         .expect("owned snapshot")
         .active_flows = 1;
     let mut joining_path = observed_path(joining, 10.0, 100_000_000.0);
-    joining_path.load_owned = false;
+    joining_path.output.load_owned = false;
     joining_path
         .shared_snapshot
         .as_mut()
@@ -459,14 +454,14 @@ fn t04b_request_contiguous_product_headroom_is_not_reclamped_by_inferred_bdp() {
     adverse_snapshot.carrier_delivery_rate_bps = Some(1_000_000.0);
 
     let mut blocked_sibling = observed_path(sibling, 20.0, 500_000_000.0);
-    blocked_sibling.can_enqueue_frame = false;
+    blocked_sibling.output.can_enqueue_frame = false;
     let favorable_snapshot = favorable.shared_snapshot.expect("owner snapshot");
     let adverse_snapshot = adverse.shared_snapshot.expect("owner snapshot");
     assert_eq!(
         (
-            adverse.can_enqueue_frame,
-            adverse.can_enqueue_stream_lane,
-            adverse.load_owned,
+            adverse.output.can_enqueue_frame,
+            adverse.output.can_enqueue_stream_lane,
+            adverse.output.load_owned,
             adverse.has_bulk_model_evidence,
             adverse.has_fresh_native_carrier_rate_evidence,
             adverse.fresh_proof,
@@ -477,9 +472,9 @@ fn t04b_request_contiguous_product_headroom_is_not_reclamped_by_inferred_bdp() {
             adverse_snapshot.carrier_inflight_limit_bytes,
         ),
         (
-            favorable.can_enqueue_frame,
-            favorable.can_enqueue_stream_lane,
-            favorable.load_owned,
+            favorable.output.can_enqueue_frame,
+            favorable.output.can_enqueue_stream_lane,
+            favorable.output.load_owned,
             favorable.has_bulk_model_evidence,
             favorable.has_fresh_native_carrier_rate_evidence,
             favorable.fresh_proof,
@@ -820,7 +815,7 @@ fn request_contiguous_owner_does_not_treat_sampled_native_shape_as_enqueue_credi
     owner_snapshot.data_level_limit_bytes = PAYLOAD_BYTES as u64;
     owner_snapshot.data_level_bytes_in_flight = 512 * 1024 - 1;
     let mut alternate_path = observed_path(alternate, 8.0, 500_000_000.0);
-    alternate_path.can_enqueue_frame = false;
+    alternate_path.output.can_enqueue_frame = false;
     let observation = scheduling_observation([owner_path, alternate_path]);
     let flights = original_flights(owner);
     let evidence = RequestEvidence::default().prove_rate([owner, alternate]);
@@ -840,7 +835,7 @@ fn live_request_frontier_cannot_bypass_an_exhausted_product_window() {
     let owner_snapshot = owner_path.shared_snapshot.as_mut().expect("snapshot");
     owner_snapshot.data_level_bytes_in_flight = MuxLimits::default().max_path_flight_bytes as u64;
     let mut alternate_path = observed_path(alternate, 8.0, 500_000_000.0);
-    alternate_path.can_enqueue_frame = false;
+    alternate_path.output.can_enqueue_frame = false;
     let observation = scheduling_observation([owner_path, alternate_path]);
     let flights = original_flights(owner);
     let evidence = RequestEvidence::default().prove_rate([owner, alternate]);
@@ -867,11 +862,7 @@ fn tcp_product_lower_bound_cannot_downshift_baseline_without_fresh_native_capaci
     let path_instance = instance(UnderlayProtocol::Tcp, 0, 35);
     let mut path = observed_path(path_instance, 180.0, 200_000_000.0);
     path.has_fresh_native_carrier_rate_evidence = false;
-    path.tcp
-        .as_mut()
-        .expect("TCP evidence")
-        .startup_snapshot
-        .delivery_rate_bps = 1_000_000.0;
+    path.initial_rate = Some(RateHint::BitsPerSecond(1_000_000));
     let observation = scheduling_observation([path]);
     let immature =
         RequestEvidence::default().with_fresh_product_rate(path_instance, 3_000_000.0, 1);
@@ -1041,13 +1032,7 @@ fn expired_request_product_rate_and_shared_sibling_rate_cannot_become_local_auth
     shared.product_progress_rate_bps = Some(500_000_000.0);
     shared.has_durable_product_progress = true;
     shared.rate_scope = crate::scheduler::PathRateScope::PerFlowGoodput;
-    let mut startup = shared.to_owned();
-    startup.delivery_rate_bps = 5_000_000.0;
-    startup.pacing_rate_bps = 5_000_000.0;
-    startup.product_progress_rate_bps = None;
-    startup.has_durable_product_progress = false;
-    startup.rate_scope = crate::scheduler::PathRateScope::PathCapacity;
-    path.startup_snapshot = Some(startup);
+    path.initial_rate = Some(RateHint::BitsPerSecond(5_000_000));
     let mut observation = scheduling_observation([path]);
     let authority_at = Instant::now();
     observation.observed_at = authority_at;
@@ -1093,14 +1078,7 @@ fn immature_local_product_cannot_label_restored_startup_as_fresh_completion() {
     shared.product_progress_rate_bps = Some(900_000_000.0);
     shared.has_durable_product_progress = true;
     shared.rate_scope = crate::scheduler::PathRateScope::PerFlowGoodput;
-    let mut startup = *shared;
-    startup.delivery_rate_bps = 25_000_000.0;
-    startup.pacing_rate_bps = 25_000_000.0;
-    startup.product_progress_rate_bps = None;
-    startup.has_durable_product_progress = false;
-    startup.rate_scope = crate::scheduler::PathRateScope::PathCapacity;
-    path.startup_snapshot = Some(startup);
-    path.tcp.as_mut().expect("TCP evidence").startup_snapshot = startup;
+    path.initial_rate = Some(RateHint::BitsPerSecond(25_000_000));
     let observation = scheduling_observation([path]);
     let local = RequestEvidence::default().with_fresh_product_rate(
         path_instance,
@@ -1251,7 +1229,7 @@ fn blocked_validated_quic_path_does_not_serialize_an_independent_quic_path() {
     let reference_path = observed_path(reference, 20.0, 200_000_000.0);
     let mut candidate_path = observed_path(candidate, 30.0, 150_000_000.0);
     candidate_path.has_bulk_model_evidence = false;
-    candidate_path.can_enqueue_frame = false;
+    candidate_path.output.can_enqueue_frame = false;
     let flights = original_flights(reference);
     let evidence = RequestEvidence::default().prove_rate([reference]);
 
@@ -1298,7 +1276,7 @@ fn pending_tcp_acquisition_skips_a_blocked_candidate_without_fencing_an_independ
     let reference_path = observed_path(reference, 100.0, 20_000_000.0);
     let mut blocked_path = observed_path(blocked, 80.0, 200_000_000.0);
     blocked_path.has_bulk_model_evidence = false;
-    blocked_path.can_enqueue_frame = false;
+    blocked_path.output.can_enqueue_frame = false;
     let mut independent_path = observed_path(independent, 5.0, 800_000_000.0);
     independent_path.has_bulk_model_evidence = false;
     let observation = scheduling_observation([reference_path, blocked_path, independent_path]);
@@ -1322,18 +1300,12 @@ fn blocked_regular_membership_prevents_backup_product_acquisition() {
     let backup = instance(UnderlayProtocol::Tcp, 1, 51);
     let reference_path = observed_path(reference, 20.0, 500_000_000.0);
     let mut blocked_regular_path = observed_path(blocked_regular, 10.0, 800_000_000.0);
-    blocked_regular_path.can_enqueue_frame = false;
+    blocked_regular_path.output.can_enqueue_frame = false;
     let mut backup_path = observed_path(backup, 1.0, 1_000_000_000.0);
     backup_path
         .shared_snapshot
         .as_mut()
         .expect("backup shared snapshot")
-        .policy
-        .backup = true;
-    backup_path
-        .startup_snapshot
-        .as_mut()
-        .expect("backup startup snapshot")
         .policy
         .backup = true;
     let observation = scheduling_observation([reference_path, blocked_regular_path, backup_path]);
@@ -1475,7 +1447,7 @@ fn blocked_frontier_owner_remains_the_baseline_while_another_path_sends() {
     let reference = instance(UnderlayProtocol::Udp, 0, 52);
     let candidate = instance(UnderlayProtocol::Udp, 1, 53);
     let mut reference_path = observed_path(reference, 40.0, 200_000_000.0);
-    reference_path.can_enqueue_frame = false;
+    reference_path.output.can_enqueue_frame = false;
     let candidate_path = observed_path(candidate, 20.0, 400_000_000.0);
     let observation = scheduling_observation([reference_path, candidate_path]);
     let flights = original_flights(reference);
@@ -1614,7 +1586,7 @@ fn unavailable_quic_path_does_not_block_tcp_ack_clock_measurement() {
     let reference_path = observed_path(reference, 40.0, 200_000_000.0);
     let mut startup_path = observed_path(quic_startup, 40.0, 100_000_000.0);
     startup_path.has_bulk_model_evidence = false;
-    startup_path.can_enqueue_frame = false;
+    startup_path.output.can_enqueue_frame = false;
     let candidate_path = observed_path(tcp_candidate, 40.0, 200_000_000.0);
     let observation = scheduling_observation([reference_path, startup_path, candidate_path]);
     let flights = original_flights(reference);
@@ -1746,7 +1718,7 @@ fn tcp_ack_clock_acquisition_remains_fallback_when_reference_cannot_enqueue() {
     let reference = instance(UnderlayProtocol::Udp, 0, 168);
     let candidate = instance(UnderlayProtocol::Tcp, 0, 169);
     let mut reference_path = observed_path(reference, 20.0, 500_000_000.0);
-    reference_path.can_enqueue_frame = false;
+    reference_path.output.can_enqueue_frame = false;
     let candidate_path = observed_path(candidate, 800.0, 351_000.0);
     let observation = scheduling_observation([reference_path, candidate_path]);
     let flights = original_flights(reference);
@@ -1799,7 +1771,7 @@ fn pending_ack_clock_metadata_has_no_acquisition_or_placement_authority() {
     let mut reference_path = observed_path(reference, 20.0, 200_000_000.0);
     reference_path.has_bulk_model_evidence = true;
     let mut candidate_path = observed_path(candidate, 10.0, 300_000_000.0);
-    candidate_path.can_enqueue_frame = false;
+    candidate_path.output.can_enqueue_frame = false;
     let observation = scheduling_observation([reference_path, candidate_path]);
     let flights = original_flights(reference);
     let exact = RequestEvidence::default()
@@ -1861,4 +1833,78 @@ fn ack_clock_transaction_rejects_a_stale_candidate_instance() {
         ),
         None,
     );
+}
+
+#[test]
+fn request_rate_prior_matches_the_configured_startup_projection_without_borrowing_load() {
+    use crate::runtime::path::model::path_startup_snapshot;
+    use crate::transport::PathSpec;
+
+    for endpoint in ["tcp://127.0.0.1:10445", "quic://127.0.0.1:10446"] {
+        let mut path: PathSpec = endpoint.parse().unwrap();
+        path.metadata.initial_srtt_ms = Some(380);
+        let id = instance(path.underlay, 0, 100);
+        for hint in [
+            RateHint::Unknown,
+            RateHint::Unlimited,
+            RateHint::BitsPerSecond(0),
+            RateHint::BitsPerSecond(25_000_000),
+            RateHint::BitsPerSecond(u64::MAX),
+        ] {
+            path.metadata.initial_rate = hint;
+            let prior = path_startup_snapshot(&path, PathId(53));
+            let mut observed = observed_path(id, 50.0, 200_000_000.0);
+            let shared = observed.shared_snapshot.as_mut().unwrap();
+            shared.rate_scope = crate::scheduler::PathRateScope::PerFlowGoodput;
+            shared.carrier_delivery_rate_bps = None;
+            shared.confidence = 1.0;
+            let live_timing = shared.peer_timing();
+            observed.initial_rate = Some(hint);
+            let projected = relay_path_snapshot_for_bulk_choice(
+                &scheduling_observation([observed]),
+                id,
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+
+            assert_eq!(projected.delivery_rate_bps, prior.delivery_rate_bps);
+            assert_eq!(projected.pacing_rate_bps, prior.delivery_rate_bps);
+            assert_eq!(projected.confidence, prior.confidence);
+            assert_eq!(projected.peer_timing(), live_timing);
+            assert_eq!(projected.id, PathId(0));
+            assert_eq!(projected.product_progress_rate_bps, None);
+            assert!(!projected.has_durable_product_progress);
+        }
+    }
+}
+
+#[test]
+fn request_rate_prior_allows_only_unknown_tcp_to_explore_at_reference_capacity() {
+    let candidate = instance(UnderlayProtocol::Tcp, 0, 101);
+    let reference = instance(UnderlayProtocol::Tcp, 1, 102);
+    let model = RequestEvidence::default().with_fresh_product_rate(candidate, 2_000_000.0, 1);
+    let active = observed_path(reference, 50.0, 100_000_000.0);
+    for (hint, expected) in [
+        (RateHint::Unknown, 100_000_000.0),
+        (RateHint::BitsPerSecond(5_000_000), 5_000_000.0),
+    ] {
+        let mut observed = observed_path(candidate, 50.0, 5_000_000.0);
+        observed.initial_rate = Some(hint);
+        observed.has_bulk_model_evidence = false;
+        let mut observation = scheduling_observation([observed, active]);
+        // The independent Product epoch has not yet qualified a completion estimate.
+        observation.observed_at = Instant::now();
+        let projected = relay_path_snapshot_for_bulk_choice(
+            &observation,
+            candidate,
+            Some(reference.key),
+            Some(model.state()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(projected.delivery_rate_bps, expected);
+        assert!(!projected.has_durable_product_progress);
+    }
 }

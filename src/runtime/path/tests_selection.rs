@@ -2,7 +2,7 @@ use super::*;
 use crate::config::{ClientSecurityConfig, ResourceLimits, SharedSecret};
 use crate::model::capacity::{MAX_RELIABLE_SERVICE_QUANTUM_BYTES, reliable_bulk_product_windows};
 use crate::model::path::next_carrier_path_instance_id;
-use crate::protocol::PathUsage;
+use crate::protocol::{PathId, PathUsage};
 use crate::runtime::path::{PacketPathAttachment, PacketPathSelectionInput};
 use crate::transport::PathSpec;
 use std::time::{Duration, Instant};
@@ -432,4 +432,51 @@ fn packet_candidates_balance_equal_paths_with_packet_plane_load() {
         1_400,
     );
     assert_eq!(candidates[0].attachment, attachments[1]);
+}
+
+#[test]
+fn request_rate_prior_does_not_restore_missing_or_unavailable_native_authority() {
+    let context = packet_path_context(&["quic://127.0.0.1:12703"]);
+    let instance = RelayPathInstance {
+        key: RelayPathKey {
+            underlay: UnderlayProtocol::Udp,
+            index: 0,
+        },
+        path_instance_id: next_carrier_path_instance_id(),
+        attachment_id: 1,
+    };
+    context.install_relay_path_instance_for_test(instance);
+    let stale = RelayPathInstance {
+        path_instance_id: next_carrier_path_instance_id(),
+        ..instance
+    };
+    for (id, native, expected, unavailable) in [
+        (
+            instance,
+            ReliableRequestNativeShape::NotApplicable,
+            Some(RateHint::Unknown),
+            false,
+        ),
+        (
+            instance,
+            ReliableRequestNativeShape::Unavailable,
+            None,
+            true,
+        ),
+        (
+            stale,
+            ReliableRequestNativeShape::NotApplicable,
+            None,
+            false,
+        ),
+    ] {
+        let observation = context.observe_reliable_request_paths(
+            [(id, None, native)],
+            RequestPathEvidenceScope::PreparedRecovery,
+        );
+        let evidence = &observation.paths[0];
+        assert_eq!(evidence.initial_rate, expected);
+        assert_eq!(evidence.shared_snapshot.is_some(), expected.is_some());
+        assert_eq!(evidence.native_authority_unavailable, unavailable);
+    }
 }

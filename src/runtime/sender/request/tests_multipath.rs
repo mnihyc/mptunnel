@@ -23,6 +23,7 @@ use crate::mux::MuxLimits;
 use crate::protocol::frame::reliable_stream_frame_extent;
 use crate::protocol::{PathId, PathUsage};
 use crate::runtime::error::RuntimeError;
+use crate::runtime::path::RequestRelayPathObservation;
 use crate::runtime::path::commands::{
     ReliablePathCommand, recv_reliable_path_command, reliable_path_command_channels,
     reliable_path_command_pending_bytes, try_recv_reliable_path_command,
@@ -650,7 +651,7 @@ async fn ordinary_data_does_not_borrow_a_successor_carriers_health() {
         .path_by_instance(predecessor)
         .expect("predecessor remains in attachment topology");
     assert!(predecessor_observation.shared_snapshot.is_none());
-    assert!(!predecessor_observation.can_enqueue_stream_lane);
+    assert!(!predecessor_observation.output.can_enqueue_stream_lane);
     assert!(matches!(
         choose_observed_ordinary_data_path(
             &observation,
@@ -690,7 +691,7 @@ async fn exact_current_unmeasured_attachment_keeps_startup_admission() {
         .path_by_instance(current)
         .expect("exact current attachment observation");
     assert!(current_observation.shared_snapshot.is_some());
-    assert!(current_observation.can_enqueue_stream_lane);
+    assert!(current_observation.output.can_enqueue_stream_lane);
     assert!(!current_observation.has_bulk_model_evidence);
     assert!(matches!(
         choose_observed_ordinary_data_path(
@@ -870,6 +871,71 @@ fn bounded_mixed_remote_set(
 }
 
 #[tokio::test]
+async fn spilled_request_batch_keeps_storage_and_completes_outputs_after_unlock() {
+    let context = client_test_context_with_paths(&["tcp://127.0.0.1:10372?max-tcp-carriers=6"]);
+    let stream_id = StreamId(381);
+    let (commands, rx) = reliable_path_command_channels(8);
+    let (mut remotes, _input) =
+        ReliableRelayRemoteSet::new(opened_test_relay_stream(stream_id, 0, commands), 8);
+    let mut receivers = vec![rx];
+    for index in 1..6 {
+        let (commands, rx) = reliable_path_command_channels(8);
+        remotes.attach_candidate(opened_test_relay_stream(stream_id, index, commands));
+        receivers.push(rx);
+    }
+    for rx in &mut receivers {
+        consume_client_path_proof_for_test(rx);
+    }
+    for path in &remotes.paths {
+        let mut current = path.instance();
+        if path.key().index == 1 {
+            current.path_instance_id = next_carrier_path_instance_id();
+        }
+        context.install_relay_path_instance_for_test(current);
+    }
+    let generation = remotes.membership_generation();
+    let inputs = RequestRelayNativeCapture::new(generation, &remotes.paths).resolve();
+    let batch = observe_request_relay_path_evidence_from_native_inputs(
+        &context,
+        generation,
+        &remotes.paths,
+        RequestPathEvidenceScope::Attached,
+        &inputs,
+    )
+    .expect("exact attachment order");
+    assert_eq!(batch.paths.len(), 6);
+    assert!(batch.paths.spilled());
+    let storage = batch.paths.as_ptr();
+    for row in &batch.paths {
+        assert!(!row.output.can_enqueue_frame && !row.output.can_enqueue_stream_lane);
+        assert!(row.output.carrier_pending_bytes.is_none());
+    }
+    let frame = data_frame(stream_id, 0, 4096);
+    let observed = project_request_relay_scheduling_observation(
+        &context,
+        stream_id,
+        generation,
+        &remotes.paths,
+        Some(&frame),
+        TrafficClass::Latency,
+        batch,
+        |instance| {
+            assert!(context.health().try_lock().is_ok());
+            instance.key.index != 2
+        },
+    );
+    assert_eq!(observed.paths.as_ptr(), storage);
+    for (row, path) in observed.paths.iter().zip(&remotes.paths) {
+        assert_eq!(row.instance, path.instance());
+        assert_eq!(row.shared_snapshot.is_some(), path.key().index != 1);
+        let allowed = !matches!(path.key().index, 1 | 2);
+        assert_eq!(row.output.can_enqueue_frame, allowed);
+        assert_eq!(row.output.can_enqueue_stream_lane, allowed);
+        assert_eq!(row.output.carrier_pending_bytes, Some(0));
+    }
+}
+
+#[tokio::test]
 async fn detached_request_native_receipt_preserves_unchanged_observation() {
     let stream_id = StreamId(382);
     let (context, remotes, _remote_input, tcp, udp, _commands, mut tcp_rx, mut udp_rx) =
@@ -964,10 +1030,10 @@ async fn detached_request_native_receipt_preserves_unchanged_observation() {
                 path.fresh_proof,
                 path.native_authority_stamp,
                 path.native_authority_unavailable,
-                path.can_enqueue_frame,
-                path.can_enqueue_stream_lane,
-                path.carrier_pending_bytes,
-                path.load_owned,
+                path.output.can_enqueue_frame,
+                path.output.can_enqueue_stream_lane,
+                path.output.carrier_pending_bytes,
+                path.output.load_owned,
                 path.config_ordinal,
                 path.member_ordinal,
             )
@@ -1353,7 +1419,7 @@ async fn request_ack_clock_annotation_cannot_retarget_the_ordinary_product_choic
         assert!(candidate_observation.has_bulk_model_evidence);
         assert!(!candidate_observation.has_fresh_native_carrier_rate_evidence);
         assert!(candidate_observation.fresh_proof.is_some());
-        assert!(candidate_observation.can_enqueue_frame);
+        assert!(candidate_observation.output.can_enqueue_frame);
         let state = controller
             .request
             .path_states
@@ -5971,12 +6037,14 @@ async fn stale_path_is_not_selected_for_new_request_data() {
         !observation
             .path_by_instance(tcp)
             .expect("stale path observation")
+            .output
             .can_enqueue_stream_lane
     );
     assert!(
         observation
             .path_by_instance(udp)
             .expect("alternate path observation")
+            .output
             .can_enqueue_stream_lane
     );
     assert!(matches!(
@@ -6036,12 +6104,14 @@ async fn stale_path_is_not_selected_for_new_request_data() {
         fallback_observation
             .path_by_instance(tcp)
             .expect("stale active fallback")
+            .output
             .can_enqueue_stream_lane
     );
     assert!(
         !fallback_observation
             .path_by_instance(udp)
             .expect("draining alternate")
+            .output
             .can_enqueue_stream_lane
     );
     let fallback = controller

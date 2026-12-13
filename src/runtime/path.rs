@@ -80,8 +80,8 @@ pub(in crate::runtime) use ports::{
 #[cfg(test)]
 pub(super) use proof::*;
 pub(in crate::runtime) use selection::{
-    ReliableRequestNativeShape, ReliableRequestPathBatchObservation,
-    ReliableRequestTcpPathEvidence, RequestPathEvidenceScope,
+    ReliableRequestNativeShape, ReliableRequestPathBatchObservation, RequestPathEvidenceScope,
+    RequestRelayOutputObservation, RequestRelayPathObservation,
 };
 pub(in crate::runtime) use server_context::{
     CredentialRetirementControl, ServerLocalPath, ServerPathContext,

@@ -16,7 +16,7 @@ use crate::model::carrier_rate_authority::CarrierRateAuthorityStamp;
 use crate::model::path::{
     CarrierPathInstanceId, RelayPathInstance, RelayPathKey, RelayPathProofEpoch,
 };
-use crate::protocol::{PathId, PathMetricDirection, PathMetrics, UnderlayProtocol};
+use crate::protocol::{PathMetricDirection, PathMetrics, UnderlayProtocol};
 use crate::runtime::path::health::{ClientPathHealthRecord, RelayPathLoadOwner};
 use crate::runtime::path::model::{
     ClientPathObservation, PacketPathCandidate, PacketPathSelectionInput, UdpPathCandidate,
@@ -26,7 +26,7 @@ use crate::runtime::path::model::{
     endpoint_only_reliable_startup_should_preserve_configured_order, health_observations,
     ordered_path_scores, ordered_path_scores_for_ttl, packet_path_snapshot,
     path_can_be_auto_discovered, path_is_endpoint_only, path_metrics_from_snapshot, path_snapshot,
-    path_startup_snapshot, reliable_stream_path_candidates, reliable_stream_startup_path_scores,
+    reliable_stream_path_candidates, reliable_stream_startup_path_scores,
     udp_datagram_payload_limit_bytes, udp_observation_has_datagram_feedback,
     udp_path_has_realtime_model, udp_reliable_stream_loss_reinjection_penalty_ms,
 };
@@ -40,13 +40,29 @@ use crate::transport::RateHint;
 use smallvec::SmallVec;
 use std::time::Instant;
 
-/// One coherent path-owner sample used by request scheduling.
+/// Queue and peer service belong to the attachment, outside the health lock.
+/// Until the sender samples that output, both command lanes remain closed.
+#[derive(Debug, Default, Clone, Copy)]
+pub(in crate::runtime) struct RequestRelayOutputObservation {
+    pub(in crate::runtime) tcp_peer_service:
+        Option<crate::runtime::path::tcp::peer_service::TcpPeerServiceSnapshot>,
+    pub(in crate::runtime) can_enqueue_frame: bool,
+    pub(in crate::runtime) can_enqueue_stream_lane: bool,
+    pub(in crate::runtime) carrier_pending_bytes: Option<u64>,
+    pub(in crate::runtime) load_owned: bool,
+}
+
+/// One row per attached instance. The path owner records health and Native
+/// authority together. The sender completes the same row after unlocking and
+/// revalidates the selected intent before committing any work.
 #[derive(Debug, Clone, Copy)]
-pub(in crate::runtime) struct ReliableRequestPathEvidence {
+pub(in crate::runtime) struct RequestRelayPathObservation {
+    pub(in crate::runtime) output: RequestRelayOutputObservation,
     pub(in crate::runtime) instance: RelayPathInstance,
     pub(in crate::runtime) shared_snapshot: Option<PathSnapshot>,
-    pub(in crate::runtime) startup_snapshot: Option<PathSnapshot>,
-    pub(in crate::runtime) tcp: Option<ReliableRequestTcpPathEvidence>,
+    /// Only the configured rate can be borrowed from startup. Timing, load
+    /// and service evidence belong to the live observation above.
+    pub(in crate::runtime) initial_rate: Option<RateHint>,
     pub(in crate::runtime) has_bulk_model_evidence: bool,
     pub(in crate::runtime) has_fresh_native_carrier_rate_evidence: bool,
     pub(in crate::runtime) fresh_proof: Option<RelayPathProofEpoch>,
@@ -71,13 +87,6 @@ pub(in crate::runtime) enum ReliableRequestNativeShape {
     Unavailable,
 }
 
-/// TCP-only priors stay typed so a QUIC observation cannot carry TCP state.
-#[derive(Debug, Clone, Copy)]
-pub(in crate::runtime) struct ReliableRequestTcpPathEvidence {
-    pub(in crate::runtime) startup_snapshot: PathSnapshot,
-    pub(in crate::runtime) rate_hint_unknown: bool,
-}
-
 /// Recovery prices already enrolled outputs. Only new bulk placement needs
 /// to rank the full configured fleet against them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +109,7 @@ impl RequestPathEvidenceScope {
 /// Coherent request-path evidence captured under one path-state lock.
 #[derive(Debug)]
 pub(in crate::runtime) struct ReliableRequestPathBatchObservation {
-    pub(in crate::runtime) paths: SmallVec<[ReliableRequestPathEvidence; 4]>,
+    pub(in crate::runtime) paths: SmallVec<[RequestRelayPathObservation; 4]>,
     pub(in crate::runtime) bulk_candidates: SmallVec<[BulkPathCandidate; 4]>,
     pub(in crate::runtime) latency_pressure: bool,
 }
@@ -814,56 +823,33 @@ impl ClientPathContext {
                                 .map(|observation| (path, observation, record))
                         }),
                 };
+                let unavailable = |native_authority_unavailable| RequestRelayPathObservation {
+                    output: RequestRelayOutputObservation::default(),
+                    instance,
+                    shared_snapshot: None,
+                    initial_rate: None,
+                    has_bulk_model_evidence: false,
+                    has_fresh_native_carrier_rate_evidence: false,
+                    fresh_proof: None,
+                    native_authority_stamp: None,
+                    native_authority_unavailable,
+                    config_ordinal: self.relay_path_config_ordinal(key),
+                    member_ordinal: self.relay_path_member_ordinal(key),
+                };
                 let Some((path, mut observation, record)) = observed else {
-                    return ReliableRequestPathEvidence {
-                        instance,
-                        shared_snapshot: None,
-                        startup_snapshot: None,
-                        tcp: None,
-                        has_bulk_model_evidence: false,
-                        has_fresh_native_carrier_rate_evidence: false,
-                        fresh_proof: None,
-                        native_authority_stamp: None,
-                        native_authority_unavailable: false,
-                        config_ordinal: self.relay_path_config_ordinal(key),
-                        member_ordinal: self.relay_path_member_ordinal(key),
-                    };
+                    return unavailable(false);
                 };
                 let native_authority_stamp = match (key.underlay, exact_native_shape) {
                     (UnderlayProtocol::Tcp, ReliableRequestNativeShape::NotApplicable) => None,
                     (UnderlayProtocol::Tcp, _) => {
-                        return ReliableRequestPathEvidence {
-                            instance,
-                            shared_snapshot: None,
-                            startup_snapshot: None,
-                            tcp: None,
-                            has_bulk_model_evidence: false,
-                            has_fresh_native_carrier_rate_evidence: false,
-                            fresh_proof: None,
-                            native_authority_stamp: None,
-                            native_authority_unavailable: false,
-                            config_ordinal: self.relay_path_config_ordinal(key),
-                            member_ordinal: self.relay_path_member_ordinal(key),
-                        };
+                        return unavailable(false);
                     }
                     (UnderlayProtocol::Udp, ReliableRequestNativeShape::Current(shape)) => {
                         let scope = shape.stamp().scope();
                         if scope.carrier_instance_id() != instance.path_instance_id
                             || scope.direction() != PathMetricDirection::ClientToServer
                         {
-                            return ReliableRequestPathEvidence {
-                                instance,
-                                shared_snapshot: None,
-                                startup_snapshot: None,
-                                tcp: None,
-                                has_bulk_model_evidence: false,
-                                has_fresh_native_carrier_rate_evidence: false,
-                                fresh_proof: None,
-                                native_authority_stamp: None,
-                                native_authority_unavailable: false,
-                                config_ordinal: self.relay_path_config_ordinal(key),
-                                member_ordinal: self.relay_path_member_ordinal(key),
-                            };
+                            return unavailable(false);
                         }
                         observation.native_scheduling_shape = Some(shape);
                         Some(shape.stamp())
@@ -874,19 +860,7 @@ impl ClientPathContext {
                             .map(|shape| shape.stamp())
                     }
                     (UnderlayProtocol::Udp, ReliableRequestNativeShape::Unavailable) => {
-                        return ReliableRequestPathEvidence {
-                            instance,
-                            shared_snapshot: None,
-                            startup_snapshot: None,
-                            tcp: None,
-                            has_bulk_model_evidence: false,
-                            has_fresh_native_carrier_rate_evidence: false,
-                            fresh_proof: None,
-                            native_authority_stamp: None,
-                            native_authority_unavailable: true,
-                            config_ordinal: self.relay_path_config_ordinal(key),
-                            member_ordinal: self.relay_path_member_ordinal(key),
-                        };
+                        return unavailable(true);
                     }
                 };
                 let fresh_proof = proof.filter(|proof| {
@@ -916,22 +890,11 @@ impl ClientPathContext {
                         .max(u64::from(shape.current_mtu()));
                     snapshot.app_limited = shape.app_limited();
                 }
-                ReliableRequestPathEvidence {
+                RequestRelayPathObservation {
+                    output: RequestRelayOutputObservation::default(),
                     instance,
                     shared_snapshot: Some(snapshot),
-                    startup_snapshot: Some(path_startup_snapshot(
-                        path,
-                        observation.wire_path_id.unwrap_or(PathId(key.index as u16)),
-                    )),
-                    tcp: (key.underlay == UnderlayProtocol::Tcp).then(|| {
-                        ReliableRequestTcpPathEvidence {
-                            startup_snapshot: path_startup_snapshot(
-                                path,
-                                observation.wire_path_id.unwrap_or(PathId(key.index as u16)),
-                            ),
-                            rate_hint_unknown: path.metadata.initial_rate == RateHint::Unknown,
-                        }
-                    }),
+                    initial_rate: Some(path.metadata.initial_rate),
                     has_bulk_model_evidence: qualified
                         && bulk_candidate_has_bulk_rate_evidence(path, observation),
                     has_fresh_native_carrier_rate_evidence: qualified

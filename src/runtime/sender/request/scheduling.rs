@@ -19,13 +19,13 @@ use crate::model::admission::{
     bulk_striping_admitted_candidates, original_data_assignment_has_product_headroom,
 };
 use crate::model::capacity::reliable_product_feedback_window_bytes;
-use crate::model::carrier_rate_authority::CarrierRateAuthorityStamp;
 use crate::model::path::{RelayPathInstance, RelayPathKey, RelayPathProofEpoch};
 use crate::model::request_evidence::RequestProductRateEpoch;
 use crate::mux::MuxLimits;
 use crate::protocol::frame::reliable_stream_frame_extent;
 use crate::protocol::{Frame, StreamId, UnderlayProtocol};
-use crate::runtime::path::ReliableRequestTcpPathEvidence;
+use crate::runtime::path::RequestRelayPathObservation;
+use crate::runtime::path::model::startup_rate_prediction_bps;
 use crate::runtime::stream::request::{
     RequestAckClockOperation, RequestFlightLedger, RequestPathState, RequestPathStates,
 };
@@ -33,6 +33,7 @@ use crate::scheduler::{
     self, PathRateScope, PathSnapshot, TrafficClass, cyclic_cursor_distance,
     path_within_adaptive_lead_hysteresis,
 };
+use crate::transport::RateHint;
 use smallvec::SmallVec;
 use std::cmp::Ordering;
 use std::time::Instant;
@@ -57,39 +58,12 @@ pub(super) enum ObservedOrdinaryPathChoice {
     NoLivePath,
 }
 
-/// Immutable carrier evidence for one request scheduling decision.
-///
-/// Queue credit and path health can change immediately after observation. The
-/// sender therefore treats a decision as an intent and revalidates topology,
-/// proof authority, load, and carrier enqueue while applying it.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct RequestRelayPathObservation {
-    pub(super) tcp_peer_service:
-        Option<crate::runtime::path::tcp::peer_service::TcpPeerServiceSnapshot>,
-    pub(super) instance: RelayPathInstance,
-    pub(super) can_enqueue_frame: bool,
-    pub(super) can_enqueue_stream_lane: bool,
-    /// Exact command work captured with the rest of this observation.
-    pub(super) carrier_pending_bytes: Option<u64>,
-    pub(super) load_owned: bool,
-    pub(super) shared_snapshot: Option<PathSnapshot>,
-    pub(super) startup_snapshot: Option<PathSnapshot>,
-    pub(super) tcp: Option<ReliableRequestTcpPathEvidence>,
-    pub(super) has_bulk_model_evidence: bool,
-    pub(super) has_fresh_native_carrier_rate_evidence: bool,
-    pub(super) fresh_proof: Option<RelayPathProofEpoch>,
-    pub(super) native_authority_stamp: Option<CarrierRateAuthorityStamp>,
-    pub(super) native_authority_unavailable: bool,
-    pub(super) config_ordinal: usize,
-    pub(super) member_ordinal: u16,
-}
-
 impl RequestRelayPathObservation {
-    fn key(self) -> RelayPathKey {
+    fn key(&self) -> RelayPathKey {
         self.instance.key
     }
 
-    fn instance(self) -> RelayPathInstance {
+    fn instance(&self) -> RelayPathInstance {
         self.instance
     }
 }
@@ -104,7 +78,7 @@ pub(super) fn choose_observed_ordinary_data_path(
     avoid_instances: &[RelayPathInstance],
     request_state: Option<RequestSchedulingState<'_>>,
 ) -> ObservedOrdinaryPathChoice {
-    let allowed = |path: &&RequestRelayPathObservation| path.can_enqueue_stream_lane;
+    let allowed = |path: &&RequestRelayPathObservation| path.output.can_enqueue_stream_lane;
     let choose = |allow_backup: bool, prefer_avoiding: bool| {
         observation
             .paths
@@ -119,7 +93,7 @@ pub(super) fn choose_observed_ordinary_data_path(
                     None,
                     lane,
                     request_state,
-                    path.load_owned,
+                    path.output.load_owned,
                 )?;
                 if !original_data_assignment_has_product_headroom(snapshot) {
                     return None;
@@ -127,7 +101,7 @@ pub(super) fn choose_observed_ordinary_data_path(
                 if !allow_backup && scheduler::path_is_backup(snapshot) {
                     return None;
                 }
-                if !path.load_owned {
+                if !path.output.load_owned {
                     // Score the same demand that the ensuing OriginalData
                     // transaction will reserve. Idle attachment membership is
                     // not active demand, but a joining stream must include
@@ -171,7 +145,7 @@ pub(super) fn choose_observed_ordinary_data_path(
                     None,
                     lane,
                     request_state,
-                    path.load_owned,
+                    path.output.load_owned,
                 ) else {
                     return false;
                 };
@@ -497,7 +471,7 @@ fn request_ack_clock_measurement_start_suppression(
     // would otherwise place a finite but arbitrarily late hole below faster
     // Product data. Compare only at entry; a committed exact-instance
     // transaction must drain under the authority that admitted it.
-    if request_state.transaction_candidate().is_some() || !reference_path.can_enqueue_frame {
+    if request_state.transaction_candidate().is_some() || !reference_path.output.can_enqueue_frame {
         return None;
     }
     let (reference_snapshot, reference_eta_ms) = scored_relay_path_snapshot_for_bulk_choice(
@@ -507,7 +481,7 @@ fn request_ack_clock_measurement_start_suppression(
         lane,
         payload_bytes,
         Some(request_state),
-        reference_path.load_owned,
+        reference_path.output.load_owned,
     )?;
     let ordering_debt = flights.ordering_debt_bytes_before_offset(candidate_path.key(), offset);
     let completion_backlog = flights.original_transmission_bytes_before_offset(offset);
@@ -729,7 +703,7 @@ fn choose_request_ack_clock_measurement_with_rates_impl(
                     path.instance(),
                     Some(reference_key),
                     Some(request_state),
-                    path.load_owned,
+                    path.output.load_owned,
                 );
                 let spent = spent(path.instance());
                 let foreign_owner = flights
@@ -771,7 +745,7 @@ fn choose_request_ack_clock_measurement_with_rates_impl(
                         candidate_product_debt <= hard_ceiling
                             && ordering_debt.saturating_add(candidate_product_debt)
                                 <= product_envelope,
-                        path.can_enqueue_frame,
+                        path.output.can_enqueue_frame,
                         snapshot.is_some_and(|snapshot| {
                             scheduler::score_path(snapshot, lane, payload_bytes).is_some()
                         }),
@@ -827,7 +801,7 @@ fn choose_request_ack_clock_measurement_with_rates_impl(
             spent(path.instance()) < target(path.instance())
                 && spent(path.instance()).saturating_add(payload_bytes as u64) <= hard_ceiling
         })
-        .filter(|(_, path)| path.can_enqueue_frame)
+        .filter(|(_, path)| path.output.can_enqueue_frame)
         .filter(|_| {
             !flights.has_foreign_original_transmission_before_offset(offset, &allowed_owner_keys)
         })
@@ -838,7 +812,7 @@ fn choose_request_ack_clock_measurement_with_rates_impl(
                 path.instance(),
                 Some(reference_key),
                 Some(request_state),
-                path.load_owned,
+                path.output.load_owned,
             )?;
             if selected_tier_has_regular && scheduler::path_is_backup(snapshot) {
                 return None;
@@ -1399,7 +1373,7 @@ fn choose_bulk_relay_path_for_extent_with_mode(
             && let Some((position, _)) = paths
                 .iter()
                 .enumerate()
-                .find(|(_, path)| path.key() == reference_key && path.can_enqueue_frame)
+                .find(|(_, path)| path.key() == reference_key && path.output.can_enqueue_frame)
         {
             // First owner bytes establish the lower-frontier path. Before that
             // frontier exists, ordinary metric ranking remains authoritative.
@@ -1460,7 +1434,7 @@ fn choose_bulk_relay_path_for_extent_with_mode(
                 continue;
             }
         }
-        if normal_bulk_send && !path.can_enqueue_frame {
+        if normal_bulk_send && !path.output.can_enqueue_frame {
             #[cfg(feature = "lab-diagnostics")]
             log_bulk_relay_candidate_decision(
                 BulkRelayCandidateDiagnostics::skipped(
@@ -1584,7 +1558,7 @@ fn choose_bulk_relay_path_for_extent_with_mode(
             path.instance(),
             reference_key,
             request_state,
-            path.load_owned,
+            path.output.load_owned,
         ) else {
             #[cfg(feature = "lab-diagnostics")]
             if flow_local_shadow_gate.is_none() {
@@ -1989,7 +1963,7 @@ fn choose_admissible_relay_bulk_lead(request: RelayBulkLeadRequest<'_>) -> Optio
             // A congestion-window-blocked owner still defines the ordered
             // completion baseline. Send eligibility is checked separately in
             // the candidate loop so another path can make forward progress.
-            lower_flight_owner == Some(path.key()) || path.can_enqueue_frame
+            lower_flight_owner == Some(path.key()) || path.output.can_enqueue_frame
         })
         .filter(|path| {
             let key = path.key();
@@ -2020,7 +1994,7 @@ fn choose_admissible_relay_bulk_lead(request: RelayBulkLeadRequest<'_>) -> Optio
                 lane,
                 payload_bytes,
                 request_state,
-                path.load_owned,
+                path.output.load_owned,
             )?;
             let stream_ordering_debt_bytes = if lower_flight_owner == Some(key) {
                 lower_owner_cross_path_debt
@@ -2135,20 +2109,20 @@ pub(super) fn request_original_data_authority_snapshot(
         // A shared per-flow scalar belongs to the sibling logical stream that
         // produced it. Restore typed native/configured capacity provenance
         // before comparing this stream's Product lower bound with it.
-        let startup = path.startup_snapshot?;
+        let initial_rate = path.initial_rate?;
         snapshot.delivery_rate_bps = snapshot
             .carrier_delivery_rate_bps
-            .unwrap_or(startup.delivery_rate_bps)
+            .unwrap_or_else(|| startup_rate_prediction_bps(initial_rate))
             .max(1.0);
         snapshot.pacing_rate_bps = snapshot.delivery_rate_bps;
         snapshot.rate_scope = PathRateScope::PathCapacity;
         if snapshot.carrier_delivery_rate_bps.is_none() {
-            snapshot.confidence = startup.confidence;
+            // A configured prior carries no measured samples.
+            snapshot.confidence = 0.0;
         }
     }
     if instance.key.underlay == UnderlayProtocol::Tcp {
-        let tcp = path.tcp?;
-        let startup = tcp.startup_snapshot;
+        let initial_rate = path.initial_rate?;
         let durable_shared_capacity_rate_bps = (path.has_bulk_model_evidence
             && snapshot.rate_scope == PathRateScope::PathCapacity)
             .then_some(snapshot.delivery_rate_bps);
@@ -2162,9 +2136,8 @@ pub(super) fn request_original_data_authority_snapshot(
             // outrank typed capacity priors in either direction. Endpoint-only
             // exploration may borrow a qualified reference completion rate or
             // a path-capacity prior, never a sibling/raw per-flow scalar.
-            let rate_hint_unknown = tcp.rate_hint_unknown;
             let reference_exploration_rate_bps = (Some(instance.key) != reference_key
-                && rate_hint_unknown)
+                && initial_rate == RateHint::Unknown)
                 .then(|| {
                     reference_key.and_then(|active| {
                         request_state
@@ -2203,8 +2176,7 @@ pub(super) fn request_original_data_authority_snapshot(
                 })
                 .flatten()
                 .unwrap_or(0.0);
-            let provisional_rate_bps = startup
-                .delivery_rate_bps
+            let provisional_rate_bps = startup_rate_prediction_bps(initial_rate)
                 .max(durable_shared_capacity_rate_bps.unwrap_or(0.0))
                 .max(reference_exploration_rate_bps);
             snapshot.delivery_rate_bps = provisional_rate_bps.max(1.0);
@@ -2233,11 +2205,11 @@ pub(super) fn request_original_data_authority_snapshot(
             snapshot.rate_scope = PathRateScope::PerFlowGoodput;
         }
     }
-    if let Some(service) = path.tcp_peer_service {
+    if let Some(service) = path.output.tcp_peer_service {
         snapshot.tcp_peer_unconfirmed_bytes = Some(
             service
                 .outstanding_bytes
-                .saturating_add(path.carrier_pending_bytes.unwrap_or(0)),
+                .saturating_add(path.output.carrier_pending_bytes.unwrap_or(0)),
         );
         snapshot.delivery_rate_bps = service.rate_bps;
         snapshot.rate_scope = PathRateScope::PathCapacity;

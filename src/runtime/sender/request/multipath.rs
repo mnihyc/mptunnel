@@ -8,10 +8,9 @@ use super::super::queue::ReliableRelaySenderQueue;
 use super::super::work::{ClientReinjectionOutputIdentity, RelaySendCause};
 use super::scheduling::{
     BulkRelayFrameRequest, BulkRelayPathChoice, ObservedBulkPathCandidate,
-    ObservedOrdinaryPathChoice, RequestRelayPathObservation, RequestRelaySchedulingObservation,
-    RequestSchedulingState, choose_observed_ordinary_data_path,
-    choose_ordinary_bulk_relay_path_avoiding, request_ack_clock_measurement_for_ordinary_target,
-    request_original_data_authority_snapshot,
+    ObservedOrdinaryPathChoice, RequestRelaySchedulingObservation, RequestSchedulingState,
+    choose_observed_ordinary_data_path, choose_ordinary_bulk_relay_path_avoiding,
+    request_ack_clock_measurement_for_ordinary_target, request_original_data_authority_snapshot,
 };
 #[cfg(test)]
 use super::tcp_capacity::{
@@ -63,7 +62,7 @@ use crate::runtime::path::authority::{
 use crate::runtime::path::commands::ReliablePathCommandSender;
 use crate::runtime::path::{
     ClientPathContext, ReliableRequestNativeShape, ReliableRequestPathBatchObservation,
-    RequestPathEvidenceScope,
+    RequestPathEvidenceScope, RequestRelayOutputObservation,
 };
 use crate::runtime::stream::request::{
     RequestAckClockOperation, RequestFlightLedger, RequestPathRelease, RequestRecoveryClockIndex,
@@ -474,9 +473,9 @@ fn observe_request_relay_path_evidence_from_native_inputs(
     )
 }
 
-/// Project one captured resource batch. Keep legacy policy before frame queue
-/// probes so a refused output still short-circuits those observations; both
-/// callers retain the same per-path sampling order and exact membership.
+/// Complete the attached rows in place. The health lock has been released
+/// and any preference across the whole membership is now known. A refused
+/// output still short-circuits its frame queue probes.
 #[allow(clippy::too_many_arguments)]
 fn project_request_relay_scheduling_observation(
     context: &ClientPathContext,
@@ -488,47 +487,32 @@ fn project_request_relay_scheduling_observation(
     path_evidence: ReliableRequestPathBatchObservation,
     original_data_eligible: impl Fn(RelayPathInstance) -> bool,
 ) -> RequestRelaySchedulingObservation {
-    let paths = remote_paths
-        .iter()
-        .zip(path_evidence.paths)
-        .map(|(path, evidence)| {
-            let instance = evidence.instance;
-            debug_assert_eq!(path.instance(), instance);
-            let exact_instance_live = evidence.shared_snapshot.is_some();
-            let original_data_eligible = original_data_eligible(instance);
-            RequestRelayPathObservation {
-                // Only TCP actors publish this account. Avoid acquiring its
-                // empty watch borrow on every QUIC scheduling observation.
-                tcp_peer_service: (instance.key.underlay == UnderlayProtocol::Tcp)
-                    .then(|| path.stream.tcp_peer_service(instance.path_instance_id))
-                    .flatten(),
-                instance,
-                can_enqueue_frame: exact_instance_live
-                    && original_data_eligible
-                    && frame
-                        .map(|frame| path.stream.can_enqueue_frame_now(frame, lane))
-                        .unwrap_or(true),
-                can_enqueue_stream_lane: exact_instance_live
-                    && original_data_eligible
-                    && frame
-                        .map(|frame| path.stream.can_enqueue_frame_now(frame, path.stream.lane))
-                        .unwrap_or(true),
-                carrier_pending_bytes: path.stream.carrier_pending_bytes(),
-                load_owned: path.has_load_reservation(),
-                shared_snapshot: evidence.shared_snapshot,
-                startup_snapshot: evidence.startup_snapshot,
-                tcp: evidence.tcp,
-                has_bulk_model_evidence: evidence.has_bulk_model_evidence,
-                has_fresh_native_carrier_rate_evidence: evidence
-                    .has_fresh_native_carrier_rate_evidence,
-                fresh_proof: evidence.fresh_proof,
-                native_authority_stamp: evidence.native_authority_stamp,
-                native_authority_unavailable: evidence.native_authority_unavailable,
-                config_ordinal: evidence.config_ordinal,
-                member_ordinal: evidence.member_ordinal,
-            }
-        })
-        .collect();
+    let mut paths = path_evidence.paths;
+    debug_assert_eq!(remote_paths.len(), paths.len());
+    for (path, observed) in remote_paths.iter().zip(&mut paths) {
+        let instance = observed.instance;
+        debug_assert_eq!(path.instance(), instance);
+        let exact_instance_live = observed.shared_snapshot.is_some();
+        let original_data_eligible = original_data_eligible(instance);
+        observed.output = RequestRelayOutputObservation {
+            // Only TCP actors publish this account.
+            tcp_peer_service: (instance.key.underlay == UnderlayProtocol::Tcp)
+                .then(|| path.stream.tcp_peer_service(instance.path_instance_id))
+                .flatten(),
+            can_enqueue_frame: exact_instance_live
+                && original_data_eligible
+                && frame
+                    .map(|frame| path.stream.can_enqueue_frame_now(frame, lane))
+                    .unwrap_or(true),
+            can_enqueue_stream_lane: exact_instance_live
+                && original_data_eligible
+                && frame
+                    .map(|frame| path.stream.can_enqueue_frame_now(frame, path.stream.lane))
+                    .unwrap_or(true),
+            carrier_pending_bytes: path.stream.carrier_pending_bytes(),
+            load_owned: path.has_load_reservation(),
+        };
+    }
     RequestRelaySchedulingObservation {
         stream_id,
         membership_generation,
@@ -571,7 +555,7 @@ fn observed_request_load_expectation(
     let path = observation
         .path_by_instance(instance)
         .ok_or(RequestMultipathPlanError::ServiceBlocked)?;
-    if path.load_owned {
+    if path.output.load_owned {
         return Ok(None);
     }
     let snapshot = path
@@ -936,7 +920,7 @@ impl RequestMultipathPlan {
                     .paths
                     .iter()
                     .find(|path| path.instance == self.target.instance)
-                    .is_some_and(|path| path.load_owned),
+                    .is_some_and(|path| path.output.load_owned),
             )
             .ok_or(RequestMultipathPlanError::ServiceBlocked)?;
             self.product_limit_bytes = Some(snapshot.data_level_limit_bytes);
@@ -1350,7 +1334,7 @@ impl RequestMultipathController {
         let admission_bits = observation
             .paths
             .iter()
-            .map(|p| (p.can_enqueue_frame, p.can_enqueue_stream_lane))
+            .map(|p| (p.output.can_enqueue_frame, p.output.can_enqueue_stream_lane))
             .collect::<SmallVec<[_; 4]>>();
         for (eligibility, stale) in [
             (RequestPathEligibility::Regular, false),
@@ -1376,8 +1360,8 @@ impl RequestMultipathController {
                             && remote.stream.product_admission_active()
                             && payload_bytes <= remote.stream.max_frame_payload_bytes
                     });
-                path.can_enqueue_frame = frame_ready && eligible;
-                path.can_enqueue_stream_lane = stream_ready && eligible;
+                path.output.can_enqueue_frame = frame_ready && eligible;
+                path.output.can_enqueue_stream_lane = stream_ready && eligible;
             }
             // A rejected whole-frame Product allowance removes that exact
             // candidate for this pass only. No credit or new quantum is minted.
@@ -1418,8 +1402,8 @@ impl RequestMultipathController {
                 else {
                     break;
                 };
-                path.can_enqueue_frame = false;
-                path.can_enqueue_stream_lane = false;
+                path.output.can_enqueue_frame = false;
+                path.output.can_enqueue_stream_lane = false;
             }
         }
         Err(blocked_attachment_set_error(remotes))
@@ -2734,12 +2718,12 @@ impl RequestMultipathController {
             None,
             TrafficClass::Throughput,
             Some(request_state),
-            path.load_owned,
+            path.output.load_owned,
         )?;
         if snapshot.data_level_limit_bytes == 0 {
             return None;
         }
-        if let Some(command_pending_bytes) = path.carrier_pending_bytes {
+        if let Some(command_pending_bytes) = path.output.carrier_pending_bytes {
             snapshot.queue_bytes = snapshot.queue_bytes.max(command_pending_bytes);
         }
         snapshot.data_level_queue_bytes = 0;

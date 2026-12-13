@@ -104,6 +104,56 @@ async fn spawn_observed_udp_forwarder(
     (public_addr, observed_requests, observed_responses, task)
 }
 
+#[tokio::test]
+async fn h3_first_peer_selection_stays_ordered_while_later_headers_are_ready() {
+    use futures::FutureExt;
+    let limits = MuxLimits::default();
+    let listener = Endpoint::bind_server(
+        "127.0.0.1:0".parse().unwrap(),
+        &crate::transport::encrypted::test_server_tls_config(),
+        super::super::test_candidate_verifier(),
+        limits,
+    )
+    .await
+    .unwrap();
+    let dialer = Endpoint::bind_client(
+        "127.0.0.1:0".parse().unwrap(),
+        &crate::transport::encrypted::test_client_tls_config(),
+        super::super::test_candidate_selector(),
+        limits,
+    )
+    .await
+    .unwrap();
+    let (client, server) = tokio::join!(
+        dialer.connect(listener.local_addr().unwrap()),
+        listener.accept()
+    );
+    let (client, server) = (client.unwrap(), server.unwrap());
+    let (mut delayed, _pending) = client.connection.open_bi().await.unwrap();
+    let (later, _recv) = client.open_bi().await.unwrap();
+    let observed = later.native_progress_observer().unwrap();
+    let end = observed.snapshot().unwrap().accepted_end;
+    assert!(end > 0);
+    // The later HEADERS must actually have reached the peer before we
+    // check that they cannot select its initial request out of order.
+    timeout(Duration::from_secs(5), async {
+        while observed.custody().unwrap().delivery.acked_end < end {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("later headers must reach the peer");
+    let first = server.accept_bi();
+    tokio::pin!(first);
+    assert!(first.as_mut().now_or_never().is_none());
+    delayed.reset(0u32.into()).unwrap();
+    let (selected, _request) = timeout(Duration::from_secs(5), first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected.request_stream_id(), later.request_stream_id());
+}
+
 async fn assert_quic_ping_round_trip(client: &Connection, server: &Connection, nonce: u64) {
     let limits = CodecLimits::default();
     let server = server.clone();

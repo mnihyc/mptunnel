@@ -1398,6 +1398,53 @@ async fn accepted_h3_product_envelope_has_an_independent_packetization_wake() {
 }
 
 #[tokio::test]
+async fn h3_delayed_earlier_headers_do_not_block_a_later_datagram_route() {
+    // The carrier already has an established request and a selected peer.
+    // Model an earlier QUIC stream whose first packet is still in flight.
+    // Sending on a higher ID also makes the earlier ID visible to the peer.
+    let mut f = native_source_h3_fixture_with_limits(MuxLimits::default()).await;
+    let limits = CodecLimits::default();
+    let (mut delayed, _delayed_rx) = f.send.connection.open_bi().await.unwrap();
+    let (mut sender, _rx) = f.client_connection.open_bi().await.unwrap();
+    let flow_id = DatagramFlowId(991);
+    let open = Frame::OpenDatagramFlow {
+        flow_id,
+        target: TargetAddr::Ip("127.0.0.1:53".parse().unwrap()),
+    };
+    write_frame(&mut sender, &open, limits).await.unwrap();
+    let (reply, mut request) = timeout(Duration::from_secs(5), f.server_connection.accept_bi())
+        .await
+        .expect("an earlier unresolved header blocked a complete independent request")
+        .unwrap();
+    assert_eq!(reply.request_stream_id(), sender.request_stream_id());
+    assert_eq!(read_frame(&mut request, limits).await.unwrap(), open);
+    let payload = Bytes::from_static(b"separate association");
+    let data = Frame::DatagramData {
+        flow_id,
+        datagram_id: DatagramId(42),
+        payload: payload.clone(),
+        ttl_ms: 5000,
+    };
+    write_frame(&mut sender, &data, limits).await.unwrap();
+    let received = timeout(Duration::from_secs(5), read_frame(&mut request, limits))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(received,Frame::DatagramData{flow_id:actual,datagram_id:DatagramId(42),payload:buf,..} if actual==flow_id && buf==payload)
+    );
+    delayed.reset(0u32.into()).unwrap();
+    // Retirement of that earlier stream must leave existing streams live.
+    write_frame(&mut f.send, &Frame::Ping { nonce: 73 }, limits)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_frame(&mut f.server_recv, limits).await.unwrap(),
+        Frame::Ping { nonce: 73 }
+    );
+}
+
+#[tokio::test]
 async fn http_datagram_send_requires_an_open_request_send_side() {
     let limits = CodecLimits::default();
     let mux_limits = MuxLimits::default();

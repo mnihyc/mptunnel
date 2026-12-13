@@ -7,6 +7,7 @@
 
 use super::{QuicCandidateSelector, QuicCandidateVerifier, QuicCarrierError};
 use bytes::{Buf, Bytes};
+use futures::stream::{self, FuturesUnordered, StreamExt};
 use h3::ConnectionState;
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use std::future::poll_fn;
@@ -195,7 +196,7 @@ impl H3Presentation {
             .and_then(|data| data.server_name)
             .map(Arc::<str>::from);
         let quic = h3_quinn::Connection::new(connection);
-        let mut h3 = h3::server::builder()
+        let h3 = h3::server::builder()
             .max_field_section_size(MAX_H3_FIELD_SECTION_BYTES)
             .enable_datagram(true)
             .build(quic)
@@ -204,18 +205,41 @@ impl H3Presentation {
         tokio::spawn(async move {
             let mut candidate_gate =
                 ConnectionCandidateGate::new(candidate_verifier, expected_authority);
-            loop {
+            // Reserve one existing handoff slot through header resolution
+            // and publication. Keep the accept future alive while another
+            // request completes, including during HTTP/3 shutdown.
+            let publisher = &accepted_tx;
+            let incoming = stream::unfold(h3, move |mut h3| async move {
+                let slot = publisher.reserve().await.ok()?;
                 let resolver = match h3.accept().await {
                     Ok(Some(resolver)) => resolver,
-                    Ok(None) => return,
+                    Ok(None) => return None,
                     Err(err) => {
-                        let _ = accepted_tx
-                            .send(Err(QuicCarrierError::H3Connection(err)))
-                            .await;
-                        return;
+                        slot.send(Err(QuicCarrierError::H3Connection(err)));
+                        return None;
                     }
                 };
-                let (request, mut request_stream) = match resolver.resolve_request().await {
+                let headers = async move { (slot, resolver.resolve_request().await) };
+                Some((headers, h3))
+            });
+            tokio::pin!(incoming);
+            let mut resolving = FuturesUnordered::new();
+            loop {
+                // Preserve first-request selection order. Once the peer is
+                // selected, a missing packet on one request must not keep
+                // unrelated HTTP Datagram routes from being registered.
+                let can_accept = candidate_gate.accepted.is_some() || resolving.is_empty();
+                let (slot, result) = tokio::select! {
+                    biased;
+                    () = accepted_tx.closed() => return,
+                    Some(done) = resolving.next() => done,
+                    next = incoming.next(), if can_accept => {
+                        let Some(headers) = next else { return };
+                        resolving.push(headers);
+                        continue;
+                    }
+                };
+                let (request, mut request_stream) = match result {
                     Ok(request) => request,
                     Err(_) => continue,
                 };
@@ -237,9 +261,7 @@ impl H3Presentation {
                     },
                     request_stream_id,
                 };
-                if accepted_tx.send(Ok(stream)).await.is_err() {
-                    return;
-                }
+                slot.send(Ok(stream));
             }
         });
         Ok(Self::Server {

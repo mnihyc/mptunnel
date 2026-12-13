@@ -384,6 +384,10 @@ pub(in crate::runtime::stream) struct ResponseProductFlightLedger {
     /// bucket in `flights`, enabling O(paths) `project_lower_debt_before_offset`
     /// on the common monotone OriginalData frontier without scanning `flights`.
     original_debt_by_output: SmallVec<[((CarrierPathKey, u64), u64); 8]>,
+    /// Number of retained `CarrierWorkKind::ReinjectedData` entries in `flights`,
+    /// enabling O(1) short-circuiting of copy-coverage and slot-debt queries on
+    /// steady-state streams with no reinjections.
+    reinjected_count: usize,
 }
 
 fn bucket_latest_original(entries: &[CarrierPathFlight]) -> Option<(CarrierPathKey, u64, u64)> {
@@ -456,11 +460,18 @@ impl ResponseProductFlightLedger {
                 flight.bytes as u64,
             );
         }
+        if flight.kind == CarrierWorkKind::ReinjectedData {
+            self.reinjected_count += 1;
+        }
         let order = bucket.len();
         self.overlap
             .publish(FlightIndexKey { start, order }, flight.end);
         bucket.push(flight);
         self.recovery_revision.advance();
+    }
+
+    pub(in crate::runtime::stream) fn reinjected_count(&self) -> usize {
+        self.reinjected_count
     }
 
     pub(in crate::runtime::stream) fn release(
@@ -471,6 +482,7 @@ impl ResponseProductFlightLedger {
             &mut self.flights,
             &mut self.overlap,
             &mut self.original_debt_by_output,
+            &mut self.reinjected_count,
             ranges,
         );
         if !released.is_empty() {
@@ -573,6 +585,7 @@ impl ResponseProductFlightLedger {
             }
         }
         if removed > 0 {
+            self.reinjected_count = self.reinjected_count.saturating_sub(removed);
             self.recovery_revision.advance();
         }
         removed
@@ -1740,10 +1753,14 @@ impl ResponseStreamBinding {
         configured_slot: ConfiguredMemberSlot,
         current_slot_outputs: &[(CarrierPathKey, u64)],
     ) -> usize {
-        let ranges = self
+        let flights = self
             .flights
             .lock()
-            .expect("server reliable stream flight lock")
+            .expect("server reliable stream flight lock");
+        if flights.reinjected_count() == 0 {
+            return 0;
+        }
+        let ranges = flights
             .iter()
             .flat_map(|(start, flights)| {
                 flights.iter().filter_map(|flight| {
@@ -1758,6 +1775,7 @@ impl ResponseStreamBinding {
                 })
             })
             .collect::<Vec<_>>();
+        drop(flights);
         normalize_offset_ranges(ranges)
             .into_iter()
             .fold(0usize, |bytes, range| {
@@ -3127,38 +3145,40 @@ impl ResponseStreamBinding {
             .flatten();
         let mut covered = Vec::new();
         let mut next_deadline = None::<Instant>;
-        for (&start, entries) in flights.iter() {
-            for flight in entries {
-                if flight.kind != CarrierWorkKind::ReinjectedData {
-                    continue;
+        if flights.reinjected_count() > 0 {
+            for (&start, entries) in flights.iter() {
+                for flight in entries {
+                    if flight.kind != CarrierWorkKind::ReinjectedData {
+                        continue;
+                    }
+                    let Some((member_index, entry)) =
+                        outputs.entries.iter().enumerate().find(|(_, entry)| {
+                            entry.key == flight.key && entry.incarnation == flight.output_incarnation
+                        })
+                    else {
+                        continue;
+                    };
+                    // Do this BEFORE the deadline check. Accepted debt outlives
+                    // suppression and does not transfer to a successor incarnation.
+                    if let Some(view) = &mut debt
+                        && flight.configured_slot == Some(entry.configured_slot)
+                    {
+                        let domain = view.members[member_index].1;
+                        view.domains[domain].add_ordered(start, flight.end);
+                    }
+                    let Some(deadline) = flight
+                        .reinjection_suppression_deadline
+                        .filter(|deadline| *deadline > observed_at)
+                    else {
+                        continue;
+                    };
+                    covered.push(OffsetRange {
+                        start,
+                        end: flight.end,
+                    });
+                    next_deadline =
+                        Some(next_deadline.map_or(deadline, |current| current.min(deadline)));
                 }
-                let Some((member_index, entry)) =
-                    outputs.entries.iter().enumerate().find(|(_, entry)| {
-                        entry.key == flight.key && entry.incarnation == flight.output_incarnation
-                    })
-                else {
-                    continue;
-                };
-                // Do this BEFORE the deadline check. Accepted debt outlives
-                // suppression and does not transfer to a successor incarnation.
-                if let Some(view) = &mut debt
-                    && flight.configured_slot == Some(entry.configured_slot)
-                {
-                    let domain = view.members[member_index].1;
-                    view.domains[domain].add_ordered(start, flight.end);
-                }
-                let Some(deadline) = flight
-                    .reinjection_suppression_deadline
-                    .filter(|deadline| *deadline > observed_at)
-                else {
-                    continue;
-                };
-                covered.push(OffsetRange {
-                    start,
-                    end: flight.end,
-                });
-                next_deadline =
-                    Some(next_deadline.map_or(deadline, |current| current.min(deadline)));
             }
         }
         ResponsePreparedCopyObservation {
@@ -3767,6 +3787,7 @@ fn release_indexed_carrier_path_flight_ranges(
     flights: &mut BTreeMap<u64, Vec<CarrierPathFlight>>,
     overlap: &mut ProductFlightIndex,
     original_debt_by_output: &mut SmallVec<[((CarrierPathKey, u64), u64); 8]>,
+    reinjected_count: &mut usize,
     ranges: &[OffsetRange],
 ) -> Vec<(u64, CarrierPathReleasedFlight)> {
     if ranges.is_empty() || flights.is_empty() {
@@ -3786,6 +3807,7 @@ fn release_indexed_carrier_path_flight_ranges(
         let all_flights = std::mem::take(flights);
         overlap.clear();
         original_debt_by_output.clear();
+        *reinjected_count = 0;
         let mut released = Vec::new();
         for (start, entries) in all_flights {
             for original_flight in entries {
@@ -3845,6 +3867,9 @@ fn release_indexed_carrier_path_flight_ranges(
     let mut released = Vec::new();
     let mut staged_right = BTreeMap::<u64, Vec<CarrierPathFlight>>::new();
     for (start, order, original_flight) in original {
+        if original_flight.kind == CarrierWorkKind::ReinjectedData {
+            *reinjected_count = reinjected_count.saturating_sub(1);
+        }
         let split = split_flight_interval_by_ack(start, original_flight.end, ranges);
         for (acked_start, acked_end, is_ambiguous) in
             split.acked.into_iter().flat_map(|(part_start, part_end)| {
@@ -3863,6 +3888,9 @@ fn release_indexed_carrier_path_flight_ranges(
             let bytes = flight_interval_bytes(retained_start, retained_end);
             if bytes == 0 {
                 continue;
+            }
+            if original_flight.kind == CarrierWorkKind::ReinjectedData {
+                *reinjected_count += 1;
             }
             let fragment = CarrierPathFlight {
                 end: retained_end,

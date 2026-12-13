@@ -314,6 +314,92 @@ struct LossBudgetEpoch {
     is_app_limited: bool,
 }
 
+#[derive(Debug, Default)]
+struct LossBudgetEpochQueue {
+    epochs: VecDeque<LossBudgetEpoch>,
+    record_id_capacity_bytes: usize,
+}
+
+impl LossBudgetEpochQueue {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn clear(&mut self) {
+        self.epochs.clear();
+        self.record_id_capacity_bytes = 0;
+    }
+
+    fn push_back(&mut self, epoch: LossBudgetEpoch) {
+        let id_cap_bytes = epoch
+            .record_ids
+            .capacity()
+            .saturating_mul(size_of::<u64>());
+        self.epochs.push_back(epoch);
+        self.record_id_capacity_bytes = self
+            .record_id_capacity_bytes
+            .saturating_add(id_cap_bytes);
+    }
+
+    fn pop_front(&mut self) -> Option<LossBudgetEpoch> {
+        let epoch = self.epochs.pop_front()?;
+        let id_cap_bytes = epoch
+            .record_ids
+            .capacity()
+            .saturating_mul(size_of::<u64>());
+        self.record_id_capacity_bytes = self
+            .record_id_capacity_bytes
+            .saturating_sub(id_cap_bytes);
+        Some(epoch)
+    }
+
+    fn try_reserve_exact(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.epochs.try_reserve_exact(additional)
+    }
+
+    fn record_id_capacity_bytes(&self) -> usize {
+        self.record_id_capacity_bytes
+    }
+}
+
+impl Clone for LossBudgetEpochQueue {
+    fn clone(&self) -> Self {
+        let epochs = self.epochs.clone();
+        let record_id_capacity_bytes = epochs.iter().fold(0usize, |total, epoch| {
+            total.saturating_add(
+                epoch
+                    .record_ids
+                    .capacity()
+                    .saturating_mul(size_of::<u64>()),
+            )
+        });
+        Self {
+            epochs,
+            record_id_capacity_bytes,
+        }
+    }
+}
+
+impl std::ops::Deref for LossBudgetEpochQueue {
+    type Target = VecDeque<LossBudgetEpoch>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.epochs
+    }
+}
+
+impl<'a> IntoIterator for &'a LossBudgetEpochQueue {
+    type Item = &'a LossBudgetEpoch;
+    type IntoIter = std::collections::vec_deque::Iter<'a, LossBudgetEpoch>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.epochs.iter()
+    }
+}
+
 /// Description of a per-ack rate sample state that will allow us to determine a short term evolution of the connection
 /// equivalent to RS <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-2.2>
 #[derive(Debug, Clone, Copy)]
@@ -635,7 +721,7 @@ pub struct Bbr3 {
     /// state immediately before the first retained epoch. Finalized prefixes are reclaimed even
     /// while Quinn retains younger two-PTO loss evidence or a newer BBR loss round remains open.
     loss_budget_records: VecDeque<LossBudgetRecord>,
-    loss_budget_epochs: VecDeque<LossBudgetEpoch>,
+    loss_budget_epochs: LossBudgetEpochQueue,
     loss_budget_checkpoint: Option<LossBudgetState>,
     loss_budget_next_record_id: u64,
     /// Record IDs accumulated by the current Quinn loss callback batch. Persistence is learned
@@ -902,7 +988,7 @@ impl Bbr3 {
             loss_budget_lost: 0,
             loss_budget_exempt_lost: 0,
             loss_budget_records: VecDeque::new(),
-            loss_budget_epochs: VecDeque::new(),
+            loss_budget_epochs: LossBudgetEpochQueue::new(),
             loss_budget_checkpoint: None,
             loss_budget_next_record_id: 1,
             loss_budget_current_batch: Vec::new(),
@@ -1115,11 +1201,7 @@ impl Bbr3 {
             .try_fold(0usize, |total, (count, size)| {
                 total.checked_add(count.checked_mul(size)?)
             })?;
-        self.loss_budget_epochs
-            .iter()
-            .try_fold(fixed, |total, epoch| {
-                total.checked_add(epoch.record_ids.capacity().checked_mul(size_of::<u64>())?)
-            })
+        fixed.checked_add(self.loss_budget_epochs.record_id_capacity_bytes())
     }
 
     /// Reserve one atomic insertion's record/epoch/batch storage. Geometric growth
@@ -1221,7 +1303,7 @@ impl Bbr3 {
         self.loss_journal_raw_only = true;
         self.loss_compensation_floor = 0.0;
         self.loss_budget_records = VecDeque::new();
-        self.loss_budget_epochs = VecDeque::new();
+        self.loss_budget_epochs = LossBudgetEpochQueue::new();
         self.loss_budget_current_batch = Vec::new();
         self.loss_budget_checkpoint = None;
         self.loss_budget_balance = 0.0;
@@ -1320,7 +1402,7 @@ impl Bbr3 {
                 // clear/pop_front retain allocation high-water marks. A fully finalized
                 // journal has no state that needs those allocations until a new loss arrives.
                 self.loss_budget_records = VecDeque::new();
-                self.loss_budget_epochs = VecDeque::new();
+                self.loss_budget_epochs = LossBudgetEpochQueue::new();
                 self.loss_budget_current_batch = Vec::new();
             }
         }
@@ -2751,10 +2833,18 @@ impl Bbr3 {
 
     fn packet_index(&self, space: SpaceId, packet_number: u64) -> Option<usize> {
         let packets = &self.packets[space as usize];
-        packets
-            .binary_search_by_key(&packet_number, |packet| packet.packet_number)
-            .ok()
-            .filter(|&index| self.packet_is_visible(&packets[index]))
+        let front = packets.front()?;
+        if packet_number < front.packet_number {
+            return None;
+        }
+        let guess = usize::try_from(packet_number - front.packet_number).ok();
+        let index = match guess.and_then(|idx| packets.get(idx).map(|p| (idx, p.packet_number))) {
+            Some((idx, pn)) if pn == packet_number => idx,
+            _ => packets
+                .binary_search_by_key(&packet_number, |packet| packet.packet_number)
+                .ok()?,
+        };
+        self.packet_is_visible(&packets[index]).then_some(index)
     }
 
     /// Convert the existing queues in place. The byte formerly used as a bool becomes the tag;
@@ -3570,34 +3660,61 @@ impl Controller for Bbr3 {
     }
 
     fn on_lost_packets_retired(&mut self, packets: &[LostPacketTerminal]) {
-        if self.loss_compensation_floor == 0.0 || packets.is_empty() {
+        if self.loss_compensation_floor == 0.0
+            || packets.is_empty()
+            || self.loss_budget_records.is_empty()
+        {
             return;
         }
         // One batch lookup and one journal walk, not a full replay per packet.
         // Native removal is once-only; duplicates cannot resurrect finalized proof.
-        let mut outcomes = BTreeMap::new();
-        for packet in packets {
-            outcomes
-                .entry((packet.space as usize, packet.packet_number))
-                .or_insert(packet.outcome);
-        }
         let mut acknowledged = Vec::new();
-        for record in &mut self.loss_budget_records {
-            if !record.late_ack_pending {
-                continue;
+        let mut matched = false;
+        if packets.len() <= 8 {
+            for record in &mut self.loss_budget_records {
+                if !record.late_ack_pending {
+                    continue;
+                }
+                let Some(terminal) = packets.iter().find(|packet| {
+                    packet.space == record.space && packet.packet_number == record.packet_number
+                }) else {
+                    continue;
+                };
+                matched = true;
+                record.late_ack_pending = false;
+                if terminal.outcome == LostPacketOutcome::Acknowledged {
+                    acknowledged.push(record.id);
+                    record.loss_round_open = false;
+                }
             }
-            let Some(outcome) = outcomes.get(&(record.space as usize, record.packet_number)) else {
-                continue;
-            };
-            record.late_ack_pending = false;
-            if *outcome == LostPacketOutcome::Acknowledged {
-                acknowledged.push(record.id);
-                record.loss_round_open = false;
+        } else {
+            let mut outcomes = BTreeMap::new();
+            for packet in packets {
+                outcomes
+                    .entry((packet.space as usize, packet.packet_number))
+                    .or_insert(packet.outcome);
+            }
+            for record in &mut self.loss_budget_records {
+                if !record.late_ack_pending {
+                    continue;
+                }
+                let Some(outcome) = outcomes.get(&(record.space as usize, record.packet_number))
+                else {
+                    continue;
+                };
+                matched = true;
+                record.late_ack_pending = false;
+                if *outcome == LostPacketOutcome::Acknowledged {
+                    acknowledged.push(record.id);
+                    record.loss_round_open = false;
+                }
             }
         }
-        self.exempt_loss_budget_records(&acknowledged, LossBudgetExemption::Spurious);
-        self.recompute_open_loss_round();
-        self.maybe_compact_loss_budget_journal();
+        if matched {
+            self.exempt_loss_budget_records(&acknowledged, LossBudgetExemption::Spurious);
+            self.recompute_open_loss_round();
+            self.maybe_compact_loss_budget_journal();
+        }
     }
 
     /// equivalent to BBRHandleSpuriousLossDetection:

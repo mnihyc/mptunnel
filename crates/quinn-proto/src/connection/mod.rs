@@ -604,11 +604,19 @@ impl Connection {
 
         // Check whether we need to send an ACK_FREQUENCY frame
         if let Some(config) = &self.config.ack_frequency_config {
-            self.spaces[SpaceId::Data].pending.ack_frequency = self
-                .ack_frequency
-                .should_send_ack_frequency(self.path.rtt.get(), config, &self.peer_params)
-                && self.highest_space == SpaceId::Data
-                && self.peer_supports_ack_frequency();
+            if self.highest_space == SpaceId::Data
+                && self.peer_supports_ack_frequency()
+                && self.ack_frequency.should_send_ack_frequency(
+                    self.path.rtt.get(),
+                    self.path.congestion.window(),
+                    self.path.current_mtu(),
+                    self.path.reordering.packet_threshold_enabled(),
+                    config,
+                    &self.peer_params,
+                )
+            {
+                self.spaces[SpaceId::Data].pending.ack_frequency = true;
+            }
         }
 
         // Reserving capacity can provide more capacity than we asked for. However, we are not
@@ -1674,11 +1682,17 @@ impl Connection {
             );
         }
         // Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
+        let min_sent_pn = self.spaces[space].sent_packets.keys().next().copied();
         let mut newly_acked = ArrayRangeSet::new();
         for range in ack.iter() {
             self.packet_number_filter.check_ack(space, range.clone())?;
-            for (&pn, _) in self.spaces[space].sent_packets.range(range) {
-                newly_acked.insert_one(pn);
+            if let Some(min_pn) = min_sent_pn {
+                if *range.end() < min_pn {
+                    continue;
+                }
+                for (&pn, _) in self.spaces[space].sent_packets.range(range) {
+                    newly_acked.insert_one(pn);
+                }
             }
         }
 
@@ -2158,6 +2172,11 @@ impl Connection {
                 );
                 if current_controller_owned {
                     persistent_congestion_start = None;
+                }
+                if space.sent_times_monotonic {
+                    // All remaining packets have higher packet numbers and send times >= info.time_sent,
+                    // so none can satisfy packet_too_old or packet_threshold or yield an earlier loss_time.
+                    break;
                 }
             }
 
@@ -3661,29 +3680,36 @@ impl Connection {
             // Safe to unwrap because this is always provided when ACK frequency is enabled
             let config = self.config.ack_frequency_config.as_ref().unwrap();
 
-            // Ensure the delay is within bounds to avoid a PROTOCOL_VIOLATION error
-            let max_ack_delay = self.ack_frequency.candidate_max_ack_delay(
+            // Ensure the parameters are within bounds to avoid a PROTOCOL_VIOLATION error
+            let params = self.ack_frequency.candidate_params(
                 self.path.rtt.get(),
+                self.path.congestion.window(),
+                self.path.current_mtu(),
+                self.path.reordering.packet_threshold_enabled(),
                 config,
                 &self.peer_params,
             );
 
-            trace!(?max_ack_delay, "ACK_FREQUENCY");
+            trace!(?params, "ACK_FREQUENCY");
 
             frame::AckFrequency {
                 sequence: sequence_number,
-                ack_eliciting_threshold: config.ack_eliciting_threshold,
-                request_max_ack_delay: max_ack_delay.as_micros().try_into().unwrap_or(VarInt::MAX),
-                reordering_threshold: config.reordering_threshold,
+                ack_eliciting_threshold: params.ack_eliciting_threshold,
+                request_max_ack_delay: params
+                    .max_ack_delay
+                    .as_micros()
+                    .try_into()
+                    .unwrap_or(VarInt::MAX),
+                reordering_threshold: params.reordering_threshold,
             }
             .encode(buf);
 
             sent.retransmits.get_or_create().ack_frequency = true;
 
-            self.ack_frequency.ack_frequency_sent(pn, max_ack_delay);
+            self.ack_frequency.ack_frequency_sent(pn, params);
             self.path.congestion.on_ack_frequency_update(
-                config.ack_eliciting_threshold.into_inner(),
-                max_ack_delay,
+                params.ack_eliciting_threshold.into_inner(),
+                params.max_ack_delay,
             );
             self.stats.frame_tx.ack_frequency += 1;
         }

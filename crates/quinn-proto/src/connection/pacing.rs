@@ -85,7 +85,13 @@ impl Pacer {
         // A controller that computes its own sending rate drives the bucket directly; the
         // window- and RTT-derived refill below is used only when no rate is reported.
         if let Some(pacing_rate) = controller_metrics.pacing_rate {
-            return self.delay_at_rate(pacing_rate, bytes_to_send, mtu, now);
+            return self.delay_at_rate(
+                pacing_rate,
+                controller_metrics.send_quantum,
+                bytes_to_send,
+                mtu,
+                now,
+            );
         }
 
         let inputs = WindowInputs { window, mtu };
@@ -148,10 +154,13 @@ impl Pacer {
     ///
     /// Credit accumulates in `tokens` at `pacing_rate` for the time elapsed since the last
     /// refill, bounded by a burst budget derived from that same rate. If the credit on hand
-    /// is short, the returned instant is when the shortfall will have been earned.
+    /// is short, the returned instant waits until enough credit accumulates for the
+    /// controller's `send_quantum` (clamped to `[target, capacity]`) so high-rate senders
+    /// coalesce transmissions into GSO batches instead of waking up every single MTU.
     fn delay_at_rate(
         &mut self,
         pacing_rate: u64,
+        send_quantum: Option<u64>,
         bytes_to_send: u64,
         mtu: u16,
         now: Instant,
@@ -189,9 +198,12 @@ impl Pacer {
             return None;
         }
 
-        // Wait for the shortfall only. Deriving the delay from `bytes_to_send` would re-arm
-        // the same interval on every poll and never retire, stalling the connection.
-        let deficit = target - self.tokens;
+        // Refill to the controller's send quantum (or the burst capacity when none is provided),
+        // subtracting tokens already on hand so existing credit is never double-charged.
+        let refill_target = send_quantum
+            .unwrap_or(self.capacity)
+            .clamp(target, self.capacity);
+        let deficit = refill_target - self.tokens;
         Some(now + Duration::from_secs_f64(deficit as f64 / rate as f64))
     }
 }
@@ -606,18 +618,48 @@ mod tests {
         let mtu = 1500;
         let rtt = Duration::from_millis(50);
         let now = Instant::now();
-        let metrics = paced_metrics(window, RATE, 2 * u64::from(mtu));
+        let send_quantum = 2 * u64::from(mtu);
+        let metrics = paced_metrics(window, RATE, send_quantum);
         let mut pacer = Pacer::new(rtt, window, mtu, now);
 
         let (resume, _) = burst_until_blocked(&mut pacer, rtt, mtu, now, &metrics)
             .expect("pacer must block once the burst budget is spent");
 
-        // The wait pays for the credit still missing, not for the whole datagram: charging
-        // for bytes already covered by tokens on hand would pace below `pacing_rate`.
-        let deficit = u64::from(mtu) - pacer.tokens;
+        // The wait pays for the credit still missing up to `send_quantum`, not for the whole
+        // quantum: charging for bytes already covered by tokens on hand would pace below
+        // `pacing_rate`.
+        let deficit = send_quantum - pacer.tokens;
         assert_eq!(
             resume - now,
             Duration::from_secs_f64(deficit as f64 / RATE as f64)
+        );
+    }
+
+    #[test]
+    fn pacing_delay_coalesces_to_send_quantum_for_gso() {
+        const RATE: u64 = 62_500_000; // 500 Mbit/s
+        const QUANTUM: u64 = 62_500; // 1ms BBR3 send_quantum
+
+        let window = 5_000_000;
+        let mtu = 1200;
+        let rtt = Duration::from_millis(80);
+        let now = Instant::now();
+        let metrics = paced_metrics(window, RATE, QUANTUM);
+        let mut pacer = Pacer::new(rtt, window, mtu, now);
+
+        let (resume, _) = burst_until_blocked(&mut pacer, rtt, mtu, now, &metrics)
+            .expect("pacer must block once the burst budget is spent");
+
+        // Waiting for `send_quantum` earns enough credit for a full GSO batch upon wakeup.
+        let (_, next_burst) = burst_until_blocked(&mut pacer, rtt, mtu, resume, &metrics)
+            .expect("pacer must block after emitting the quantum");
+        assert!(
+            next_burst + u64::from(mtu) >= QUANTUM,
+            "refilled burst {next_burst} should cover send_quantum {QUANTUM}"
+        );
+        assert!(
+            next_burst <= QUANTUM,
+            "refilled burst {next_burst} must not exceed send_quantum {QUANTUM}"
         );
     }
 

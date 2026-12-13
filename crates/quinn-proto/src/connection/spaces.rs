@@ -44,6 +44,10 @@ pub(super) struct PacketSpace {
     /// Transmitted but not acked
     // We use a BTreeMap here so we can efficiently query by range on ACK and for loss detection
     pub(super) sent_packets: BTreeMap<u64, SentPacket>,
+    /// Most recent `(packet_number, time_sent)` inserted into `sent_packets`, used to verify
+    /// monotonic send times so loss detection can terminate in O(lost + 1) instead of O(BDP).
+    pub(super) last_sent_packet_time: Option<(u64, Instant)>,
+    pub(super) sent_times_monotonic: bool,
     /// Packets retained after loss declaration so late ACKs can identify a spurious episode.
     pub(super) lost_packets: RetainedLosses,
     /// Number of explicit congestion notification codepoints seen on incoming packets
@@ -98,6 +102,8 @@ impl PacketSpace {
             largest_ack_eliciting_sent: 0,
             unacked_non_ack_eliciting_tail: 0,
             sent_packets: BTreeMap::new(),
+            last_sent_packet_time: None,
+            sent_times_monotonic: true,
             lost_packets: RetainedLosses::default(),
             ecn_counters: frame::EcnCounts::ZERO,
             ecn_feedback: frame::EcnCounts::ZERO,
@@ -270,6 +276,12 @@ impl PacketSpace {
             self.unacked_non_ack_eliciting_tail += 1;
         }
 
+        if let Some((prev_num, prev_time)) = self.last_sent_packet_time {
+            if number <= prev_num || packet.time_sent < prev_time {
+                self.sent_times_monotonic = false;
+            }
+        }
+        self.last_sent_packet_time = Some((number, packet.time_sent));
         self.sent_packets.insert(number, packet);
         forgotten
     }

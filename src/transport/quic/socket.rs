@@ -4,18 +4,36 @@
 //! selected when a Windows compatibility layer lacks optional Winsock features.
 
 use quinn::{Endpoint as QuinnEndpoint, EndpointConfig, ServerConfig};
-#[cfg(windows)]
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-#[cfg(windows)]
+/// Target UDP socket buffer floor for high-BDP QUIC links (4 MiB).
+/// Applied best-effort without shrinking larger host defaults or failing under
+/// stricter OS `rmem_max`/`wmem_max` limits.
+const QUIC_UDP_SOCKET_BUFFER_MIN_BYTES: usize = 4 * 1024 * 1024;
+
+fn tune_quic_udp_socket_buffers(socket: &std::net::UdpSocket) {
+    let sock = SockRef::from(socket);
+    if sock
+        .recv_buffer_size()
+        .is_ok_and(|current| current < QUIC_UDP_SOCKET_BUFFER_MIN_BYTES)
+    {
+        let _ = sock.set_recv_buffer_size(QUIC_UDP_SOCKET_BUFFER_MIN_BYTES);
+    }
+    if sock
+        .send_buffer_size()
+        .is_ok_and(|current| current < QUIC_UDP_SOCKET_BUFFER_MIN_BYTES)
+    {
+        let _ = sock.set_send_buffer_size(QUIC_UDP_SOCKET_BUFFER_MIN_BYTES);
+    }
+}
+
 pub(super) fn bind_server_udp_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
     std::net::UdpSocket::bind(addr)
 }
 
-#[cfg(windows)]
 pub(super) fn bind_client_udp_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     if addr.is_ipv6() {
@@ -31,6 +49,7 @@ pub(super) fn endpoint_from_udp_socket(
     socket: std::net::UdpSocket,
     server_config: Option<ServerConfig>,
 ) -> io::Result<QuinnEndpoint> {
+    tune_quic_udp_socket_buffers(&socket);
     let runtime =
         quinn::default_runtime().ok_or_else(|| io::Error::other("no async runtime found"))?;
 
@@ -53,6 +72,7 @@ pub(super) fn remote_port_mapped_udp_socket(
     canonical_remote: SocketAddr,
     selected_remote: SocketAddr,
 ) -> io::Result<(Arc<dyn quinn::AsyncUdpSocket>, RemotePortMigrationReceipt)> {
+    tune_quic_udp_socket_buffers(&socket);
     let runtime =
         quinn::default_runtime().ok_or_else(|| io::Error::other("no async runtime found"))?;
     #[cfg(not(windows))]

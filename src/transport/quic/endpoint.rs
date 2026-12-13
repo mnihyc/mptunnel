@@ -5,10 +5,9 @@ use super::congestion::checked_positive_bytes_per_second_to_bits_per_second;
 use super::native_datagram::NativeDatagramHub;
 use super::presentation::H3Presentation;
 use super::socket::{
-    RemotePortMigrationReceipt, endpoint_from_udp_socket, remote_port_mapped_udp_socket,
+    RemotePortMigrationReceipt, bind_client_udp_socket, bind_server_udp_socket,
+    endpoint_from_udp_socket, remote_port_mapped_udp_socket,
 };
-#[cfg(windows)]
-use super::socket::{bind_client_udp_socket, bind_server_udp_socket};
 use super::stream::{DatagramFlowRegistry, IpTunnelRegistry};
 use super::{
     CongestionMetrics, InstrumentedBbrConfig, InstrumentedController,
@@ -86,13 +85,11 @@ impl Endpoint {
         mux_limits: MuxLimits,
         path_metadata: &PathMetadata,
     ) -> Result<Self, QuicCarrierError> {
-        #[cfg(not(windows))]
-        let endpoint = QuinnEndpoint::server(server_config(tls, mux_limits, path_metadata)?, addr)?;
-        #[cfg(windows)]
-        let endpoint = {
-            let socket = bind_server_udp_socket(addr)?;
-            endpoint_from_udp_socket(socket, Some(server_config(tls, mux_limits, path_metadata)?))?
-        };
+        let socket = bind_server_udp_socket(addr)?;
+        let endpoint = endpoint_from_udp_socket(
+            socket,
+            Some(server_config(tls, mux_limits, path_metadata)?),
+        )?;
         Ok(Self {
             endpoint,
             role: EndpointRole::Server { candidate_verifier },
@@ -109,13 +106,8 @@ impl Endpoint {
         let server_name = tls
             .quic_server_name_text()
             .ok_or(QuicCarrierError::H3AuthorityRequiresDnsName)?;
-        #[cfg(not(windows))]
-        let mut endpoint = QuinnEndpoint::client(addr)?;
-        #[cfg(windows)]
-        let mut endpoint = {
-            let socket = bind_client_udp_socket(addr)?;
-            endpoint_from_udp_socket(socket, None)?
-        };
+        let socket = bind_client_udp_socket(addr)?;
+        let mut endpoint = endpoint_from_udp_socket(socket, None)?;
         endpoint.set_default_client_config(client_config(
             tls,
             mux_limits,
@@ -622,8 +614,17 @@ fn quic_transport_config_for_path(
         .max(1);
     let concurrent_streams = quic_native_request_limit(mux_limits) as u64;
 
+    let mut ack_frequency = quinn::AckFrequencyConfig::default();
+    ack_frequency
+        .ack_eliciting_threshold(VarInt::from_u32(1))
+        .max_ack_eliciting_threshold(Some(VarInt::from_u32(15)))
+        .max_ack_delay_rtt_divisor(Some(8))
+        .reordering_threshold(VarInt::from_u32(2))
+        .adapt_reordering_threshold(true);
+
     let mut transport = TransportConfig::default();
     transport
+        .ack_frequency_config(Some(ack_frequency))
         .stream_receive_window(varint_saturating(stream_receive_window))
         .receive_window(varint_saturating(connection_receive_window))
         .send_window(send_window)

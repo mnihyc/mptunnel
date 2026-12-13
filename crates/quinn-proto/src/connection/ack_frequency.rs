@@ -4,14 +4,25 @@ use crate::frame::AckFrequency;
 use crate::transport_parameters::TransportParameters;
 use crate::{AckFrequencyConfig, TIMER_GRANULARITY, TransportError, VarInt};
 
+/// Parameters carried by an outgoing `ACK_FREQUENCY` frame
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct AckFrequencyParams {
+    pub(super) ack_eliciting_threshold: VarInt,
+    pub(super) max_ack_delay: Duration,
+    pub(super) reordering_threshold: VarInt,
+}
+
 /// State associated to ACK frequency
 pub(super) struct AckFrequencyState {
     //
     // Sending ACK_FREQUENCY frames
     //
-    in_flight_ack_frequency_frame: Option<(u64, Duration)>,
+    in_flight_ack_frequency_frame: Option<(u64, AckFrequencyParams)>,
     next_outgoing_sequence_number: VarInt,
+    initial_peer_max_ack_delay: Duration,
     pub(super) peer_max_ack_delay: Duration,
+    peer_ack_eliciting_threshold: VarInt,
+    peer_reordering_threshold: VarInt,
 
     //
     // Receiving ACK_FREQUENCY frames
@@ -25,28 +36,73 @@ impl AckFrequencyState {
         Self {
             in_flight_ack_frequency_frame: None,
             next_outgoing_sequence_number: VarInt(0),
+            initial_peer_max_ack_delay: default_max_ack_delay,
             peer_max_ack_delay: default_max_ack_delay,
+            peer_ack_eliciting_threshold: VarInt(1),
+            peer_reordering_threshold: VarInt(1),
 
             last_ack_frequency_frame: None,
             max_ack_delay: default_max_ack_delay,
         }
     }
 
-    /// Returns the `max_ack_delay` that should be requested of the peer when sending an
-    /// ACK_FREQUENCY frame
-    pub(super) fn candidate_max_ack_delay(
+    /// Returns the `ACK_FREQUENCY` parameters that should be requested of the peer
+    pub(super) fn candidate_params(
         &self,
         rtt: Duration,
+        cwnd: u64,
+        mtu: u16,
+        packet_threshold_enabled: bool,
         config: &AckFrequencyConfig,
         peer_params: &TransportParameters,
-    ) -> Duration {
-        // Use the peer's max_ack_delay if no custom max_ack_delay was provided in the config
+    ) -> AckFrequencyParams {
         let min_ack_delay =
             Duration::from_micros(peer_params.min_ack_delay.map_or(0, |x| x.into()));
-        config
-            .max_ack_delay
-            .unwrap_or(self.peer_max_ack_delay)
-            .clamp(min_ack_delay, rtt.max(MIN_AUTOMATIC_ACK_DELAY))
+        let max_ack_delay = if let Some(divisor) =
+            config.max_ack_delay_rtt_divisor.filter(|&d| d > 0)
+        {
+            let cap = config
+                .max_ack_delay
+                .unwrap_or(self.initial_peer_max_ack_delay)
+                .max(min_ack_delay);
+            (rtt / divisor).clamp(min_ack_delay, cap)
+        } else {
+            // Use the peer's max_ack_delay if no custom max_ack_delay was provided in the config
+            config
+                .max_ack_delay
+                .unwrap_or(self.peer_max_ack_delay)
+                .clamp(min_ack_delay, rtt.max(MIN_AUTOMATIC_ACK_DELAY))
+        };
+
+        let base = config.ack_eliciting_threshold.into_inner();
+        let ack_eliciting_threshold = match config.max_ack_eliciting_threshold {
+            Some(max_threshold) if max_threshold.into_inner() > base => {
+                let max_t = max_threshold.into_inner();
+                let cwnd_packets = cwnd / u64::from(mtu.max(1));
+                let desired = if cwnd_packets < 20 {
+                    base
+                } else {
+                    let raw = cwnd_packets / 10;
+                    let step = 1u64 << (63 - raw.leading_zeros());
+                    step.clamp(base, max_t)
+                };
+                VarInt::from_u64(desired).unwrap_or(max_threshold)
+            }
+            _ => config.ack_eliciting_threshold,
+        };
+
+        let reordering_threshold = if config.adapt_reordering_threshold && !packet_threshold_enabled
+        {
+            VarInt(0)
+        } else {
+            config.reordering_threshold
+        };
+
+        AckFrequencyParams {
+            ack_eliciting_threshold,
+            max_ack_delay,
+            reordering_threshold,
+        }
     }
 
     /// Returns the `max_ack_delay` for the purposes of calculating the PTO
@@ -56,8 +112,8 @@ impl AckFrequencyState {
     /// might be already in use by the peer).
     pub(super) fn max_ack_delay_for_pto(&self) -> Duration {
         // Note: we have at most one in-flight ACK_FREQUENCY frame
-        if let Some((_, max_ack_delay)) = self.in_flight_ack_frequency_frame {
-            self.peer_max_ack_delay.max(max_ack_delay)
+        if let Some((_, params)) = self.in_flight_ack_frequency_frame {
+            self.peer_max_ack_delay.max(params.max_ack_delay)
         } else {
             self.peer_max_ack_delay
         }
@@ -76,6 +132,9 @@ impl AckFrequencyState {
     pub(super) fn should_send_ack_frequency(
         &self,
         rtt: Duration,
+        cwnd: u64,
+        mtu: u16,
+        packet_threshold_enabled: bool,
         config: &AckFrequencyConfig,
         peer_params: &TransportParameters,
     ) -> bool {
@@ -83,25 +142,56 @@ impl AckFrequencyState {
             // Always send at startup
             return true;
         }
-        let current = self
-            .in_flight_ack_frequency_frame
-            .map_or(self.peer_max_ack_delay, |(_, pending)| pending);
-        let desired = self.candidate_max_ack_delay(rtt, config, peer_params);
-        let error = (desired.as_secs_f32() / current.as_secs_f32()) - 1.0;
+        let current = self.in_flight_ack_frequency_frame.map_or(
+            AckFrequencyParams {
+                ack_eliciting_threshold: self.peer_ack_eliciting_threshold,
+                max_ack_delay: self.peer_max_ack_delay,
+                reordering_threshold: self.peer_reordering_threshold,
+            },
+            |(_, pending)| pending,
+        );
+        let desired =
+            self.candidate_params(rtt, cwnd, mtu, packet_threshold_enabled, config, peer_params);
+
+        if desired.reordering_threshold != current.reordering_threshold {
+            return true;
+        }
+
+        if desired.ack_eliciting_threshold != current.ack_eliciting_threshold {
+            if desired.ack_eliciting_threshold > current.ack_eliciting_threshold
+                || desired.ack_eliciting_threshold == config.ack_eliciting_threshold
+            {
+                return true;
+            }
+            // Hysteresis on downward step to prevent oscillations near power-of-two cwnd edges.
+            let cwnd_packets = cwnd / u64::from(mtu.max(1));
+            let lower_edge = current.ack_eliciting_threshold.into_inner().saturating_mul(10);
+            if cwnd_packets <= (lower_edge * 3) / 4 {
+                return true;
+            }
+        }
+
+        let current_secs = current.max_ack_delay.as_secs_f32();
+        if current_secs == 0.0 {
+            return !desired.max_ack_delay.is_zero();
+        }
+        let error = (desired.max_ack_delay.as_secs_f32() / current_secs) - 1.0;
         error.abs() > MAX_RTT_ERROR
     }
 
     /// Notifies the [`AckFrequencyState`] that a packet containing an ACK_FREQUENCY frame was sent
-    pub(super) fn ack_frequency_sent(&mut self, pn: u64, requested_max_ack_delay: Duration) {
-        self.in_flight_ack_frequency_frame = Some((pn, requested_max_ack_delay));
+    pub(super) fn ack_frequency_sent(&mut self, pn: u64, requested: AckFrequencyParams) {
+        self.in_flight_ack_frequency_frame = Some((pn, requested));
     }
 
     /// Notifies the [`AckFrequencyState`] that a packet has been ACKed
     pub(super) fn on_acked(&mut self, pn: u64) {
         match self.in_flight_ack_frequency_frame {
-            Some((number, requested_max_ack_delay)) if number == pn => {
+            Some((number, requested)) if number == pn => {
                 self.in_flight_ack_frequency_frame = None;
-                self.peer_max_ack_delay = requested_max_ack_delay;
+                self.peer_max_ack_delay = requested.max_ack_delay;
+                self.peer_ack_eliciting_threshold = requested.ack_eliciting_threshold;
+                self.peer_reordering_threshold = requested.reordering_threshold;
             }
             _ => {}
         }

@@ -502,8 +502,11 @@ impl fmt::Debug for TransportConfig {
 #[derive(Clone, Debug)]
 pub struct AckFrequencyConfig {
     pub(crate) ack_eliciting_threshold: VarInt,
+    pub(crate) max_ack_eliciting_threshold: Option<VarInt>,
     pub(crate) max_ack_delay: Option<Duration>,
+    pub(crate) max_ack_delay_rtt_divisor: Option<u32>,
     pub(crate) reordering_threshold: VarInt,
+    pub(crate) adapt_reordering_threshold: bool,
 }
 
 impl AckFrequencyConfig {
@@ -519,6 +522,35 @@ impl AckFrequencyConfig {
     /// Defaults to 1, which sends ACK frames for every other ack-eliciting packet.
     pub fn ack_eliciting_threshold(&mut self, value: VarInt) -> &mut Self {
         self.ack_eliciting_threshold = value;
+        self
+    }
+
+    /// Upper bound for adaptive congestion-window-scaled `ack_eliciting_threshold`
+    ///
+    /// When `Some(max)` and greater than [`Self::ack_eliciting_threshold`], the requested
+    /// threshold starts at `ack_eliciting_threshold` while `cwnd < 20 * mtu` (preserving
+    /// startup ramp-up) and scales up in quantized bands up to `max` as `cwnd` grows.
+    pub fn max_ack_eliciting_threshold(&mut self, value: Option<VarInt>) -> &mut Self {
+        self.max_ack_eliciting_threshold = value;
+        self
+    }
+
+    /// Optional RTT divisor for adaptive `max_ack_delay`
+    ///
+    /// When `Some(divisor)` (`divisor > 0`), requests `rtt / divisor` clamped to
+    /// `[peer.min_ack_delay, max_ack_delay.unwrap_or(peer.max_ack_delay)]`.
+    pub fn max_ack_delay_rtt_divisor(&mut self, value: Option<u32>) -> &mut Self {
+        self.max_ack_delay_rtt_divisor = value;
+        self
+    }
+
+    /// Adapt `reordering_threshold` to `0` once path reordering is observed
+    ///
+    /// When enabled, paths without observed reordering keep [`Self::reordering_threshold`]
+    /// so genuine packet loss elicits immediate ACKs, while paths with confirmed reordering
+    /// suppress immediate out-of-order ACK storms.
+    pub fn adapt_reordering_threshold(&mut self, value: bool) -> &mut Self {
+        self.adapt_reordering_threshold = value;
         self
     }
 
@@ -560,8 +592,11 @@ impl Default for AckFrequencyConfig {
     fn default() -> Self {
         Self {
             ack_eliciting_threshold: VarInt(1),
+            max_ack_eliciting_threshold: None,
             max_ack_delay: None,
+            max_ack_delay_rtt_divisor: None,
             reordering_threshold: VarInt(2),
+            adapt_reordering_threshold: false,
         }
     }
 }

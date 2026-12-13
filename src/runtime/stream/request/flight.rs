@@ -86,11 +86,11 @@ pub(in crate::runtime) struct RequestFlightLedger {
     original_data_in_flight_bytes: u64,
     /// Exact un-DataACKed OriginalData bytes by physical attachment instance.
     /// Reconnect successors must start at zero even when they reuse a path key.
-    original_data_in_flight_bytes_by_instance: HashMap<RelayPathInstance, u64>,
+    original_data_in_flight_bytes_by_instance: SmallVec<[(RelayPathInstance, u64); 8]>,
     /// Additive accepted-copy debt, not the union of covered offsets. The same
     /// serialized append/ACK/drain owner maintains it as the exact flight sum;
     /// target queries must not rescan unrelated OriginalData for every repair.
-    reinjected_data_in_flight_bytes_by_instance: HashMap<RelayPathInstance, u64>,
+    reinjected_data_in_flight_bytes_by_instance: SmallVec<[(RelayPathInstance, u64); 8]>,
 }
 
 /// Immutable ownership only, scoped to one serialized request evaluation.
@@ -216,7 +216,7 @@ impl RequestFlightLedger {
         horizon: u64,
     ) -> RequestRecoveryOwnershipView {
         let mut paths = Vec::<RequestRecoveryPathCoverage>::new();
-        let mut positions = HashMap::<RelayPathInstance, usize>::new();
+        let mut positions = SmallVec::<[(RelayPathInstance, usize); 8]>::new();
         for (start, flights) in self.flights.range(..horizon) {
             for flight in flights {
                 let range = OffsetRange {
@@ -226,15 +226,21 @@ impl RequestFlightLedger {
                 if range.is_empty() {
                     continue;
                 }
-                let position = *positions.entry(flight.instance).or_insert_with(|| {
+                let position = if let Some((_, pos)) = positions
+                    .iter()
+                    .find(|(instance, _)| *instance == flight.instance)
+                {
+                    *pos
+                } else {
                     let position = paths.len();
                     paths.push(RequestRecoveryPathCoverage {
                         instance: flight.instance,
                         originals: Vec::new(),
                         all_flights: Vec::new(),
                     });
+                    positions.push((flight.instance, position));
                     position
-                });
+                };
                 let coverage = &mut paths[position];
                 append_recovery_coverage(&mut coverage.all_flights, range);
                 if flight.kind.is_original_transmission() {
@@ -261,6 +267,9 @@ impl RequestFlightLedger {
     pub(in crate::runtime) fn recovery_copy_ranges(
         &self,
     ) -> Vec<(RelayPathInstance, Vec<OffsetRange>)> {
+        if self.reinjected_data_in_flight_bytes_by_instance.is_empty() {
+            return Vec::new();
+        }
         let mut copies = HashMap::<RelayPathInstance, Vec<OffsetRange>>::new();
         for (start, flights) in &self.flights {
             for flight in flights {
@@ -291,6 +300,9 @@ impl RequestFlightLedger {
     ) -> Option<OffsetRange> {
         if range.is_empty() {
             return None;
+        }
+        if self.reinjected_data_in_flight_bytes_by_instance.is_empty() {
+            return Some(range);
         }
         let mut end = range.end;
         for (start, flights) in self.flights.range(..range.end) {
@@ -881,21 +893,31 @@ impl RequestFlightLedger {
             self.original_data_in_flight_bytes = self
                 .original_data_in_flight_bytes
                 .saturating_add(bytes as u64);
-            let instance_bytes = self
+            if let Some((_, instance_bytes)) = self
                 .original_data_in_flight_bytes_by_instance
-                .entry(instance)
-                .or_default();
-            *instance_bytes = instance_bytes.saturating_add(bytes as u64);
+                .iter_mut()
+                .find(|(id, _)| *id == instance)
+            {
+                *instance_bytes = instance_bytes.saturating_add(bytes as u64);
+            } else {
+                self.original_data_in_flight_bytes_by_instance
+                    .push((instance, bytes as u64));
+            }
         } else if kind == CarrierWorkKind::ReinjectedData {
-            let instance_bytes = self
+            if let Some((_, instance_bytes)) = self
                 .reinjected_data_in_flight_bytes_by_instance
-                .entry(instance)
-                .or_default();
-            // Final admission subtracts existing J from the target allowance
-            // before accepting these bytes, so legal per-target debt fits usize.
-            *instance_bytes = instance_bytes
-                .checked_add(bytes as u64)
-                .expect("admitted request copy debt fits exact target accounting");
+                .iter_mut()
+                .find(|(id, _)| *id == instance)
+            {
+                // Final admission subtracts existing J from the target allowance
+                // before accepting these bytes, so legal per-target debt fits usize.
+                *instance_bytes = instance_bytes
+                    .checked_add(bytes as u64)
+                    .expect("admitted request copy debt fits exact target accounting");
+            } else {
+                self.reinjected_data_in_flight_bytes_by_instance
+                    .push((instance, bytes as u64));
+            }
         }
         (bytes, reinjection_suppression_deadline)
     }
@@ -1096,29 +1118,36 @@ impl RequestFlightLedger {
                 .original_data_in_flight_bytes
                 .checked_sub(bytes as u64)
                 .expect("request shared OriginalData debt covers released flight");
-            let instance_bytes = self
+            let pos = self
                 .original_data_in_flight_bytes_by_instance
-                .get_mut(&flight.instance)
+                .iter()
+                .position(|(id, _)| *id == flight.instance)
                 .expect("request exact-instance OriginalData debt covers released flight");
-            *instance_bytes = instance_bytes
+            let remaining = self.original_data_in_flight_bytes_by_instance[pos]
+                .1
                 .checked_sub(bytes as u64)
                 .expect("request exact-instance OriginalData debt covers released bytes");
-            let remove_instance = *instance_bytes == 0;
-            if remove_instance {
+            if remaining == 0 {
                 self.original_data_in_flight_bytes_by_instance
-                    .remove(&flight.instance);
+                    .swap_remove(pos);
+            } else {
+                self.original_data_in_flight_bytes_by_instance[pos].1 = remaining;
             }
         } else if flight.kind == CarrierWorkKind::ReinjectedData {
-            let instance_bytes = self
+            let pos = self
                 .reinjected_data_in_flight_bytes_by_instance
-                .get_mut(&flight.instance)
+                .iter()
+                .position(|(id, _)| *id == flight.instance)
                 .expect("request exact-instance copy debt covers released flight");
-            *instance_bytes = instance_bytes
+            let remaining = self.reinjected_data_in_flight_bytes_by_instance[pos]
+                .1
                 .checked_sub(bytes as u64)
                 .expect("request exact-instance copy debt covers released bytes");
-            if *instance_bytes == 0 {
+            if remaining == 0 {
                 self.reinjected_data_in_flight_bytes_by_instance
-                    .remove(&flight.instance);
+                    .swap_remove(pos);
+            } else {
+                self.reinjected_data_in_flight_bytes_by_instance[pos].1 = remaining;
             }
         }
         Some(RequestPathRelease {
@@ -1223,8 +1252,8 @@ impl RequestFlightLedger {
         instance: RelayPathInstance,
     ) -> u64 {
         self.original_data_in_flight_bytes_by_instance
-            .get(&instance)
-            .copied()
+            .iter()
+            .find_map(|(id, bytes)| (*id == instance).then_some(*bytes))
             .unwrap_or(0)
     }
 
@@ -1247,8 +1276,8 @@ impl RequestFlightLedger {
         });
         usize::try_from(
             self.reinjected_data_in_flight_bytes_by_instance
-                .get(&instance)
-                .copied()
+                .iter()
+                .find_map(|(id, bytes)| (*id == instance).then_some(*bytes))
                 .unwrap_or(0),
         )
         .unwrap_or(usize::MAX)
@@ -1261,6 +1290,9 @@ impl RequestFlightLedger {
         frame: &Frame,
         actor_attached_paths: &[RelayPathInstance],
     ) -> Option<Instant> {
+        if self.reinjected_data_in_flight_bytes_by_instance.is_empty() {
+            return None;
+        }
         let (start, end, _) = reliable_stream_frame_extent(frame)?;
         let now = Instant::now();
         self.flights
@@ -1285,6 +1317,9 @@ impl RequestFlightLedger {
         &self,
         actor_attached_paths: &[RelayPathInstance],
     ) -> Option<Instant> {
+        if self.reinjected_data_in_flight_bytes_by_instance.is_empty() {
+            return None;
+        }
         let now = Instant::now();
         self.flights
             .values()

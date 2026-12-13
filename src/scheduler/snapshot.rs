@@ -156,6 +156,16 @@ impl CompletionPath<'_> {
     }
 
     #[inline]
+    pub(super) fn underlay(self) -> UnderlayProtocol {
+        self.0.underlay
+    }
+
+    #[inline]
+    pub(super) fn carrier_inflight_limit_bytes(self) -> u64 {
+        self.0.carrier_inflight_limit_bytes
+    }
+
+    #[inline]
     pub(super) fn state(self) -> PathState {
         self.0.state
     }

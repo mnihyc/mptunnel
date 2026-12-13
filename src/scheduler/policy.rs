@@ -4,7 +4,7 @@
 //! no queues, flow lifetimes, carrier I/O, or simulator-only heuristics.
 
 use super::{TrafficClass, snapshot::CompletionPath};
-use crate::protocol::{PathId, PathUsage};
+use crate::protocol::{PathId, PathUsage, UnderlayProtocol};
 
 pub(crate) const QUIC_INITIAL_WINDOW_PACKETS: f64 = 10.0;
 const QUIC_MAX_ACK_DELAY_MS: f64 = 25.0;
@@ -82,10 +82,22 @@ pub(super) fn score_path(
     }
 
     let rate = effective_path_rate_bps(path, lane);
-    let carrier_work = path
-        .queue_bytes()
-        .saturating_add(path.bytes_in_flight())
-        .max(path.tcp_peer_unconfirmed_bytes().unwrap_or(0));
+    let carrier_work = if lane.is_latency_sensitive()
+        && path.underlay() == UnderlayProtocol::Udp
+        && path.carrier_inflight_limit_bytes() > 0
+    {
+        // Native QUIC latency streams carry higher stream priority on independent
+        // streams, so already-transmitted bulk flight does not head-of-line block
+        // them unless in-flight bytes exceed the congestion window.
+        let cwnd_excess = path
+            .bytes_in_flight()
+            .saturating_sub(path.carrier_inflight_limit_bytes());
+        path.queue_bytes().saturating_add(cwnd_excess)
+    } else {
+        path.queue_bytes()
+            .saturating_add(path.bytes_in_flight())
+            .max(path.tcp_peer_unconfirmed_bytes().unwrap_or(0))
+    };
     let data_level_work = path
         .data_level_queue_bytes()
         .saturating_add(path.data_level_bytes_in_flight());
@@ -140,7 +152,18 @@ fn active_flow_penalty_ms(path: CompletionPath<'_>, lane: TrafficClass) -> f64 {
             f64::from(path.active_latency_sensitive_flows()) * path_pto_ms(path)
         }
         TrafficClass::Control | TrafficClass::RealtimeDatagram | TrafficClass::Latency => {
-            f64::from(path.active_flows()) * path_pto_ms(path) / QUIC_INITIAL_WINDOW_PACKETS
+            let contending_flows = match path.underlay() {
+                // Independent priority-0 QUIC bulk streams do not multiply HOL
+                // contention against a prioritized latency stream; count peer
+                // latency flows plus at most one unit for concurrent bulk load.
+                UnderlayProtocol::Udp => path
+                    .active_latency_sensitive_flows()
+                    .saturating_add(u32::from(
+                        path.active_flows() > path.active_latency_sensitive_flows(),
+                    )),
+                UnderlayProtocol::Tcp => path.active_flows(),
+            };
+            f64::from(contending_flows) * path_pto_ms(path) / QUIC_INITIAL_WINDOW_PACKETS
         }
     }
 }

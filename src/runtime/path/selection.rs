@@ -26,14 +26,13 @@ use crate::runtime::path::model::{
     endpoint_only_reliable_startup_should_preserve_configured_order, health_observations,
     ordered_path_scores, ordered_path_scores_for_ttl, packet_path_snapshot,
     path_can_be_auto_discovered, path_is_endpoint_only, path_metrics_from_snapshot, path_snapshot,
-    reliable_stream_path_candidates, reliable_stream_startup_path_scores,
-    udp_datagram_payload_limit_bytes, udp_observation_has_datagram_feedback,
-    udp_path_has_realtime_model, udp_reliable_stream_loss_reinjection_penalty_ms,
+    reliable_reservation_should_use_endpoint_only_startup_order, reliable_stream_path_candidates,
+    reliable_stream_startup_path_scores, udp_datagram_payload_limit_bytes,
+    udp_observation_has_datagram_feedback, udp_path_has_realtime_model,
+    udp_reliable_stream_loss_reinjection_penalty_ms,
 };
 #[cfg(test)]
-use crate::runtime::path::model::{
-    path_allows_automatic_bulk_use, reliable_reservation_should_use_endpoint_only_startup_order,
-};
+use crate::runtime::path::model::path_allows_automatic_bulk_use;
 use crate::runtime::path::state::RelayPathLoadLease;
 use crate::scheduler::{self, PathSnapshot, PathState as SchedulerPathState, TrafficClass};
 use crate::transport::RateHint;
@@ -240,6 +239,15 @@ impl ClientPathContext {
                             .cmp(&right.snapshot.active_latency_sensitive_flows)
                     })
                     .then_with(|| left.snapshot.active_flows.cmp(&right.snapshot.active_flows))
+                    .then_with(|| self.relay_path_key_order(left.key, right.key))
+            } else if lane.is_latency_sensitive() {
+                let left_authenticated = left.snapshot.peer_usage.is_some();
+                let right_authenticated = right.snapshot.peer_usage.is_some();
+                common
+                    // Even after another path completes proof/delivery, prefer
+                    // authenticated carriers over an establishing/blackholed path.
+                    .then_with(|| right_authenticated.cmp(&left_authenticated))
+                    .then_with(|| left.eta_ms.total_cmp(&right.eta_ms))
                     .then_with(|| self.relay_path_key_order(left.key, right.key))
             } else {
                 common
@@ -491,7 +499,18 @@ impl ClientPathContext {
             lane,
             payload_bytes,
         );
-        self.sort_reliable_path_candidates(&mut candidates, lane, payload_bytes, false);
+        let evidence_free_startup = reliable_reservation_should_use_endpoint_only_startup_order(
+            &self.tcp_paths,
+            &tcp_observations,
+            &self.udp_paths,
+            &udp_observations,
+        );
+        self.sort_reliable_path_candidates(
+            &mut candidates,
+            lane,
+            payload_bytes,
+            evidence_free_startup,
+        );
         candidates
             .into_iter()
             .map(|candidate| candidate.key)

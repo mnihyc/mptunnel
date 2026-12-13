@@ -1497,7 +1497,6 @@ impl Default for ClientPathObservation {
     }
 }
 
-#[cfg(test)]
 pub(super) fn reliable_reservation_should_use_endpoint_only_startup_order(
     tcp_paths: &[PathSpec],
     tcp_observations: &[ClientPathObservation],
@@ -1521,7 +1520,6 @@ fn observation_has_validated_rtt_evidence(observation: ClientPathObservation) ->
         && (observation.measured_srtt_ms.is_some() || observation.carrier_srtt_ms.is_some())
 }
 
-#[cfg(test)]
 fn paths_have_sender_delivery_evidence(
     paths: &[PathSpec],
     observations: &[ClientPathObservation],

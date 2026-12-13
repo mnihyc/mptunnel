@@ -6,6 +6,7 @@
 
 use crate::model::timing::PeerTiming;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +57,16 @@ impl PeerRoundTripObservation {
 pub(in crate::runtime) struct PeerRoundTrip {
     max_age: Duration,
     startup: PeerTiming,
+    origin: Instant,
     state: Mutex<Option<(PeerRoundTripObservation, PeerTiming)>>,
+    // Wait-free seqlock mirror of the latest sample for high-frequency snapshot
+    // reads across concurrent response streams. Falls back to `state` if a write
+    // is in progress or a synthetic test timestamp predates `origin`.
+    fast_seq: AtomicU64,
+    fast_valid: AtomicBool,
+    fast_observed_offset_ns: AtomicU64,
+    fast_srtt_bits: AtomicU64,
+    fast_rttvar_bits: AtomicU64,
     changed: std::sync::Arc<tokio::sync::Notify>,
 }
 
@@ -114,7 +124,13 @@ impl PeerRoundTrip {
             // Allow one scheduled challenge and its existing response budget.
             max_age: interval.saturating_add(timeout),
             startup: PeerTiming::prior(startup.srtt_ms(), startup.rttvar_ms()),
+            origin: Instant::now(),
             state: Mutex::new(None),
+            fast_seq: AtomicU64::new(0),
+            fast_valid: AtomicBool::new(false),
+            fast_observed_offset_ns: AtomicU64::new(0),
+            fast_srtt_bits: AtomicU64::new(0),
+            fast_rttvar_bits: AtomicU64::new(0),
             changed: Default::default(),
         }
     }
@@ -124,19 +140,47 @@ impl PeerRoundTrip {
     pub(in crate::runtime) fn for_test(srtt_ms: f64, rttvar_ms: f64) -> std::sync::Arc<Self> {
         let limits = crate::mux::MuxLimits::default();
         let timing = PeerTiming::new(srtt_ms, rttvar_ms);
+        let now = Instant::now();
         std::sync::Arc::new(Self {
             max_age: limits.tcp_path_heartbeat_interval + limits.tcp_path_heartbeat_timeout,
             startup: PeerTiming::prior(crate::runtime::path::model::default_path_srtt_ms(), 0.0),
+            origin: now,
             changed: Default::default(),
+            fast_seq: AtomicU64::new(2),
+            fast_valid: AtomicBool::new(true),
+            fast_observed_offset_ns: AtomicU64::new(0),
+            fast_srtt_bits: AtomicU64::new(timing.srtt_ms().to_bits()),
+            fast_rttvar_bits: AtomicU64::new(timing.rttvar_ms().to_bits()),
             state: Mutex::new(Some((
                 PeerRoundTripObservation {
                     elapsed: Duration::from_secs_f64(srtt_ms / 1000.0),
-                    observed_at: Instant::now(),
+                    observed_at: now,
                     source: PeerRoundTripSource::PathProof,
                 },
                 timing,
             ))),
         })
+    }
+
+    fn publish_fast_snapshot(&self, observed_at: Instant, timing: PeerTiming) {
+        let seq = self.fast_seq.load(Ordering::Relaxed);
+        self.fast_seq.store(seq.wrapping_add(1), Ordering::Release);
+        fence(Ordering::Release);
+        if let Some(offset_ns) = observed_at
+            .checked_duration_since(self.origin)
+            .and_then(|d| u64::try_from(d.as_nanos()).ok())
+        {
+            self.fast_observed_offset_ns
+                .store(offset_ns, Ordering::Relaxed);
+            self.fast_srtt_bits
+                .store(timing.srtt_ms().to_bits(), Ordering::Relaxed);
+            self.fast_rttvar_bits
+                .store(timing.rttvar_ms().to_bits(), Ordering::Relaxed);
+            self.fast_valid.store(true, Ordering::Relaxed);
+        } else {
+            self.fast_valid.store(false, Ordering::Relaxed);
+        }
+        self.fast_seq.store(seq.wrapping_add(2), Ordering::Release);
     }
 
     pub(in crate::runtime) fn record(
@@ -178,6 +222,7 @@ impl PeerRoundTrip {
             },
             timing,
         ));
+        self.publish_fast_snapshot(observed_at, timing);
         drop(state);
         self.changed.notify_waiters();
     }
@@ -194,6 +239,23 @@ impl PeerRoundTrip {
     }
 
     pub(in crate::runtime) fn timing_at(&self, now: Instant) -> Option<PeerTiming> {
+        let seq1 = self.fast_seq.load(Ordering::Acquire);
+        if seq1 == 0 {
+            return None;
+        }
+        if seq1 & 1 == 0 && self.fast_valid.load(Ordering::Relaxed) {
+            let offset_ns = self.fast_observed_offset_ns.load(Ordering::Relaxed);
+            let srtt_bits = self.fast_srtt_bits.load(Ordering::Relaxed);
+            let rttvar_bits = self.fast_rttvar_bits.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            if self.fast_seq.load(Ordering::Relaxed) == seq1 {
+                let observed_at = self.origin + Duration::from_nanos(offset_ns);
+                return now
+                    .checked_duration_since(observed_at)
+                    .is_some_and(|age| age <= self.max_age)
+                    .then(|| PeerTiming::new(f64::from_bits(srtt_bits), f64::from_bits(rttvar_bits)));
+            }
+        }
         self.state
             .lock()
             .expect("peer timing lock")

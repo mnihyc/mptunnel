@@ -1245,27 +1245,43 @@ where
             // generation-backed arm below then closes the publication/read/arm
             // race without making the relay poll shared path health.
             let path_model_generation_before_recovery_observation = context.path_model_generation();
-            let timing_path_snapshot = remotes.lowest_eta_path_snapshot(
-                context,
-                TrafficClass::Latency,
-                PATH_OPEN_SCORE_BYTES,
-            );
-            let response_demand_update = response_flow_demand.refresh(
-                ReliableRelayFlowSignals::new(recv_stream.next_offset())
-                    .with_product_work(0, recv_stream.reorder_bytes()),
-                ReliableRelayFlowPathEvidence::timing_only(timing_path_snapshot),
-                context.mux_limits,
-            );
+            let mut response_demand_update = None;
+            let mut request_demand_update = None;
+            let (timing_path_snapshot, path_snapshot, response_path_snapshot) = remotes
+                .lowest_eta_path_snapshots_with_latency(
+                    context,
+                    PATH_OPEN_SCORE_BYTES,
+                    |timing_path_snapshot| {
+                        let resp_upd = response_flow_demand.refresh(
+                            ReliableRelayFlowSignals::new(recv_stream.next_offset())
+                                .with_product_work(0, recv_stream.reorder_bytes()),
+                            ReliableRelayFlowPathEvidence::timing_only(timing_path_snapshot),
+                            context.mux_limits,
+                        );
+                        let request_observed_bytes = send_stream
+                            .next_offset()
+                            .saturating_add(sender_queue.data_bytes() as u64);
+                        let req_upd = request_flow_demand.refresh(
+                            ReliableRelayFlowSignals::new(request_observed_bytes)
+                                .with_product_work(
+                                    sender_queue.data_bytes(),
+                                    send_stream.reinjection_bytes(),
+                                ),
+                            ReliableRelayFlowPathEvidence::measured(timing_path_snapshot),
+                            context.mux_limits,
+                        );
+                        let lanes = (req_upd.lane, resp_upd.lane);
+                        response_demand_update = Some(resp_upd);
+                        request_demand_update = Some(req_upd);
+                        lanes
+                    },
+                );
+            let _ = timing_path_snapshot;
+            let response_demand_update =
+                response_demand_update.expect("resolved response demand update");
+            let request_demand_update =
+                request_demand_update.expect("resolved request demand update");
             let response_lane = response_demand_update.lane;
-            let request_observed_bytes = send_stream
-                .next_offset()
-                .saturating_add(sender_queue.data_bytes() as u64);
-            let request_demand_update = request_flow_demand.refresh(
-                ReliableRelayFlowSignals::new(request_observed_bytes)
-                    .with_product_work(sender_queue.data_bytes(), send_stream.reinjection_bytes()),
-                ReliableRelayFlowPathEvidence::measured(timing_path_snapshot),
-                context.mux_limits,
-            );
             let request_lane = request_demand_update.lane;
             let request_lane_changed =
                 reliable_relay_lane_changed(request_demand_update.previous_lane, request_lane);
@@ -1274,10 +1290,6 @@ where
                 request_recovery_dirty = true;
             }
             let topology_lane = reliable_relay_topology_lane(request_lane, response_lane);
-            let path_snapshot =
-                remotes.lowest_eta_path_snapshot(context, request_lane, PATH_OPEN_SCORE_BYTES);
-            let response_path_snapshot =
-                remotes.lowest_eta_path_snapshot(context, response_lane, PATH_OPEN_SCORE_BYTES);
             let request_membership_generation = remotes.membership_generation();
             let request_membership_changed =
                 request_membership_generation != observed_request_membership_generation;

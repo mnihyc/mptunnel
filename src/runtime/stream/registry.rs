@@ -47,7 +47,7 @@ use crate::runtime::webhook::EventPublisher;
 use crate::scheduler::{TrafficClass, traffic_class_from_stream_demand_hint};
 use crate::webhook::EventKind;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -66,7 +66,7 @@ pub(in crate::runtime) struct ServerReliableStreamRegistry {
     max_paths_per_session: usize,
     max_carrier_paths: usize,
     accepted: mpsc::UnboundedSender<AcceptedServerReliableStream>,
-    streams: Mutex<HashMap<(SessionId, StreamId), ServerReliableStreamEntry>>,
+    streams: Mutex<BTreeMap<(SessionId, StreamId), ServerReliableStreamEntry>>,
     path_metrics: Mutex<
         HashMap<
             (SessionId, UnderlayProtocol, PathId, CarrierPathInstanceId),
@@ -849,7 +849,7 @@ impl ServerReliableStreamRegistry {
             // allowance.
             max_carrier_paths: max_streams.max(max_paths_per_session),
             accepted,
-            streams: Mutex::new(HashMap::new()),
+            streams: Mutex::new(BTreeMap::new()),
             path_metrics: Mutex::new(HashMap::new()),
             registered_path_instances: Mutex::new(ServerCarrierPathRegistry::default()),
             closed_streams: Mutex::new(RecentIdCache::new(reliable_closed_stream_cache_capacity(
@@ -2056,18 +2056,7 @@ impl ServerReliableStreamRegistry {
         if !changed {
             return;
         }
-        let bindings = {
-            let streams = self
-                .streams
-                .lock()
-                .expect("server reliable stream registry lock");
-            streams
-                .iter()
-                .filter_map(|((entry_session_id, _), entry)| {
-                    (*entry_session_id == session_id).then_some(entry.binding.clone())
-                })
-                .collect::<Vec<_>>()
-        };
+        let bindings = self.session_bindings(session_id);
         let key = CarrierPathKey { underlay, path_id };
         for binding in bindings {
             binding.mark_path_proof_success_for_instance(key, path_instance_id, observation);
@@ -2109,18 +2098,7 @@ impl ServerReliableStreamRegistry {
         if !changed {
             return;
         }
-        let bindings = {
-            let streams = self
-                .streams
-                .lock()
-                .expect("server reliable stream registry lock");
-            streams
-                .iter()
-                .filter_map(|((entry_session_id, _), entry)| {
-                    (*entry_session_id == session_id).then_some(entry.binding.clone())
-                })
-                .collect::<Vec<_>>()
-        };
+        let bindings = self.session_bindings(session_id);
         let key = CarrierPathKey { underlay, path_id };
         for binding in bindings {
             binding.update_peer_path_usage_for_instance(key, path_instance_id, sequence, usage);
@@ -2227,18 +2205,7 @@ impl ServerReliableStreamRegistry {
         if !remains_current {
             return;
         }
-        let bindings = {
-            let streams = self
-                .streams
-                .lock()
-                .expect("server reliable stream registry lock");
-            streams
-                .iter()
-                .filter_map(|((entry_session_id, _), entry)| {
-                    (*entry_session_id == session_id).then_some(entry.binding.clone())
-                })
-                .collect::<Vec<_>>()
-        };
+        let bindings = self.session_bindings(session_id);
         let key = CarrierPathKey { underlay, path_id };
         for binding in bindings {
             binding.install_native_scheduling_shape_for_instance(key, path_instance_id, shape);
@@ -2319,22 +2286,25 @@ impl ServerReliableStreamRegistry {
                 metrics.data_sample_bytes,
             ),
         );
-        let bindings = {
-            let streams = self
-                .streams
-                .lock()
-                .expect("server reliable stream registry lock");
-            streams
-                .iter()
-                .filter_map(|((entry_session_id, _), entry)| {
-                    (*entry_session_id == session_id).then_some(entry.binding.clone())
-                })
-                .collect::<Vec<_>>()
-        };
+        let bindings = self.session_bindings(session_id);
         let key = CarrierPathKey { underlay, path_id };
         for binding in bindings {
             binding.install_stored_path_metrics_for_instance(key, path_instance_id, entry);
         }
+    }
+
+    fn session_bindings(
+        &self,
+        session_id: SessionId,
+    ) -> smallvec::SmallVec<[Arc<ResponseStreamBinding>; 8]> {
+        let streams = self
+            .streams
+            .lock()
+            .expect("server reliable stream registry lock");
+        streams
+            .range((session_id, StreamId(0))..=(session_id, StreamId(u64::MAX)))
+            .map(|(_, entry)| entry.binding.clone())
+            .collect()
     }
 
     fn initial_path_metrics(

@@ -380,6 +380,53 @@ pub(in crate::runtime::stream) struct ResponseProductFlightLedger {
     flights: BTreeMap<u64, Vec<CarrierPathFlight>>,
     overlap: ProductFlightIndex,
     recovery_revision: StateRevision,
+    /// Incremental per-output sum of the latest OriginalData entry per offset
+    /// bucket in `flights`, enabling O(paths) `project_lower_debt_before_offset`
+    /// on the common monotone OriginalData frontier without scanning `flights`.
+    original_debt_by_output: SmallVec<[((CarrierPathKey, u64), u64); 8]>,
+}
+
+fn bucket_latest_original(entries: &[CarrierPathFlight]) -> Option<(CarrierPathKey, u64, u64)> {
+    entries
+        .iter()
+        .rev()
+        .find(|flight| flight.kind.is_original_transmission())
+        .map(|original| (original.key, original.output_incarnation, original.bytes as u64))
+}
+
+fn add_original_debt(
+    debts: &mut SmallVec<[((CarrierPathKey, u64), u64); 8]>,
+    key: CarrierPathKey,
+    incarnation: u64,
+    bytes: u64,
+) {
+    if bytes == 0 {
+        return;
+    }
+    if let Some((_, total)) = debts.iter_mut().find(|(id, _)| *id == (key, incarnation)) {
+        *total = total.saturating_add(bytes);
+    } else {
+        debts.push(((key, incarnation), bytes));
+    }
+}
+
+fn sub_original_debt(
+    debts: &mut SmallVec<[((CarrierPathKey, u64), u64); 8]>,
+    key: CarrierPathKey,
+    incarnation: u64,
+    bytes: u64,
+) {
+    if bytes == 0 {
+        return;
+    }
+    if let Some(pos) = debts.iter().position(|(id, _)| *id == (key, incarnation)) {
+        let remaining = debts[pos].1.saturating_sub(bytes);
+        if remaining == 0 {
+            debts.swap_remove(pos);
+        } else {
+            debts[pos].1 = remaining;
+        }
+    }
 }
 
 impl Deref for ResponseProductFlightLedger {
@@ -393,6 +440,22 @@ impl Deref for ResponseProductFlightLedger {
 impl ResponseProductFlightLedger {
     pub(in crate::runtime::stream) fn publish(&mut self, start: u64, flight: CarrierPathFlight) {
         let bucket = self.flights.entry(start).or_default();
+        if flight.kind.is_original_transmission() {
+            if let Some((old_key, old_inc, old_bytes)) = bucket_latest_original(bucket) {
+                sub_original_debt(
+                    &mut self.original_debt_by_output,
+                    old_key,
+                    old_inc,
+                    old_bytes,
+                );
+            }
+            add_original_debt(
+                &mut self.original_debt_by_output,
+                flight.key,
+                flight.output_incarnation,
+                flight.bytes as u64,
+            );
+        }
         let order = bucket.len();
         self.overlap
             .publish(FlightIndexKey { start, order }, flight.end);
@@ -407,6 +470,7 @@ impl ResponseProductFlightLedger {
         let released = release_indexed_carrier_path_flight_ranges(
             &mut self.flights,
             &mut self.overlap,
+            &mut self.original_debt_by_output,
             ranges,
         );
         if !released.is_empty() {
@@ -3536,6 +3600,16 @@ impl ResponseStreamBinding {
             .expect("server response ACK ordering lock");
 
         let mut projection = super::ResponseDebtProjection::for_targets(targets);
+        if ack_ordering.acked_holes.is_empty()
+            && flights
+                .last_key_value()
+                .is_none_or(|(&last_offset, _)| last_offset < offset)
+        {
+            for &((key, incarnation), bytes) in &flights.original_debt_by_output {
+                projection.add_range_debt(key, incarnation, bytes);
+            }
+            return projection;
+        }
         let mut flight_debts = flights.range(..offset).filter_map(|(flight_offset, rows)| {
             rows.iter()
                 .rev()
@@ -3692,6 +3766,7 @@ impl ResponseStreamBinding {
 fn release_indexed_carrier_path_flight_ranges(
     flights: &mut BTreeMap<u64, Vec<CarrierPathFlight>>,
     overlap: &mut ProductFlightIndex,
+    original_debt_by_output: &mut SmallVec<[((CarrierPathKey, u64), u64); 8]>,
     ranges: &[OffsetRange],
 ) -> Vec<(u64, CarrierPathReleasedFlight)> {
     if ranges.is_empty() || flights.is_empty() {
@@ -3710,6 +3785,7 @@ fn release_indexed_carrier_path_flight_ranges(
         // the ordered payload directly without a staged identity Vec or splitter.
         let all_flights = std::mem::take(flights);
         overlap.clear();
+        original_debt_by_output.clear();
         let mut released = Vec::new();
         for (start, entries) in all_flights {
             for original_flight in entries {
@@ -3743,6 +3819,9 @@ fn release_indexed_carrier_path_flight_ranges(
         let bucket = flights
             .remove(&start)
             .expect("overlap-index identity has a response payload bucket");
+        if let Some((old_key, old_inc, old_bytes)) = bucket_latest_original(&bucket) {
+            sub_original_debt(original_debt_by_output, old_key, old_inc, old_bytes);
+        }
         let old_len = bucket.len();
         let mut order_cursor = 0;
         let mut slots = Vec::with_capacity(old_len);
@@ -3814,6 +3893,9 @@ fn release_indexed_carrier_path_flight_ranges(
         let bucket = slots.into_iter().flatten().collect::<Vec<_>>();
         overlap.rebuild_bucket(start, old_len, bucket.iter().map(|flight| flight.end));
         if !bucket.is_empty() {
+            if let Some((key, inc, bytes)) = bucket_latest_original(&bucket) {
+                add_original_debt(original_debt_by_output, key, inc, bytes);
+            }
             flights.insert(start, bucket);
         }
     }
@@ -3821,9 +3903,15 @@ fn release_indexed_carrier_path_flight_ranges(
     // siblings, even when that collision lies before a later ACK-mask range.
     for (start, mut fragments) in staged_right {
         let existing = flights.remove(&start).unwrap_or_default();
+        if let Some((old_key, old_inc, old_bytes)) = bucket_latest_original(&existing) {
+            sub_original_debt(original_debt_by_output, old_key, old_inc, old_bytes);
+        }
         let old_len = existing.len();
         fragments.extend(existing);
         overlap.rebuild_bucket(start, old_len, fragments.iter().map(|flight| flight.end));
+        if let Some((key, inc, bytes)) = bucket_latest_original(&fragments) {
+            add_original_debt(original_debt_by_output, key, inc, bytes);
+        }
         flights.insert(start, fragments);
     }
     overlap.finish_partial_ack(

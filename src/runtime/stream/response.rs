@@ -332,6 +332,10 @@ impl ResponseStreamBinding {
         self.version.subscribe()
     }
 
+    pub(in crate::runtime) fn update_generation(&self) -> u64 {
+        *self.version.borrow()
+    }
+
     fn begin_close(&self) -> Vec<ReliablePathCommandSender> {
         {
             let mut outputs = self

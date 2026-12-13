@@ -74,6 +74,10 @@ impl ReliableWriterBoundary {
         })
     }
 
+    pub(in crate::runtime) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
     pub(in crate::runtime) fn change_notify(&self) -> Arc<Notify> {
         self.changed.clone()
     }

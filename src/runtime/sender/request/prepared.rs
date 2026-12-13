@@ -7,6 +7,7 @@ use super::{
     SharedRequestProduct,
 };
 use crate::model::admission::ReliableDataAckFrontierState;
+use crate::model::carrier_rate_authority::CarrierRateAuthorityStamp;
 use crate::model::path::RelayPathInstance;
 use crate::mux::stream::StreamError;
 use crate::protocol::{Frame, UnderlayProtocol};
@@ -16,7 +17,7 @@ use crate::runtime::path::authority::NativeCarrierSchedulingShapeSnapshot;
 use crate::runtime::path::commands::ReliablePathCommandSender;
 use crate::runtime::path::prepared::{
     PreparedNativeCommitmentInputs, PreparedOriginalClaim, PreparedOriginalRegistration,
-    PreparedOriginalWait, prepared_wait_with_native_commitment,
+    PreparedOriginalWait, VersionedNotify, prepared_wait_with_native_commitment,
     prepared_wait_with_recovery_deadline,
 };
 use crate::runtime::path::writer_boundary::ReliableWriterReadyGuard;
@@ -24,6 +25,7 @@ use crate::runtime::sender::queue::ReliableRelayQueuedWorkKind;
 use crate::runtime::sender::work::RelaySendCause;
 use crate::runtime::stream::ReliablePathStreamOutput;
 use crate::scheduler::TrafficClass;
+use smallvec::SmallVec;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -41,7 +43,7 @@ pub(in crate::runtime) struct RequestPreparedSource {
     pub(in crate::runtime) claims_active: bool,
     pub(in crate::runtime) published_membership: u64,
     pub(in crate::runtime) registrations: Vec<Arc<PreparedOriginalRegistration>>,
-    pub(in crate::runtime) work_changed: Arc<Notify>,
+    pub(in crate::runtime) work_changed: VersionedNotify,
     pub(in crate::runtime) pending_error: Option<RuntimeError>,
     pub(in crate::runtime) last_claimed_at: Option<Instant>,
 }
@@ -54,7 +56,7 @@ impl RequestPreparedSource {
             claims_active: true,
             published_membership: 0,
             registrations: Vec::new(),
-            work_changed: Arc::new(Notify::new()),
+            work_changed: VersionedNotify::new(),
             pending_error: None,
             last_claimed_at: None,
         }
@@ -96,41 +98,125 @@ fn arm_notify(notify: Arc<Notify>) -> RequestPreparedWake {
     wait
 }
 
-/// Arm before collecting any advisory evidence. Own readiness withdrawal is
-/// deliberately excluded: dropping this claim's guard must not wake itself.
-fn arm_work_change(
-    state: &RequestProductState,
-    context: &ClientPathContext,
-    instance: RelayPathInstance,
-) -> RequestPreparedWake {
-    let mut waits = vec![
-        arm_notify(state.prepared.work_changed.clone()),
-        context.arm_path_model_publication(context.path_model_generation()),
-    ];
-    for remote in &state.remotes.paths {
-        let ReliablePathStreamOutput::Fixed(output) = &remote.stream.output else {
-            continue;
-        };
-        let commands = output.commands();
-        if remote.instance() != instance {
-            waits.push(arm_notify(commands.writer_boundary().change_notify()));
+fn arm_versioned_notify(notify: &VersionedNotify) -> RequestPreparedWake {
+    let mut wait = Box::pin(notify.notified_owned());
+    wait.as_mut().enable();
+    wait
+}
+
+struct RequestRemoteWakeSnapshot {
+    commands: ReliablePathCommandSender,
+    boundary_gen: Option<u64>,
+    tcp_peer_service_ver: Option<u64>,
+    native_stamp: Option<CarrierRateAuthorityStamp>,
+}
+
+struct RequestWorkChangeSnapshot {
+    work_changed: VersionedNotify,
+    work_gen0: u64,
+    path_model_gen0: u64,
+    remotes: SmallVec<[RequestRemoteWakeSnapshot; 8]>,
+}
+
+impl RequestWorkChangeSnapshot {
+    fn capture(
+        state: &RequestProductState,
+        context: &ClientPathContext,
+        instance: RelayPathInstance,
+    ) -> Self {
+        let mut remotes = SmallVec::with_capacity(state.remotes.paths.len());
+        for remote in &state.remotes.paths {
+            let ReliablePathStreamOutput::Fixed(output) = &remote.stream.output else {
+                continue;
+            };
+            let commands = output.commands();
+            remotes.push(RequestRemoteWakeSnapshot {
+                commands: commands.clone(),
+                boundary_gen: (remote.instance() != instance)
+                    .then(|| commands.writer_boundary().generation()),
+                tcp_peer_service_ver: (remote.instance().key.underlay == UnderlayProtocol::Tcp)
+                    .then(|| commands.tcp_peer_service_version()),
+                native_stamp: commands
+                    .native_rate_authority()
+                    .map(|native| native.accepted_change_stamp()),
+            });
         }
-        if remote.instance().key.underlay == UnderlayProtocol::Tcp {
-            let mut changes = commands.tcp_peer_service_changes();
-            waits.push(Box::pin(async move {
-                let _ = changes.changed().await;
-            }));
-        }
-        if let Some(native) = commands.native_rate_authority() {
-            let mut changes = native.accepted_change_cursor();
-            waits.push(Box::pin(async move {
-                let _ = changes.changed().await;
-            }));
+        Self {
+            work_changed: state.prepared.work_changed.clone(),
+            work_gen0: state.prepared.work_changed.generation(),
+            path_model_gen0: context.path_model_generation(),
+            remotes,
         }
     }
-    Box::pin(async move {
-        let _ = futures::future::select_all(waits).await;
-    })
+
+    fn arm_or_ready(
+        self,
+        context: &ClientPathContext,
+        instance: RelayPathInstance,
+        commitments: Option<&PreparedNativeCommitmentInputs<RelayPathInstance>>,
+        mut extra_waits: Vec<PreparedOriginalWait>,
+        deadline: Option<Instant>,
+    ) -> RequestPreparedWake {
+        let base = if self.work_changed.generation() != self.work_gen0
+            || context.path_model_generation() != self.path_model_gen0
+        {
+            Box::pin(std::future::ready(())) as RequestPreparedWake
+        } else {
+            let mut waits = Vec::with_capacity(2 + self.remotes.len() * 2);
+            waits.push(arm_versioned_notify(&self.work_changed));
+            waits.push(context.arm_path_model_publication(self.path_model_gen0));
+            let mut already_changed = self.work_changed.generation() != self.work_gen0
+                || context.path_model_generation() != self.path_model_gen0;
+            if !already_changed {
+                for snapped in &self.remotes {
+                    if let Some(gen0) = snapped.boundary_gen {
+                        waits.push(arm_notify(
+                            snapped.commands.writer_boundary().change_notify(),
+                        ));
+                        if snapped.commands.writer_boundary().generation() != gen0 {
+                            already_changed = true;
+                            break;
+                        }
+                    }
+                    if let Some(ver0) = snapped.tcp_peer_service_ver {
+                        let mut changes = snapped.commands.tcp_peer_service_changes();
+                        waits.push(Box::pin(async move {
+                            let _ = changes.changed().await;
+                        }));
+                        if snapped.commands.tcp_peer_service_version() != ver0 {
+                            already_changed = true;
+                            break;
+                        }
+                    }
+                    if let (Some(native), Some(stamp0)) =
+                        (snapped.commands.native_rate_authority(), snapped.native_stamp)
+                    {
+                        let mut changes = native.accepted_change_cursor();
+                        let current_stamp = *changes.borrow();
+                        waits.push(Box::pin(async move {
+                            let _ = changes.changed().await;
+                        }));
+                        if current_stamp != stamp0 {
+                            already_changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if already_changed {
+                Box::pin(std::future::ready(())) as RequestPreparedWake
+            } else {
+                Box::pin(async move {
+                    let _ = futures::future::select_all(waits).await;
+                }) as RequestPreparedWake
+            }
+        };
+        if let Some(terminal) = commitments.and_then(|c| c.selected_terminal_wait(instance)) {
+            extra_waits.push(terminal);
+        }
+        let base = prepared_wait_with_native_commitment(base, extra_waits);
+        prepared_wait_with_recovery_deadline(base, deadline)
+    }
 }
 
 fn record_source_error(state: &mut RequestProductState, error: RuntimeError) {
@@ -159,7 +245,7 @@ fn source_matches(
 /// Other writers offer current scheduling opportunities, not ownership of
 /// this source prefix. Sample them again at each selection; an unselected
 /// writer withdrawing must not invalidate an otherwise unchanged winner.
-fn current_ready_instances(state: &RequestProductState) -> Vec<RelayPathInstance> {
+fn current_ready_instances(state: &RequestProductState) -> SmallVec<[RelayPathInstance; 8]> {
     state
         .remotes
         .paths
@@ -201,7 +287,7 @@ fn arm_recovery_change(
     recovery: &RequestPreparedRecoveryObservation,
 ) -> Option<RequestPreparedWake> {
     if recovery.covered_only {
-        return Some(arm_notify(state.prepared.work_changed.clone()));
+        return Some(arm_versioned_notify(&state.prepared.work_changed));
     }
     let stream = &state.send_stream;
     if recovery.candidate.is_some()
@@ -239,7 +325,7 @@ fn arm_recovery_change(
     if terminal.cause().is_some() || !clock.at_tcp_fallback_floor(snapshot) {
         return None;
     }
-    let product = arm_notify(state.prepared.work_changed.clone());
+    let product = arm_versioned_notify(&state.prepared.work_changed);
     Some(Box::pin(async move {
         tokio::select! {
             () = product => {}
@@ -334,7 +420,8 @@ fn select_current_original(
     } else {
         None
     };
-    let ready = commitments.original_ready(current_ready_instances(state), waits);
+    let current_ready = current_ready_instances(state);
+    let ready = commitments.original_ready(&current_ready, waits);
     state
         .sender
         .multipath
@@ -491,7 +578,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
     if !registration_is_current(&state, instance, registration) {
         return PreparedOriginalClaim::Empty;
     }
-    let wake = arm_work_change(&state, context, instance);
+    let wake = RequestWorkChangeSnapshot::capture(&state, context, instance);
     let lane = state.prepared.request_lane;
     let quantum = state.prepared.data_quantum_bytes;
     let payload = state
@@ -528,11 +615,18 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             .is_ok()
     });
     if !ready.receipt().is_current() {
-        return PreparedOriginalClaim::Blocked(wake);
+        drop(state);
+        return PreparedOriginalClaim::Blocked(wake.arm_or_ready(
+            context,
+            instance,
+            None,
+            Vec::new(),
+            None,
+        ));
     }
     let capture =
         RequestRelayNativeCapture::new(state.remotes.membership_generation(), &state.remotes.paths);
-    let commitment_handles = state
+    let commitment_handles: SmallVec<[_; 8]> = state
         .remotes
         .paths
         .iter()
@@ -542,15 +636,12 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             };
             Some((path.instance(), output.commands().native_commitment()))
         })
-        .collect::<Vec<_>>();
+        .collect();
     drop(state);
     #[cfg(test)]
     owner.run_before_prepared_native_resolve_for_test();
     let inputs = capture.resolve();
     let commitments = PreparedNativeCommitmentInputs::capture(commitment_handles);
-    let terminal = commitments.selected_terminal_wait(instance);
-    let with_terminal =
-        |wait| prepared_wait_with_native_commitment(wait, terminal.into_iter().collect());
     let mut commitment_waits = Vec::new();
     // Arm anew after our earlier unlock; it is not a release credit for a
     // competing holder. Busy discards this advisory capture and retries fresh.
@@ -562,7 +653,14 @@ pub(in crate::runtime) fn claim_prepared_request_data(
         return PreparedOriginalClaim::Empty;
     }
     if state.prepared.request_lane != lane || !ready.receipt().is_current() {
-        return PreparedOriginalClaim::Blocked(with_terminal(wake));
+        drop(state);
+        return PreparedOriginalClaim::Blocked(wake.arm_or_ready(
+            context,
+            instance,
+            Some(&commitments),
+            Vec::new(),
+            None,
+        ));
     }
     if let Err(error) = commitments.check_selected(instance) {
         return PreparedOriginalClaim::CarrierFailed(RuntimeError::from(error));
@@ -574,12 +672,14 @@ pub(in crate::runtime) fn claim_prepared_request_data(
         // Arm before releasing Product. Keep the original deadline and
         // invoking Native failure independent of the assignment owner.
         drop(state);
+        let terminal = commitments.selected_terminal_wait(instance);
+        let with_term = prepared_wait_with_native_commitment(changed, terminal.into_iter().collect());
         return PreparedOriginalClaim::Blocked(prepared_wait_with_recovery_deadline(
-            with_terminal(changed),
+            with_term,
             recovery.next_deadline,
         ));
     }
-    let wake = prepared_wait_with_recovery_deadline(with_terminal(wake), recovery.next_deadline);
+    let recovery_deadline = recovery.next_deadline;
     if let Some(candidate) = recovery.candidate {
         if candidate.target != instance {
             let selected = state
@@ -592,14 +692,36 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             if let Some(selected) = selected {
                 selected.notify();
             }
-            return PreparedOriginalClaim::Blocked(wake);
+            return PreparedOriginalClaim::Blocked(wake.arm_or_ready(
+                context,
+                instance,
+                Some(&commitments),
+                Vec::new(),
+                recovery_deadline,
+            ));
         }
         let Some(commands) = selected_commands(&state, instance) else {
-            return PreparedOriginalClaim::Blocked(wake);
+            drop(state);
+            return PreparedOriginalClaim::Blocked(wake.arm_or_ready(
+                context,
+                instance,
+                Some(&commitments),
+                Vec::new(),
+                recovery_deadline,
+            ));
         };
         if candidate.plan.product_only_commit(&commands) {
             return commit_current_recovery(&mut state, context, &candidate, ready, None)
-                .unwrap_or(PreparedOriginalClaim::Blocked(wake));
+                .unwrap_or_else(|| {
+                    drop(state);
+                    PreparedOriginalClaim::Blocked(wake.arm_or_ready(
+                        context,
+                        instance,
+                        Some(&commitments),
+                        Vec::new(),
+                        recovery_deadline,
+                    ))
+                });
         }
         drop(state);
         let attempt = owner.arm_claim();
@@ -654,18 +776,40 @@ pub(in crate::runtime) fn claim_prepared_request_data(
         if let Some(selected) = other_selected {
             selected.notify();
         }
-        return result.unwrap_or(PreparedOriginalClaim::Blocked(wake));
+        return result.unwrap_or_else(|| {
+            PreparedOriginalClaim::Blocked(wake.arm_or_ready(
+                context,
+                instance,
+                Some(&commitments),
+                Vec::new(),
+                recovery_deadline,
+            ))
+        });
     }
     let Some(frame) = frame else {
         return if state.sender_queue.front().is_none() && state.send_stream.reinjection_bytes() == 0
         {
             PreparedOriginalClaim::Empty
         } else {
-            PreparedOriginalClaim::Blocked(wake)
+            drop(state);
+            PreparedOriginalClaim::Blocked(wake.arm_or_ready(
+                context,
+                instance,
+                Some(&commitments),
+                Vec::new(),
+                recovery_deadline,
+            ))
         };
     };
     if !original_prepared || !source_matches(&mut state, &frame, lane, quantum) {
-        return PreparedOriginalClaim::Blocked(wake);
+        drop(state);
+        return PreparedOriginalClaim::Blocked(wake.arm_or_ready(
+            context,
+            instance,
+            Some(&commitments),
+            Vec::new(),
+            recovery_deadline,
+        ));
     }
     let Some(plan) = select_current_original(
         &mut state,
@@ -677,9 +821,13 @@ pub(in crate::runtime) fn claim_prepared_request_data(
         &mut commitment_waits,
         true,
     ) else {
-        return PreparedOriginalClaim::Blocked(prepared_wait_with_native_commitment(
-            wake,
+        drop(state);
+        return PreparedOriginalClaim::Blocked(wake.arm_or_ready(
+            context,
+            instance,
+            Some(&commitments),
             commitment_waits,
+            recovery_deadline,
         ));
     };
     if plan.target().1 != instance {
@@ -693,20 +841,34 @@ pub(in crate::runtime) fn claim_prepared_request_data(
         if let Some(selected) = selected {
             selected.notify();
         }
-        return PreparedOriginalClaim::Blocked(prepared_wait_with_native_commitment(
-            wake,
+        return PreparedOriginalClaim::Blocked(wake.arm_or_ready(
+            context,
+            instance,
+            Some(&commitments),
             commitment_waits,
+            recovery_deadline,
         ));
     }
     let Some(commands) = selected_commands(&state, instance) else {
-        return PreparedOriginalClaim::Blocked(wake);
+        drop(state);
+        return PreparedOriginalClaim::Blocked(wake.arm_or_ready(
+            context,
+            instance,
+            Some(&commitments),
+            Vec::new(),
+            recovery_deadline,
+        ));
     };
     if plan.product_only_commit(&commands) {
         return commit_current_original(&mut state, context, instance, lane, &plan, &frame, ready)
             .unwrap_or_else(|| {
-                PreparedOriginalClaim::Blocked(prepared_wait_with_native_commitment(
-                    wake,
+                drop(state);
+                PreparedOriginalClaim::Blocked(wake.arm_or_ready(
+                    context,
+                    instance,
+                    Some(&commitments),
                     commitment_waits,
+                    recovery_deadline,
                 ))
             });
     }
@@ -780,6 +942,12 @@ pub(in crate::runtime) fn claim_prepared_request_data(
         selected.notify();
     }
     result.flatten().unwrap_or_else(|| {
-        PreparedOriginalClaim::Blocked(prepared_wait_with_native_commitment(wake, commitment_waits))
+        PreparedOriginalClaim::Blocked(wake.arm_or_ready(
+            context,
+            instance,
+            Some(&commitments),
+            commitment_waits,
+            recovery_deadline,
+        ))
     })
 }

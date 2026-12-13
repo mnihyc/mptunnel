@@ -5,12 +5,13 @@ use super::scheduling::select_prepared_response_data_path;
 use super::service::response_data_dispatch_lane;
 use super::{ServerResponseSenderService, SharedResponseProduct};
 use crate::model::admission::ReliableDataAckFrontierState;
+use crate::model::carrier_rate_authority::CarrierRateAuthorityStamp;
 use crate::mux::stream::{ReliableSendStream, StreamError};
 use crate::protocol::{Frame, UnderlayProtocol};
 use crate::runtime::RuntimeError;
 use crate::runtime::path::prepared::{
     PreparedNativeCommitmentInputs, PreparedOriginalClaim, PreparedOriginalRegistration,
-    PreparedOriginalWait, prepared_wait_with_native_commitment,
+    PreparedOriginalWait, VersionedNotify, prepared_wait_with_native_commitment,
     prepared_wait_with_recovery_deadline,
 };
 use crate::runtime::path::writer_boundary::ReliableWriterReadyGuard;
@@ -22,6 +23,7 @@ use crate::runtime::stream::response::{
 };
 use crate::scheduler::TrafficClass;
 use bytes::Bytes;
+use smallvec::SmallVec;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Notify;
@@ -71,7 +73,7 @@ pub(in crate::runtime) struct PreparedResponseSource {
     pub(in crate::runtime) data_quantum_bytes: usize,
     pub(in crate::runtime) claims_active: bool,
     pub(in crate::runtime) registrations: Vec<Arc<PreparedOriginalRegistration>>,
-    pub(in crate::runtime) work_changed: Arc<Notify>,
+    pub(in crate::runtime) work_changed: VersionedNotify,
     pub(in crate::runtime) pending_error: Option<RuntimeError>,
     pub(in crate::runtime) first_claimed_at: Option<Instant>,
     pub(in crate::runtime) last_claimed_at: Option<Instant>,
@@ -89,7 +91,7 @@ impl PreparedResponseSource {
             data_quantum_bytes,
             claims_active: true,
             registrations: Vec::new(),
-            work_changed: Arc::new(Notify::new()),
+            work_changed: VersionedNotify::new(),
             pending_error: None,
             first_claimed_at: None,
             last_claimed_at: None,
@@ -193,40 +195,141 @@ fn arm_notify(notify: Arc<Notify>) -> PreparedOriginalWait {
     wait
 }
 
-fn arm_work_change(
-    state: &ResponseProductState,
+fn arm_versioned_notify(notify: &VersionedNotify) -> PreparedOriginalWait {
+    let mut wait = Box::pin(notify.notified_owned());
+    wait.as_mut().enable();
+    wait
+}
+
+struct ResponseOutputWakeSnapshot {
     identity: ResponseAcquisitionOutputId,
-    outputs: &[ResponsePreparedOutput],
-    mut updates: tokio::sync::watch::Receiver<u64>,
-) -> PreparedOriginalWait {
-    let mut waits = vec![
-        arm_notify(state.prepared.work_changed.clone()),
-        Box::pin(async move {
-            let _ = updates.changed().await;
-        }) as PreparedOriginalWait,
-    ];
-    for output in outputs {
-        if output.identity != identity {
-            waits.push(arm_notify(
-                output.commands.writer_boundary().change_notify(),
-            ));
+    boundary_gen: Option<u64>,
+    tcp_peer_service_ver: Option<u64>,
+    native_stamp: Option<CarrierRateAuthorityStamp>,
+}
+
+struct ResponseWorkChangeSnapshot {
+    work_changed: VersionedNotify,
+    work_gen0: u64,
+    updates_gen0: u64,
+    outputs: SmallVec<[ResponseOutputWakeSnapshot; 8]>,
+}
+
+impl ResponseWorkChangeSnapshot {
+    fn capture(
+        state: &ResponseProductState,
+        identity: ResponseAcquisitionOutputId,
+        outputs: &[ResponsePreparedOutput],
+        updates_gen0: u64,
+    ) -> Self {
+        let mut snapped = SmallVec::with_capacity(outputs.len());
+        for output in outputs {
+            snapped.push(ResponseOutputWakeSnapshot {
+                identity: output.identity,
+                boundary_gen: (output.identity != identity)
+                    .then(|| output.commands.writer_boundary().generation()),
+                tcp_peer_service_ver: (output.identity.key.underlay == UnderlayProtocol::Tcp)
+                    .then(|| output.commands.tcp_peer_service_version()),
+                native_stamp: output
+                    .commands
+                    .native_rate_authority()
+                    .map(|authority| authority.accepted_change_stamp()),
+            });
         }
-        if output.identity.key.underlay == UnderlayProtocol::Tcp {
-            let mut changes = output.commands.tcp_peer_service_changes();
-            waits.push(Box::pin(async move {
-                let _ = changes.changed().await;
-            }));
-        }
-        if let Some(authority) = output.commands.native_rate_authority() {
-            let mut updates = authority.accepted_change_cursor();
-            waits.push(Box::pin(async move {
-                let _ = updates.changed().await;
-            }));
+        Self {
+            work_changed: state.prepared.work_changed.clone(),
+            work_gen0: state.prepared.work_changed.generation(),
+            updates_gen0,
+            outputs: snapped,
         }
     }
-    Box::pin(async move {
-        let _ = futures::future::select_all(waits).await;
-    })
+
+    fn arm_or_ready(
+        self,
+        binding: &ResponseStreamBinding,
+        outputs: &[ResponsePreparedOutput],
+        identity: ResponseAcquisitionOutputId,
+    ) -> PreparedOriginalWait {
+        if self.work_changed.generation() != self.work_gen0
+            || binding.update_generation() != self.updates_gen0
+        {
+            return Box::pin(std::future::ready(()));
+        }
+        let mut updates = binding.subscribe_updates();
+        let mut waits = Vec::with_capacity(2 + outputs.len() * 2);
+        waits.push(arm_versioned_notify(&self.work_changed));
+        let updates_gen_after = *updates.borrow();
+        waits.push(Box::pin(async move {
+            let _ = updates.changed().await;
+        }) as PreparedOriginalWait);
+        if self.work_changed.generation() != self.work_gen0 || updates_gen_after != self.updates_gen0
+        {
+            return Box::pin(std::future::ready(()));
+        }
+        for (output, snapped) in outputs.iter().zip(self.outputs.iter()) {
+            debug_assert_eq!(output.identity, snapped.identity);
+            if let Some(gen0) = snapped.boundary_gen {
+                waits.push(arm_notify(
+                    output.commands.writer_boundary().change_notify(),
+                ));
+                if output.commands.writer_boundary().generation() != gen0 {
+                    return Box::pin(std::future::ready(()));
+                }
+            }
+            if let Some(ver0) = snapped.tcp_peer_service_ver {
+                let mut changes = output.commands.tcp_peer_service_changes();
+                waits.push(Box::pin(async move {
+                    let _ = changes.changed().await;
+                }));
+                if output.commands.tcp_peer_service_version() != ver0 {
+                    return Box::pin(std::future::ready(()));
+                }
+            }
+            if let (Some(authority), Some(stamp0)) =
+                (output.commands.native_rate_authority(), snapped.native_stamp)
+            {
+                let mut cursor = authority.accepted_change_cursor();
+                let current_stamp = *cursor.borrow();
+                waits.push(Box::pin(async move {
+                    let _ = cursor.changed().await;
+                }));
+                if current_stamp != stamp0 {
+                    return Box::pin(std::future::ready(()));
+                }
+            }
+        }
+        let _ = identity;
+        Box::pin(async move {
+            let _ = futures::future::select_all(waits).await;
+        })
+    }
+}
+
+enum LazyResponseWake {
+    Scoped(PreparedOriginalWait),
+    Lazy(ResponseWorkChangeSnapshot),
+}
+
+impl LazyResponseWake {
+    fn into_wait(
+        self,
+        binding: &ResponseStreamBinding,
+        outputs: &[ResponsePreparedOutput],
+        identity: ResponseAcquisitionOutputId,
+        commitments: &PreparedNativeCommitmentInputs<ResponseAcquisitionOutputId>,
+        mut extra_waits: Vec<PreparedOriginalWait>,
+        deadline: Option<Instant>,
+    ) -> PreparedOriginalWait {
+        let base = match self {
+            Self::Scoped(wait) => wait,
+            Self::Lazy(snapshot) => snapshot.arm_or_ready(binding, outputs, identity),
+        };
+        if let Some(terminal) = commitments.selected_terminal_wait(identity) {
+            extra_waits.push(terminal);
+        }
+        let base = prepared_wait_with_native_commitment(base, extra_waits);
+        prepared_wait_with_recovery_deadline(base, deadline)
+    }
 }
 
 /// A different writer becoming Ready cannot invalidate accepted-copy
@@ -240,7 +343,7 @@ fn arm_recovery_change(
     membership: u64,
     mut updates: tokio::sync::watch::Receiver<u64>,
 ) -> PreparedOriginalWait {
-    let product = arm_notify(state.prepared.work_changed.clone());
+    let product = arm_versioned_notify(&state.prepared.work_changed);
     let binding = Arc::downgrade(binding);
     let structural = async move {
         while updates.changed().await.is_ok() {
@@ -282,7 +385,9 @@ fn arm_assignment_clock(
     }))
 }
 
-fn ready_outputs(outputs: &[ResponsePreparedOutput]) -> Vec<ResponseAcquisitionOutputId> {
+fn ready_outputs(
+    outputs: &[ResponsePreparedOutput],
+) -> SmallVec<[ResponseAcquisitionOutputId; 8]> {
     outputs
         .iter()
         .filter(|output| {
@@ -376,9 +481,9 @@ fn claim_prepared_response_data_inner(
     let refusal = (reuse_refusal && ready.receipt().is_current())
         .then(|| state.reusable_response_refusal(owner.binding(), Instant::now()))
         .flatten();
-    // Subscribe before observing membership; a replacement between capture
-    // and resolution must remain a pending wake if its receipt is rejected.
-    let updates = owner.binding().subscribe_updates();
+    // Snapshot update generation before observing membership; a replacement
+    // between capture and resolution must remain a pending wake if rejected.
+    let updates_gen0 = owner.binding().update_generation();
     let membership = refusal.map(|_| owner.binding().output_membership_generation());
     let outputs = owner.binding().prepared_outputs();
     let scoped = refusal.zip(membership).and_then(|(proof, membership)| {
@@ -390,16 +495,26 @@ fn claim_prepared_response_data_inner(
     });
     let wake = match scoped {
         Some((revision, membership, clock)) => {
-            let structural =
-                arm_recovery_change(&state, owner.binding(), revision, membership, updates);
-            match clock {
+            let updates = owner.binding().subscribe_updates();
+            let structural = if *updates.borrow() != updates_gen0 {
+                Box::pin(std::future::ready(())) as PreparedOriginalWait
+            } else {
+                arm_recovery_change(&state, owner.binding(), revision, membership, updates)
+            };
+            let wait = match clock {
                 None => structural,
                 Some(clock) => Box::pin(async move {
                     let _ = futures::future::select(structural, clock).await;
                 }),
-            }
+            };
+            LazyResponseWake::Scoped(wait)
         }
-        None => arm_work_change(&state, identity, &outputs, updates),
+        None => LazyResponseWake::Lazy(ResponseWorkChangeSnapshot::capture(
+            &state,
+            identity,
+            &outputs,
+            updates_gen0,
+        )),
     };
     let Some(output) = outputs
         .iter()
@@ -436,13 +551,6 @@ fn claim_prepared_response_data_inner(
                 .map(|output| (output.identity, output.commands.native_commitment())),
         )
     };
-    let wake = prepared_wait_with_native_commitment(
-        wake,
-        commitments
-            .selected_terminal_wait(identity)
-            .into_iter()
-            .collect(),
-    );
     let mut commitment_waits = Vec::new();
     let inputs = refusal
         .is_none()
@@ -465,8 +573,13 @@ fn claim_prepared_response_data_inner(
                 now
             }
         });
-        return PreparedOriginalClaim::Blocked(prepared_wait_with_recovery_deadline(
-            wake, deadline,
+        return PreparedOriginalClaim::Blocked(wake.into_wait(
+            owner.binding(),
+            &outputs,
+            identity,
+            &commitments,
+            Vec::new(),
+            deadline,
         ));
     }
     if let Err(error) = commitments.check_selected(identity) {
@@ -480,19 +593,31 @@ fn claim_prepared_response_data_inner(
             {
                 state.prepared.refusal_hits += 1;
             }
-            return PreparedOriginalClaim::Blocked(prepared_wait_with_recovery_deadline(
-                wake,
+            return PreparedOriginalClaim::Blocked(wake.into_wait(
+                owner.binding(),
+                &outputs,
+                identity,
+                &commitments,
+                Vec::new(),
                 Some(proof.wake()),
             ));
         }
         drop(state);
+        let armed_wake = wake.into_wait(
+            owner.binding(),
+            &outputs,
+            identity,
+            &commitments,
+            Vec::new(),
+            None,
+        );
         // Genuine late mutation needs full released observation. Preserve the
         // already armed change event, and bypass proof reuse for this fallback.
         return match claim_prepared_response_data_inner(owner, identity, ready, registration, false)
         {
             PreparedOriginalClaim::Blocked(next) => {
                 PreparedOriginalClaim::Blocked(Box::pin(async move {
-                    let _ = futures::future::select(wake, next).await;
+                    let _ = futures::future::select(armed_wake, next).await;
                 }))
             }
             other => other,
@@ -504,7 +629,14 @@ fn claim_prepared_response_data_inner(
             .binding()
             .observe_prepared_original(&inputs, lane, offset)
         else {
-            return PreparedOriginalClaim::Blocked(wake);
+            return PreparedOriginalClaim::Blocked(wake.into_wait(
+                owner.binding(),
+                &outputs,
+                identity,
+                &commitments,
+                Vec::new(),
+                None,
+            ));
         };
         Some(observation)
     } else {
@@ -512,7 +644,14 @@ fn claim_prepared_response_data_inner(
     };
     let recovery_targets = if original_observation.is_none() {
         let Some(targets) = owner.binding().observe_prepared_recovery(&inputs, lane) else {
-            return PreparedOriginalClaim::Blocked(wake);
+            return PreparedOriginalClaim::Blocked(wake.into_wait(
+                owner.binding(),
+                &outputs,
+                identity,
+                &commitments,
+                Vec::new(),
+                None,
+            ));
         };
         Some(targets)
     } else {
@@ -521,21 +660,31 @@ fn claim_prepared_response_data_inner(
     let targets = match (&original_observation, &recovery_targets) {
         (Some(observation), _) => observation.debt_projection.targets(),
         (_, Some(targets)) => targets.as_slice(),
-        (None, None) => return PreparedOriginalClaim::Blocked(wake),
+        (None, None) => {
+            return PreparedOriginalClaim::Blocked(wake.into_wait(
+                owner.binding(),
+                &outputs,
+                identity,
+                &commitments,
+                Vec::new(),
+                None,
+            ));
+        }
     };
+    let current_ready = ready_outputs(&outputs);
     let recovery = state.sender.next_prepared_recovery(
         owner.binding(),
         &state.send_stream,
         &state.last_send_ack,
         lane,
         targets,
-        &ready_outputs(&outputs),
+        &current_ready,
         Instant::now(),
     );
     // Canonical owns Product already. Publish the original typed receipt here,
     // before releasing this guard; a hint cannot downgrade matching metadata.
     state.publish_response_refusal(recovery.refusal);
-    let wake = prepared_wait_with_recovery_deadline(wake, recovery.next_deadline);
+    let recovery_deadline = recovery.next_deadline;
     if let Some(candidate) = recovery.candidate {
         let selected = ResponseAcquisitionOutputId {
             key: candidate.target.key,
@@ -553,7 +702,53 @@ fn claim_prepared_response_data_inner(
             if let Some(selected) = selected {
                 selected.notify();
             }
-            return PreparedOriginalClaim::Blocked(wake);
+            return PreparedOriginalClaim::Blocked(wake.into_wait(
+                owner.binding(),
+                &outputs,
+                identity,
+                &commitments,
+                Vec::new(),
+                recovery_deadline,
+            ));
+        }
+        // TCP recovery has no Native rate authority fence: commit under this
+        // single uninterrupted Product guard without unlocking/re-observing.
+        if identity.key.underlay == UnderlayProtocol::Tcp
+            && output.commands.native_rate_authority().is_none()
+            && candidate.target.native_authority_stamp.is_none()
+        {
+            let ResponseProductState {
+                sender,
+                send_stream,
+                ..
+            } = &mut *state;
+            return match sender.commit_prepared_recovery(
+                owner.binding(),
+                send_stream,
+                &candidate,
+                ready,
+                None,
+            ) {
+                Ok(_) => {
+                    state.prepared.work_changed.notify_waiters();
+                    PreparedOriginalClaim::RecoveryQueued
+                }
+                Err(RuntimeError::SenderServiceBlocked) => {
+                    drop(state);
+                    PreparedOriginalClaim::Blocked(wake.into_wait(
+                        owner.binding(),
+                        &outputs,
+                        identity,
+                        &commitments,
+                        Vec::new(),
+                        recovery_deadline,
+                    ))
+                }
+                Err(error) => {
+                    source_error(&mut state, error);
+                    PreparedOriginalClaim::Empty
+                }
+            };
         }
         drop(state);
         let attempt = owner.arm_claim();
@@ -651,25 +846,59 @@ fn claim_prepared_response_data_inner(
         if let Some(selected) = other_selected {
             selected.notify();
         }
-        return result.unwrap_or(PreparedOriginalClaim::Blocked(wake));
+        return result.unwrap_or_else(|| {
+            PreparedOriginalClaim::Blocked(wake.into_wait(
+                owner.binding(),
+                &outputs,
+                identity,
+                &commitments,
+                Vec::new(),
+                recovery_deadline,
+            ))
+        });
     }
     let Some(source) = source else {
         return if state.sender.data_bytes() == 0 && state.send_stream.reinjection_bytes() == 0 {
             PreparedOriginalClaim::Empty
         } else {
-            PreparedOriginalClaim::Blocked(wake)
+            drop(state);
+            PreparedOriginalClaim::Blocked(wake.into_wait(
+                owner.binding(),
+                &outputs,
+                identity,
+                &commitments,
+                Vec::new(),
+                recovery_deadline,
+            ))
         };
     };
     let Some(observation) = original_observation else {
-        return PreparedOriginalClaim::Blocked(wake);
+        drop(state);
+        return PreparedOriginalClaim::Blocked(wake.into_wait(
+            owner.binding(),
+            &outputs,
+            identity,
+            &commitments,
+            Vec::new(),
+            recovery_deadline,
+        ));
     };
     if state.send_stream.next_offset() != offset
         || !source_prefix(&state).is_some_and(|current| {
             current.as_ptr() == source.as_ptr() && current.len() >= source.len()
         })
     {
-        return PreparedOriginalClaim::Blocked(wake);
+        drop(state);
+        return PreparedOriginalClaim::Blocked(wake.into_wait(
+            owner.binding(),
+            &outputs,
+            identity,
+            &commitments,
+            Vec::new(),
+            recovery_deadline,
+        ));
     }
+    let original_ready = commitments.original_ready(&current_ready, &mut commitment_waits);
     let Some(selection) = select_prepared_response_data_path(
         lane,
         source.len(),
@@ -677,11 +906,16 @@ fn claim_prepared_response_data_inner(
         &observation.debt_projection,
         state.send_stream.reinjection_bytes(),
         frontier(&state),
-        &commitments.original_ready(ready_outputs(&outputs), &mut commitment_waits),
+        &original_ready,
     ) else {
-        return PreparedOriginalClaim::Blocked(prepared_wait_with_native_commitment(
-            wake,
+        drop(state);
+        return PreparedOriginalClaim::Blocked(wake.into_wait(
+            owner.binding(),
+            &outputs,
+            identity,
+            &commitments,
             commitment_waits,
+            recovery_deadline,
         ));
     };
     let selected_identity = ResponseAcquisitionOutputId::from(&selection.target);
@@ -696,9 +930,13 @@ fn claim_prepared_response_data_inner(
         if let Some(selected) = selected {
             selected.notify();
         }
-        return PreparedOriginalClaim::Blocked(prepared_wait_with_native_commitment(
-            wake,
+        return PreparedOriginalClaim::Blocked(wake.into_wait(
+            owner.binding(),
+            &outputs,
+            identity,
+            &commitments,
             commitment_waits,
+            recovery_deadline,
         ));
     }
     let frame = match state
@@ -710,13 +948,89 @@ fn claim_prepared_response_data_inner(
             StreamError::FlowControlBlocked { .. }
             | StreamError::ReinjectionCacheFull { .. }
             | StreamError::TooManyReinjectionCacheChunks { .. },
-        ) => return PreparedOriginalClaim::Blocked(wake),
+        ) => {
+            drop(state);
+            return PreparedOriginalClaim::Blocked(wake.into_wait(
+                owner.binding(),
+                &outputs,
+                identity,
+                &commitments,
+                Vec::new(),
+                recovery_deadline,
+            ));
+        }
         Err(error) => {
             source_error(&mut state, RuntimeError::Stream(error));
             return PreparedOriginalClaim::Empty;
         }
     };
     let target = ResponseDispatchTarget::from(&selection.target);
+    // TCP original claims have no Native rate authority fence: commit under
+    // this single uninterrupted Product guard without unlocking or re-running
+    // observation, recovery, and selection a second time.
+    if identity.key.underlay == UnderlayProtocol::Tcp
+        && output.commands.native_rate_authority().is_none()
+        && target.native_authority_stamp.is_none()
+    {
+        let ResponseProductState {
+            sender,
+            send_stream,
+            ..
+        } = &mut *state;
+        return match owner
+            .binding()
+            .commit_prepared_original_for_dispatch_target(
+                &target,
+                &frame,
+                lane,
+                observation.model_generation,
+                selection.position,
+                None,
+                ready,
+                &mut ResponsePreparedSourceCommit {
+                    send_stream,
+                    queue: &mut sender.queue,
+                },
+            ) {
+            Ok(()) => {
+                let claimed_at = Instant::now();
+                state.prepared.first_claimed_at.get_or_insert(claimed_at);
+                state.prepared.last_claimed_at = Some(claimed_at);
+                state.prepared.work_changed.notify_waiters();
+                #[cfg(feature = "lab-diagnostics")]
+                if let Frame::StreamData {
+                    offset, payload, ..
+                } = &frame
+                {
+                    crate::lab_diagnostics::lab_server_response_stream_data(
+                        state.sender.session_id.0,
+                        state.sender.stream_id.0,
+                        *offset,
+                        payload.len(),
+                    );
+                }
+                PreparedOriginalClaim::Claimed {
+                    frame,
+                    source_backlogged: state.sender.data_bytes() > 0,
+                }
+            }
+            Err(ResponsePreparedCommitError::Blocked) => {
+                drop(state);
+                PreparedOriginalClaim::Blocked(wake.into_wait(
+                    owner.binding(),
+                    &outputs,
+                    identity,
+                    &commitments,
+                    commitment_waits,
+                    recovery_deadline,
+                ))
+            }
+            Err(ResponsePreparedCommitError::Source(error)) => {
+                source_error(&mut state, error);
+                PreparedOriginalClaim::Empty
+            }
+        };
+    }
     drop(state);
     let attempt = owner.arm_claim();
     let mut selected_elsewhere = None;
@@ -758,13 +1072,14 @@ fn claim_prepared_response_data_inner(
             owner
                 .binding()
                 .reobserve_prepared_original(&inputs, lane, offset, observation)?;
+        let commit_ready = ready_outputs(&outputs);
         let recovery = state.sender.next_prepared_recovery(
             owner.binding(),
             &state.send_stream,
             &state.last_send_ack,
             lane,
             observation.debt_projection.targets(),
-            &ready_outputs(&outputs),
+            &commit_ready,
             Instant::now(),
         );
         if let Some(candidate) = recovery.candidate {
@@ -805,6 +1120,8 @@ fn claim_prepared_response_data_inner(
                 }
             };
         }
+        let current_original_ready =
+            commitments.original_ready(&commit_ready, &mut commitment_waits);
         let current_plan = select_prepared_response_data_path(
             lane,
             source.len(),
@@ -812,7 +1129,7 @@ fn claim_prepared_response_data_inner(
             &observation.debt_projection,
             state.send_stream.reinjection_bytes(),
             frontier(&state),
-            &commitments.original_ready(ready_outputs(&outputs), &mut commitment_waits),
+            &current_original_ready,
         )?;
         let selected = ResponseAcquisitionOutputId::from(&current_plan.target);
         if selected != identity {
@@ -892,7 +1209,14 @@ fn claim_prepared_response_data_inner(
         selected.notify();
     }
     result.unwrap_or_else(|| {
-        PreparedOriginalClaim::Blocked(prepared_wait_with_native_commitment(wake, commitment_waits))
+        PreparedOriginalClaim::Blocked(wake.into_wait(
+            owner.binding(),
+            &outputs,
+            identity,
+            &commitments,
+            commitment_waits,
+            recovery_deadline,
+        ))
     })
 }
 

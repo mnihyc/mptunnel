@@ -984,6 +984,34 @@ impl ClientPathContext {
         self.path_snapshot_for_carrier(instance.key, instance.path_instance_id)
     }
 
+    /// Collects live snapshots for all requested carrier instances under one
+    /// single `health` lock and one `Instant::now()` read.
+    pub(in crate::runtime) fn reliable_path_snapshots_for_instances(
+        &self,
+        instances: impl IntoIterator<Item = RelayPathInstance>,
+    ) -> smallvec::SmallVec<[PathSnapshot; 8]> {
+        let now = Instant::now();
+        let health = self.state.health().lock().expect("client path health lock");
+        let mut snapshots = smallvec::SmallVec::new();
+        for instance in instances {
+            let Some(path) = (match instance.key.underlay {
+                UnderlayProtocol::Tcp => self.tcp_path_spec(instance.key.index),
+                UnderlayProtocol::Udp => self.udp_paths.get(instance.key.index),
+            }) else {
+                continue;
+            };
+            let Some(record) = health.path_record(instance.key) else {
+                continue;
+            };
+            if let Some(observation) =
+                record.observation_for_instance_at(instance.path_instance_id, now)
+            {
+                snapshots.push(path_snapshot(path, instance.key.index, observation));
+            }
+        }
+        snapshots
+    }
+
     /// Arm the same peer clock used by request recovery before reobserving
     /// it. A native TCP RTT can belong to a nearby terminating proxy.
     pub(in crate::runtime) fn observe_tcp_assignment_clock(

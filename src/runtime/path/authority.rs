@@ -915,6 +915,10 @@ impl NativeCarrierRateAuthorityHandle {
         self.accepted_change.subscribe()
     }
 
+    pub(in crate::runtime) fn accepted_change_stamp(&self) -> CarrierRateAuthorityStamp {
+        *self.accepted_change.borrow()
+    }
+
     /// Capture expected G, read one coherent transport source without either
     /// runtime lock held, then compare/apply under fence -> coordinator order.
     pub(in crate::runtime) fn refresh(

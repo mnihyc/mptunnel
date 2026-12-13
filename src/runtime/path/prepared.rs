@@ -15,13 +15,45 @@ use crate::runtime::sender::{
 };
 use crate::runtime::stream::response::ResponseAcquisitionOutputId;
 use crate::scheduler::TrafficClass;
+use smallvec::SmallVec;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{
     Arc, Weak,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicU8, AtomicU64, Ordering},
 };
 use tokio::sync::Notify;
+
+/// `Arc<Notify>` paired with a monotonic generation counter bumped on every
+/// `notify_waiters()`, allowing hot paths to snapshot a `u64` and defer
+/// `OwnedNotified` allocation until an actual blocked return.
+#[derive(Debug, Clone)]
+pub(in crate::runtime) struct VersionedNotify {
+    notify: Arc<Notify>,
+    generation: Arc<AtomicU64>,
+}
+
+impl VersionedNotify {
+    pub(in crate::runtime) fn new() -> Self {
+        Self {
+            notify: Arc::new(Notify::new()),
+            generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub(in crate::runtime) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub(in crate::runtime) fn notify_waiters(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub(in crate::runtime) fn notified_owned(&self) -> tokio::sync::futures::OwnedNotified {
+        self.notify.clone().notified_owned()
+    }
+}
 
 const OUTSTANDING: u8 = 1;
 const NOTIFIED_AGAIN: u8 = 2;
@@ -32,7 +64,7 @@ pub(in crate::runtime) type PreparedOriginalWait =
 /// Native reads happen before final Product ownership. The exact FIFO's captured
 /// acceptance/packetization boundary then qualifies new Original opportunity.
 pub(in crate::runtime) struct PreparedNativeCommitmentInputs<K> {
-    entries: Vec<(K, Result<NativeCommitmentView, NativeCommitmentError>)>,
+    entries: SmallVec<[(K, Result<NativeCommitmentView, NativeCommitmentError>); 8]>,
 }
 
 impl<K: Copy + Eq> PreparedNativeCommitmentInputs<K> {
@@ -88,11 +120,12 @@ impl<K: Copy + Eq> PreparedNativeCommitmentInputs<K> {
 
     pub(in crate::runtime) fn original_ready(
         &self,
-        ready: Vec<K>,
+        ready: &[K],
         waits: &mut Vec<PreparedOriginalWait>,
-    ) -> Vec<K> {
+    ) -> SmallVec<[K; 8]> {
         ready
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|key| {
                 let Some((_, captured)) = self.entries.iter().find(|(current, _)| current == key)
                 else {
@@ -158,7 +191,7 @@ pub(in crate::runtime) enum PreparedOriginalClaim {
     CarrierFailed(RuntimeError),
     /// One exact repair queue/copy Apply committed; no Original was claimed.
     RecoveryQueued,
-    Busy(Pin<Box<tokio::sync::futures::OwnedNotified>>),
+    Busy(PreparedOriginalWait),
     Blocked(PreparedOriginalWait),
     Empty,
 }

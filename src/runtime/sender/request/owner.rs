@@ -1,17 +1,18 @@
 //! Shared ownership of one request direction's existing Product state.
 
 use super::RequestProductState;
+use crate::runtime::path::prepared::PreparedOriginalWait;
 use std::ops::{Deref, DerefMut};
-use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use tokio::sync::Notify;
-use tokio::sync::futures::OwnedNotified;
 
-pub(in crate::runtime) type RequestProductLockWait = Pin<Box<OwnedNotified>>;
+pub(in crate::runtime) type RequestProductLockWait = PreparedOriginalWait;
 
 struct SharedRequestProductInner {
     state: Mutex<RequestProductState>,
     unlocked: Arc<Notify>,
+    unlock_generation: AtomicU64,
     #[cfg(test)]
     before_prepared_native_resolve: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -54,6 +55,7 @@ impl SharedRequestProduct {
             inner: Arc::new(SharedRequestProductInner {
                 state: Mutex::new(state),
                 unlocked: Arc::new(Notify::new()),
+                unlock_generation: AtomicU64::new(0),
                 #[cfg(test)]
                 before_prepared_native_resolve: Mutex::new(None),
             }),
@@ -100,6 +102,7 @@ impl SharedRequestProduct {
                     .expect("request Product owner poisoned"),
             ),
             unlocked: &self.inner.unlocked,
+            unlock_generation: &self.inner.unlock_generation,
         }
     }
 
@@ -107,11 +110,10 @@ impl SharedRequestProduct {
     /// if any). A failed try-lock then retains the
     /// exact notification, including an unlock before its first future poll.
     pub(in crate::runtime) fn arm_claim(&self) -> RequestProductClaimAttempt<'_> {
-        let mut unlocked = Box::pin(self.inner.unlocked.clone().notified_owned());
-        unlocked.as_mut().enable();
+        let unlock_gen = self.inner.unlock_generation.load(Ordering::Acquire);
         RequestProductClaimAttempt {
             owner: self,
-            unlocked,
+            unlock_gen,
         }
     }
 }
@@ -136,7 +138,7 @@ impl Drop for RequestProductActorLifetime {
 /// do not wait inline on the native writer's service path.
 pub(in crate::runtime) struct RequestProductClaimAttempt<'a> {
     owner: &'a SharedRequestProduct,
-    unlocked: RequestProductLockWait,
+    unlock_gen: u64,
 }
 
 impl<'a> RequestProductClaimAttempt<'a> {
@@ -147,8 +149,27 @@ impl<'a> RequestProductClaimAttempt<'a> {
             Ok(state) => Ok(RequestProductGuard {
                 state: Some(state),
                 unlocked: &self.owner.inner.unlocked,
+                unlock_generation: &self.owner.inner.unlock_generation,
             }),
-            Err(TryLockError::WouldBlock) => Err(self.unlocked),
+            Err(TryLockError::WouldBlock) => {
+                if self.owner.inner.unlock_generation.load(Ordering::Acquire) != self.unlock_gen {
+                    return Err(Box::pin(std::future::ready(())));
+                }
+                let mut wait = Box::pin(self.owner.inner.unlocked.clone().notified_owned());
+                wait.as_mut().enable();
+                if self.owner.inner.unlock_generation.load(Ordering::Acquire) != self.unlock_gen {
+                    return Err(Box::pin(std::future::ready(())));
+                }
+                match self.owner.inner.state.try_lock() {
+                    Ok(state) => Ok(RequestProductGuard {
+                        state: Some(state),
+                        unlocked: &self.owner.inner.unlocked,
+                        unlock_generation: &self.owner.inner.unlock_generation,
+                    }),
+                    Err(TryLockError::WouldBlock) => Err(wait),
+                    Err(TryLockError::Poisoned(_)) => panic!("request Product owner poisoned"),
+                }
+            }
             Err(TryLockError::Poisoned(_)) => panic!("request Product owner poisoned"),
         }
     }
@@ -159,6 +180,7 @@ impl<'a> RequestProductClaimAttempt<'a> {
 pub(in crate::runtime) struct RequestProductGuard<'a> {
     state: Option<MutexGuard<'a, RequestProductState>>,
     unlocked: &'a Notify,
+    unlock_generation: &'a AtomicU64,
 }
 
 impl Deref for RequestProductGuard<'_> {
@@ -180,6 +202,7 @@ impl DerefMut for RequestProductGuard<'_> {
 impl Drop for RequestProductGuard<'_> {
     fn drop(&mut self) {
         drop(self.state.take());
+        self.unlock_generation.fetch_add(1, Ordering::Release);
         self.unlocked.notify_waiters();
     }
 }

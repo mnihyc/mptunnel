@@ -447,6 +447,7 @@ struct ReliablePathCommandQueueMetrics {
     native_commitment: Mutex<Option<NativeOperationCommitment>>,
     /// Upper/lower 32 bits hold total and latency-sensitive live flows.
     flow_counts: AtomicU64,
+    tcp_peer_service_version: AtomicU64,
     capacity_released: Arc<Notify>,
     tcp_capacity_probe: TcpCapacityProbeLeaseState,
     lifecycle: ReliablePathCarrierLifecycle,
@@ -1324,13 +1325,23 @@ impl ReliablePathCommandSender {
         custody: super::custody::CarrierCustody,
     ) {
         let next = Some((instance, snapshot, custody));
-        self.tcp_peer_service.send_if_modified(|current| {
+        let modified = self.tcp_peer_service.send_if_modified(|current| {
             if *current == next {
                 return false;
             }
             *current = next;
             true
         });
+        if modified {
+            self.metrics
+                .tcp_peer_service_version
+                .fetch_add(1, Ordering::Release);
+        }
+    }
+    pub(in crate::runtime) fn tcp_peer_service_version(&self) -> u64 {
+        self.metrics
+            .tcp_peer_service_version
+            .load(Ordering::Acquire)
     }
     pub(in crate::runtime) fn tcp_peer_service_changes(
         &self,

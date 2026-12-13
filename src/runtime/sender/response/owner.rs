@@ -1,19 +1,20 @@
 //! Synchronous ownership of response source, separate from received requests.
 
 use super::prepared::ResponseProductState;
+use crate::runtime::path::prepared::PreparedOriginalWait;
 use crate::runtime::stream::response::ResponseStreamBinding;
 use std::ops::{Deref, DerefMut};
-use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use tokio::sync::Notify;
-use tokio::sync::futures::OwnedNotified;
 
-pub(in crate::runtime) type ResponseProductLockWait = Pin<Box<OwnedNotified>>;
+pub(in crate::runtime) type ResponseProductLockWait = PreparedOriginalWait;
 
 struct Inner {
     state: Mutex<ResponseProductState>,
     binding: Arc<ResponseStreamBinding>,
     unlocked: Arc<Notify>,
+    unlock_generation: AtomicU64,
     #[cfg(test)]
     writer_claims: std::sync::atomic::AtomicUsize,
 }
@@ -39,6 +40,7 @@ impl SharedResponseProduct {
             state: Mutex::new(state),
             binding,
             unlocked: Arc::new(Notify::new()),
+            unlock_generation: AtomicU64::new(0),
             #[cfg(test)]
             writer_claims: std::sync::atomic::AtomicUsize::new(0),
         }))
@@ -66,6 +68,7 @@ impl SharedResponseProduct {
                     .expect("response Product owner poisoned"),
             ),
             unlocked: &self.0.unlocked,
+            unlock_generation: &self.0.unlock_generation,
         }
     }
 
@@ -75,9 +78,11 @@ impl SharedResponseProduct {
         self.0
             .writer_claims
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut wait = Box::pin(self.0.unlocked.clone().notified_owned());
-        wait.as_mut().enable();
-        ResponseProductClaimAttempt { owner: self, wait }
+        let unlock_gen = self.0.unlock_generation.load(Ordering::Acquire);
+        ResponseProductClaimAttempt {
+            owner: self,
+            unlock_gen,
+        }
     }
 
     #[cfg(test)]
@@ -101,7 +106,7 @@ impl Drop for ResponseProductActorLifetime {
 
 pub(in crate::runtime) struct ResponseProductClaimAttempt<'a> {
     owner: &'a SharedResponseProduct,
-    wait: ResponseProductLockWait,
+    unlock_gen: u64,
 }
 
 impl<'a> ResponseProductClaimAttempt<'a> {
@@ -112,8 +117,27 @@ impl<'a> ResponseProductClaimAttempt<'a> {
             Ok(state) => Ok(ResponseProductGuard {
                 state: Some(state),
                 unlocked: &self.owner.0.unlocked,
+                unlock_generation: &self.owner.0.unlock_generation,
             }),
-            Err(TryLockError::WouldBlock) => Err(self.wait),
+            Err(TryLockError::WouldBlock) => {
+                if self.owner.0.unlock_generation.load(Ordering::Acquire) != self.unlock_gen {
+                    return Err(Box::pin(std::future::ready(())));
+                }
+                let mut wait = Box::pin(self.owner.0.unlocked.clone().notified_owned());
+                wait.as_mut().enable();
+                if self.owner.0.unlock_generation.load(Ordering::Acquire) != self.unlock_gen {
+                    return Err(Box::pin(std::future::ready(())));
+                }
+                match self.owner.0.state.try_lock() {
+                    Ok(state) => Ok(ResponseProductGuard {
+                        state: Some(state),
+                        unlocked: &self.owner.0.unlocked,
+                        unlock_generation: &self.owner.0.unlock_generation,
+                    }),
+                    Err(TryLockError::WouldBlock) => Err(wait),
+                    Err(TryLockError::Poisoned(_)) => panic!("response Product owner poisoned"),
+                }
+            }
             Err(TryLockError::Poisoned(_)) => panic!("response Product owner poisoned"),
         }
     }
@@ -122,6 +146,7 @@ impl<'a> ResponseProductClaimAttempt<'a> {
 pub(in crate::runtime) struct ResponseProductGuard<'a> {
     state: Option<MutexGuard<'a, ResponseProductState>>,
     unlocked: &'a Notify,
+    unlock_generation: &'a AtomicU64,
 }
 
 impl Deref for ResponseProductGuard<'_> {
@@ -140,6 +165,7 @@ impl DerefMut for ResponseProductGuard<'_> {
 impl Drop for ResponseProductGuard<'_> {
     fn drop(&mut self) {
         drop(self.state.take());
+        self.unlock_generation.fetch_add(1, Ordering::Release);
         self.unlocked.notify_waiters();
     }
 }

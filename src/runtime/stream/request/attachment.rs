@@ -1140,18 +1140,39 @@ impl ReliableRelayRemoteSet {
         lane: TrafficClass,
         payload_bytes: usize,
     ) -> Option<PathSnapshot> {
-        let choose = |allow_backup: bool| {
-            self.paths
-                .iter()
-                .filter_map(|path| context.reliable_path_snapshot_for_instance(path.instance()))
-                .filter(|snapshot| allow_backup || !path_is_backup(*snapshot))
-                .filter_map(|snapshot| {
-                    score_path(snapshot, lane, payload_bytes).map(|score| (score.eta_ms, snapshot))
-                })
-                .min_by(|left, right| left.0.total_cmp(&right.0))
-                .map(|(_, snapshot)| snapshot)
+        let snapshots = context
+            .reliable_path_snapshots_for_instances(self.paths.iter().map(|path| path.instance()));
+        lowest_eta_from_snapshots(&snapshots, lane, payload_bytes)
+    }
+
+    /// Scores `TrafficClass::Latency` plus two caller-chosen lanes from a single
+    /// `health` lock and a single `observation_at` pass across all attachments.
+    pub(in crate::runtime) fn lowest_eta_path_snapshots_with_latency<F>(
+        &self,
+        context: &ClientPathContext,
+        payload_bytes: usize,
+        resolve_lanes: F,
+    ) -> (Option<PathSnapshot>, Option<PathSnapshot>, Option<PathSnapshot>)
+    where
+        F: FnOnce(Option<PathSnapshot>) -> (TrafficClass, TrafficClass),
+    {
+        let snapshots = context
+            .reliable_path_snapshots_for_instances(self.paths.iter().map(|path| path.instance()));
+        let timing = lowest_eta_from_snapshots(&snapshots, TrafficClass::Latency, payload_bytes);
+        let (request_lane, response_lane) = resolve_lanes(timing);
+        let request = if request_lane == TrafficClass::Latency {
+            timing
+        } else {
+            lowest_eta_from_snapshots(&snapshots, request_lane, payload_bytes)
         };
-        choose(false).or_else(|| choose(true))
+        let response = if response_lane == request_lane {
+            request
+        } else if response_lane == TrafficClass::Latency {
+            timing
+        } else {
+            lowest_eta_from_snapshots(&snapshots, response_lane, payload_bytes)
+        };
+        (timing, request, response)
     }
 
     pub(in crate::runtime) fn preferred_path_key(
@@ -1902,6 +1923,25 @@ impl ReliableRelayRemoteSet {
         );
         path.load_lease = Some(lease);
     }
+}
+
+fn lowest_eta_from_snapshots(
+    snapshots: &[PathSnapshot],
+    lane: TrafficClass,
+    payload_bytes: usize,
+) -> Option<PathSnapshot> {
+    let choose = |allow_backup: bool| {
+        snapshots
+            .iter()
+            .copied()
+            .filter(|snapshot| allow_backup || !path_is_backup(*snapshot))
+            .filter_map(|snapshot| {
+                score_path(snapshot, lane, payload_bytes).map(|score| (score.eta_ms, snapshot))
+            })
+            .min_by(|left, right| left.0.total_cmp(&right.0))
+            .map(|(_, snapshot)| snapshot)
+    };
+    choose(false).or_else(|| choose(true))
 }
 
 #[cfg(test)]

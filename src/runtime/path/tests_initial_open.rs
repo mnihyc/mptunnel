@@ -342,6 +342,88 @@ fn phase_budgets() -> (Duration, Duration) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn tcp_submission_prices_only_the_remaining_peer_exchange() {
+    let (setup, bootstrap) = phase_budgets();
+    let start = Instant::now();
+    let logical = start + setup * 2;
+    let owner = InitialOpenAcquisition::new(SessionId(721), StreamId(821), logical, 2);
+    let attempt = owner
+        .launch_handle()
+        .begin(0, key(0), setup, bootstrap, true, None)
+        .unwrap()
+        .unwrap();
+    let backend = attempt.begin_backend().unwrap();
+    let carrier = next_carrier_path_instance_id();
+    backend.bind(carrier).unwrap();
+    let clock = PeerRoundTrip::for_test(60.0, 8.0);
+    let measured = PeerTiming::new(60.0, 8.0).pto();
+    assert!(measured < bootstrap);
+    tokio::time::advance(bootstrap).await;
+    assert!(matches!(
+        backend.submitted_tcp(next_carrier_path_instance_id(), &clock),
+        Err(RuntimeError::ReliablePathRetired)
+    ));
+    assert_eq!(owner.decision_deadline(0), Some(start + setup));
+    backend.submitted_tcp(carrier, &clock).unwrap();
+    let decision = Instant::now() + measured;
+    assert_eq!(owner.decision_deadline(0), Some(decision));
+    assert_eq!(attempt.timing().unwrap(), (start + setup, setup));
+
+    // A competing launch is possible now, but a first MAX still wins
+    // over a successor that has not entered its backend.
+    tokio::time::advance(measured).await;
+    assert_eq!(backend.deadline().unwrap(), logical);
+    let launch = owner.launch_handle();
+    assert_eq!(backend.admission().unwrap(), logical);
+    assert!(
+        launch
+            .begin(1, key(1), setup, bootstrap, false, Some(0))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(owner.decision_deadline(0), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tcp_submission_keeps_the_frozen_bound_without_a_faster_live_observation() {
+    use crate::runtime::path::peer_round_trip::PeerRoundTripSource;
+
+    let (setup, bootstrap) = phase_budgets();
+    let start = Instant::now();
+    let logical = start + setup * 2;
+    let clock = PeerRoundTrip::new(
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+        PeerTiming::prior(1.0, 0.0),
+    );
+    clock.record(
+        Duration::from_millis(10),
+        std::time::Instant::now() - Duration::from_secs(3),
+        PeerRoundTripSource::Heartbeat,
+    );
+    let slower = PeerRoundTrip::for_test(1000.0, 500.0);
+    let fast = PeerRoundTrip::for_test(30.0, 5.0);
+    for (peer, successor) in [(&clock, true), (&*slower, true), (&*fast, false)] {
+        let owner = InitialOpenAcquisition::new(SessionId(722), StreamId(822), logical, 2);
+        let attempt = owner
+            .launch_handle()
+            .begin(0, key(0), setup, bootstrap, successor, None)
+            .unwrap()
+            .unwrap();
+        let backend = attempt.begin_backend().unwrap();
+        let carrier = next_carrier_path_instance_id();
+        backend.bind(carrier).unwrap();
+        backend.submitted_tcp(carrier, peer).unwrap();
+        if successor {
+            assert_eq!(owner.decision_deadline(0), Some(start + bootstrap));
+        } else {
+            assert_eq!(owner.decision_deadline(0), None);
+            assert_eq!(backend.deadline().unwrap(), logical);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn unsubmitted_setup_keeps_whole_allowance_then_full_submission_wakes_contraction() {
     let (setup, pto) = phase_budgets();
     let start = Instant::now();

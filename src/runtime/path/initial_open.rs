@@ -9,8 +9,10 @@
 mod tests;
 
 use crate::model::path::{CarrierPathInstanceId, RelayPathKey};
+use crate::model::timing::PeerTiming;
 use crate::protocol::{SessionId, StreamId};
 use crate::runtime::error::RuntimeError;
+use crate::runtime::path::peer_round_trip::PeerRoundTrip;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
@@ -721,10 +723,39 @@ impl InitialOpenBackend {
     }
 
     pub(in crate::runtime) fn submitted(&self) -> Result<(), RuntimeError> {
+        self.record_submission(None)
+    }
+
+    /// Only the TCP writer that flushed OPEN and MAX can supply this
+    /// observation. A proxy's socket RTT does not reach the MPP peer.
+    pub(super) fn submitted_tcp(
+        &self,
+        carrier: CarrierPathInstanceId,
+        clock: &PeerRoundTrip,
+    ) -> Result<(), RuntimeError> {
+        let peer = clock.timing_or_prior_at(std::time::Instant::now());
+        self.record_submission(Some((carrier, peer)))
+    }
+
+    fn record_submission(
+        &self,
+        tcp: Option<(CarrierPathInstanceId, PeerTiming)>,
+    ) -> Result<(), RuntimeError> {
         self.with_slot(|_inner, slot, _, observation| {
             let now = Instant::now();
             if now >= slot.nominal || slot.phase != Phase::Setup || slot.carrier.is_none() {
                 return Err(RuntimeError::PathOpenTimedOut);
+            }
+            let mut allowance = slot.admission_budget;
+            if let Some((carrier, peer)) = tcp {
+                if slot.key.underlay != crate::protocol::UnderlayProtocol::Tcp
+                    || slot.carrier != Some(carrier)
+                {
+                    return Err(RuntimeError::ReliablePathRetired);
+                }
+                if peer.is_observed() {
+                    allowance = allowance.min(peer.pto());
+                }
             }
             // Transport/path setup and both local OPEN/MAX writes are complete.
             // Price only the remaining admission exchange when another frozen
@@ -734,7 +765,7 @@ impl InitialOpenBackend {
             // retention until another full submission completes.
             if slot.may_start_successor {
                 slot.decision = now
-                    .checked_add(slot.admission_budget)
+                    .checked_add(allowance)
                     .map_or(slot.decision, |deadline| slot.decision.min(deadline));
             } else {
                 slot.retained = true;

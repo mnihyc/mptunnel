@@ -1507,6 +1507,15 @@ work before an alternative can compete. It does not assert that one PTO bounds
 native recovery, remote service or admission latency. Positive target credit
 remains a separate logical phase.
 
+For TCP the cold setup allowance retains its bootstrap floor. At successful
+local flush of both OPEN and MAX, a fresh authenticated peer timing sample
+from the exact bound TCP carrier can shorten the remaining admission wait.
+The reference profile uses the smaller of the frozen `P_i` and that carrier's
+MPP peer PTO for this decision. An absent or stale sample leaves `P_i`
+unchanged. A native socket RTT cannot substitute for the MPP exchange.
+This only advances the opportunity to try a successor. It does not shorten
+`S_i`, expire the submitted operation, or declare the carrier failed.
+
 Only the exact current generation and bound carrier may publish this complete
 submission. Repeated or stale callbacks MUST NOT restart or extend the decision.
 A later backend generation inherits both immutable `S_i` and already contracted

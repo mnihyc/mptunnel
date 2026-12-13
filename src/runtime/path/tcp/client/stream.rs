@@ -397,7 +397,8 @@ pub(in crate::runtime::path::tcp) async fn open_client_tcp_stream_on_connection(
         .await
         .map_err(|_| RuntimeError::PathOpenTimedOut)??;
     if let Some(initial) = initial
-        && let Err(error) = initial.submitted()
+        && let Err(error) =
+            initial.submitted_tcp(connection.path_instance_id, &connection.carrier.peer_timing)
     {
         retire_client_tcp_pending_open(connection, streams, closed_streams, stream_id, error)
             .await?;

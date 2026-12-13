@@ -617,9 +617,9 @@ fn quic_transport_config_for_path(
     let mut ack_frequency = quinn::AckFrequencyConfig::default();
     ack_frequency
         .ack_eliciting_threshold(VarInt::from_u32(1))
-        .max_ack_eliciting_threshold(Some(VarInt::from_u32(15)))
+        .max_ack_eliciting_threshold(Some(VarInt::from_u32(7)))
         .max_ack_delay_rtt_divisor(Some(8))
-        .reordering_threshold(VarInt::from_u32(2))
+        .reordering_threshold(VarInt::from_u32(3))
         .adapt_reordering_threshold(true);
 
     let mut transport = TransportConfig::default();

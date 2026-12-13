@@ -82,22 +82,10 @@ pub(super) fn score_path(
     }
 
     let rate = effective_path_rate_bps(path, lane);
-    let carrier_work = if lane.is_latency_sensitive()
-        && path.underlay() == UnderlayProtocol::Udp
-        && path.carrier_inflight_limit_bytes() > 0
-    {
-        // Native QUIC latency streams carry higher stream priority on independent
-        // streams, so already-transmitted bulk flight does not head-of-line block
-        // them unless in-flight bytes exceed the congestion window.
-        let cwnd_excess = path
-            .bytes_in_flight()
-            .saturating_sub(path.carrier_inflight_limit_bytes());
-        path.queue_bytes().saturating_add(cwnd_excess)
-    } else {
-        path.queue_bytes()
-            .saturating_add(path.bytes_in_flight())
-            .max(path.tcp_peer_unconfirmed_bytes().unwrap_or(0))
-    };
+    let carrier_work = path
+        .queue_bytes()
+        .saturating_add(path.bytes_in_flight())
+        .max(path.tcp_peer_unconfirmed_bytes().unwrap_or(0));
     let data_level_work = path
         .data_level_queue_bytes()
         .saturating_add(path.data_level_bytes_in_flight());

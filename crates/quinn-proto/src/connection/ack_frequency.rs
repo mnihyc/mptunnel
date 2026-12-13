@@ -79,10 +79,14 @@ impl AckFrequencyState {
             Some(max_threshold) if max_threshold.into_inner() > base => {
                 let max_t = max_threshold.into_inner();
                 let cwnd_packets = cwnd / u64::from(mtu.max(1));
-                let desired = if cwnd_packets < 20 {
+                // Keep RFC 9000 ACK-every-2 cadence during Startup and low-cwnd
+                // recovery (< 64 packets), then scale in power-of-two steps at
+                // ~cwnd/32 so BBR/congestion control always receives >=21-32
+                // ACK samples per RTT without bursty ACK decimation.
+                let desired = if cwnd_packets < 64 {
                     base
                 } else {
-                    let raw = cwnd_packets / 10;
+                    let raw = cwnd_packets / 32;
                     let step = 1u64 << (63 - raw.leading_zeros());
                     step.clamp(base, max_t)
                 };
@@ -165,7 +169,7 @@ impl AckFrequencyState {
             }
             // Hysteresis on downward step to prevent oscillations near power-of-two cwnd edges.
             let cwnd_packets = cwnd / u64::from(mtu.max(1));
-            let lower_edge = current.ack_eliciting_threshold.into_inner().saturating_mul(10);
+            let lower_edge = current.ack_eliciting_threshold.into_inner().saturating_mul(32);
             if cwnd_packets <= (lower_edge * 3) / 4 {
                 return true;
             }

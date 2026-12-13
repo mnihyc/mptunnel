@@ -234,6 +234,8 @@ fn set_client_path_state(
         },
         "management",
     );
+    drop(health);
+    context.path_control_committed();
     Ok(())
 }
 

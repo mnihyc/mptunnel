@@ -758,6 +758,7 @@ impl ClientPathContext {
         }
         drop(_policy_commitment);
 
+        self.path_control_committed();
         // Control transitions wake the endpoint's bounded-pool reconciler.
         // Only Disabled forbids establishment; Failed remains health evidence.
         self.tcp_carrier_groups.publish_change();

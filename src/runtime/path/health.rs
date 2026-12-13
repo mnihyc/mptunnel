@@ -709,6 +709,19 @@ impl ClientPathHealthRecord {
             && self.data_plane_failure_instance_id != self.path_instance_id
     }
 
+    /// A temporary failure can expire while the same carrier is still
+    /// authenticated. An actual terminal failure needs a new incarnation.
+    pub(in crate::runtime) fn live_carrier_cooldown(&self) -> Option<Instant> {
+        if self.state == SchedulerPathState::Failed
+            && !self.manual_disabled
+            && self.has_live_authenticated_carrier()
+        {
+            self.failed_until
+        } else {
+            None
+        }
+    }
+
     pub(in crate::runtime) fn accepts_endpoint_failure_for_expected_owner(
         &self,
         expected_path_instance_id: Option<CarrierPathInstanceId>,

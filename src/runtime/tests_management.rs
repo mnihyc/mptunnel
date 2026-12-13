@@ -377,9 +377,20 @@ fn node_path_control_can_select_client_by_outbound_name() {
         generation: RuntimeGenerationControl::new(),
     };
 
+    // An operator may exclude a still-starting QUIC carrier while several
+    // calls await the first outcome. No transport event accompanies that
+    // exclusion. Each pending initial tier must see the control commit.
+    let mut first = std::pin::pin!(context.initial_tier_changed());
+    let mut second = std::pin::pin!(context.initial_tier_changed());
+    assert!(!first.as_mut().enable());
+    assert!(!second.as_mut().enable());
     target
         .control_path_json(br#"{"outbound":"edge-mpp","path":"path-1","state":"disabled"}"#)
         .expect("control path");
+    assert!(
+        first.as_mut().enable() && second.as_mut().enable(),
+        "QUIC policy left an initial tier waiting for a transport event"
+    );
     target
         .control_path_json(br#"{"outbound":"edge-mpp","path":"path-1","state":"disabled"}"#)
         .expect("idempotent control path");

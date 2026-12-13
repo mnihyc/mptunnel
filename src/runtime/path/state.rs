@@ -80,6 +80,9 @@ pub(in crate::runtime) struct ClientPathState {
     // self-wake loop during ordinary queue/in-flight accounting.
     path_model_generation: AtomicU64,
     path_model_publication: Arc<Notify>,
+    // Setup, policy or recovery of an existing carrier can resolve an
+    // initial tier. Ordinary traffic samples must not wake all openers.
+    initial_tier_changed: Notify,
     webhook_observer: OnceLock<Arc<ClientPathWebhookObserver>>,
 }
 
@@ -96,6 +99,7 @@ impl ClientPathState {
             request_tcp_capacity_probe: RequestTcpCapacityProbeSession::new(tcp_path_count),
             path_model_generation: AtomicU64::new(0),
             path_model_publication: Arc::new(Notify::new()),
+            initial_tier_changed: Notify::new(),
             webhook_observer: OnceLock::new(),
         })
     }
@@ -204,7 +208,12 @@ impl ClientPathState {
     ) -> Option<R> {
         let mut health = self.health.lock().expect("client path health lock");
         let record = health.path_record_mut(key)?;
+        let cooling = record.live_carrier_cooldown().is_some();
         let result = record.mutate_eligibility(mutation);
+        if cooling && record.live_carrier_cooldown().is_none() {
+            drop(health);
+            self.initial_tier_changed.notify_waiters();
+        }
         Some(result)
     }
 
@@ -329,6 +338,7 @@ impl ClientPathState {
         });
         publish_owner();
         drop(health);
+        self.initial_tier_changed.notify_waiters();
         if let Some(observer) = self.webhook_observer() {
             observer.publish_ready(
                 RelayPathKey {
@@ -437,6 +447,7 @@ impl ClientPathState {
             current.mark_failure(now, has_schedulable_alternative);
         });
         drop(health);
+        self.initial_tier_changed.notify_waiters();
         if let Some(observer) = self.webhook_observer() {
             observer.mark_establishment_failure(
                 RelayPathKey {
@@ -480,6 +491,7 @@ impl ClientPathState {
             publish_readiness();
             drop(health);
         }
+        self.initial_tier_changed.notify_waiters();
         if let Some(observer) = self.webhook_observer() {
             observer.publish_ready(
                 RelayPathKey {
@@ -548,6 +560,7 @@ impl ClientPathState {
             publish_readiness();
             drop(health);
         }
+        self.initial_tier_changed.notify_waiters();
         if let Some(observer) = self.webhook_observer() {
             observer.replace_ready(
                 RelayPathKey {
@@ -625,6 +638,7 @@ impl ClientPathState {
                 record.mark_failure(now, has_schedulable_alternative);
             });
             drop(health);
+            self.initial_tier_changed.notify_waiters();
             if let Some(observer) = self.webhook_observer() {
                 observer.mark_establishment_failure(
                     RelayPathKey {
@@ -1094,6 +1108,16 @@ impl Drop for RelayPathLoadLease {
 }
 
 impl ClientPathContext {
+    /// Either transport's policy can settle an outstanding choice before
+    /// CREATE. Publish only after committing the change and releasing its locks.
+    pub(in crate::runtime) fn path_control_committed(&self) {
+        self.state.initial_tier_changed.notify_waiters();
+    }
+
+    pub(in crate::runtime) fn initial_tier_changed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.state.initial_tier_changed.notified()
+    }
+
     pub(in crate::runtime) fn execution_domain(&self) -> quinn::ExecutionDomain {
         self.state.execution_domain()
     }

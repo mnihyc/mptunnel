@@ -10,6 +10,7 @@ use crate::model::capacity::{
     MIN_RELIABLE_PIPE_PACKETS, PATH_OPEN_SCORE_BYTES, RELIABLE_STREAM_ATTACHMENT_ACCEPT_MAX_OFFSET,
     reliable_stream_initial_advertised_window_bytes,
 };
+use crate::model::path::CarrierPathInstanceId;
 use crate::model::path::RelayPathKey;
 use crate::model::timing::{
     path_open_pto, path_open_pto_multiplier, path_open_serialized_exchanges, peer_pto_from_snapshot,
@@ -125,10 +126,17 @@ impl ReliableRelayOpenSpec {
     }
 }
 
-fn freeze_reliable_relay_return_plan(
+#[derive(Default)]
+struct InitialTier {
+    slots: Vec<(RelayPathKey, Option<CarrierPathInstanceId>)>,
+    ready: bool,
+    starting: Vec<RelayPathKey>,
+}
+
+fn initial_return_tiers(
     context: &ClientPathContext,
     lane: TrafficClass,
-) -> Result<Arc<ReliableRelayReturnPlan>, RuntimeError> {
+) -> (InitialTier, InitialTier, Option<tokio::time::Instant>) {
     let configured = context
         .tcp_paths
         .iter()
@@ -154,42 +162,100 @@ fn freeze_reliable_relay_return_plan(
         .filter(|(_, path)| {
             !path.metadata.policy.probe_only
                 && (lane != TrafficClass::Throughput || path.metadata.policy.bulk_allowed)
-        })
-        .collect::<Vec<_>>();
-    // Operator-disabled slots are not members of this stream's immutable
-    // plan. Health state and the presence of an exact instance are evidence,
-    // not membership: a configured connecting slot remains pending (`None`).
-    let configured = {
-        let health = context.health().lock().expect("client path health lock");
-        let now = Instant::now();
-        configured
-            .into_iter()
-            .filter_map(|(key, path)| {
-                let record = health.path_record(key);
-                if record.is_some_and(|record| record.observation_at(now).manual_disabled) {
-                    return None;
-                }
-                Some((
-                    key,
-                    path,
-                    record.and_then(|record| record.path_instance_id()),
-                ))
-            })
-            .collect::<Vec<_>>()
-    };
-    let candidate_tier = if configured
-        .iter()
-        .any(|(_, path, _)| !path.metadata.policy.backup)
+        });
+    let mut regular = InitialTier::default();
+    let mut standby = InitialTier::default();
+    let mut retry_at = None;
     {
-        PathUsage::Available
-    } else {
-        PathUsage::Backup
+        let health = context.health().lock().expect("client path health lock");
+        let now = tokio::time::Instant::now();
+        for (key, path) in configured {
+            let Some(record) = health.path_record(key) else {
+                continue;
+            };
+            if record.manual_disabled {
+                continue;
+            }
+            let tier = if path.metadata.policy.backup {
+                &mut standby
+            } else {
+                &mut regular
+            };
+            let instance = record.path_instance_id();
+            tier.ready |= instance.is_some_and(|id| record.accepts_product_commit(id));
+            if let Some(until) = record.live_carrier_cooldown() {
+                // The load reservation applies elapsed cooldowns under
+                // this same health lock. Election only observes the due time.
+                let at = tokio::time::Instant::from_std(until);
+                if at <= now {
+                    tier.ready = true;
+                } else {
+                    retry_at = Some(retry_at.unwrap_or(at).min(at));
+                }
+            }
+            if instance.is_none() && record.state == crate::scheduler::PathState::Active {
+                tier.starting.push(key);
+            }
+            tier.slots.push((key, instance));
+        }
+    }
+    (regular, standby, retry_at)
+}
+
+/// Physical setup can race between tiers. Keep this decision before CREATE
+/// so an unconfirmed earlier open can never acquire a second signature.
+async fn freeze_reliable_relay_return_plan(
+    context: &ClientPathContext,
+    lane: TrafficClass,
+) -> Result<Arc<ReliableRelayReturnPlan>, RuntimeError> {
+    let entered = tokio::time::Instant::now();
+    let mut setup_allowance = None;
+    let (candidate_tier, ranked_slots) = loop {
+        let changed = context.initial_tier_changed();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let (regular, standby, mut wake_at) = initial_return_tiers(context, lane);
+        if regular.slots.is_empty() {
+            break (PathUsage::Backup, standby.slots);
+        }
+        if regular.ready || standby.slots.is_empty() {
+            break (PathUsage::Available, regular.slots);
+        }
+        if standby.ready {
+            if regular.starting.is_empty() {
+                break (PathUsage::Backup, standby.slots);
+            }
+            // Transport setup and authenticated join run in parallel
+            // across carriers. Reserve their existing allowance once,
+            // excluding the OPEN/MAX exchange that has not begun.
+            let setup = *setup_allowance.get_or_insert_with(|| {
+                regular
+                    .starting
+                    .iter()
+                    .map(|&key| {
+                        let (total, admission) = reliable_initial_open_budgets(context, key, true);
+                        total.saturating_sub(admission)
+                    })
+                    .max()
+                    .expect("at least one regular is starting")
+            });
+            if let Some(at) = entered.checked_add(setup) {
+                if tokio::time::Instant::now() >= at {
+                    break (PathUsage::Backup, standby.slots);
+                }
+                wake_at = Some(wake_at.unwrap_or(at).min(at));
+            }
+        } else if regular.starting.is_empty() && standby.starting.is_empty() {
+            // Neither tier currently has a live member or a first outcome
+            // pending. Keep the existing regular recovery and error path.
+            break (PathUsage::Available, regular.slots);
+        }
+        if let Some(at) = wake_at {
+            let _ = tokio::time::timeout_at(at, changed).await;
+        } else {
+            changed.await;
+        }
     };
-    let ranked_slots = configured
-        .into_iter()
-        .filter(|(_, path, _)| path.metadata.policy.backup == (candidate_tier == PathUsage::Backup))
-        .map(|(key, _, path_instance_id)| (key, path_instance_id))
-        .collect::<Vec<_>>();
     if ranked_slots.is_empty() {
         return Err(no_schedulable_reliable_path_error(context));
     }
@@ -470,7 +536,13 @@ async fn open_remote_stream_in_scope(
     terminal: crate::runtime::path::ClientStreamTerminalScope,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<OpenedRemoteStream, RuntimeError> {
-    let startup_plan = freeze_reliable_relay_return_plan(context, lane)?;
+    let election = freeze_reliable_relay_return_plan(context, lane);
+    let startup_plan = match deadline {
+        Some(at) => tokio::time::timeout_at(at, election).await.map_err(|_| {
+            RuntimeError::OutboundConnect(crate::outbound::OutboundConnectError::ConnectTimeout)
+        })??,
+        None => election.await?,
+    };
     let base_spec = ReliableRelayOpenSpec::for_initial_plan(target, lane, startup_plan.clone())
         .with_terminal_scope(Some(terminal.clone()));
     let mut failed_ordinals = Vec::new();

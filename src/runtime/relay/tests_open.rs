@@ -157,6 +157,8 @@ fn return_plan_freezes_active_and_pending_configured_slots() {
     context.install_relay_path_instance_for_test(tcp_instance);
 
     let plan = freeze_reliable_relay_return_plan(&context, TrafficClass::Throughput)
+        .now_or_never()
+        .expect("one tier can freeze immediately")
         .expect("configured return slots");
 
     assert_eq!(plan.candidates().len(), 2);
@@ -197,10 +199,323 @@ fn expensive_policy_adds_cost_without_removing_return_membership() {
     .expect("context");
 
     let plan = freeze_reliable_relay_return_plan(&context, TrafficClass::Throughput)
+        .now_or_never()
+        .expect("one tier can freeze immediately")
         .expect("configured return slots");
 
     assert_eq!(plan.candidates().len(), 2);
     assert_eq!(plan.trigger_bytes(), 58_400);
+}
+
+#[tokio::test]
+async fn return_plan_uses_a_live_standby_only_until_a_regular_member_can_open() {
+    let context = ClientPathContext::new(
+        [
+            "tcp://127.0.0.1:11110?max-tcp-carriers=1",
+            "tcp://127.0.0.1:11111?max-tcp-carriers=1&backup=true",
+            "quic://127.0.0.1:11112?backup=true&expensive=true",
+        ]
+        .into_iter()
+        .map(|path| path.parse::<PathSpec>().unwrap())
+        .collect(),
+        security(),
+        ResourceLimits::default(),
+    )
+    .unwrap();
+    let install = |underlay, index| {
+        let instance = RelayPathInstance {
+            key: RelayPathKey { underlay, index },
+            path_instance_id: next_carrier_path_instance_id(),
+            attachment_id: 0,
+        };
+        context.install_relay_path_instance_for_test(instance);
+        instance
+    };
+    let plan = || freeze_reliable_relay_return_plan(&context, TrafficClass::Latency).now_or_never();
+    assert!(plan().is_none());
+    let standby = install(UnderlayProtocol::Udp, 0);
+    // The operator's normal path is still starting. Do not select the
+    // faster standby before its first outcome.
+    let pending = freeze_reliable_relay_return_plan(&context, TrafficClass::Latency);
+    tokio::pin!(pending);
+    assert!(futures::poll!(&mut pending).is_pending());
+    context.set_tcp_endpoint_control(0, ClientTcpEndpointControlState::Suspect);
+    let before = pending.as_mut().now_or_never().unwrap().unwrap();
+    assert_eq!(before.candidate_tier(), PathUsage::Backup);
+    assert_eq!(before.candidates().len(), 2);
+    assert_eq!(before.candidates()[0].path_instance_id, None);
+    assert_eq!(
+        before.candidates()[1].path_instance_id,
+        Some(standby.path_instance_id)
+    );
+    let active = install(UnderlayProtocol::Tcp, 0);
+    let after = plan().unwrap().unwrap();
+    assert_eq!(after.candidate_tier(), PathUsage::Available);
+    assert_eq!(after.candidates().len(), 1);
+    assert_eq!(
+        after.candidates()[0].path_instance_id,
+        Some(active.path_instance_id)
+    );
+    assert_eq!(before.candidate_tier(), PathUsage::Backup);
+    assert_eq!(before.candidates().len(), 2);
+}
+
+fn return_plan_with_cooled_primary() -> (ClientPathContext, RelayPathInstance) {
+    let context = ClientPathContext::new(
+        [
+            "tcp://127.0.0.1:11119?max-tcp-carriers=1",
+            "quic://127.0.0.1:11120?backup=true",
+        ]
+        .into_iter()
+        .map(|path| path.parse::<PathSpec>().unwrap())
+        .collect(),
+        security(),
+        ResourceLimits::default(),
+    )
+    .unwrap();
+    let primary = RelayPathInstance {
+        key: RelayPathKey {
+            underlay: UnderlayProtocol::Tcp,
+            index: 0,
+        },
+        path_instance_id: next_carrier_path_instance_id(),
+        attachment_id: 0,
+    };
+    context.install_relay_path_instance_for_test(primary);
+    // Administrative Failed retains the authenticated physical instance.
+    // The disabled and terminal cases do not inherit this opportunity.
+    context.set_tcp_endpoint_control(0, ClientTcpEndpointControlState::Failed);
+    (context, primary)
+}
+
+#[tokio::test(start_paused = true)]
+async fn return_plan_recovers_same_instance_before_backup_setup() {
+    let (context, primary) = return_plan_with_cooled_primary();
+    let wait = freeze_reliable_relay_return_plan(&context, TrafficClass::Latency);
+    tokio::pin!(wait);
+    assert!(futures::poll!(&mut wait).is_pending());
+    assert!(!context.mark_tcp_path_reserved_open_success_for_instance(
+        0,
+        next_carrier_path_instance_id(),
+        Duration::from_millis(50)
+    ));
+    assert!(futures::poll!(&mut wait).is_pending());
+    assert!(context.mark_tcp_path_reserved_open_success_for_instance(
+        0,
+        primary.path_instance_id,
+        Duration::from_millis(50)
+    ));
+    assert!(
+        context.health().lock().unwrap().tcp[0].accepts_product_commit(primary.path_instance_id)
+    );
+    let plan = wait
+        .as_mut()
+        .now_or_never()
+        .expect("recovered same-instance primary left tier election asleep")
+        .unwrap();
+    assert_eq!(plan.candidate_tier(), PathUsage::Available);
+    assert_eq!(
+        plan.candidates()[0].path_instance_id,
+        Some(primary.path_instance_id)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn return_plan_recovers_after_live_primary_cooldown_without_publication() {
+    let (context, primary) = return_plan_with_cooled_primary();
+    let deadline = context.health().lock().unwrap().tcp[0]
+        .failed_until
+        .unwrap();
+    let wait = freeze_reliable_relay_return_plan(&context, TrafficClass::Latency);
+    tokio::pin!(wait);
+    assert!(futures::poll!(&mut wait).is_pending());
+    tokio::time::sleep_until(deadline.into()).await;
+    assert_eq!(
+        context.health().lock().unwrap().tcp[0]
+            .observation_at(tokio::time::Instant::now().into_std())
+            .state,
+        crate::scheduler::PathState::Suspect
+    );
+    let plan = wait
+        .as_mut()
+        .now_or_never()
+        .expect("eligible cooldown had no wake before standby completion")
+        .unwrap();
+    assert_eq!(plan.candidate_tier(), PathUsage::Available);
+    assert_eq!(
+        plan.candidates()[0].path_instance_id,
+        Some(primary.path_instance_id)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn return_plan_recovers_only_a_live_carrier_at_cooldown() {
+    let (context, primary) = return_plan_with_cooled_primary();
+    let deadline = context.health().lock().unwrap().tcp[0]
+        .failed_until
+        .unwrap();
+    let wait = freeze_reliable_relay_return_plan(&context, TrafficClass::Latency);
+    tokio::pin!(wait);
+    assert!(futures::poll!(&mut wait).is_pending());
+    context.mark_relay_path_data_plane_failure(primary);
+    tokio::time::sleep_until(deadline.into()).await;
+    assert!(futures::poll!(&mut wait).is_pending());
+    context.set_tcp_endpoint_control(0, ClientTcpEndpointControlState::Disabled);
+    let plan = wait
+        .as_mut()
+        .now_or_never()
+        .expect("disable must release pending tier choice")
+        .unwrap();
+    assert_eq!(plan.candidate_tier(), PathUsage::Backup);
+    assert_eq!(plan.candidates()[0].path_instance_id, None);
+}
+
+#[tokio::test]
+async fn return_plan_recovers_before_backup_and_leaves_reservation_to_the_owner() {
+    let (context, primary) = return_plan_with_cooled_primary();
+    context.install_relay_path_instance_for_test(RelayPathInstance {
+        key: RelayPathKey {
+            underlay: UnderlayProtocol::Udp,
+            index: 0,
+        },
+        path_instance_id: next_carrier_path_instance_id(),
+        attachment_id: 0,
+    });
+    let standby = freeze_reliable_relay_return_plan(&context, TrafficClass::Latency)
+        .await
+        .unwrap();
+    assert_eq!(standby.candidate_tier(), PathUsage::Backup);
+    context.health().lock().unwrap().tcp[0].failed_until = Some(Instant::now());
+    let active = freeze_reliable_relay_return_plan(&context, TrafficClass::Latency)
+        .await
+        .unwrap();
+    assert_eq!(active.candidate_tier(), PathUsage::Available);
+    {
+        let health = context.health().lock().unwrap();
+        assert_eq!(health.tcp[0].state, crate::scheduler::PathState::Failed);
+        assert_eq!(health.tcp[0].active_flows, 0);
+    }
+    let lease = context
+        .reserve_relay_path_load(primary.key, TrafficClass::Latency)
+        .expect("the due cooldown must be applied at reservation");
+    assert_eq!(context.health().lock().unwrap().tcp[0].active_flows, 1);
+    drop(lease);
+    assert_eq!(context.health().lock().unwrap().tcp[0].active_flows, 0);
+    assert_eq!(standby.candidate_tier(), PathUsage::Backup);
+}
+
+#[tokio::test]
+async fn return_plan_filters_ineligible_standby_before_electing_a_tier() {
+    let context = ClientPathContext::new(
+        [
+            "tcp://127.0.0.1:11113?max-tcp-carriers=1",
+            "tcp://127.0.0.1:11114?max-tcp-carriers=1&backup=true&allow-bulk=false",
+        ]
+        .into_iter()
+        .map(|path| path.parse::<PathSpec>().unwrap())
+        .collect(),
+        security(),
+        ResourceLimits::default(),
+    )
+    .unwrap();
+    let standby = RelayPathInstance {
+        key: RelayPathKey {
+            underlay: UnderlayProtocol::Tcp,
+            index: 1,
+        },
+        path_instance_id: next_carrier_path_instance_id(),
+        attachment_id: 0,
+    };
+    context.install_relay_path_instance_for_test(standby);
+    context.set_tcp_endpoint_control(0, ClientTcpEndpointControlState::Suspect);
+    let tier = |lane| {
+        freeze_reliable_relay_return_plan(&context, lane)
+            .now_or_never()
+            .unwrap()
+            .unwrap()
+            .candidate_tier()
+    };
+    assert_eq!(tier(TrafficClass::Latency), PathUsage::Backup);
+    assert_eq!(tier(TrafficClass::Throughput), PathUsage::Available);
+    context.set_tcp_endpoint_control(1, ClientTcpEndpointControlState::Disabled);
+    assert_eq!(tier(TrafficClass::Latency), PathUsage::Available);
+}
+
+#[tokio::test(start_paused = true)]
+async fn return_plan_wait_for_regular_setup_is_finite_and_non_sliding() {
+    let context = ClientPathContext::new(
+        [
+            "tcp://127.0.0.1:11117?max-tcp-carriers=1",
+            "tcp://127.0.0.1:11118?max-tcp-carriers=1&backup=true",
+        ]
+        .into_iter()
+        .map(|path| path.parse::<PathSpec>().unwrap())
+        .collect(),
+        security(),
+        ResourceLimits::default(),
+    )
+    .unwrap();
+    let key = RelayPathKey {
+        underlay: UnderlayProtocol::Tcp,
+        index: 0,
+    };
+    context.install_relay_path_instance_for_test(RelayPathInstance {
+        key: RelayPathKey { index: 1, ..key },
+        path_instance_id: next_carrier_path_instance_id(),
+        attachment_id: 0,
+    });
+    let (total, admission) = reliable_initial_open_budgets(&context, key, true);
+    let setup = total - admission;
+    let pending = freeze_reliable_relay_return_plan(&context, TrafficClass::Latency);
+    tokio::pin!(pending);
+    assert!(futures::poll!(&mut pending).is_pending());
+    tokio::time::advance(setup / 2).await;
+    context.set_tcp_endpoint_control(1, ClientTcpEndpointControlState::Suspect);
+    assert!(futures::poll!(&mut pending).is_pending());
+    tokio::time::advance(setup - setup / 2).await;
+    let plan = pending.as_mut().now_or_never().unwrap().unwrap();
+    assert_eq!(plan.candidate_tier(), PathUsage::Backup);
+    assert_eq!(plan.candidates().len(), 1);
+    // Expiry grants this stream a tier. It cannot change carrier health.
+    assert_eq!(
+        context.health().lock().unwrap().tcp[0].state,
+        crate::scheduler::PathState::Active
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn return_plan_wait_uses_the_caller_deadline_before_reserving_any_path() {
+    let context = ClientPathContext::new(
+        [
+            "tcp://127.0.0.1:11115?max-tcp-carriers=1",
+            "quic://127.0.0.1:11116?backup=true",
+        ]
+        .into_iter()
+        .map(|path| path.parse::<PathSpec>().unwrap())
+        .collect(),
+        security(),
+        ResourceLimits::default(),
+    )
+    .unwrap();
+    let until = tokio::time::Instant::now() + Duration::from_secs(2);
+    let opening = open_remote_stream_until(
+        &context,
+        TargetAddr::Ip(([127, 0, 0, 1], 80).into()),
+        TrafficClass::Latency,
+        until,
+    );
+    tokio::pin!(opening);
+    assert!(futures::poll!(&mut opening).is_pending());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(matches!(
+        opening.await,
+        Err(RuntimeError::OutboundConnect(
+            crate::outbound::OutboundConnectError::ConnectTimeout
+        ))
+    ));
+    let health = context.health().lock().unwrap();
+    assert_eq!(health.tcp[0].active_flows, 0);
+    assert_eq!(health.udp[0].active_flows, 0);
 }
 
 #[test]
@@ -217,6 +532,8 @@ fn backup_only_config_freezes_a_backup_singleton() {
     .expect("context");
 
     let plan = freeze_reliable_relay_return_plan(&context, TrafficClass::Throughput)
+        .now_or_never()
+        .expect("one tier can freeze immediately")
         .expect("backup return slot");
 
     assert_eq!(plan.candidates().len(), 1);
@@ -241,6 +558,8 @@ async fn manually_disabled_slot_is_excluded_while_suspect_pending_slot_remains()
     context.set_tcp_endpoint_control(0, ClientTcpEndpointControlState::Disabled);
 
     let plan = freeze_reliable_relay_return_plan(&context, TrafficClass::Throughput)
+        .now_or_never()
+        .expect("one tier can freeze immediately")
         .expect("pending QUIC slot remains eligible");
 
     assert_eq!(plan.candidates().len(), 1);
@@ -275,6 +594,8 @@ async fn disabled_available_slot_falls_back_to_configured_backup_tier() {
     context.set_tcp_endpoint_control(0, ClientTcpEndpointControlState::Disabled);
 
     let plan = freeze_reliable_relay_return_plan(&context, TrafficClass::Throughput)
+        .now_or_never()
+        .expect("one tier can freeze immediately")
         .expect("enabled backup slot remains eligible");
 
     assert_eq!(plan.candidate_tier(), PathUsage::Backup);

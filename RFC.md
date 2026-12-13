@@ -1302,6 +1302,34 @@ or `ORDINARY` for other attachments, never `CREATE`. A later open with the same
 exactly match the original values and its return-plan fields are valid for the
 retained one-shot response-startup transaction.
 
+Before any `CREATE`, the requester selects a single return tier. In the
+reference profile a regular carrier eligible to commit a new attachment
+precedes every backup. A configured slot awaiting setup is distinct from a
+carrier that can commit. When both tiers exist and neither can yet serve,
+the requester observes physical setup outcomes under the original logical
+deadline. An administrative path change on either transport also wakes any
+pending tier choice. If no carrier remains in setup, ordinary acquisition
+or failure applies.
+
+An authenticated carrier under a temporary failure cooldown may become
+eligible on the same instance. A pending tier choice observes both an
+earlier liveness recovery and expiry of the cooldown. The ordinary load
+reservation revalidates the instance. Time alone cannot restore a disabled,
+draining or terminated carrier.
+
+An authenticated backup can serve when the regular tier is unavailable.
+If the backup completes setup first and a regular is still starting, the
+reference profile gives the parallel regular attempts one opportunity to
+finish transport establishment and authenticated join. At first contention
+freeze the maximum of their existing alternative setup allowances less one
+carrier-admission PTO each, measured from entry to tier selection. A regular
+becoming ready or all regular setups failing ends this preference immediately.
+Rechecks cannot renew it. Expiry permits a live backup without changing
+carrier health or cancelling physical establishment. The caller's absolute
+deadline applies throughout. Keep enabled pending slots within the selected
+tier. No later readiness change can rebuild the plan of a possibly submitted
+`CREATE`.
+
 The return plan freezes one requester-selected usage tier and a finite set of
 candidate ordinals for the first response prefix. It owns no Product credit,
 rate authority, carrier health, or later ordinary scheduling preference. Its

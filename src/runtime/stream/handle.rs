@@ -1814,6 +1814,9 @@ impl FixedReliablePathOutput {
     fn reinjection_suppression_deadline(&self, frame: &Frame) -> Option<Instant> {
         let (start, end, _) = reliable_stream_frame_extent(frame)?;
         let model = self.model.lock().expect("fixed reliable path model lock");
+        if model.flights.reinjected_count() == 0 {
+            return None;
+        }
         product_flights_have_recent_reinjection_overlap(
             &model.flights,
             start,
@@ -1825,6 +1828,9 @@ impl FixedReliablePathOutput {
 
     fn earliest_reinjection_suppression_deadline(&self) -> Option<Instant> {
         let model = self.model.lock().expect("fixed reliable path model lock");
+        if model.flights.reinjected_count() == 0 {
+            return None;
+        }
         product_flights_have_recent_reinjection_overlap(
             &model.flights,
             0,

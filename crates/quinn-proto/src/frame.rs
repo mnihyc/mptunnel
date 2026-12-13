@@ -409,6 +409,63 @@ impl Ack {
         }
     }
 
+    pub fn encode_bounded<W: BufMut>(
+        delay: u64,
+        ranges: &ArrayRangeSet,
+        ecn: Option<&EcnCounts>,
+        max_bytes: usize,
+        buf: &mut W,
+    ) {
+        let mut rest = ranges.iter().rev();
+        let first = rest.next().unwrap();
+        let largest = first.end - 1;
+        let first_size = first.end - first.start;
+        let ecn_bytes = ecn.map_or(0, EcnCounts::encoded_size);
+        let fixed_bytes = 1
+            + VarInt::from_u64(largest).unwrap().size()
+            + VarInt::from_u64(delay).unwrap().size()
+            + VarInt::from_u64(first_size - 1).unwrap().size()
+            + ecn_bytes;
+
+        let mut additional_count = 0u64;
+        let mut blocks_bytes = 0usize;
+        let mut prev = first.start;
+        for block in rest {
+            let size = block.end - block.start;
+            let gap = prev - block.end - 1;
+            let entry_bytes = VarInt::from_u64(gap).unwrap().size()
+                + VarInt::from_u64(size - 1).unwrap().size();
+            let next_count = additional_count + 1;
+            let count_bytes = VarInt::from_u64(next_count).unwrap().size();
+            if fixed_bytes + count_bytes + blocks_bytes + entry_bytes > max_bytes {
+                break;
+            }
+            additional_count = next_count;
+            blocks_bytes += entry_bytes;
+            prev = block.start;
+        }
+
+        buf.write(if ecn.is_some() {
+            FrameType::ACK_ECN
+        } else {
+            FrameType::ACK
+        });
+        buf.write_var(largest);
+        buf.write_var(delay);
+        buf.write_var(additional_count);
+        buf.write_var(first_size - 1);
+        let mut prev = first.start;
+        for block in ranges.iter().rev().skip(1).take(additional_count as usize) {
+            let size = block.end - block.start;
+            buf.write_var(prev - block.end - 1);
+            buf.write_var(size - 1);
+            prev = block.start;
+        }
+        if let Some(x) = ecn {
+            x.encode(buf)
+        }
+    }
+
     pub fn iter(&self) -> AckIter<'_> {
         self.into_iter()
     }
@@ -448,6 +505,12 @@ impl EcnCounts {
         out.write_var(self.ect0);
         out.write_var(self.ect1);
         out.write_var(self.ce);
+    }
+
+    pub fn encoded_size(&self) -> usize {
+        VarInt::from_u64(self.ect0).unwrap().size()
+            + VarInt::from_u64(self.ect1).unwrap().size()
+            + VarInt::from_u64(self.ce).unwrap().size()
     }
 }
 
@@ -974,6 +1037,39 @@ mod test {
                 packets.sort_unstable();
                 assert_eq!(&packets[..], PACKETS);
                 assert_eq!(ack.ecn, Some(ECN));
+            }
+            ref x => panic!("incorrect frame {x:?}"),
+        }
+    }
+
+    #[test]
+    fn ack_coding_bounded_respects_budget_and_preserves_newest_ranges() {
+        let mut ranges = ArrayRangeSet::new();
+        for i in 0..200u64 {
+            ranges.insert_one(i * 2);
+        }
+        const ECN: EcnCounts = EcnCounts {
+            ect0: 42,
+            ect1: 24,
+            ce: 12,
+        };
+        let mut buf = Vec::new();
+        let budget = 64;
+        Ack::encode_bounded(42, &ranges, Some(&ECN), budget, &mut buf);
+        assert!(
+            buf.len() <= budget,
+            "encoded ACK {} exceeded budget {budget}",
+            buf.len()
+        );
+        let decoded = frames(buf);
+        assert_eq!(decoded.len(), 1);
+        match decoded[0] {
+            Frame::Ack(ref ack) => {
+                assert_eq!(ack.largest, 398);
+                assert_eq!(ack.ecn, Some(ECN));
+                let packets = ack.iter().flatten().collect::<Vec<_>>();
+                assert!(packets.contains(&398));
+                assert!(packets.len() < 200);
             }
             ref x => panic!("incorrect frame {x:?}"),
         }

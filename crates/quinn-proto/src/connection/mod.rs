@@ -912,12 +912,17 @@ impl Connection {
                 // especially important with ack delay, since the peer might not
                 // have gotten any other ACK for the data earlier on.
                 if !self.spaces[space_id].pending_acks.ranges().is_empty() {
+                    let ack_budget = builder
+                        .max_size
+                        .saturating_sub(buf.len())
+                        .saturating_sub(frame::ConnectionClose::SIZE_BOUND + 1);
                     Self::populate_acks(
                         now,
                         self.receiving_ecn,
                         &mut SentFrames::default(),
                         &mut self.spaces[space_id],
                         buf,
+                        ack_budget,
                         &mut self.stats,
                     );
                 }
@@ -1682,12 +1687,25 @@ impl Connection {
             );
         }
         // Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
-        let min_sent_pn = self.spaces[space].sent_packets.keys().next().copied();
+        let sent_bounds = self.spaces[space]
+            .sent_packets
+            .keys()
+            .next()
+            .copied()
+            .map(|min_pn| {
+                let max_pn = self.spaces[space]
+                    .sent_packets
+                    .keys()
+                    .next_back()
+                    .copied()
+                    .unwrap_or(min_pn);
+                (min_pn, max_pn)
+            });
         let mut newly_acked = ArrayRangeSet::new();
         for range in ack.iter() {
             self.packet_number_filter.check_ack(space, range.clone())?;
-            if let Some(min_pn) = min_sent_pn {
-                if *range.end() < min_pn {
+            if let Some((min_pn, max_pn)) = sent_bounds {
+                if *range.end() < min_pn || *range.start() > max_pn {
                     continue;
                 }
                 for (&pn, _) in self.spaces[space].sent_packets.range(range) {
@@ -3663,12 +3681,16 @@ impl Connection {
 
         // ACK
         if space.pending_acks.can_send() {
+            // Reserve headroom for a trailing ACK_FREQUENCY frame if queued in this packet.
+            let reserve = if space.pending.ack_frequency { 40 } else { 0 };
+            let ack_budget = max_size.saturating_sub(buf.len()).saturating_sub(reserve);
             Self::populate_acks(
                 now,
                 self.receiving_ecn,
                 &mut sent,
                 space,
                 buf,
+                ack_budget,
                 &mut self.stats,
             );
         }
@@ -3915,6 +3937,7 @@ impl Connection {
         sent: &mut SentFrames,
         space: &mut PacketSpace,
         buf: &mut Vec<u8>,
+        max_bytes: usize,
         stats: &mut ConnectionStats,
     ) {
         debug_assert!(!space.pending_acks.ranges().is_empty());
@@ -3940,7 +3963,7 @@ impl Connection {
             delay_micros
         );
 
-        frame::Ack::encode(delay as _, space.pending_acks.ranges(), ecn, buf);
+        frame::Ack::encode_bounded(delay as _, space.pending_acks.ranges(), ecn, max_bytes, buf);
         stats.frame_tx.acks += 1;
     }
 
@@ -4713,17 +4736,24 @@ fn acknowledge_retained_losses(
     space: SpaceId,
     current_controller_epoch: u64,
 ) -> RetainedAckMatch {
-    if lost_packets.is_empty() {
+    let Some(min_lost) = lost_packets.min_packet_number() else {
         return RetainedAckMatch::default();
-    }
+    };
+    let max_lost = lost_packets.max_packet_number().unwrap_or(min_lost);
 
     let mut matched = RetainedAckMatch::default();
+    let mut acknowledged = Vec::new();
     for range in ack.iter() {
-        let acknowledged: Vec<u64> = lost_packets
-            .range(range.clone())
-            .map(|(&packet_number, _)| packet_number)
-            .collect();
-        for packet_number in acknowledged {
+        if *range.end() < min_lost || *range.start() > max_lost {
+            continue;
+        }
+        acknowledged.clear();
+        acknowledged.extend(
+            lost_packets
+                .range(range)
+                .map(|(&packet_number, _)| packet_number),
+        );
+        for &packet_number in &acknowledged {
             if let Some(info) = lost_packets.remove(&packet_number) {
                 matched.retired_packets.push((
                     info.controller_epoch,

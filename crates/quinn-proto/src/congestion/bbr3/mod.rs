@@ -724,6 +724,9 @@ pub struct Bbr3 {
     loss_budget_epochs: LossBudgetEpochQueue,
     loss_budget_checkpoint: Option<LossBudgetState>,
     loss_budget_next_record_id: u64,
+    /// True whenever a record/batch transition may have unlocked prefix compaction.
+    /// Avoids O(N) rescans on every lost packet insertion during a single loss burst.
+    loss_budget_compaction_needed: bool,
     /// Record IDs accumulated by the current Quinn loss callback batch. Persistence is learned
     /// only in the closing callback, after all per-packet declarations.
     loss_budget_current_batch: Vec<u64>,
@@ -991,6 +994,7 @@ impl Bbr3 {
             loss_budget_epochs: LossBudgetEpochQueue::new(),
             loss_budget_checkpoint: None,
             loss_budget_next_record_id: 1,
+            loss_budget_compaction_needed: false,
             loss_budget_current_batch: Vec::new(),
             loss_budget_batch_raw_action_taken: false,
             loss_budget_raw_authority_generation: 0,
@@ -1178,6 +1182,7 @@ impl Bbr3 {
                 capacity: self.loss_budget_capacity,
             });
             self.loss_budget_epochs.clear();
+            self.loss_budget_compaction_needed = true;
         }
     }
 
@@ -1312,6 +1317,7 @@ impl Bbr3 {
         self.loss_budget_lost = 0;
         self.loss_budget_exempt_lost = 0;
         self.loss_budget_next_record_id = 0;
+        self.loss_budget_compaction_needed = false;
         self.loss_budget_raw_authority_generation = 0;
         self.undo_loss_budget_raw_authority_generation = 0;
         self.undo_loss_budget_had_open_predecessor = false;
@@ -1349,6 +1355,10 @@ impl Bbr3 {
     }
 
     fn maybe_compact_loss_budget_journal(&mut self) {
+        if !self.loss_budget_compaction_needed {
+            return;
+        }
+        self.loss_budget_compaction_needed = false;
         let Some(mut checkpoint) = self.loss_budget_checkpoint else {
             return;
         };
@@ -1486,6 +1496,7 @@ impl Bbr3 {
                 record.budget_consumed = true;
             }
         }
+        self.loss_budget_compaction_needed = true;
         if self.loss_budget_checkpoint.is_some() {
             self.loss_budget_epochs.push_back(epoch);
         }
@@ -1683,6 +1694,7 @@ impl Bbr3 {
         if replay {
             self.replay_loss_budget_journal();
         }
+        self.loss_budget_compaction_needed = true;
         self.maybe_compact_loss_budget_journal();
     }
 
@@ -1751,6 +1763,7 @@ impl Bbr3 {
         }
         self.ecn_congestion_in_round = false;
         self.recompute_open_loss_round();
+        self.loss_budget_compaction_needed = true;
         self.maybe_compact_loss_budget_journal();
     }
 
@@ -3615,6 +3628,7 @@ impl Controller for Bbr3 {
         // new pending sample, but ECN was already evaluated with the raw threshold.
         self.loss_budget_current_batch.clear();
         self.loss_budget_batch_raw_action_taken = false;
+        self.loss_budget_compaction_needed = true;
         self.maybe_compact_loss_budget_journal();
         self.compact_retired_packet_snapshots();
     }
@@ -3713,6 +3727,7 @@ impl Controller for Bbr3 {
         if matched {
             self.exempt_loss_budget_records(&acknowledged, LossBudgetExemption::Spurious);
             self.recompute_open_loss_round();
+            self.loss_budget_compaction_needed = true;
             self.maybe_compact_loss_budget_journal();
         }
     }
@@ -3749,6 +3764,7 @@ impl Controller for Bbr3 {
                 }
             }
             self.recompute_open_loss_round();
+            self.loss_budget_compaction_needed = true;
             self.maybe_compact_loss_budget_journal();
         }
 

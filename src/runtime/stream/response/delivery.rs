@@ -1457,6 +1457,15 @@ impl ResponseStreamBinding {
     /// Earliest immutable expiry of any ReinjectedData copy whose exact
     /// attachment remains in current Product scheduling membership.
     pub(in crate::runtime) fn earliest_reinjection_suppression_deadline(&self) -> Option<Instant> {
+        {
+            let flights = self
+                .flights
+                .lock()
+                .expect("server reliable stream flight lock");
+            if flights.reinjected_count() == 0 {
+                return None;
+            }
+        }
         let outputs = self
             .outputs
             .lock()
@@ -1468,9 +1477,14 @@ impl ResponseStreamBinding {
             .collect::<SmallVec<[_; 4]>>();
         drop(outputs);
         let now = Instant::now();
-        self.flights
+        let flights = self
+            .flights
             .lock()
-            .expect("server reliable stream flight lock")
+            .expect("server reliable stream flight lock");
+        if flights.reinjected_count() == 0 {
+            return None;
+        }
+        flights
             .values()
             .flat_map(|flights| flights.iter())
             .filter(|flight| {

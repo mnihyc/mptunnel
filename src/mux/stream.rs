@@ -104,6 +104,26 @@ impl ReliableSendStream {
     /// Assigned bytes absent from this cache have already received positive
     /// acknowledgment; a delayed negative proof must never resurrect them.
     pub(crate) fn retained_ranges_in_scope(&self, scope: OffsetRange) -> Vec<OffsetRange> {
+        if scope.start >= scope.end || self.reinjection_cache.is_empty() {
+            return Vec::new();
+        }
+        if let (Some((&first_start, _)), Some((&last_start, last_chunk))) = (
+            self.reinjection_cache.first_key_value(),
+            self.reinjection_cache.last_key_value(),
+        ) {
+            let last_end = last_start.saturating_add(last_chunk.payload.len() as u64);
+            // Chunks in `reinjection_cache` are non-overlapping, so total bytes equaling the
+            // outer span proves the entire retained region is one contiguous interval.
+            if last_end.saturating_sub(first_start) == self.reinjection_bytes as u64 {
+                let start = first_start.max(scope.start);
+                let end = last_end.min(scope.end);
+                return if start < end {
+                    vec![OffsetRange { start, end }]
+                } else {
+                    Vec::new()
+                };
+            }
+        }
         let mut retained: Vec<OffsetRange> = Vec::new();
         let Some(first) =
             first_overlapping_reinjection_chunk(&self.reinjection_cache, scope.start, scope.end)

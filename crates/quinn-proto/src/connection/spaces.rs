@@ -516,6 +516,14 @@ impl RetainedLosses {
         }
     }
 
+    pub(super) fn min_packet_number(&self) -> Option<u64> {
+        self.entries.keys().next().copied()
+    }
+
+    pub(super) fn max_packet_number(&self) -> Option<u64> {
+        self.entries.keys().next_back().copied()
+    }
+
     #[cfg(test)]
     pub(super) fn keys(&self) -> impl Iterator<Item = &u64> {
         self.entries.keys()
@@ -533,6 +541,7 @@ impl RetainedLosses {
         self.entries.get(packet_number)
     }
 
+    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -1037,7 +1046,7 @@ impl PendingAcks {
         // non-ACK-eliciting packets, then include an ACK to help the peer perform timely loss
         // detection even if they're not sending any ACK-eliciting packets themselves. Exact
         // threshold chosen somewhat arbitrarily.
-        const LAZY_ACK_THRESHOLD: u64 = 10;
+        const LAZY_ACK_THRESHOLD: u64 = 4;
         if self.non_ack_eliciting_since_last_ack_sent > LAZY_ACK_THRESHOLD {
             self.immediate_ack_required = true;
         }
@@ -1134,8 +1143,10 @@ impl PacketNumberFilter {
     }
 }
 
-/// Ensures we can always fit all our ACKs in a single minimum-MTU packet with room to spare
-const MAX_ACK_BLOCKS: usize = 64;
+/// Upper bound on retained disjoint ACK ranges. Large enough to cover high-BDP
+/// jitter/reordering without discarding received packets before they are ACKed;
+/// wire serialization stays bounded to the packet MTU via `Ack::encode_bounded`.
+const MAX_ACK_BLOCKS: usize = 512;
 
 #[cfg(test)]
 mod test {

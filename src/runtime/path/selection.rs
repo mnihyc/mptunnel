@@ -1021,6 +1021,29 @@ impl ClientPathContext {
         self.path_snapshot_for_carrier(instance.key, instance.path_instance_id)
     }
 
+    /// Arm the same peer clock used by request recovery before reobserving
+    /// it. A native TCP RTT can belong to a nearby terminating proxy.
+    pub(in crate::runtime) fn observe_tcp_assignment_clock(
+        &self,
+        instance: RelayPathInstance,
+    ) -> Option<(PathSnapshot, impl Future<Output = ()> + Send + 'static)> {
+        if instance.key.underlay != UnderlayProtocol::Tcp {
+            return None;
+        }
+        let path = self.tcp_path_spec(instance.key.index)?;
+        let health = self.state.health().lock().expect("client path health lock");
+        let record = health.path_record(instance.key)?;
+        if !record.accepts_product_commit(instance.path_instance_id) {
+            return None;
+        }
+        let changed = record.peer_timing.as_ref()?.reader().changed();
+        let observation = record.observation_at(Instant::now());
+        Some((
+            path_snapshot(path, instance.key.index, observation),
+            changed,
+        ))
+    }
+
     /// Timing belongs to the exact carrier, independently of a reliable-stream
     /// attachment. DATAGRAM owners must not fabricate a stream attachment ID.
     pub(in crate::runtime) fn path_snapshot_for_carrier(

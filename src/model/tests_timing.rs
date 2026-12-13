@@ -518,3 +518,38 @@ fn custody_holds_repair_only_for_exact_native_owners() {
         None
     );
 }
+
+#[test]
+fn request_clock_requires_the_tcp_floor_and_a_current_loss_observation() {
+    let first = Instant::now();
+    let tcp = |rtt: f64| {
+        let mut path = PathSnapshot::new(PathId(1), UnderlayProtocol::Tcp, rtt, 1.0);
+        path.set_timing(PathTiming::startup(rtt, rtt / 8.0));
+        path
+    };
+    let timing = |path| {
+        reliable_data_ack_gap_timing(Some(first), Some(UnderlayProtocol::Tcp), Some(path)).unwrap()
+    };
+    let early = timing(tcp(60.0));
+    assert_eq!(early.fallback_at, first + TCP_MIN_RETRANSMISSION_TIMEOUT);
+    assert!(early.at_tcp_fallback_floor(tcp(60.0)));
+    assert!(early.at_tcp_fallback_floor(tcp(120.0)));
+    assert!(
+        !early.at_tcp_fallback_floor(tcp(20.0)),
+        "a newly shorter loss clock must remain observable"
+    );
+    assert!(!timing(tcp(300.0)).at_tcp_fallback_floor(tcp(300.0)));
+    assert!(!early.at_tcp_fallback_floor(PathSnapshot::new(
+        PathId(1),
+        UnderlayProtocol::Udp,
+        60.0,
+        1.0
+    )));
+    assert!(
+        !ReliableDataAckGapTiming {
+            loss_at: None,
+            ..early
+        }
+        .at_tcp_fallback_floor(tcp(60.0))
+    );
+}

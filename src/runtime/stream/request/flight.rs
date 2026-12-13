@@ -313,6 +313,28 @@ impl RequestFlightLedger {
         })
     }
 
+    /// Only a single surviving Original with an already initialized clock.
+    /// A second assignment or any copy has independent service obligations.
+    pub(in crate::runtime) fn sole_original_clock(
+        &self,
+        retained: OffsetRange,
+    ) -> Option<(RelayPathInstance, ReliableDataAckGapTiming)> {
+        if self.flights.len() != 1 {
+            return None;
+        }
+        let (&start, entries) = self.flights.first_key_value()?;
+        let [flight] = entries.as_slice() else {
+            return None;
+        };
+        if start != retained.start
+            || flight.end != retained.end
+            || !flight.kind.is_original_transmission()
+        {
+            return None;
+        }
+        Some((flight.instance, flight.original_recovery_timing?))
+    }
+
     /// Exact accepted-copy service coverage at one caller-supplied observation.
     /// Expiry removes suppression, not the accepted target's flight ownership.
     pub(in crate::runtime) fn live_copy_coverage(

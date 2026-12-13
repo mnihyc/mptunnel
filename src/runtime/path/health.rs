@@ -417,10 +417,14 @@ impl ClientPathHealthRecord {
     }
 
     #[cfg(test)]
-    pub(in crate::runtime) fn set_peer_timing_for_test(&mut self, srtt_ms: f64, rttvar_ms: f64) {
-        self.peer_timing = Some(super::peer_round_trip::PeerRoundTrip::for_test(
-            srtt_ms, rttvar_ms,
-        ));
+    pub(in crate::runtime) fn set_peer_timing_for_test(
+        &mut self,
+        srtt_ms: f64,
+        rttvar_ms: f64,
+    ) -> Arc<super::peer_round_trip::PeerRoundTrip> {
+        let timing = super::peer_round_trip::PeerRoundTrip::for_test(srtt_ms, rttvar_ms);
+        self.peer_timing = Some(timing.clone());
+        timing
     }
 
     fn current_timing_scope(&self) -> Option<DirectionalServiceRateScope> {

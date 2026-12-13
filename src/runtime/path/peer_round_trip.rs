@@ -72,7 +72,7 @@ impl PeerRoundTripReader {
 
     /// Arm before inspecting the current sample. The consumer revalidates
     /// its own clock after arming and never inherits a timing value here.
-    pub(super) fn changed(&self) -> impl Future<Output = ()> + Send + 'static {
+    pub(super) fn changed(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
         let mut published = Box::pin(self.0.changed.clone().notified_owned());
         published.as_mut().enable();
         let boundary = self.0.last().and_then(|sample| {

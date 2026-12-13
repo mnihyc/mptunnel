@@ -167,6 +167,21 @@ pub(crate) struct ReliableDataAckGapTiming {
 }
 
 impl ReliableDataAckGapTiming {
+    /// No TCP timing projection, including the unknown-owner initial RTO,
+    /// can shorten this fallback. Preserve the earlier loss observation too:
+    /// an ACK arriving later may supply a missing-range report.
+    pub(crate) fn at_tcp_fallback_floor(self, owner: PathSnapshot) -> bool {
+        owner.underlay == UnderlayProtocol::Tcp
+            && self
+                .assignment_at
+                .checked_add(TCP_MIN_RETRANSMISSION_TIMEOUT)
+                == Some(self.fallback_at)
+            && reliable_data_ack_loss_delay(Some(UnderlayProtocol::Tcp), Some(owner))
+                .and_then(|delay| self.assignment_at.checked_add(delay))
+                .zip(self.loss_at)
+                .is_some_and(|(current, retained)| retained <= current)
+    }
+
     /// Selects the next evaluation epoch for the currently measured target.
     /// A target may race at the loss boundary only when its current completion
     /// projection beats the live owner's comparable projection. The fallback

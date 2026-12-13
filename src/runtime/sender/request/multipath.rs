@@ -2032,6 +2032,16 @@ impl RequestMultipathController {
             .original_owner_covers_in_view(range, owner, view)
     }
 
+    pub(super) fn sole_original_clock(
+        &self,
+        retained: OffsetRange,
+    ) -> Option<(
+        RelayPathInstance,
+        crate::model::timing::ReliableDataAckGapTiming,
+    )> {
+        self.request.flights.sole_original_clock(retained)
+    }
+
     pub(super) fn live_copy_coverage(
         &self,
         live_instances: &[RelayPathInstance],

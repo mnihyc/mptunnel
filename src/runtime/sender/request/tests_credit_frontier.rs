@@ -302,6 +302,148 @@ async fn check_request_covered_trigger(trigger: &str) {
     assert_eq!(shared.lock().send_stream.reinjection_bytes(), 4096);
 }
 
+#[tokio::test(start_paused = true)]
+async fn request_clock_immature_tcp_fallback_keeps_logical_and_owner_wakes() {
+    for trigger in [
+        "clock",
+        "source",
+        "membership",
+        "terminal",
+        "cancel",
+        "native",
+        "credit_head",
+    ] {
+        check_request_clock_trigger(trigger).await;
+    }
+}
+
+// Advancing the Tokio test clock beyond a std::time::Instant assignment
+// would make a later fixture's fresh deadline appear already elapsed.
+#[tokio::test(start_paused = true)]
+async fn request_clock_immature_tcp_fallback_keeps_its_original_deadline() {
+    check_request_clock_trigger("expiry").await;
+}
+
+async fn check_request_clock_trigger(trigger: &str) {
+    use crate::runtime::path::peer_round_trip::PeerRoundTripSource;
+    let context = client_test_context_with_paths(&[
+        "tcp://127.0.0.1:10441?initial-srtt-s=0.08&initial-rate-mbps=200",
+        "tcp://127.0.0.1:10442?initial-srtt-s=0.02&initial-rate-mbps=200",
+    ]);
+    let mut f = PreparedCompletionFixture::with_initial_credit(
+        context,
+        if trigger == "credit_head" { 4096 } else { 8192 },
+        4096,
+    );
+    let clock = f.context.health().lock().unwrap().tcp[0].set_peer_timing_for_test(80.0, 10.0);
+    let native = (trigger == "native").then(|| {
+        let (commitment, observer) = crate::runtime::path::native_commitment::tests::fixture();
+        f.target_receivers
+            .bind_native_commitment(commitment)
+            .unwrap();
+        observer
+    });
+    let shared = SharedRequestProduct::new(RequestProductState {
+        sender: f.sender,
+        sender_queue: f.queue,
+        send_stream: f.send_stream,
+        last_send_ack: f.ack,
+        remotes: f.remotes,
+        prepared: RequestPreparedSource::new(TrafficClass::Throughput, 4096),
+    });
+    let actor = shared.actor_lifetime();
+    let publish = |state: &mut RequestProductState, changed| {
+        crate::runtime::relay::control::publish_prepared_request_work(
+            state,
+            &shared,
+            &f.context,
+            TrafficClass::Throughput,
+            4096,
+            changed,
+        );
+    };
+    publish(&mut shared.lock(), true);
+    let work = loop {
+        let cmd = try_recv_reliable_path_command(&mut f.target_receivers).unwrap();
+        if let ReliablePathCommand::PreparedOriginal(work) = cmd {
+            break work;
+        }
+        f.target_receivers
+            .release_pending_command_bytes(reliable_path_command_pending_bytes(&cmd));
+    };
+    let ready = f
+        .target_receivers
+        .writer_ready_boundary(f.target.path_instance_id)
+        .unwrap();
+    let PreparedOriginalClaim::Blocked(mut wait) = work.try_claim(ready) else {
+        panic!("immature Original without a gap should be waiting");
+    };
+    // Target readiness and an unrelated model publication are both real
+    // changes. Neither advances an unreported TCP owner's fallback.
+    let sibling = f
+        .owner_receivers
+        .writer_ready_boundary(f.owner.path_instance_id)
+        .unwrap();
+    assert!(sibling.receipt().is_current());
+    assert!(f.context.mark_tcp_path_reserved_open_success_for_instance(
+        f.target.key.index,
+        f.target.path_instance_id,
+        Duration::from_millis(20)
+    ));
+    if trigger == "credit_head" {
+        assert!(
+            futures::poll!(&mut wait).is_ready(),
+            "credit-bound recovery keeps its full observation"
+        );
+        return;
+    }
+    assert!(
+        futures::poll!(&mut wait).is_pending(),
+        "unrelated physical service woke a premature request fallback"
+    );
+    match trigger {
+        "clock" => clock.record(
+            Duration::from_millis(20),
+            Instant::now(),
+            PeerRoundTripSource::Heartbeat,
+        ),
+        "source" => {
+            let mut p = shared.lock();
+            p.sender_queue.push_data(Bytes::from_static(b"x"));
+            publish(&mut p, true);
+        }
+        "membership" => {
+            let mut p = shared.lock();
+            drop(p.remotes.remove_path_instance(f.owner));
+            publish(&mut p, false);
+        }
+        "expiry" => {
+            let (_, timing) = shared
+                .lock()
+                .sender
+                .multipath
+                .sole_original_clock(OffsetRange {
+                    start: 0,
+                    end: 4096,
+                })
+                .expect("the existing assignment clock");
+            tokio::time::sleep_until(timing.fallback_at.into()).await;
+        }
+        "terminal" => drop(f.owner_receivers),
+        "cancel" => drop(actor),
+        "native" => native
+            .unwrap()
+            .publish(Err(quinn::SendStreamObservationError::ClosedStream)),
+        _ => unreachable!(),
+    }
+    assert!(
+        futures::poll!(&mut wait).is_ready(),
+        "{trigger} must release the wait"
+    );
+    assert!(ready.receipt().is_current());
+    assert_eq!(shared.lock().send_stream.reinjection_bytes(), 4096);
+}
+
 #[tokio::test]
 async fn request_credit_frontier_real_prepared_claim_preserves_original_and_copy_debt() {
     for quic in [false, true] {

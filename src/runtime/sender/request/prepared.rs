@@ -193,6 +193,62 @@ fn selected_commands(
     Some(output.commands().clone())
 }
 
+/// Narrow only the wait after a fully evaluated refusal. No positive
+/// selection or recovery decision survives the next writer turn.
+fn arm_recovery_change(
+    state: &RequestProductState,
+    context: &ClientPathContext,
+    recovery: &RequestPreparedRecoveryObservation,
+) -> Option<RequestPreparedWake> {
+    if recovery.covered_only {
+        return Some(arm_notify(state.prepared.work_changed.clone()));
+    }
+    let stream = &state.send_stream;
+    if recovery.candidate.is_some()
+        || state.prepared.request_lane != TrafficClass::Throughput
+        || !state.sender_queue.is_empty()
+        || state.last_send_ack.has_gaps()
+        || stream.next_offset() >= stream.peer_max_offset()
+    {
+        return None;
+    }
+    let due = recovery.next_deadline?;
+    let (owner, clock) =
+        state
+            .sender
+            .multipath
+            .sole_original_clock(crate::protocol::OffsetRange {
+                start: stream.data_ack_frontier(),
+                end: stream.next_offset(),
+            })?;
+    if due != clock.fallback_at || due <= Instant::now() {
+        return None;
+    }
+    // Neither another Ready writer nor a different path's metrics can
+    // authorize an unreported Throughput copy before this TCP deadline.
+    let path = state
+        .remotes
+        .paths
+        .iter()
+        .find(|path| path.instance() == owner)?;
+    let ReliablePathStreamOutput::Fixed(output) = &path.stream.output else {
+        return None;
+    };
+    let terminal = output.commands().terminal_signal();
+    let (snapshot, timing) = context.observe_tcp_assignment_clock(owner)?;
+    if terminal.cause().is_some() || !clock.at_tcp_fallback_floor(snapshot) {
+        return None;
+    }
+    let product = arm_notify(state.prepared.work_changed.clone());
+    Some(Box::pin(async move {
+        tokio::select! {
+            () = product => {}
+            () = timing => {}
+            _ = terminal.wait() => {}
+        }
+    }))
+}
+
 fn current_recovery(
     state: &mut RequestProductState,
     context: &ClientPathContext,
@@ -512,12 +568,11 @@ pub(in crate::runtime) fn claim_prepared_request_data(
         return PreparedOriginalClaim::CarrierFailed(RuntimeError::from(error));
     }
     let recovery = current_recovery(&mut state, context, lane, &inputs);
-    if recovery.covered_only && frame.is_none() {
-        // All source, ACK, flight and attachment changes are serialized by
-        // this owner. An unrelated writer or path sample cannot clear live
-        // copy coverage. Arm before releasing Product, keeping the original
-        // suppression expiry and this writer's own Native failure.
-        let changed = arm_notify(state.prepared.work_changed.clone());
+    if frame.is_none()
+        && let Some(changed) = arm_recovery_change(&state, context, &recovery)
+    {
+        // Arm before releasing Product. Keep the original deadline and
+        // invoking Native failure independent of the assignment owner.
         drop(state);
         return PreparedOriginalClaim::Blocked(prepared_wait_with_recovery_deadline(
             with_terminal(changed),

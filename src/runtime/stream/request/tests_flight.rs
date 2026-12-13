@@ -2065,3 +2065,32 @@ fn request_indexed_ack_release_matches_full_sweep_reference_through_fragment_col
         }
     }
 }
+
+#[test]
+fn request_clock_needs_one_observed_original_and_the_exact_surviving_interval() {
+    let owner = path(UnderlayProtocol::Tcp, 0, 1);
+    let sibling = path(UnderlayProtocol::Tcp, 1, 2);
+    let full = OffsetRange { start: 0, end: 64 };
+    let suffix = OffsetRange { start: 16, end: 64 };
+    let mut ledger = RequestFlightLedger::default();
+    ledger.record_original_frame_instance(owner, &data_frame(0, 64));
+    assert!(ledger.sole_original_clock(full).is_none());
+    let timing = ledger
+        .observe_original_recovery_timing_for_range(full, |_| None)
+        .unwrap();
+    assert_eq!(ledger.sole_original_clock(full), Some((owner, timing)));
+    assert!(ledger.sole_original_clock(suffix).is_none());
+    drop(ledger.release_normalized_acked_ranges(&[OffsetRange { start: 0, end: 16 }]));
+    assert_eq!(ledger.sole_original_clock(suffix), Some((owner, timing)));
+    assert!(ledger.sole_original_clock(full).is_none());
+    let mut copied = ledger.clone();
+    copied.record_reinjection_frame_instance(sibling, &data_frame(16, 48));
+    assert!(copied.sole_original_clock(suffix).is_none());
+    ledger.record_original_frame_instance(owner, &data_frame(64, 16));
+    assert!(ledger.sole_original_clock(suffix).is_none());
+    assert!(
+        ledger
+            .sole_original_clock(OffsetRange { start: 16, end: 80 })
+            .is_none()
+    );
+}

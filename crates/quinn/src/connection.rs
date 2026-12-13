@@ -969,12 +969,12 @@ impl Connection {
 
     /// Set the transmission priority of an existing send stream by identity.
     ///
-    /// This is equivalent to [`SendStream::set_priority`], but remains usable
-    /// by protocol adapters that retain the stream identity while wrapping the
-    /// concrete [`SendStream`].
+    /// Protocol adapters can learn a stream's identity only after queuing
+    /// initial headers. Include those bytes at the next scheduling decision,
+    /// preserving packetized data and any interrupted non-fair turn.
     pub fn set_stream_priority(&self, stream: StreamId, priority: i32) -> Result<(), ClosedStream> {
         let mut conn = self.0.state.lock("set_stream_priority");
-        conn.inner.send_stream(stream).set_priority(priority)?;
+        conn.inner.send_stream(stream).reprioritize(priority)?;
         Ok(())
     }
 

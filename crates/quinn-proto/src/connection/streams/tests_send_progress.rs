@@ -208,3 +208,110 @@ fn delivery_progress_follows_the_contiguous_acknowledged_prefix() {
     assert_eq!(prefix.acked_at, Some(repaired));
     assert_eq!(prefix.lost_at, Some(lost));
 }
+
+#[test]
+fn queued_priority_headers_get_the_next_fair_turn_after_promotion() {
+    let (mut state, active, header) = fixture(8192);
+    with_sender(&mut state, active, |send| {
+        send.set_priority(1).unwrap();
+        send.write(&[1; 4096]).unwrap();
+    });
+    with_sender(&mut state, header, |send| {
+        // The HTTP adapter writes HEADERS before returning its request ID.
+        send.write(&[2; 128]).unwrap();
+        send.reprioritize(1).unwrap();
+        assert_eq!(send.priority().unwrap(), 1);
+    });
+    let mut packet = Vec::new();
+    let first = state.write_stream_frames(&mut packet, 256, true);
+    assert_eq!(first[0].id, active);
+    assert_eq!(snapshot(&mut state, header).first_unpacketized, 0);
+    packet.clear();
+    let second = state.write_stream_frames(&mut packet, 256, true);
+    assert_eq!(
+        second[0].id, header,
+        "old queued priority stranded the promoted headers"
+    );
+    assert_eq!(snapshot(&mut state, header).first_unpacketized, 128);
+    assert!(snapshot(&mut state, active).first_unpacketized < 4096);
+}
+
+#[test]
+fn queued_priority_demotes_without_changing_age_or_duplicating_work() {
+    let (mut state, first, second) = fixture(4096);
+    with_sender(&mut state, first, |s| {
+        s.set_priority(2).unwrap();
+        s.write(&[1; 256]).unwrap();
+    });
+    with_sender(&mut state, second, |s| {
+        s.write(&[2; 256]).unwrap();
+    });
+    with_sender(&mut state, first, |s| {
+        s.reprioritize(-1).unwrap();
+        s.reprioritize(0).unwrap();
+        s.reprioritize(0).unwrap();
+    });
+    assert_eq!(state.pending.len(), 2);
+    let mut buf = Vec::new();
+    let batch = state.write_stream_frames(&mut buf, 1024, true);
+    assert_eq!(batch.len(), 2);
+    assert_eq!((batch[0].id, batch[1].id), (first, second));
+    assert_eq!(state.pending.len(), 0);
+    with_sender(&mut state, first, |s| {
+        s.reprioritize(1).unwrap();
+    });
+    assert_eq!(
+        state.pending.len(),
+        0,
+        "an idle stream has no work to insert"
+    );
+}
+
+#[test]
+fn queued_priority_changes_include_pending_fin_and_do_not_revive_a_reset() {
+    for reset in [false, true] {
+        let (mut state, a, b) = fixture(4096);
+        with_sender(&mut state, a, |s| {
+            s.set_priority(1).unwrap();
+            s.write(&[1; 1024]).unwrap();
+            s.reprioritize(-1).unwrap();
+            if reset {
+                s.reset(0u32.into()).unwrap();
+            }
+        });
+        with_sender(&mut state, b, |s| {
+            s.finish().unwrap();
+            s.reprioritize(0).unwrap();
+        });
+        let mut buf = Vec::new();
+        let served = state.write_stream_frames(&mut buf, 2048, true);
+        assert_eq!(served[0].id, b);
+        assert!(served[0].fin);
+        assert_eq!(served.len(), if reset { 1 } else { 2 });
+        assert_eq!(state.pending.len(), 0);
+    }
+}
+
+#[test]
+fn queued_priority_preserves_an_interrupted_nonfair_turn() {
+    let (mut state, first, second) = fixture(4096);
+    with_sender(&mut state, first, |s| {
+        s.write(&[1; 1024]).unwrap();
+    });
+    let mut buf = Vec::new();
+    let prefix = state.write_stream_frames(&mut buf, 256, false);
+    assert_eq!(prefix[0].id, first);
+    with_sender(&mut state, first, |s| {
+        s.reprioritize(-1).unwrap();
+    });
+    with_sender(&mut state, second, |s| {
+        s.write(&[2; 128]).unwrap();
+        s.reprioritize(1).unwrap();
+    });
+    assert_eq!(state.pending.len(), 2);
+    buf.clear();
+    let batch = state.write_stream_frames(&mut buf, 2048, false);
+    assert_eq!(batch.len(), 2);
+    assert_eq!((batch[0].id, batch[1].id), (first, second));
+    assert_eq!(state.pending.len(), 0);
+}

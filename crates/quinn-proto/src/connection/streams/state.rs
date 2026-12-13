@@ -566,6 +566,8 @@ impl StreamsState {
         fair: bool,
     ) -> StreamMetaVec {
         let mut stream_frames = StreamMetaVec::new();
+        self.pending
+            .refresh_priorities(|id| self.send.get(&id)?.as_ref().map(|stream| stream.priority));
         while buf.len() + frame::Stream::SIZE_BOUND < max_buf_size {
             if max_buf_size
                 .checked_sub(buf.len() + frame::Stream::SIZE_BOUND)

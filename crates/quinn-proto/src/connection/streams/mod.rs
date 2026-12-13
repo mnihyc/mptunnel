@@ -423,6 +423,22 @@ impl<'a> SendStream<'a> {
     /// # Panics
     /// - when applied to a receive stream
     pub fn set_priority(&mut self, priority: i32) -> Result<(), ClosedStream> {
+        self.update_priority(priority).map(|_| ())
+    }
+
+    /// Apply a priority change to queued data at the next scheduling decision.
+    ///
+    /// HTTP/3 can queue request headers before its caller learns the stream ID.
+    /// Waiting for one turn at the initial priority can strand that first frame
+    /// behind a continuously backlogged higher-priority stream.
+    pub fn reprioritize(&mut self, priority: i32) -> Result<(), ClosedStream> {
+        if self.update_priority(priority)? {
+            self.state.pending.priorities_changed = true;
+        }
+        Ok(())
+    }
+
+    fn update_priority(&mut self, priority: i32) -> Result<bool, ClosedStream> {
         let max_send_data = self.state.max_send_data(self.id);
         let stream = self
             .state
@@ -432,7 +448,7 @@ impl<'a> SendStream<'a> {
             .ok_or(ClosedStream { _private: () })?;
 
         stream.priority = priority;
-        Ok(())
+        Ok(stream.is_pending())
     }
 
     /// Get the priority of a stream
@@ -453,6 +469,8 @@ impl<'a> SendStream<'a> {
 /// A queue of streams with pending outgoing data, sorted by priority
 struct PendingStreamsQueue {
     streams: BinaryHeap<PendingStream>,
+    /// Coalesce changes made between packetization turns.
+    priorities_changed: bool,
     /// The next stream to write out. This is `Some` when `TransportConfig::send_fairness(false)` and writing a stream is
     /// interrupted while the stream still has some pending data. See `reinsert_pending()`.
     next: Option<PendingStream>,
@@ -465,6 +483,7 @@ impl PendingStreamsQueue {
     fn new() -> Self {
         Self {
             streams: BinaryHeap::new(),
+            priorities_changed: false,
             next: None,
             recency: u64::MAX,
         }
@@ -499,11 +518,29 @@ impl PendingStreamsQueue {
         });
     }
 
+    fn refresh_priorities(&mut self, current: impl Fn(StreamId) -> Option<i32>) {
+        if !self.priorities_changed {
+            return;
+        }
+        // Rebuild once for the whole burst, reusing the heap's storage.
+        // The queue owns recency. Each live send stream owns priority.
+        // Leave an interrupted non-fair turn in its separate next slot.
+        let mut queued = std::mem::take(&mut self.streams).into_vec();
+        for entry in &mut queued {
+            if let Some(priority) = current(entry.id) {
+                entry.priority = priority;
+            }
+        }
+        self.streams = queued.into();
+        self.priorities_changed = false;
+    }
+
     fn pop(&mut self) -> Option<PendingStream> {
         self.next.take().or_else(|| self.streams.pop())
     }
 
     fn clear(&mut self) {
+        self.priorities_changed = false;
         self.next = None;
         self.streams.clear();
     }

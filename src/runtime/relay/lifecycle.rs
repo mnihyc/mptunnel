@@ -1116,6 +1116,12 @@ fn reliable_relay_additional_path_open_candidates(
     lane: TrafficClass,
     payload_bytes: usize,
 ) -> Vec<RelayPathKey> {
+    // Each configured key can be attached only once. When all expanded
+    // TCP members and QUIC paths are present the key filter below must
+    // reject every ranking. Detach makes the next call eligible again.
+    if remotes.accepted_path_count() == context.tcp_paths.len() + context.udp_paths.len() {
+        return Vec::new();
+    }
     // Admission gives unproven OriginalData only to an idle carrier. Offer the
     // same candidates first here; otherwise the one-shot opener can attach an
     // occupied measured path that startup policy must immediately reject.

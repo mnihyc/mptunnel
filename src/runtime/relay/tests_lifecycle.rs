@@ -1011,6 +1011,74 @@ fn pending_fin_waits_for_the_ordered_sender_queue() {
     assert!(!reliable_relay_can_send_pending_fin(false, true));
 }
 
+#[tokio::test]
+async fn bulk_discovery_rechecks_a_vacated_pool_member_after_full_attachment() {
+    let context = ClientPathContext::new(
+        [
+            "tcp://127.0.0.1:10908?max-tcp-carriers=2",
+            "quic://127.0.0.1:10909",
+        ]
+        .into_iter()
+        .map(|p| p.parse::<PathSpec>().unwrap())
+        .collect(),
+        ClientSecurityConfig::for_test(
+            SharedSecret::new(b"0123456789abcdef0123456789abcdef".to_vec()).unwrap(),
+        ),
+        ResourceLimits::default(),
+    )
+    .unwrap();
+    let tcp0 = relay_key(UnderlayProtocol::Tcp, 0);
+    let tcp1 = relay_key(UnderlayProtocol::Tcp, 1);
+    let quic = relay_key(UnderlayProtocol::Udp, 0);
+    let mut receivers = Vec::new();
+    let mut member = |key: RelayPathKey| {
+        let (tx, rx) = reliable_path_command_channels(1);
+        receivers.push(rx);
+        OpenedRemoteStream::pending(
+            test_stream(
+                StreamId(4),
+                key.underlay,
+                key.index,
+                tx,
+                TrafficClass::Latency,
+            ),
+            key.index,
+        )
+    };
+    let (mut remotes, _input) = ReliableRelayRemoteSet::new(member(tcp0), 8);
+    let candidates = |remotes: &ReliableRelayRemoteSet| {
+        reliable_relay_additional_path_open_candidates(
+            &context,
+            remotes,
+            TrafficClass::Throughput,
+            crate::model::capacity::PATH_OPEN_SCORE_BYTES,
+        )
+    };
+    assert_eq!(
+        remotes.attach_candidate(member(quic)),
+        ReliableRelayAttachOutcome::Attached
+    );
+    assert_eq!(candidates(&remotes), [tcp1]);
+    assert_eq!(
+        remotes.attach_candidate(member(tcp1)),
+        ReliableRelayAttachOutcome::Attached
+    );
+    assert_eq!(
+        remotes.attach_candidate(member(tcp1)),
+        ReliableRelayAttachOutcome::RejectedDuplicate
+    );
+    assert!(candidates(&remotes).is_empty());
+    let old = remotes.path_instance_for_key(tcp1).unwrap();
+    drop(remotes.remove_path_instance(old).unwrap());
+    assert_eq!(candidates(&remotes), [tcp1]);
+    assert_eq!(
+        remotes.attach_candidate(member(tcp1)),
+        ReliableRelayAttachOutcome::Attached
+    );
+    assert_ne!(remotes.path_instance_for_key(tcp1), Some(old));
+    assert!(candidates(&remotes).is_empty());
+}
+
 #[test]
 fn bulk_path_opens_do_not_serialize_tcp_and_quic() {
     let candidates = vec![

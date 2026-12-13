@@ -12,7 +12,7 @@ use crate::protocol::codec::{
     encode_frame_into,
 };
 use crate::protocol::{Frame, UnderlayProtocol};
-use bytes::BytesMut;
+use bytes::{Buf, Bytes, BytesMut};
 use hmac::{Hmac, KeyInit, Mac};
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -50,6 +50,8 @@ const TCP_NOISE_MIN_PADDING: usize = 8;
 const TCP_NOISE_MAX_PADDING: usize = 63;
 const TCP_NOISE_EPHEMERAL_LEN: usize = 32;
 const TCP_NOISE_MASKED_LENGTH_LEN: usize = 2;
+const TCP_NOISE_WIRE_READ_BUF_BYTES: usize = 256 * 1024;
+const TCP_NOISE_PLAINTEXT_SLAB_BYTES: usize = 65_536 + 512;
 const TCP_NOISE_CLIENT_HELLO_VERSION: u8 = 1;
 const TCP_NOISE_CLIENT_HELLO_HEADER_LEN: usize = 1 + 8 + 16;
 #[cfg(not(test))]
@@ -853,10 +855,16 @@ enum NoiseServerHandshakeFailure {
 
 struct NoiseReadState {
     nonce: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
     length_key: [u8; 32],
+    header_mac: HmacSha256,
+    wire_buf: Vec<u8>,
+    wire_pos: usize,
+    wire_len: usize,
     ciphertext: Vec<u8>,
     plaintext: Vec<u8>,
     plaintext_offset: usize,
+    plaintext_buf: BytesMut,
     poisoned: bool,
     #[cfg(test)]
     direct_record_count: usize,
@@ -876,12 +884,20 @@ struct NoiseReadState {
 
 impl NoiseReadState {
     fn new(length_key: [u8; 32]) -> Self {
+        let mut header_mac = <HmacSha256 as KeyInit>::new_from_slice(&length_key)
+            .expect("HMAC accepts arbitrary-length keys");
+        header_mac.update(b"mptunnel noise record header v1");
         Self {
             nonce: 0,
             length_key,
+            header_mac,
+            wire_buf: Vec::new(),
+            wire_pos: 0,
+            wire_len: 0,
             ciphertext: Vec::new(),
             plaintext: Vec::new(),
             plaintext_offset: 0,
+            plaintext_buf: BytesMut::new(),
             poisoned: false,
             #[cfg(test)]
             direct_record_count: 0,
@@ -903,16 +919,22 @@ impl NoiseReadState {
 
 struct NoiseWriteState {
     nonce: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
     length_key: [u8; 32],
+    header_mac: HmacSha256,
     wire: Vec<u8>,
     poisoned: bool,
 }
 
 impl NoiseWriteState {
     fn new(length_key: [u8; 32]) -> Self {
+        let mut header_mac = <HmacSha256 as KeyInit>::new_from_slice(&length_key)
+            .expect("HMAC accepts arbitrary-length keys");
+        header_mac.update(b"mptunnel noise record header v1");
         Self {
             nonce: 0,
             length_key,
+            header_mac,
             wire: Vec::new(),
             poisoned: false,
         }
@@ -939,15 +961,83 @@ enum NoiseServerStreamAdmission<S> {
     Rejected(RejectedEncryptedStream<S>),
 }
 
+enum NoiseReadHalf<S> {
+    Split(ReadHalf<CountingIo<S>>),
+    OwnedTcp(tokio::net::tcp::OwnedReadHalf),
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for NoiseReadHalf<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Split(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::OwnedTcp(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+enum NoiseWriteHalf<S> {
+    Split(WriteHalf<CountingIo<S>>),
+    OwnedTcp(CountingIo<tokio::net::tcp::OwnedWriteHalf>),
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for NoiseWriteHalf<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<Result<usize, io::Error>> {
+        match self.get_mut() {
+            Self::Split(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::OwnedTcp(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+        match self.get_mut() {
+            Self::Split(stream) => Pin::new(stream).poll_flush(cx),
+            Self::OwnedTcp(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+        match self.get_mut() {
+            Self::Split(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::OwnedTcp(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Split(stream) => stream.is_write_vectored(),
+            Self::OwnedTcp(stream) => stream.is_write_vectored(),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<Result<usize, io::Error>> {
+        match self.get_mut() {
+            Self::Split(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+            Self::OwnedTcp(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+        }
+    }
+}
+
 struct NoiseFramedReader<S> {
-    stream: ReadHalf<CountingIo<S>>,
+    stream: NoiseReadHalf<S>,
     transport: Arc<RwLock<StatelessTransportState>>,
     read: NoiseReadState,
     limits: CodecLimits,
 }
 
 struct NoiseFramedWriter<S> {
-    stream: WriteHalf<CountingIo<S>>,
+    stream: NoiseWriteHalf<S>,
     transport: Arc<RwLock<StatelessTransportState>>,
     write: NoiseWriteState,
     limits: CodecLimits,
@@ -1117,13 +1207,52 @@ where
         let (reader, writer) = tokio::io::split(self.stream);
         Ok((
             NoiseFramedReader {
-                stream: reader,
+                stream: NoiseReadHalf::Split(reader),
                 transport: self.transport.clone(),
                 read: self.read,
                 limits: self.limits,
             },
             NoiseFramedWriter {
-                stream: writer,
+                stream: NoiseWriteHalf::Split(writer),
+                transport: self.transport,
+                write: self.write,
+                limits: self.limits,
+                wire_bytes: self.wire_bytes,
+                wire_baseline: baseline,
+                encode_buffer: Vec::new(),
+            },
+        ))
+    }
+}
+
+impl NoiseFramedStream<tokio::net::TcpStream> {
+    fn split_tcp(
+        self,
+    ) -> Result<
+        (
+            NoiseFramedReader<tokio::net::TcpStream>,
+            NoiseFramedWriter<tokio::net::TcpStream>,
+        ),
+        EncryptedFramedTransportError,
+    > {
+        if self.read.poisoned {
+            return Err(EncryptedFramedTransportError::ReadStatePoisoned);
+        }
+        if self.write.poisoned {
+            return Err(EncryptedFramedTransportError::WriteStatePoisoned);
+        }
+        let baseline = self.wire_bytes.load();
+        let (tcp_read, tcp_write) = self.stream.inner.into_split();
+        let counting_write = CountingIo::new(tcp_write, self.stream.written);
+        Ok((
+            NoiseFramedReader {
+                stream: NoiseReadHalf::OwnedTcp(tcp_read),
+                transport: self.transport.clone(),
+                read: self.read,
+                limits: self.limits,
+            },
+            NoiseFramedWriter {
+                stream: NoiseWriteHalf::OwnedTcp(counting_write),
                 transport: self.transport,
                 write: self.write,
                 limits: self.limits,
@@ -1391,6 +1520,35 @@ where
     }
 }
 
+impl EncryptedFramedStream<tokio::net::TcpStream> {
+    /// Splits a TCP carrier using lock-free owned TCP halves for Noise
+    /// (avoiding `tokio::io::split` BiLock contention between reader and writer).
+    pub fn split_tcp(
+        self,
+    ) -> Result<EncryptedFramedSplit<tokio::net::TcpStream>, EncryptedFramedTransportError> {
+        let (reader, writer) = match self.inner {
+            EncryptedFramedStreamInner::Tls(stream) => {
+                let (reader, writer) = stream.split();
+                (
+                    EncryptedFramedReaderInner::Tls(reader),
+                    EncryptedFramedWriterInner::Tls(writer),
+                )
+            }
+            EncryptedFramedStreamInner::Noise(stream) => {
+                let (reader, writer) = stream.split_tcp()?;
+                (
+                    EncryptedFramedReaderInner::Noise(reader),
+                    EncryptedFramedWriterInner::Noise(writer),
+                )
+            }
+        };
+        Ok((
+            EncryptedFramedReader { inner: reader },
+            EncryptedFramedWriter { inner: writer },
+        ))
+    }
+}
+
 impl<S> EncryptedFramedReader<S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1464,6 +1622,124 @@ fn keyed_digest(secret: &[u8], label: &[u8], context: &[u8]) -> [u8; 32] {
 fn masked_length(secret: &[u8], label: &[u8], context: &[u8], length: u16) -> u16 {
     let digest = keyed_digest(secret, label, context);
     length ^ u16::from_be_bytes([digest[0], digest[1]])
+}
+
+#[inline]
+fn masked_length_with_mac(base_mac: &HmacSha256, nonce: u64, length: u16) -> u16 {
+    let mut mac = base_mac.clone();
+    mac.update(&nonce.to_be_bytes());
+    let digest = mac.finalize().into_bytes();
+    length ^ u16::from_be_bytes([digest[0], digest[1]])
+}
+
+async fn ensure_noise_wire_bytes<R>(
+    stream: &mut R,
+    state: &mut NoiseReadState,
+    needed: usize,
+) -> Result<(), EncryptedFramedTransportError>
+where
+    R: AsyncRead + Unpin,
+{
+    if state.wire_len - state.wire_pos >= needed {
+        return Ok(());
+    }
+    if state.wire_pos == state.wire_len {
+        state.wire_pos = 0;
+        state.wire_len = 0;
+    }
+    if state.wire_buf.len() < needed {
+        state
+            .wire_buf
+            .resize(needed.max(TCP_NOISE_WIRE_READ_BUF_BYTES), 0);
+    }
+    if state.wire_buf.len() - state.wire_pos < needed {
+        let remaining = state.wire_len - state.wire_pos;
+        if remaining > 0 {
+            state.wire_buf.copy_within(state.wire_pos..state.wire_len, 0);
+        }
+        state.wire_pos = 0;
+        state.wire_len = remaining;
+    }
+    while state.wire_len - state.wire_pos < needed {
+        let read_n = stream.read(&mut state.wire_buf[state.wire_len..]).await?;
+        if read_n == 0 {
+            return Err(EncryptedFramedTransportError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "early eof",
+            )));
+        }
+        state.wire_len += read_n;
+    }
+    Ok(())
+}
+
+async fn read_one_noise_record_into_bytes_mut<R>(
+    stream: &mut R,
+    transport: &RwLock<StatelessTransportState>,
+    state: &mut NoiseReadState,
+    target_frame_len: Option<usize>,
+) -> Result<(), EncryptedFramedTransportError>
+where
+    R: AsyncRead + Unpin,
+{
+    if state.poisoned {
+        return Err(EncryptedFramedTransportError::ReadStatePoisoned);
+    }
+    state.poisoned = true;
+    let nonce = state.nonce;
+    let next_nonce = nonce
+        .checked_add(1)
+        .ok_or(EncryptedFramedTransportError::NoiseNonceExhausted)?;
+    ensure_noise_wire_bytes(stream, state, TCP_NOISE_MASKED_LENGTH_LEN).await?;
+    let encoded_len = u16::from_be_bytes([
+        state.wire_buf[state.wire_pos],
+        state.wire_buf[state.wire_pos + 1],
+    ]);
+    state.wire_pos += TCP_NOISE_MASKED_LENGTH_LEN;
+    let ciphertext_len = usize::from(masked_length_with_mac(
+        &state.header_mac,
+        nonce,
+        encoded_len,
+    ));
+    if !((TCP_NOISE_TAG_LEN + 1)..=TCP_NOISE_MAX_CIPHERTEXT).contains(&ciphertext_len) {
+        return Err(EncryptedFramedTransportError::InvalidNoiseRecordLength(
+            ciphertext_len,
+        ));
+    }
+    ensure_noise_wire_bytes(stream, state, ciphertext_len).await?;
+    let ct_start = state.wire_pos;
+    let ct_end = ct_start + ciphertext_len;
+    state.wire_pos = ct_end;
+
+    let old_len = state.plaintext_buf.len();
+    let min_reserve = match target_frame_len {
+        Some(frame_len) => frame_len
+            .saturating_sub(old_len)
+            .saturating_add(TCP_NOISE_TAG_LEN)
+            .max(ciphertext_len),
+        None if old_len == 0 && ciphertext_len >= 60 * 1024 => {
+            TCP_NOISE_PLAINTEXT_SLAB_BYTES.max(ciphertext_len)
+        }
+        None => ciphertext_len,
+    };
+    state.plaintext_buf.reserve(min_reserve);
+    state.plaintext_buf.resize(old_len + ciphertext_len, 0);
+    let plaintext_len = match read_noise_message(
+        transport,
+        nonce,
+        &state.wire_buf[ct_start..ct_end],
+        &mut state.plaintext_buf[old_len..old_len + ciphertext_len],
+    ) {
+        Ok(len) => len,
+        Err(err) => {
+            state.plaintext_buf.truncate(old_len);
+            return Err(err);
+        }
+    };
+    state.plaintext_buf.truncate(old_len + plaintext_len);
+    state.nonce = next_nonce;
+    state.poisoned = false;
+    Ok(())
 }
 
 fn random_handshake_padding() -> Result<Vec<u8>, EncryptedFramedTransportError> {
@@ -1833,6 +2109,15 @@ where
     }
     let mut output_offset = 0;
     while output_offset < output.len() {
+        if state.plaintext_buf.has_remaining() {
+            let available = state.plaintext_buf.len();
+            let copied = available.min(output.len() - output_offset);
+            output[output_offset..output_offset + copied]
+                .copy_from_slice(&state.plaintext_buf[..copied]);
+            state.plaintext_buf.advance(copied);
+            output_offset += copied;
+            continue;
+        }
         if state.plaintext_offset < state.plaintext.len() {
             let available = state.plaintext.len() - state.plaintext_offset;
             let copied = available.min(output.len() - output_offset);
@@ -1853,13 +2138,22 @@ where
         let next_nonce = nonce
             .checked_add(1)
             .ok_or(EncryptedFramedTransportError::NoiseNonceExhausted)?;
-        let mut encoded_len = [0u8; TCP_NOISE_MASKED_LENGTH_LEN];
-        stream.read_exact(&mut encoded_len).await?;
-        let encoded_len = u16::from_be_bytes(encoded_len);
-        let ciphertext_len = usize::from(masked_length(
-            &state.length_key,
-            b"mptunnel noise record header v1",
-            &nonce.to_be_bytes(),
+        let encoded_len = if TRACK_METRICS {
+            let mut raw = [0u8; TCP_NOISE_MASKED_LENGTH_LEN];
+            stream.read_exact(&mut raw).await?;
+            u16::from_be_bytes(raw)
+        } else {
+            ensure_noise_wire_bytes(stream, state, TCP_NOISE_MASKED_LENGTH_LEN).await?;
+            let raw = u16::from_be_bytes([
+                state.wire_buf[state.wire_pos],
+                state.wire_buf[state.wire_pos + 1],
+            ]);
+            state.wire_pos += TCP_NOISE_MASKED_LENGTH_LEN;
+            raw
+        };
+        let ciphertext_len = usize::from(masked_length_with_mac(
+            &state.header_mac,
+            nonce,
             encoded_len,
         ));
         if !((TCP_NOISE_TAG_LEN + 1)..=TCP_NOISE_MAX_CIPHERTEXT).contains(&ciphertext_len) {
@@ -1867,30 +2161,39 @@ where
                 ciphertext_len,
             ));
         }
-        if state.ciphertext.len() < ciphertext_len {
-            state.ciphertext.resize(ciphertext_len, 0);
-        }
-        #[cfg(test)]
-        if TRACK_METRICS {
-            state.peak_ciphertext_capacity = state
-                .peak_ciphertext_capacity
-                .max(state.ciphertext.capacity());
-        }
-        stream
-            .read_exact(&mut state.ciphertext[..ciphertext_len])
-            .await?;
+        let ct_from_wire = !TRACK_METRICS;
+        let ct_start = if ct_from_wire {
+            ensure_noise_wire_bytes(stream, state, ciphertext_len).await?;
+            let start = state.wire_pos;
+            state.wire_pos += ciphertext_len;
+            start
+        } else {
+            if state.ciphertext.len() < ciphertext_len {
+                state.ciphertext.resize(ciphertext_len, 0);
+            }
+            #[cfg(test)]
+            if TRACK_METRICS {
+                state.peak_ciphertext_capacity = state
+                    .peak_ciphertext_capacity
+                    .max(state.ciphertext.capacity());
+            }
+            stream
+                .read_exact(&mut state.ciphertext[..ciphertext_len])
+                .await?;
+            0
+        };
+        let ciphertext_slice = if ct_from_wire {
+            &state.wire_buf[ct_start..ct_start + ciphertext_len]
+        } else {
+            &state.ciphertext[..ciphertext_len]
+        };
         let output_remaining = output.len() - output_offset;
         if DIRECT_RECORDS && ciphertext_len <= output_remaining {
-            // Snow's ring resolver decrypts in place when the output can hold
-            // the full ciphertext. The extra tag-sized tail is overwritten by
-            // subsequent plaintext; a final/boundary record falls back to the
-            // reusable scratch buffer. If authentication fails, these bytes
-            // remain private to this temporary frame buffer.
             let direct_end = output_offset + ciphertext_len;
             let plaintext_len = read_noise_message(
                 transport,
                 nonce,
-                &state.ciphertext[..ciphertext_len],
+                ciphertext_slice,
                 &mut output[output_offset..direct_end],
             )?;
             output_offset += plaintext_len;
@@ -1912,7 +2215,7 @@ where
             let plaintext_len = read_noise_message(
                 transport,
                 nonce,
-                &state.ciphertext[..ciphertext_len],
+                ciphertext_slice,
                 &mut state.plaintext,
             )?;
             state.plaintext.truncate(plaintext_len);
@@ -1962,12 +2265,7 @@ where
         let record_end = record_start + TCP_NOISE_MASKED_LENGTH_LEN + ciphertext_len;
         let ciphertext_len = u16::try_from(ciphertext_len)
             .map_err(|_| EncryptedFramedTransportError::InvalidNoiseRecordLength(ciphertext_len))?;
-        let encoded_len = masked_length(
-            &state.length_key,
-            b"mptunnel noise record header v1",
-            &nonce.to_be_bytes(),
-            ciphertext_len,
-        );
+        let encoded_len = masked_length_with_mac(&state.header_mac, nonce, ciphertext_len);
         state.wire[record_start..record_start + TCP_NOISE_MASKED_LENGTH_LEN]
             .copy_from_slice(&encoded_len.to_be_bytes());
         active_len = record_end;
@@ -2001,6 +2299,38 @@ where
 {
     #[cfg(feature = "lab-diagnostics")]
     let total_started = std::time::Instant::now();
+    if DIRECT_BODY_RECORDS && !TRACK_METRICS && read.plaintext_offset == read.plaintext.len() {
+        while read.plaintext_buf.len() < FRAME_HEADER_LEN {
+            read_one_noise_record_into_bytes_mut(stream, transport, read, None).await?;
+        }
+        let header: [u8; FRAME_HEADER_LEN] = read.plaintext_buf[..FRAME_HEADER_LEN]
+            .try_into()
+            .expect("header slice length");
+        let payload_len = decode_payload_len_from_header(&header, limits)?;
+        let frame_len = FRAME_HEADER_LEN
+            .checked_add(payload_len)
+            .ok_or(EncryptedFramedTransportError::LengthOverflow)?;
+        while read.plaintext_buf.len() < frame_len {
+            read_one_noise_record_into_bytes_mut(stream, transport, read, Some(frame_len)).await?;
+        }
+        let frame_bytes = if frame_len <= 2048
+            && (read.plaintext_buf.len() > frame_len || read.plaintext_buf.capacity() > 8192)
+        {
+            let bytes = Bytes::copy_from_slice(&read.plaintext_buf[..frame_len]);
+            read.plaintext_buf.advance(frame_len);
+            bytes
+        } else {
+            read.plaintext_buf.split_to(frame_len).freeze()
+        };
+        let frame = decode_frame_bytes(frame_bytes, limits)?;
+        #[cfg(feature = "lab-diagnostics")]
+        lab_perf_record(
+            "transport.tcp.noise_read_frame_total",
+            total_started.elapsed(),
+            frame_len,
+        );
+        return Ok(frame);
+    }
     let mut header = [0u8; FRAME_HEADER_LEN];
     read_noise_exact_mode::<false, TRACK_METRICS, R>(stream, transport, read, &mut header).await?;
     let payload_len = decode_payload_len_from_header(&header, limits)?;

@@ -254,7 +254,7 @@ pub(in crate::runtime) async fn connect_client_tcp_carrier(
             metrics.begin_epoch();
         }
 
-        let (reader, writer) = framed.split()?;
+        let (reader, writer) = framed.split_tcp()?;
         let now = tokio::time::Instant::now();
         let heartbeat = Arc::new(
             TcpCarrierHeartbeat::new(

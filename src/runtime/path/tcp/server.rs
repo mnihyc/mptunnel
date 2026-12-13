@@ -292,7 +292,7 @@ pub(in crate::runtime) async fn handle_server_path_with_authentication_slot(
         .with_peer_timing(peer_timing.clone(), true),
     );
 
-    let (reader, writer) = framed.split()?;
+    let (reader, writer) = framed.split_tcp()?;
     let (commands_tx, commands_rx) =
         reliable_path_command_channels(reliable_path_command_queue(context.mux_limits));
     let commands_tx = commands_tx.with_peer_timing(peer_timing.reader());

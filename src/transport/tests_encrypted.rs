@@ -1289,10 +1289,9 @@ async fn noise_writer_reuses_high_water_storage_without_sending_stale_suffix() {
         );
         assert_eq!(client.write.wire.len(), expected_high_water);
         assert_eq!(server.read_frame().await.expect("decode fixture"), *frame);
-        assert_eq!(
-            server.read.ciphertext.len(),
-            expected_ciphertext_high_water,
-            "short records must not shrink the reader's initialized high-water buffer"
+        assert!(
+            server.read.wire_buf.len() >= expected_ciphertext_high_water,
+            "short records must not shrink the reader's reusable wire buffer"
         );
     }
     assert!(long_plaintext.len() > short_plaintext.len());

@@ -352,6 +352,9 @@ impl RequestPreparedRecoveryCandidate {
 pub(in crate::runtime) struct RequestPreparedRecoveryObservation {
     pub(in crate::runtime) candidate: Option<RequestPreparedRecoveryCandidate>,
     pub(in crate::runtime) next_deadline: Option<Instant>,
+    /// Valid only under the Product guard that observed the retained ranges.
+    /// A reported or credit-blocking head can still use a vacant output.
+    covered_only: bool,
 }
 
 /// Immutable target authority captured by one completion-tail Decide step.
@@ -1057,13 +1060,15 @@ impl RequestSenderService {
         let mut result = RequestPreparedRecoveryObservation {
             candidate: None,
             next_deadline,
+            covered_only: false,
         };
         let retained = send_stream.retained_ranges_in_scope(OffsetRange {
             start: send_stream.data_ack_frontier(),
             end: send_stream.next_offset(),
         });
-        if (send_stream.next_offset() == send_stream.peer_max_offset()
-            || authoritative_ack.reports_frontier(send_stream))
+        let exceptional_head = send_stream.next_offset() == send_stream.peer_max_offset()
+            || authoritative_ack.reports_frontier(send_stream);
+        if exceptional_head
             && let Some(range) = retained.first().copied().filter(|range| {
                 range.start == send_stream.data_ack_frontier()
                     && covered
@@ -1098,6 +1103,10 @@ impl RequestSenderService {
             .first()
             .copied()
         else {
+            result.covered_only = !exceptional_head
+                && !retained.is_empty()
+                && next_deadline.is_some()
+                && sender_queue.is_empty();
             return result;
         };
         let ordinary = self.prepared_recovery_for_range(

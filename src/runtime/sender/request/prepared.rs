@@ -39,6 +39,7 @@ pub(in crate::runtime) struct RequestPreparedSource {
     pub(in crate::runtime) request_lane: TrafficClass,
     pub(in crate::runtime) data_quantum_bytes: usize,
     pub(in crate::runtime) claims_active: bool,
+    pub(in crate::runtime) published_membership: u64,
     pub(in crate::runtime) registrations: Vec<Arc<PreparedOriginalRegistration>>,
     pub(in crate::runtime) work_changed: Arc<Notify>,
     pub(in crate::runtime) pending_error: Option<RuntimeError>,
@@ -51,6 +52,7 @@ impl RequestPreparedSource {
             request_lane,
             data_quantum_bytes,
             claims_active: true,
+            published_membership: 0,
             registrations: Vec::new(),
             work_changed: Arc::new(Notify::new()),
             pending_error: None,
@@ -490,13 +492,9 @@ pub(in crate::runtime) fn claim_prepared_request_data(
     owner.run_before_prepared_native_resolve_for_test();
     let inputs = capture.resolve();
     let commitments = PreparedNativeCommitmentInputs::capture(commitment_handles);
-    let wake = prepared_wait_with_native_commitment(
-        wake,
-        commitments
-            .selected_terminal_wait(instance)
-            .into_iter()
-            .collect(),
-    );
+    let terminal = commitments.selected_terminal_wait(instance);
+    let with_terminal =
+        |wait| prepared_wait_with_native_commitment(wait, terminal.into_iter().collect());
     let mut commitment_waits = Vec::new();
     // Arm anew after our earlier unlock; it is not a release credit for a
     // competing holder. Busy discards this advisory capture and retries fresh.
@@ -508,13 +506,25 @@ pub(in crate::runtime) fn claim_prepared_request_data(
         return PreparedOriginalClaim::Empty;
     }
     if state.prepared.request_lane != lane || !ready.receipt().is_current() {
-        return PreparedOriginalClaim::Blocked(wake);
+        return PreparedOriginalClaim::Blocked(with_terminal(wake));
     }
     if let Err(error) = commitments.check_selected(instance) {
         return PreparedOriginalClaim::CarrierFailed(RuntimeError::from(error));
     }
     let recovery = current_recovery(&mut state, context, lane, &inputs);
-    let wake = prepared_wait_with_recovery_deadline(wake, recovery.next_deadline);
+    if recovery.covered_only && frame.is_none() {
+        // All source, ACK, flight and attachment changes are serialized by
+        // this owner. An unrelated writer or path sample cannot clear live
+        // copy coverage. Arm before releasing Product, keeping the original
+        // suppression expiry and this writer's own Native failure.
+        let changed = arm_notify(state.prepared.work_changed.clone());
+        drop(state);
+        return PreparedOriginalClaim::Blocked(prepared_wait_with_recovery_deadline(
+            with_terminal(changed),
+            recovery.next_deadline,
+        ));
+    }
+    let wake = prepared_wait_with_recovery_deadline(with_terminal(wake), recovery.next_deadline);
     if let Some(candidate) = recovery.candidate {
         if candidate.target != instance {
             let selected = state

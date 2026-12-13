@@ -175,6 +175,134 @@ async fn request_credit_frontier_requires_zero_assignment_credit_and_original_fa
 }
 
 #[tokio::test]
+async fn request_copy_coverage_excludes_partial_and_exceptional_heads() {
+    for (exhausted, bytes, expected) in [
+        (false, 4096, true),
+        (true, 4096, false),
+        (false, 4095, false),
+    ] {
+        let mut fixture = CreditFrontierFixture::new(exhausted, bytes, false);
+        let target = fixture.f.target;
+        let observed = fixture
+            .f
+            .query(TrafficClass::Throughput, &[target], Instant::now());
+        assert_eq!(observed.covered_only, expected);
+        if expected {
+            assert!(observed.candidate.is_none());
+            assert_eq!(observed.next_deadline, Some(fixture.copy_deadline));
+            fixture.f.ack(
+                Some(0),
+                vec![OffsetRange {
+                    start: 4000,
+                    end: 4096,
+                }],
+            );
+            assert!(fixture.f.ack.reports_frontier(&fixture.f.send_stream));
+            assert!(
+                !fixture
+                    .f
+                    .query(TrafficClass::Throughput, &[target], Instant::now())
+                    .covered_only
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_covered_wait_observes_logical_work_and_copy_lifetime() {
+    for trigger in ["source", "retirement", "cancel", "native"] {
+        check_request_covered_trigger(trigger).await;
+    }
+}
+
+// Expiry advances the paused timer past a real copy assignment. Give it
+// its own runtime so later assignments cannot inherit that elapsed time.
+#[tokio::test(start_paused = true)]
+async fn request_covered_wait_expires_at_the_accepted_copy_deadline() {
+    check_request_covered_trigger("expiry").await;
+}
+
+async fn check_request_covered_trigger(trigger: &str) {
+    let CreditFrontierFixture {
+        mut f,
+        copy,
+        _copy_receivers: mut copy_receivers,
+        copy_deadline,
+    } = CreditFrontierFixture::new(false, 4096, trigger == "native");
+    let native = (trigger == "native").then(|| {
+        let (commitment, observer) = crate::runtime::path::native_commitment::tests::fixture();
+        f.target_receivers
+            .bind_native_commitment(commitment)
+            .unwrap();
+        observer
+    });
+    let shared = SharedRequestProduct::new(RequestProductState {
+        sender: f.sender,
+        sender_queue: f.queue,
+        send_stream: f.send_stream,
+        last_send_ack: f.ack,
+        remotes: f.remotes,
+        prepared: RequestPreparedSource::new(TrafficClass::Throughput, 4096),
+    });
+    let actor = shared.actor_lifetime();
+    let publish = |state: &mut RequestProductState, changed| {
+        crate::runtime::relay::control::publish_prepared_request_work(
+            state,
+            &shared,
+            &f.context,
+            TrafficClass::Throughput,
+            4096,
+            changed,
+        );
+    };
+    publish(&mut shared.lock(), true);
+    let work = loop {
+        let cmd = try_recv_reliable_path_command(&mut f.target_receivers).unwrap();
+        if let ReliablePathCommand::PreparedOriginal(work) = cmd {
+            break work;
+        }
+        f.target_receivers
+            .release_pending_command_bytes(reliable_path_command_pending_bytes(&cmd));
+    };
+    let ready = f
+        .target_receivers
+        .writer_ready_boundary(f.target.path_instance_id)
+        .unwrap();
+    let PreparedOriginalClaim::Blocked(mut wait) = work.try_claim(ready) else {
+        panic!("complete live coverage must suppress a new send");
+    };
+    // A sibling offers a fresh physical turn before the first wait poll.
+    copy_receivers
+        .writer_ready_boundary(copy.path_instance_id)
+        .unwrap();
+    assert!(tokio::time::Instant::now().into_std() < copy_deadline);
+    assert!(futures::poll!(&mut wait).is_pending(), "{trigger}");
+    match trigger {
+        "source" => {
+            let mut state = shared.lock();
+            state.sender_queue.push_data(Bytes::from_static(b"x"));
+            publish(&mut state, true);
+        }
+        "retirement" => {
+            let mut state = shared.lock();
+            drop(state.remotes.remove_path_instance(copy));
+            publish(&mut state, false);
+        }
+        "expiry" => {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(copy_deadline)).await;
+        }
+        "cancel" => drop(actor),
+        "native" => native
+            .unwrap()
+            .publish(Err(quinn::SendStreamObservationError::ClosedStream)),
+        _ => unreachable!(),
+    }
+    assert!(futures::poll!(&mut wait).is_ready(), "{trigger}");
+    assert!(ready.receipt().is_current());
+    assert_eq!(shared.lock().send_stream.reinjection_bytes(), 4096);
+}
+
+#[tokio::test]
 async fn request_credit_frontier_real_prepared_claim_preserves_original_and_copy_debt() {
     for quic in [false, true] {
         let mut fixture = CreditFrontierFixture::new(true, 4096, quic);

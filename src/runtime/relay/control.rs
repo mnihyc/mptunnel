@@ -183,9 +183,14 @@ pub(in crate::runtime) fn publish_prepared_request_work(
     work_changed: bool,
 ) {
     let prepared = &mut product.prepared;
+    // An attachment can stop accepting new work before its membership
+    // removal releases coverage from a previously accepted copy.
+    let membership = product.remotes.membership_generation();
     let mut changed = work_changed
+        || prepared.published_membership != membership
         || prepared.request_lane != request_lane
         || prepared.data_quantum_bytes != data_quantum_bytes;
+    prepared.published_membership = membership;
     prepared.request_lane = request_lane;
     prepared.data_quantum_bytes = data_quantum_bytes;
     let previous_len = prepared.registrations.len();
@@ -3804,9 +3809,6 @@ where
                                             Frame::StreamAck { scope_start, ranges, .. } => {
                                                 received_ack = true;
                                                 let product = &mut *product_guard;
-                                                let previous_had_ack_gaps = product.last_send_ack.has_gaps();
-                                                let previous_ack_frontier = product.send_stream.data_ack_frontier();
-                                                let previous_queue_bytes = product.sender_queue.bytes();
                                                 let ack_outcome = apply_client_stream_ack(
                                                     ClientStreamAckContext {
                                                         state: &mut state,
@@ -3825,10 +3827,6 @@ where
                                                 send_buffer_reservation.release(ack_outcome.released_bytes);
                                                 request_recovery_dirty |= ack_outcome.has_new_facts;
                                                 ack_facts_changed |= ack_outcome.has_new_facts;
-                                                claim_inputs_changed |= ack_outcome.released_bytes > 0
-                                                    || previous_had_ack_gaps != product.last_send_ack.has_gaps()
-                                                    || previous_ack_frontier != product.send_stream.data_ack_frontier()
-                                                    || previous_queue_bytes != product.sender_queue.bytes();
                                             }
                                             Frame::StreamMaxData { max_offset, .. } => {
                                                 claim_inputs_changed |= apply_client_peer_max_data(
@@ -3870,8 +3868,12 @@ where
                                         stream_id,
                                     );
                                 }
-                                claim_inputs_changed |=
-                                    previous_queue_bytes != product_guard.sender_queue.bytes();
+                                // A new scoped omission can reach a covered
+                                // head even with an older gap and no newly
+                                // acknowledged bytes. The ACK owner already
+                                // distinguishes this from a redundant report.
+                                claim_inputs_changed |= ack_facts_changed
+                                    || previous_queue_bytes != product_guard.sender_queue.bytes();
                                 publish_prepared_request_work(
                                     &mut product_guard,
                                     &request_product,

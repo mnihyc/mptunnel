@@ -1123,9 +1123,12 @@ async fn request_ack_outcome_distinguishes_subsumption_from_zero_byte_new_omissi
 
     // The positive set stays identical. Expanding only the authoritative
     // scope introduces a real omission without releasing any additional byte.
+    // Extending it again reaches the head even though has_gaps stays true.
     for (scope_start, released_bytes, has_new_facts, has_gap) in [
         (4, 4, true, false),
         (4, 0, false, false),
+        (2, 0, true, true),
+        (2, 0, false, true),
         (0, 0, true, true),
         (0, 0, false, true),
     ] {
@@ -1159,8 +1162,18 @@ async fn request_ack_outcome_distinguishes_subsumption_from_zero_byte_new_omissi
         assert!(!sender_queue.has_queued_reinjection_overlap(&tail));
         assert_eq!(sender.accepted_reinjected_data_bytes_for_test(owner), 0);
         assert_eq!(last_send_ack.has_gaps(), has_gap);
+        assert_eq!(
+            last_send_ack.reports_frontier(&send_stream),
+            scope_start == 0
+        );
         if has_gap {
-            assert_eq!(last_send_ack.gaps(), &[OffsetRange { start: 0, end: 4 }]);
+            assert_eq!(
+                last_send_ack.gaps(),
+                &[OffsetRange {
+                    start: scope_start,
+                    end: 4
+                }]
+            );
             assert_eq!(
                 sender
                     .unacked_original_paths_for_gaps(&remotes, last_send_ack.gaps())

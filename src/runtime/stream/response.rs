@@ -354,6 +354,10 @@ impl ResponseStreamBinding {
         *self.version.borrow()
     }
 
+    pub(in crate::runtime) fn is_response_stream_open(&self) -> bool {
+        self.response_stream_open.load(Ordering::Acquire)
+    }
+
     fn begin_close(&self) -> Vec<ReliablePathCommandSender> {
         {
             let mut outputs = self

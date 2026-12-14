@@ -99,6 +99,7 @@ impl Drop for ResponseProductActorLifetime {
     fn drop(&mut self) {
         let mut state = self.0.lock();
         state.prepared.claims_active = false;
+        state.prepared.published_membership = None;
         state.prepared.registrations.clear();
         state.prepared.work_changed.notify_waiters();
     }

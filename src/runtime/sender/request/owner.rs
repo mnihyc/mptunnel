@@ -128,6 +128,7 @@ impl Drop for RequestProductActorLifetime {
     fn drop(&mut self) {
         let mut state = self.owner.lock();
         state.prepared.claims_active = false;
+        state.prepared.published_membership = None;
         state.prepared.registrations.clear();
         state.prepared.work_changed.notify_waiters();
     }

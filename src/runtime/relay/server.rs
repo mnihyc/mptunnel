@@ -4403,6 +4403,7 @@ where
         // Revoke before ordinary-return cleanup awaits; actor_lifetime also
         // performs this transition if the whole future is cancelled.
         product.prepared.claims_active = false;
+        product.prepared.published_membership = None;
         product.prepared.registrations.clear();
         product.prepared.work_changed.notify_waiters();
     }

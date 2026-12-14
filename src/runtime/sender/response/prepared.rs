@@ -72,7 +72,8 @@ pub(in crate::runtime) struct PreparedResponseSource {
     pub(in crate::runtime) response_lane: TrafficClass,
     pub(in crate::runtime) data_quantum_bytes: usize,
     pub(in crate::runtime) claims_active: bool,
-    pub(in crate::runtime) registrations: Vec<Arc<PreparedOriginalRegistration>>,
+    pub(in crate::runtime) published_membership: Option<u64>,
+    pub(in crate::runtime) registrations: SmallVec<[Arc<PreparedOriginalRegistration>; 4]>,
     pub(in crate::runtime) work_changed: VersionedNotify,
     pub(in crate::runtime) pending_error: Option<RuntimeError>,
     pub(in crate::runtime) first_claimed_at: Option<Instant>,
@@ -90,7 +91,8 @@ impl PreparedResponseSource {
             response_lane,
             data_quantum_bytes,
             claims_active: true,
-            registrations: Vec::new(),
+            published_membership: None,
+            registrations: SmallVec::new(),
             work_changed: VersionedNotify::new(),
             pending_error: None,
             first_claimed_at: None,
@@ -114,44 +116,58 @@ pub(in crate::runtime) fn publish_prepared_response_work(
         .map_or(lane, |(_, work)| {
             response_data_dispatch_lane(work.data_lane, lane)
         });
-    let policy_changed =
-        state.prepared.response_lane != lane || state.prepared.data_quantum_bytes != quantum;
+    let lane_changed = state.prepared.response_lane != lane;
+    let policy_changed = lane_changed || state.prepared.data_quantum_bytes != quantum;
     state.prepared.response_lane = lane;
     state.prepared.data_quantum_bytes = quantum;
     if !state.prepared.claims_active {
+        state.prepared.published_membership = None;
         state.prepared.registrations.clear();
         state.prepared.work_changed.notify_waiters();
         return;
     }
-    let outputs = owner.binding().prepared_outputs();
-    let old_len = state.prepared.registrations.len();
-    state.prepared.registrations.retain(|registration| {
-        registration.lane() == lane
-            && outputs
-                .iter()
-                .any(|output| registration.response_instance() == Some(output.identity))
-    });
-    let mut membership_changed = old_len != state.prepared.registrations.len();
-    for output in outputs.iter() {
-        if state
-            .prepared
-            .registrations
-            .iter()
-            .any(|registration| registration.response_instance() == Some(output.identity))
-        {
-            continue;
+    let binding = owner.binding();
+    let stream_open = binding.is_response_stream_open();
+    let membership_gen = binding.output_membership_generation();
+    let mut membership_changed = false;
+    if !stream_open {
+        state.prepared.published_membership = None;
+        if !state.prepared.registrations.is_empty() {
+            state.prepared.registrations.clear();
+            membership_changed = true;
         }
-        state
-            .prepared
-            .registrations
-            .push(PreparedOriginalRegistration::new_response(
-                owner.downgrade(),
-                state.sender.stream_id(),
-                output.identity,
-                output.commands.clone(),
-                lane,
-            ));
-        membership_changed = true;
+    } else if lane_changed || state.prepared.published_membership != Some(membership_gen) {
+        let (outputs, synced_generation) = binding.prepared_outputs_with_generation();
+        state.prepared.published_membership = synced_generation;
+        let old_len = state.prepared.registrations.len();
+        state.prepared.registrations.retain(|registration| {
+            registration.lane() == lane
+                && outputs
+                    .iter()
+                    .any(|output| registration.response_instance() == Some(output.identity))
+        });
+        membership_changed = old_len != state.prepared.registrations.len();
+        for output in outputs.iter() {
+            if state
+                .prepared
+                .registrations
+                .iter()
+                .any(|registration| registration.response_instance() == Some(output.identity))
+            {
+                continue;
+            }
+            state
+                .prepared
+                .registrations
+                .push(PreparedOriginalRegistration::new_response(
+                    owner.downgrade(),
+                    state.sender.stream_id(),
+                    output.identity,
+                    output.commands.clone(),
+                    lane,
+                ));
+            membership_changed = true;
+        }
     }
     if changed || policy_changed || membership_changed {
         state.prepared.work_changed.notify_waiters();

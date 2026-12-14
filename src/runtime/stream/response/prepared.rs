@@ -93,19 +93,28 @@ impl ResponseStreamBinding {
     /// One immutable handle list per live output membership. No scheduling,
     /// readiness, Native shape or pricing fact belongs to this snapshot.
     pub(in crate::runtime) fn prepared_outputs(&self) -> Arc<[ResponsePreparedOutput]> {
+        self.prepared_outputs_with_generation().0
+    }
+
+    /// Returns the live prepared output handles together with the exact
+    /// membership generation captured under the same lock (`None` when closed).
+    pub(in crate::runtime) fn prepared_outputs_with_generation(
+        &self,
+    ) -> (Arc<[ResponsePreparedOutput]>, Option<u64>) {
         let mut outputs = self
             .outputs
             .lock()
             .expect("server reliable stream binding lock");
         if !self.response_stream_open.load(Ordering::Acquire) {
-            return Arc::default();
+            return (Arc::default(), None);
         }
+        let generation = self.output_membership_generation.load(Ordering::Acquire);
         let ResponseStreamOutputs {
             entries,
             prepared_membership,
             ..
         } = &mut *outputs;
-        Arc::clone(prepared_membership.get_or_insert_with(|| {
+        let snapshot = Arc::clone(prepared_membership.get_or_insert_with(|| {
             entries
                 .iter()
                 .map(|entry| ResponsePreparedOutput {
@@ -113,7 +122,8 @@ impl ResponseStreamBinding {
                     commands: entry.commands.clone(),
                 })
                 .collect()
-        }))
+        }));
+        (snapshot, Some(generation))
     }
 
     /// Re-project current Product fields from supplied Native values. A full

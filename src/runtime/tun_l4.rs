@@ -15,7 +15,7 @@ use crate::runtime::outbound_registry::relay_opened_tcp;
 use crate::runtime::product_lifecycle::ProductFlowActivity;
 use crate::runtime::product_policy::{ClientIngressRouter, ClientPolicyDisposition, ClientRoute};
 use crate::runtime::readiness::RequiredServiceReadiness;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use netstack_smoltcp::{StackBuilder, TcpListener as TunTcpListener, UdpSocket as TunUdpSocket};
 use std::collections::HashMap;
@@ -24,7 +24,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
-use tun_rs::async_framed::{BytesCodec, DeviceFramed};
 
 const TUN_UDP_INACTIVE_CACHE_TIMEOUT: Duration = Duration::from_secs(60);
 const TUN_DNS_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -42,9 +41,10 @@ pub(super) async fn run_tun_l4_client(
     readiness: RequiredServiceReadiness,
 ) -> Result<(), RuntimeError> {
     let tun = Arc::new(tun);
+    let recv_buf_len = usize::from(tun.mtu).saturating_add(128).clamp(2048, 65_536);
     let (device, mut managed) = device.into_parts();
-    let framed = DeviceFramed::new(device, BytesCodec::new());
-    let (mut tun_sink, mut tun_stream) = framed.split();
+    let device = Arc::new(device);
+    let device_tx = device.clone();
 
     let (stack, runner, udp_socket, tcp_listener) = StackBuilder::default()
         .enable_tcp(true)
@@ -61,14 +61,18 @@ pub(super) async fn run_tun_l4_client(
     let stack_to_tun = async move {
         while let Some(packet) = stack_stream.next().await {
             let packet = packet?;
-            tun_sink.send(BytesMut::from(packet.as_slice())).await?;
+            device_tx.send(&packet).await?;
         }
         Ok::<(), RuntimeError>(())
     };
     let tun_to_stack = async move {
-        while let Some(packet) = tun_stream.next().await {
-            let packet = packet?;
-            stack_sink.send(packet.to_vec()).await?;
+        let mut recv_scratch = vec![0u8; recv_buf_len];
+        loop {
+            let len = device.recv(&mut recv_scratch).await?;
+            if len == 0 {
+                break;
+            }
+            stack_sink.send(recv_scratch[..len].to_vec()).await?;
         }
         Ok::<(), RuntimeError>(())
     };

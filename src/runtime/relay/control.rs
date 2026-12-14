@@ -186,24 +186,39 @@ pub(in crate::runtime) fn publish_prepared_request_work(
     // An attachment can stop accepting new work before its membership
     // removal releases coverage from a previously accepted copy.
     let membership = product.remotes.membership_generation();
+    let membership_changed = prepared.published_membership != Some(membership);
+    let lane_changed = prepared.request_lane != request_lane;
     let mut changed = work_changed
-        || prepared.published_membership != membership
-        || prepared.request_lane != request_lane
+        || membership_changed
+        || lane_changed
         || prepared.data_quantum_bytes != data_quantum_bytes;
-    prepared.published_membership = membership;
     prepared.request_lane = request_lane;
     prepared.data_quantum_bytes = data_quantum_bytes;
-    let previous_len = prepared.registrations.len();
-    prepared.registrations.retain(|registration| {
-        prepared.claims_active
-            && registration.lane() == request_lane
-            && product.remotes.paths.iter().any(|path| {
-                Some(path.instance()) == registration.request_instance()
-                    && path.stream.product_admission_active()
-            })
-    });
-    changed |= previous_len != prepared.registrations.len();
-    if prepared.claims_active {
+    if !prepared.claims_active {
+        if !prepared.registrations.is_empty() {
+            prepared.registrations.clear();
+            prepared.published_membership = None;
+            changed = true;
+        }
+    } else if membership_changed
+        || lane_changed
+        || prepared.registrations.len() != product.remotes.paths.len()
+        || !product
+            .remotes
+            .paths
+            .iter()
+            .all(|path| path.stream.product_admission_active())
+    {
+        prepared.published_membership = Some(membership);
+        let previous_len = prepared.registrations.len();
+        prepared.registrations.retain(|registration| {
+            registration.lane() == request_lane
+                && product.remotes.paths.iter().any(|path| {
+                    Some(path.instance()) == registration.request_instance()
+                        && path.stream.product_admission_active()
+                })
+        });
+        changed |= previous_len != prepared.registrations.len();
         for path in &product.remotes.paths {
             if !path.stream.product_admission_active()
                 || prepared
@@ -4080,6 +4095,7 @@ where
         let mut product_guard = request_product.lock();
         let product = &mut *product_guard;
         product.prepared.claims_active = false;
+        product.prepared.published_membership = None;
         product.prepared.registrations.clear();
         product.prepared.work_changed.notify_waiters();
         let claimed_offset = product.send_stream.next_offset();

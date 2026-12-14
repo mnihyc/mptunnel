@@ -244,12 +244,12 @@ pub(super) fn origin_tls_config(target: &WebhookTarget) -> Result<Option<Arc<Cli
     for certificate in &target.tls_roots {
         roots.add(certificate.clone()).map_err(|_| ())?;
     }
-    let mut config = ClientConfig::builder_with_protocol_versions(&[
-        &rustls::version::TLS13,
-        &rustls::version::TLS12,
-    ])
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let mut config =
+        ClientConfig::builder_with_provider(crate::transport::rustls_crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .map_err(|_| ())?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Some(Arc::new(config)))
 }
@@ -494,7 +494,9 @@ mod tests {
         let key =
             rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
         let server_config = Arc::new(
-            rustls::ServerConfig::builder()
+            rustls::ServerConfig::builder_with_provider(crate::transport::rustls_crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_no_client_auth()
                 .with_single_cert(vec![certificate.clone()], key.into())
                 .unwrap(),

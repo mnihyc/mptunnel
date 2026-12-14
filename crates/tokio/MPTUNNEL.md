@@ -1,17 +1,16 @@
 # MPTUNNEL Tokio fork
 
-This directory is a local source fork of Tokio 1.53.1. It exists to carry a
+This directory is a local source fork of Tokio 1.54.1. It exists to carry a
 small multi-thread scheduler service change while keeping the dependency's
 public API unchanged. The upstream README is retained as `README.md`.
 
 ## Provenance
 
-- Upstream package: Tokio 1.53.1, repository `https://github.com/tokio-rs/tokio`.
+- Upstream package: Tokio 1.54.1, repository `https://github.com/tokio-rs/tokio`.
 - The crate's `.cargo_vcs_info.json` records upstream commit
-  `75fef53d0a8590c2d1dbb63672aa7b7d1ef51155` and the repository path `tokio`.
-- Before the path override, the root `Cargo.lock` pinned registry Tokio 1.53.1
-  with checksum
-  `202caea871b69668250d242070849eb495be178ed697a3e98aebce5bc81a0bed`.
+  `b53b2001ed2ccfd9b87e32a0c6da1a1eebdc80b8` and the repository path `tokio`.
+- Upstream crates.io archive `tokio-1.54.1.crate` has SHA-256 checksum
+  `b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3`.
   The current lock uses this local path package, so its Tokio entry has no
   registry checksum. The source package retains upstream license and metadata.
 - The scheduling changes are limited to
@@ -19,9 +18,8 @@ public API unchanged. The upstream README is retained as `README.md`.
   `src/runtime/scheduler/multi_thread/worker.rs`. The added
   `tests/rt_service_budget.rs` exercises the fork. `Cargo.toml` registers that
   integration test; the root `Cargo.toml` patches crates.io Tokio to this path.
-- The standalone test lockfile pins Mio 1.2.2, matching the application's
-  selected event backend. Other standalone test dependencies retain the
-  upstream lockfile's versions.
+- The standalone test lockfile retains upstream Tokio 1.54.1's locked test
+  dependencies (Mio 1.2.4; root application lock resolves Mio 1.2.6).
 
 ## Change and scheduling semantics
 

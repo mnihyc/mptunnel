@@ -36,13 +36,13 @@ fn test_https_server_config() -> rustls::ServerConfig {
     let identity = test_https_identity();
     let private_key =
         rustls::pki_types::PrivatePkcs8KeyDer::from(identity.private_key_der.clone()).into();
-    let mut config = rustls::ServerConfig::builder_with_protocol_versions(&[
-        &rustls::version::TLS13,
-        &rustls::version::TLS12,
-    ])
-    .with_no_client_auth()
-    .with_single_cert(vec![identity.certificate.clone()], private_key)
-    .expect("TLS server identity");
+    let mut config =
+        rustls::ServerConfig::builder_with_provider(crate::transport::rustls_crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .expect("ring provider supports TLS 1.2 and TLS 1.3")
+            .with_no_client_auth()
+            .with_single_cert(vec![identity.certificate.clone()], private_key)
+            .expect("TLS server identity");
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     config
 }

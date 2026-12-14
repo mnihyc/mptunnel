@@ -203,7 +203,8 @@ impl TcpClientTlsConfig {
                 "pinned TLS certificate is not a valid trust anchor: {error}"
             ))
         })?;
-        let webpki = WebPkiServerVerifier::builder(Arc::new(roots))
+        let provider = crate::transport::rustls_crypto_provider();
+        let webpki = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
             .build()
             .map_err(|error| {
                 EncryptedFramedTransportError::TlsConfiguration(format!(
@@ -214,11 +215,16 @@ impl TcpClientTlsConfig {
             webpki,
             pinned_leaf: pinned_leaf.clone(),
         });
-        let mut tcp_config =
-            ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-                .dangerous()
-                .with_custom_certificate_verifier(verifier)
-                .with_no_client_auth();
+        let mut tcp_config = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|error| {
+                EncryptedFramedTransportError::TlsConfiguration(format!(
+                    "failed to configure TLS 1.3 client: {error}"
+                ))
+            })?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
         tcp_config.enable_early_data = false;
         tcp_config.alpn_protocols.clear();
         let mut config = tcp_config.clone();
@@ -321,7 +327,13 @@ impl TcpServerTlsConfig {
         }
         let private_key_fingerprint: [u8; 32] = Sha256::digest(private_key.secret_der()).into();
         let mut tcp_config =
-            ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            ServerConfig::builder_with_provider(crate::transport::rustls_crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .map_err(|error| {
+                    EncryptedFramedTransportError::TlsConfiguration(format!(
+                        "failed to configure TLS 1.3 server: {error}"
+                    ))
+                })?
                 .with_no_client_auth()
                 .with_single_cert(certificate_chain.clone(), private_key)
                 .map_err(|error| {

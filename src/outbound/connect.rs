@@ -121,12 +121,12 @@ impl HttpsProxyConfig {
                 .add(certificate.clone())
                 .map_err(|_| OutboundError::InvalidTlsRootCertificate)?;
         }
-        let mut tls_config = rustls::ClientConfig::builder_with_protocol_versions(&[
-            &rustls::version::TLS13,
-            &rustls::version::TLS12,
-        ])
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let mut tls_config =
+            rustls::ClientConfig::builder_with_provider(crate::transport::rustls_crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+                .expect("ring provider supports TLS 1.2 and TLS 1.3")
+                .with_root_certificates(roots)
+                .with_no_client_auth();
         tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Self {
             proxy,

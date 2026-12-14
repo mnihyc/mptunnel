@@ -3081,12 +3081,12 @@ fn map_io_backend_error(error: io::Error) -> DnsBackendError {
 fn dns_tls_client_config(alpn_protocols: Vec<Vec<u8>>) -> rustls::ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let mut config = rustls::ClientConfig::builder_with_protocol_versions(&[
-        &rustls::version::TLS13,
-        &rustls::version::TLS12,
-    ])
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let mut config =
+        rustls::ClientConfig::builder_with_provider(crate::transport::rustls_crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .expect("ring provider supports TLS 1.2 and TLS 1.3")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     config.alpn_protocols = alpn_protocols;
     config
 }

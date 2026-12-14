@@ -50,12 +50,12 @@ async fn fetch_latest_release() -> Result<String, UpdateCheckError> {
 
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let mut tls_config = rustls::ClientConfig::builder_with_protocol_versions(&[
-        &rustls::version::TLS13,
-        &rustls::version::TLS12,
-    ])
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let mut tls_config =
+        rustls::ClientConfig::builder_with_provider(crate::transport::rustls_crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .map_err(|_| UpdateCheckError::Tls)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     tls_config.alpn_protocols = vec![b"h2".to_vec()];
     let server_name =
         ServerName::try_from(GITHUB_API_HOST).map_err(|_| UpdateCheckError::InvalidEndpoint)?;

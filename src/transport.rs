@@ -38,3 +38,17 @@ pub use spec::{
     MIN_CARRIER_PORT_HOP_INTERVAL_MS, PathBinding, PathMetadata, PathPolicy, PathSpec,
     PathSpecParseError, RateHint, TcpCarrierRange, TcpCarrierRangeError,
 };
+
+/// Shared process-wide `rustls` crypto provider (`ring`).
+pub(crate) fn rustls_crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: std::sync::OnceLock<std::sync::Arc<rustls::crypto::CryptoProvider>> =
+        std::sync::OnceLock::new();
+    PROVIDER
+        .get_or_init(|| {
+            // `mptunnel` explicitly selects the `ring` feature to avoid CMake/AWS-LC build
+            // dependencies across release targets; reuse one shared provider instance.
+            #[allow(deprecated)]
+            std::sync::Arc::new(rustls::crypto::ring::default_provider())
+        })
+        .clone()
+}

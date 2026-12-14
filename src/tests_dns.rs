@@ -987,7 +987,10 @@ async fn general_record_engine_is_shared_with_wire_capture_and_preserves_dns_sem
             Record::from_rdata(
                 owner,
                 20,
-                RData::TXT(TXT::new(vec!["mptunnel=daily-use".to_string()])),
+                RData::TXT(
+                    TXT::try_new([b"mptunnel=daily-use".as_slice()].into_iter())
+                        .expect("valid TXT rdata"),
+                ),
             ),
         ],
         Vec::new(),

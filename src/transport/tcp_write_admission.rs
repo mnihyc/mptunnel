@@ -40,7 +40,10 @@ impl TcpWriteAdmission {
             // the original socket's option. Failure cannot leave a low-water
             // policy behind without its readiness owner.
             let fd = stream.as_fd().try_clone_to_owned()?;
-            let socket = AsyncFd::with_interest(fd, Interest::WRITABLE)?;
+            // SAFETY: `fd` is an owned, open socket descriptor retained
+            // exclusively by this `AsyncFd` for its entire lifetime.
+            let socket = unsafe { AsyncFd::register_with_interest(fd, Interest::WRITABLE) }
+                .map_err(|error| error.into_parts().1)?;
             // SAFETY: this borrows the owned socket and an initialized u32 for
             // exactly its size. setsockopt retains neither pointer.
             let result = unsafe {

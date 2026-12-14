@@ -949,17 +949,21 @@ impl DatagramClientAssociation {
         flow_id: DatagramFlowId,
         received: &[crate::protocol::OffsetRange],
     ) {
-        let acknowledged = self
-            .pending
-            .keys()
-            .filter(|(pending_flow_id, datagram_id)| {
-                *pending_flow_id == flow_id.0
-                    && received
-                        .iter()
-                        .any(|range| *datagram_id >= range.start && *datagram_id < range.end)
-            })
-            .copied()
-            .collect::<Vec<_>>();
+        if self.pending.is_empty() || received.is_empty() {
+            return;
+        }
+        let mut acknowledged = smallvec::SmallVec::<[(u64, u64); 16]>::new();
+        for range in received {
+            if range.start >= range.end {
+                continue;
+            }
+            for (&key, _) in self
+                .pending
+                .range((flow_id.0, range.start)..(flow_id.0, range.end))
+            {
+                acknowledged.push(key);
+            }
+        }
         for key in acknowledged {
             self.remove_pending(key);
         }

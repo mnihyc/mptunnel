@@ -732,7 +732,9 @@ pub(super) async fn spawn_udp_forward_client_ingress(
     let (listen, target, max_associations, idle_timeout, datagram_ttl_ms) = config.into_parts();
     let mut bound = Vec::with_capacity(listen.len());
     for address in listen {
-        bound.push(UdpSocket::bind(address).await?);
+        let socket = UdpSocket::bind(address).await?;
+        tune_udp_socket_buffers(&socket);
+        bound.push(socket);
     }
     if bound.is_empty() {
         return Err(RuntimeError::Protocol(
@@ -1465,13 +1467,18 @@ where
             }
         };
     let relay_socket = UdpSocket::bind(socks5_udp_relay_bind_addr(relay_ip)).await?;
+    tune_udp_socket_buffers(&relay_socket);
     let relay_addr = relay_socket.local_addr()?;
     stream
         .write_all(&socks5::connect_reply(Socks5Reply::Succeeded, relay_addr))
         .await?;
     stream.flush().await?;
 
-    let mut packet = vec![0u8; local_udp_buffer_len(mux_limits)];
+    let packet_buf_len = local_udp_buffer_len(mux_limits);
+    let mut packet = vec![0u8; packet_buf_len];
+    let ingress_slab_cap = (256 * 1024).max(packet_buf_len);
+    let mut ingress_slab = bytes::BytesMut::with_capacity(ingress_slab_cap);
+    let mut response_encode_buf = Vec::with_capacity(2048);
     let mut control_probe = [0u8; 1];
     let (completion_tx, mut completion_rx) =
         mpsc::channel::<UdpEdgeCompletion<SocksUdpLaneKey>>(udp_edge_completion_queue(mux_limits));
@@ -1509,15 +1516,21 @@ where
                     // TCP-owned association.
                     continue;
                 }
-                let (datagram, consumed) = match socks5::parse_udp_datagram(&packet[..len]) {
+                let parts = match socks5::parse_udp_datagram_parts(&packet[..len]) {
                     Ok(parsed) => parsed,
                     Err(err) => break Err(RuntimeError::Socks5(err)),
                 };
-                if consumed != len {
+                if parts.consumed != len {
                     break Err(RuntimeError::Protocol("trailing SOCKS5 UDP datagram bytes"));
                 }
                 activity.record();
-                let socks5::UdpDatagram { target, payload } = datagram;
+                let target = parts.target;
+                let payload_slice = &packet[parts.payload_offset..len];
+                if ingress_slab.capacity() - ingress_slab.len() < payload_slice.len() {
+                    ingress_slab = bytes::BytesMut::with_capacity(ingress_slab_cap);
+                }
+                ingress_slab.extend_from_slice(payload_slice);
+                let payload = ingress_slab.split_to(payload_slice.len()).freeze();
                 let route_position = match resolve_socks_udp_target_route(
                     &mut routes,
                     route_limit,
@@ -1569,43 +1582,63 @@ where
                 }
             }
             completion = completion_rx.recv() => {
-                let Some(completion) = completion else {
+                let Some(first_completion) = completion else {
                     break Err(RuntimeError::Protocol("SOCKS5 UDP completion channel closed"));
                 };
-                finish_udp_edge_completion(&mut lanes, &completion);
-                match completion {
-                    UdpEdgeCompletion::Received { target, metadata, payload } => {
-                        activity.record();
-                        let response_packet = match socks5::udp_datagram(&target, &payload) {
-                            Ok(packet) => packet,
-                            Err(err) => break Err(RuntimeError::Socks5(err)),
-                        };
-                        if let Err(err) = relay_socket.send_to(&response_packet, metadata.peer).await {
-                            break Err(RuntimeError::Io(err));
+                let mut next_completion = Some(first_completion);
+                let mut drained = 0usize;
+                let mut completion_err: Option<RuntimeError> = None;
+                while let Some(completion) = next_completion.take() {
+                    finish_udp_edge_completion(&mut lanes, &completion);
+                    match completion {
+                        UdpEdgeCompletion::Received { target, metadata, payload } => {
+                            activity.record();
+                            if let Err(err) = socks5::encode_udp_datagram_into(
+                                &mut response_encode_buf,
+                                &target,
+                                &payload,
+                            ) {
+                                completion_err = Some(RuntimeError::Socks5(err));
+                                break;
+                            }
+                            if let Err(err) =
+                                relay_socket.send_to(&response_encode_buf, metadata.peer).await
+                            {
+                                completion_err = Some(RuntimeError::Io(err));
+                                break;
+                            }
                         }
+                        UdpEdgeCompletion::Sent {
+                            lane_id,
+                            result: Err(error),
+                            ..
+                        } if matches!(error.as_ref(), RuntimeError::OutboundUnavailable(_)) => {
+                            let _ = reap_finished_udp_edge_lane_instance(&mut lanes, lane_id);
+                        }
+                        UdpEdgeCompletion::Sent {
+                            target,
+                            result: Err(err),
+                            ..
+                        } => {
+                            crate::observability::process_event!(
+                                Warn,
+                                "socks5_udp",
+                                "datagram_failed",
+                                "SOCKS5 UDP datagram to {:?} failed: {err}",
+                                target
+                            );
+                        }
+                        UdpEdgeCompletion::Sent { result: Ok(()), .. } => {}
+                        UdpEdgeCompletion::Discarded { .. } => {}
                     }
-                    UdpEdgeCompletion::Sent {
-                        lane_id,
-                        result: Err(error),
-                        ..
-                    } if matches!(error.as_ref(), RuntimeError::OutboundUnavailable(_)) => {
-                        let _ = reap_finished_udp_edge_lane_instance(&mut lanes, lane_id);
+                    drained += 1;
+                    if drained >= 16 {
+                        break;
                     }
-                    UdpEdgeCompletion::Sent {
-                        target,
-                        result: Err(err),
-                        ..
-                    } => {
-                        crate::observability::process_event!(
-                            Warn,
-                            "socks5_udp",
-                            "datagram_failed",
-                            "SOCKS5 UDP datagram to {:?} failed: {err}",
-                            target
-                        );
-                    }
-                    UdpEdgeCompletion::Sent { result: Ok(()), .. } => {}
-                    UdpEdgeCompletion::Discarded { .. } => {}
+                    next_completion = completion_rx.try_recv().ok();
+                }
+                if let Some(err) = completion_err {
+                    break Err(err);
                 }
             }
             () = &mut idle => break Ok(()),
@@ -1614,6 +1647,13 @@ where
     drop(completion_tx);
     close_udp_edge_lanes(lanes).await;
     result
+}
+
+fn tune_udp_socket_buffers(socket: &UdpSocket) {
+    const UDP_SOCKET_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+    let sock_ref = socket2::SockRef::from(socket);
+    let _ = sock_ref.set_recv_buffer_size(UDP_SOCKET_BUFFER_BYTES);
+    let _ = sock_ref.set_send_buffer_size(UDP_SOCKET_BUFFER_BYTES);
 }
 
 pub(super) fn socks5_udp_relay_bind_addr(control_ip: IpAddr) -> SocketAddr {

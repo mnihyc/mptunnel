@@ -5,20 +5,30 @@
 //! Sparse forward jumps do not themselves retire unseen lower IDs. Evicted IDs
 //! cannot be delivered again after their payload identities are forgotten.
 
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+use std::sync::OnceLock;
+
+fn payload_identity_hashers() -> &'static (RandomState, RandomState) {
+    static HASHERS: OnceLock<(RandomState, RandomState)> = OnceLock::new();
+    HASHERS.get_or_init(|| (RandomState::new(), RandomState::new()))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DatagramPayloadIdentity {
     len: usize,
-    digest: [u8; 32],
+    hash_lo: u64,
+    hash_hi: u64,
 }
 
 impl DatagramPayloadIdentity {
     pub(crate) fn new(payload: &[u8]) -> Self {
+        let (lo, hi) = payload_identity_hashers();
         Self {
             len: payload.len(),
-            digest: Sha256::digest(payload).into(),
+            hash_lo: lo.hash_one(payload),
+            hash_hi: hi.hash_one(payload),
         }
     }
 }

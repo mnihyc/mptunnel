@@ -1045,7 +1045,9 @@ async fn run_server_datagram_flow_worker(
     let response_buffer_len = mux_limits
         .max_payload_bytes
         .min(OUTBOUND_UDP_RECV_BUFFER_BYTES);
-    let mut response_buffer = bytes::BytesMut::zeroed(response_buffer_len);
+    let mut recv_scratch = vec![0u8; response_buffer_len];
+    let response_slab_cap = (256 * 1024).max(response_buffer_len);
+    let mut response_slab = bytes::BytesMut::with_capacity(response_slab_cap);
     let mut state = ServerDatagramFlowState::new(mux_limits, target_owner.flow_authority.clone());
     let (target_send, mut target_recv, target_control) = target_owner.socket.split_io();
     let mut deferred_requests = DeferredServerDatagramRequests::default();
@@ -1105,28 +1107,78 @@ async fn run_server_datagram_flow_worker(
                                 .expect("test target send gate")
                                 .take()
                         });
-                        pending_target = Some(PendingServerTargetSend {
-                            request: queued,
-                            identity,
-                            write: Box::pin(async move {
-                                let send = async {
-                                    #[cfg(test)]
-                                    if let Some(gate) = gate {
-                                        gate.entered.notify_one();
-                                        gate.release.notified().await;
-                                    }
-                                    target_send.send(&payload).await
-                                };
-                                tokio::select! {
-                                    biased;
-                                    _ = tokio::time::sleep_until(expires_at) => Ok(ServerDatagramSendOutcome::Full),
-                                    result = send => match result {
-                                        Ok(_) => Ok(ServerDatagramSendOutcome::Accepted),
-                                        Err(error) => Err(error),
-                                    },
+                        #[cfg(test)]
+                        let allow_sync_fast_path = gate.is_none();
+                        #[cfg(not(test))]
+                        let allow_sync_fast_path = true;
+                        if allow_sync_fast_path
+                            && let Some(sync_result) = target_send.try_send_direct(&payload)
+                        {
+                            match sync_result {
+                                Ok(_) => {
+                                    state.received_requests.record_fresh(
+                                        queued.request.datagram_id.0,
+                                        identity,
+                                    );
+                                    product_counter.record_datagram_from_peer(
+                                        queued.request.payload.len() as u64,
+                                    );
+                                    activity.record();
+                                    #[cfg(feature = "lab-diagnostics")]
+                                    lab_diagnostic(
+                                        "server_udp_outbound_request_sent",
+                                        format_args!(
+                                            "flow_id={} datagram_id={} payload_bytes={}",
+                                            key.1.0,
+                                            queued.request.datagram_id.0,
+                                            queued.request.payload.len(),
+                                        ),
+                                    );
+                                    report_server_datagram_request_result(
+                                        Ok(ServerDatagramSendOutcome::Accepted),
+                                        queued.admission,
+                                        &mut target_owner.gateway_lease,
+                                    );
                                 }
-                            }),
-                        });
+                                Err(error) => {
+                                    failure = Some(error.to_string());
+                                    crate::observability::process_event!(
+                                        Warn,
+                                        "udp_outbound",
+                                        "send_failed",
+                                        "UDP outbound send failed: {error}"
+                                    );
+                                    retire_server_datagram_attachments(key.1, &slot);
+                                    let _ = queued
+                                        .admission
+                                        .send(Ok(ServerDatagramSendOutcome::Closed));
+                                    break;
+                                }
+                            }
+                        } else {
+                            pending_target = Some(PendingServerTargetSend {
+                                request: queued,
+                                identity,
+                                write: Box::pin(async move {
+                                    let send = async {
+                                        #[cfg(test)]
+                                        if let Some(gate) = gate {
+                                            gate.entered.notify_one();
+                                            gate.release.notified().await;
+                                        }
+                                        target_send.send(&payload).await
+                                    };
+                                    tokio::select! {
+                                        biased;
+                                        _ = tokio::time::sleep_until(expires_at) => Ok(ServerDatagramSendOutcome::Full),
+                                        result = send => match result {
+                                            Ok(_) => Ok(ServerDatagramSendOutcome::Accepted),
+                                            Err(error) => Err(error),
+                                        },
+                                    }
+                                }),
+                            });
+                        }
                     }
                     Ok((DatagramAdmission::Duplicate, _)) => {
                         report_server_datagram_request_result(
@@ -1189,10 +1241,7 @@ async fn run_server_datagram_flow_worker(
                     message = requests_rx.recv(), if !response_maintenance => ServerDatagramIoEvent::Message(message),
                     _ = async { pending_attach.as_mut().expect("held attachment").attached.closed().await },
                         if has_pending_attach => ServerDatagramIoEvent::AttachmentCancelled,
-                    received = async {
-                        response_buffer.resize(response_buffer_len, 0);
-                        target_recv.recv(&mut response_buffer[..]).await
-                    }, if can_receive_response => ServerDatagramIoEvent::TargetRead(received),
+                    received = target_recv.recv(&mut recv_scratch[..]), if can_receive_response => ServerDatagramIoEvent::TargetRead(received),
                     _ = wait_for_server_datagram_attachment_change(attachment_changes), if has_attachment_changes => ServerDatagramIoEvent::AttachmentChanged,
                     _ = async {
                         match detached_deadline {
@@ -1465,7 +1514,6 @@ async fn run_server_datagram_flow_worker(
                         break;
                     }
                 };
-                response_buffer.truncate(len);
                 let datagram_id = DatagramId(state.next_response_id);
                 state.next_response_id = match state.next_response_id.checked_add(1) {
                     Some(next) => next,
@@ -1483,7 +1531,11 @@ async fn run_server_datagram_flow_worker(
                         key.1.0, datagram_id.0, len,
                     ),
                 );
-                let payload = response_buffer.split_to(len).freeze();
+                if response_slab.capacity() - response_slab.len() < len {
+                    response_slab = bytes::BytesMut::with_capacity(response_slab_cap);
+                }
+                response_slab.extend_from_slice(&recv_scratch[..len]);
+                let payload = response_slab.split_to(len).freeze();
                 let deadline = Instant::now() + session_retention_timeout;
                 if let Err(error) = state.responses.insert(datagram_id, payload, deadline) {
                     failure = Some(error.to_string());

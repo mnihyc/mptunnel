@@ -61,6 +61,7 @@ struct HubState {
     max_routes: usize,
     max_pending_packets_per_route: usize,
     reassemblies: Mutex<ReassemblyPool>,
+    active_partials: AtomicUsize,
     max_payload_bytes: usize,
     max_active_reassemblies: usize,
     dropped_packets: AtomicU64,
@@ -229,38 +230,42 @@ impl ReassemblyPool {
         }
     }
 
-    fn insert_udp(&mut self, key: UdpAssemblyKey, entry: Reassembly) {
+    fn insert_udp(&mut self, state: &HubState, key: UdpAssemblyKey, entry: Reassembly) {
         self.index_insert(AssemblyKey::Udp(key), entry.admitted_at, entry.deadline);
         assert!(
             self.udp.insert(key, entry).is_none(),
             "new UDP partial identity"
         );
+        state.active_partials.fetch_add(1, Ordering::Release);
     }
 
-    fn insert_ip(&mut self, key: IpAssemblyKey, entry: IpReassembly) {
+    fn insert_ip(&mut self, state: &HubState, key: IpAssemblyKey, entry: IpReassembly) {
         self.index_insert(AssemblyKey::Ip(key), entry.admitted_at, entry.deadline);
         assert!(
             self.ip.insert(key, entry).is_none(),
             "new IP partial identity"
         );
+        state.active_partials.fetch_add(1, Ordering::Release);
     }
 
-    fn remove_udp(&mut self, key: UdpAssemblyKey) -> Option<Reassembly> {
+    fn remove_udp(&mut self, state: &HubState, key: UdpAssemblyKey) -> Option<Reassembly> {
         let entry = self.udp.remove(&key)?;
         self.index_remove(AssemblyKey::Udp(key), entry.admitted_at, entry.deadline);
+        state.active_partials.fetch_sub(1, Ordering::AcqRel);
         Some(entry)
     }
 
-    fn remove_ip(&mut self, key: IpAssemblyKey) -> Option<IpReassembly> {
+    fn remove_ip(&mut self, state: &HubState, key: IpAssemblyKey) -> Option<IpReassembly> {
         let entry = self.ip.remove(&key)?;
         self.index_remove(AssemblyKey::Ip(key), entry.admitted_at, entry.deadline);
+        state.active_partials.fetch_sub(1, Ordering::AcqRel);
         Some(entry)
     }
 
-    fn remove(&mut self, key: AssemblyKey) -> Option<PartialAssembly> {
+    fn remove(&mut self, state: &HubState, key: AssemblyKey) -> Option<PartialAssembly> {
         match key {
-            AssemblyKey::Udp(key) => self.remove_udp(key).map(PartialAssembly::Udp),
-            AssemblyKey::Ip(key) => self.remove_ip(key).map(PartialAssembly::Ip),
+            AssemblyKey::Udp(key) => self.remove_udp(state, key).map(PartialAssembly::Udp),
+            AssemblyKey::Ip(key) => self.remove_ip(state, key).map(PartialAssembly::Ip),
         }
     }
 
@@ -295,7 +300,7 @@ impl ReassemblyPool {
         let Some((_, key)) = self.age.first().copied() else {
             return false;
         };
-        let entry = self.remove(key).expect("indexed partial exists");
+        let entry = self.remove(state, key).expect("indexed partial exists");
         let dropped_parts = match &entry {
             PartialAssembly::Udp(entry) => entry.parts.iter().filter(|part| part.is_some()).count(),
             PartialAssembly::Ip(entry) => entry.parts.iter().filter(|part| part.is_some()).count(),
@@ -327,6 +332,7 @@ impl ReassemblyPool {
 
     fn remove_expired(
         &mut self,
+        state: &HubState,
         owner: AssemblyOwner,
         now: Instant,
     ) -> Option<(AssemblyKey, PartialAssembly)> {
@@ -334,17 +340,17 @@ impl ReassemblyPool {
         if deadline > now {
             return None;
         }
-        Some((key, self.remove(key).expect("indexed partial exists")))
+        Some((key, self.remove(state, key).expect("indexed partial exists")))
     }
 
-    fn clear_owner(&mut self, stream: u64, generation: u64) {
+    fn clear_owner(&mut self, state: &HubState, stream: u64, generation: u64) {
         while let Some(key) = self
             .deadlines
             .get(&(stream, generation))
             .and_then(|deadlines| deadlines.first())
             .map(|(_, key)| *key)
         {
-            drop(self.remove(key).expect("indexed partial exists"));
+            drop(self.remove(state, key).expect("indexed partial exists"));
         }
     }
 }
@@ -367,6 +373,7 @@ impl NativeDatagramHub {
             max_routes: max_routes.max(1),
             max_pending_packets_per_route: route_queue.max(1),
             reassemblies: Mutex::new(ReassemblyPool::default()),
+            active_partials: AtomicUsize::new(0),
             max_payload_bytes,
             max_active_reassemblies: (max_buffered_bytes / 1_200).clamp(16, 256),
             dropped_packets: AtomicU64::new(0),
@@ -473,7 +480,7 @@ fn replace_active_route(
     if let Some(previous) = routing.active.insert(request_stream_id, route) {
         let mut pool = state.reassemblies.lock().expect("native partial pool lock");
         previous.retired.store(true, Ordering::Release);
-        pool.clear_owner(request_stream_id, previous.generation);
+        pool.clear_owner(state, request_stream_id, previous.generation);
     }
 }
 
@@ -1083,7 +1090,7 @@ impl NativeDatagramReceiver {
             .lock()
             .expect("native partial pool lock");
         self.retired.store(true, Ordering::Release);
-        pool.clear_owner(self.request_stream_id, self.generation);
+        pool.clear_owner(&self.state, self.request_stream_id, self.generation);
     }
 
     pub(super) async fn recv_frame(
@@ -1171,6 +1178,27 @@ impl NativeDatagramReceiver {
             fragment.flow_id,
             fragment.datagram_id,
         );
+        if fragment.count == 1 && self.state.active_partials.load(Ordering::Acquire) == 0 {
+            if self.retired.load(Ordering::Acquire) {
+                return None;
+            }
+            let remaining_ttl_ms = fragment_deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(u128::from(u32::MAX)) as u32;
+            if remaining_ttl_ms == 0 {
+                return None;
+            }
+            return Some((
+                Frame::DatagramData {
+                    flow_id: fragment.flow_id,
+                    datagram_id: fragment.datagram_id,
+                    ttl_ms: remaining_ttl_ms,
+                    payload: fragment.packet.bytes.slice(fragment.payload_offset..),
+                },
+                fragment_deadline,
+            ));
+        }
         let mut pool = self
             .state
             .reassemblies
@@ -1194,9 +1222,7 @@ impl NativeDatagramReceiver {
                         flow_id: fragment.flow_id,
                         datagram_id: fragment.datagram_id,
                         ttl_ms: remaining_ttl_ms,
-                        payload: Bytes::copy_from_slice(
-                            &fragment.packet.bytes[fragment.payload_offset..],
-                        ),
+                        payload: fragment.packet.bytes.slice(fragment.payload_offset..),
                     },
                     fragment_deadline,
                 ));
@@ -1206,6 +1232,7 @@ impl NativeDatagramReceiver {
                 return None;
             }
             pool.insert_udp(
+                &self.state,
                 key,
                 Reassembly {
                     admitted_at: fragment.received_at,
@@ -1222,14 +1249,14 @@ impl NativeDatagramReceiver {
             || entry.total_len != fragment.total_len
             || entry.parts.len() != fragment.count
         {
-            pool.remove_udp(key);
+            pool.remove_udp(&self.state, key);
             self.state.dropped_packets.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         pool.shorten_deadline(AssemblyKey::Udp(key), fragment_deadline);
         let entry = pool.udp.get_mut(&key).expect("native reassembly inserted");
         let Some(slot) = entry.parts.get_mut(fragment.index) else {
-            pool.remove_udp(key);
+            pool.remove_udp(&self.state, key);
             self.state.dropped_packets.fetch_add(1, Ordering::Relaxed);
             return None;
         };
@@ -1246,7 +1273,7 @@ impl NativeDatagramReceiver {
             return None;
         }
         let complete = pool
-            .remove_udp(key)
+            .remove_udp(&self.state, key)
             .expect("completed native reassembly exists");
         drop(pool);
         let remaining_ttl_ms = complete
@@ -1321,6 +1348,50 @@ impl NativeDatagramReceiver {
             fragment.tunnel_id,
             fragment.packet_id,
         );
+        if fragment.count == 1 && self.state.active_partials.load(Ordering::Acquire) == 0 {
+            if self.retired.load(Ordering::Acquire) {
+                return None;
+            }
+            #[cfg(test)]
+            record(
+                Instant::now(),
+                IpEventKind::Inserted {
+                    index: fragment.index,
+                    parts: 1,
+                    bytes: fragment.total_len,
+                },
+            );
+            if fragment.deadline <= Instant::now() {
+                #[cfg(test)]
+                if let Some(observation) = observation.as_ref() {
+                    record(
+                        Instant::now(),
+                        IpEventKind::AssemblyExpired {
+                            parts: 1,
+                            bytes: fragment.total_len,
+                            deadline: observation.elapsed(fragment.deadline),
+                        },
+                    );
+                }
+                return None;
+            }
+            let payload = fragment.packet.bytes.slice(fragment.payload_offset..);
+            #[cfg(test)]
+            record(
+                Instant::now(),
+                IpEventKind::Complete {
+                    bytes: payload.len(),
+                },
+            );
+            return Some((
+                Frame::IpPacket {
+                    tunnel_id: fragment.tunnel_id,
+                    packet_id: fragment.packet_id,
+                    payload,
+                },
+                fragment.deadline,
+            ));
+        }
         let mut pool = self
             .state
             .reassemblies
@@ -1355,8 +1426,7 @@ impl NativeDatagramReceiver {
                     }
                     return None;
                 }
-                let payload =
-                    Bytes::copy_from_slice(&fragment.packet.bytes[fragment.payload_offset..]);
+                let payload = fragment.packet.bytes.slice(fragment.payload_offset..);
                 #[cfg(test)]
                 record(
                     Instant::now(),
@@ -1386,6 +1456,7 @@ impl NativeDatagramReceiver {
                 return None;
             }
             pool.insert_ip(
+                &self.state,
                 key,
                 IpReassembly {
                     admitted_at: fragment.packet.received_at,
@@ -1406,7 +1477,7 @@ impl NativeDatagramReceiver {
                     reason: IpRejectReason::ShapeMismatch,
                 },
             );
-            pool.remove_ip(key);
+            pool.remove_ip(&self.state, key);
             self.state.dropped_packets.fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -1424,7 +1495,7 @@ impl NativeDatagramReceiver {
                     reason: IpRejectReason::InvalidIndex,
                 },
             );
-            pool.remove_ip(key);
+            pool.remove_ip(&self.state, key);
             self.state.dropped_packets.fetch_add(1, Ordering::Relaxed);
             return None;
         };
@@ -1450,7 +1521,7 @@ impl NativeDatagramReceiver {
             return None;
         }
         let complete = pool
-            .remove_ip(key)
+            .remove_ip(&self.state, key)
             .expect("completed native IP reassembly exists");
         drop(pool);
         if complete.deadline <= Instant::now() {
@@ -1502,6 +1573,9 @@ impl NativeDatagramReceiver {
     }
 
     fn expire_reassemblies(&mut self) -> Option<Instant> {
+        if self.state.active_partials.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let now = Instant::now();
         let mut pool = self
             .state
@@ -1509,7 +1583,7 @@ impl NativeDatagramReceiver {
             .lock()
             .expect("native partial pool lock");
         while let Some((key, entry)) =
-            pool.remove_expired((self.request_stream_id, self.generation), now)
+            pool.remove_expired(&self.state, (self.request_stream_id, self.generation), now)
         {
             #[cfg(test)]
             if let (AssemblyKey::Ip(key), PartialAssembly::Ip(entry)) = (key, &entry)
@@ -1725,7 +1799,7 @@ fn admit_native_payload(
                         || entry.total_len != header.total_len
                         || entry.parts.len() != header.count
                 }) {
-                    pool.remove_udp(key);
+                    pool.remove_udp(state, key);
                     return None;
                 }
             } else {
@@ -1738,7 +1812,7 @@ fn admit_native_payload(
                 if pool.ip.get(&key).is_some_and(|entry| {
                     entry.total_len != header.total_len || entry.parts.len() != header.count
                 }) {
-                    pool.remove_ip(key);
+                    pool.remove_ip(state, key);
                     return None;
                 }
             }

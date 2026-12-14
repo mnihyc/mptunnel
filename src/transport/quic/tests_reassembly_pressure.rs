@@ -12,6 +12,7 @@ fn state(partials: usize, bytes: usize) -> Arc<HubState> {
         max_routes: 4,
         max_pending_packets_per_route: 2,
         reassemblies: Mutex::new(ReassemblyPool::default()),
+        active_partials: AtomicUsize::new(0),
         max_payload_bytes: 1024,
         max_active_reassemblies: partials,
         dropped_packets: AtomicU64::new(0),

@@ -3,7 +3,7 @@
 use super::policy::{DatagramLocalRefusal, DatagramPathSendError, datagram_remaining_ttl_ms};
 use super::{
     DatagramClientFlow, DatagramSessionEvent, ReceivedDatagram, SentDatagram, SentDatagramEvidence,
-    datagram_feedback_range, datagram_id_is_in_ranges,
+    datagram_feedback_range,
 };
 use crate::config::ClientSecurityConfig;
 use crate::model::path::CarrierPathInstanceId;
@@ -567,25 +567,15 @@ pub(super) fn retire_datagram_feedback_observation(
     // Preserve the evidence lifetime. Expiry does not revoke the caller's
     // independent logical ACK retirement, and is not a loss observation.
     sent_datagrams.expire(now);
-    let feedback_keys = sent_datagrams
-        .keys()
-        .copied()
-        .filter(|(pending_flow_id, datagram_id)| {
-            *pending_flow_id == flow_id && datagram_id_is_in_ranges(*datagram_id, ranges)
-        })
-        .collect::<Vec<_>>();
     let mut latest = None;
-    for key in feedback_keys {
-        if let Some(sent) = sent_datagrams.remove(&key)
-            && sent.sample_rtt
-            && sent.sent_at <= now
-        {
+    sent_datagrams.drain_in_ranges(flow_id, ranges, |key, sent| {
+        if sent.sample_rtt && sent.sent_at <= now {
             let order = (sent.sent_at, key.0.0, key.1.0);
             if latest.is_none_or(|(previous_order, _)| order > previous_order) {
                 latest = Some((order, sent));
             }
         }
-    }
+    });
     let (_, sent) = latest?;
     let rtt = now.duration_since(sent.sent_at);
     let jitter = last_datagram_rtt

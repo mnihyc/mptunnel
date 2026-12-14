@@ -158,6 +158,18 @@ where
         flowlet_timeout: Duration,
     ) {
         self.expire(now);
+        if let Some(existing) = self.bindings.get_mut(&flow)
+            && existing.carrier == carrier
+            && existing.load_counted
+            && flowlet_timeout >= existing.flowlet_timeout
+        {
+            // Fast path: binding stays on the same carrier with an active load
+            // expiry already in the heap; `expire()` lazily extends its deadline
+            // from `last_packet_at + flowlet_timeout` without pushing duplicates.
+            existing.last_packet_at = now;
+            existing.flowlet_timeout = flowlet_timeout;
+            return;
+        }
         if !self.bindings.contains_key(&flow) {
             self.order.push_back(flow.clone());
         }

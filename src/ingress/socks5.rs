@@ -257,11 +257,27 @@ pub fn parse_udp_datagram_parts(input: &[u8]) -> Result<UdpDatagramParts, Socks5
     })
 }
 
-pub fn udp_datagram(target: &TargetAddr, payload: &[u8]) -> Result<Vec<u8>, Socks5Error> {
-    let mut out = Vec::with_capacity(3 + 1 + payload.len());
+pub fn encode_udp_datagram_into(
+    out: &mut Vec<u8>,
+    target: &TargetAddr,
+    payload: &[u8],
+) -> Result<(), Socks5Error> {
+    out.clear();
+    let addr_len = match target {
+        TargetAddr::Ip(SocketAddr::V4(_)) => 1 + 4 + 2,
+        TargetAddr::Ip(SocketAddr::V6(_)) => 1 + 16 + 2,
+        TargetAddr::Domain { host, .. } => 1 + 1 + host.len() + 2,
+    };
+    out.reserve(3 + addr_len + payload.len());
     out.extend_from_slice(&[0x00, 0x00, 0x00]);
-    append_addr(&mut out, target)?;
+    append_addr(out, target)?;
     out.extend_from_slice(payload);
+    Ok(())
+}
+
+pub fn udp_datagram(target: &TargetAddr, payload: &[u8]) -> Result<Vec<u8>, Socks5Error> {
+    let mut out = Vec::new();
+    encode_udp_datagram_into(&mut out, target, payload)?;
     Ok(out)
 }
 

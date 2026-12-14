@@ -11,7 +11,9 @@ use crate::protocol::{DatagramFlowId, DatagramId, OffsetRange, TargetAddr};
 use crate::transport::encrypted::TcpClientTlsConfig;
 use crate::transport::{CarrierNetworkProvider, PathSpec, SystemCarrierNetworkProvider};
 use bytes::Bytes;
-use std::collections::HashMap;
+use smallvec::SmallVec;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -100,8 +102,17 @@ pub(super) struct SentDatagram {
     pub(super) sample_rtt: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SentDatagramEntry {
+    sent: SentDatagram,
+    generation: u64,
+}
+
 pub(super) struct SentDatagramEvidence {
-    entries: HashMap<(DatagramFlowId, DatagramId), SentDatagram>,
+    entries: BTreeMap<(DatagramFlowId, DatagramId), SentDatagramEntry>,
+    expirations: BinaryHeap<Reverse<(Instant, u64, (DatagramFlowId, DatagramId))>>,
+    sent_order: BinaryHeap<Reverse<(Instant, u64, (DatagramFlowId, DatagramId))>>,
+    next_generation: u64,
     bytes: usize,
     max_entries: usize,
     max_bytes: usize,
@@ -110,7 +121,10 @@ pub(super) struct SentDatagramEvidence {
 impl SentDatagramEvidence {
     pub(super) fn new(limits: MuxLimits) -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: BTreeMap::new(),
+            expirations: BinaryHeap::new(),
+            sent_order: BinaryHeap::new(),
+            next_generation: 1,
             bytes: 0,
             max_entries: limits
                 .max_streams
@@ -125,52 +139,117 @@ impl SentDatagramEvidence {
         if sent.bytes > self.max_bytes {
             return;
         }
-        if let Some(previous) = self.entries.insert(key, sent) {
-            self.bytes = self.bytes.saturating_sub(previous.bytes);
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        if let Some(previous) = self.entries.insert(key, SentDatagramEntry { sent, generation }) {
+            self.bytes = self.bytes.saturating_sub(previous.sent.bytes);
         }
         self.bytes = self.bytes.saturating_add(sent.bytes);
-        while self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, sent)| sent.sent_at)
-                .map(|(key, _)| *key)
-            else {
-                break;
-            };
-            self.remove(&oldest);
+        if let Some(deadline) = sent.sent_at.checked_add(sent.ttl) {
+            self.expirations.push(Reverse((deadline, generation, key)));
         }
+        self.sent_order.push(Reverse((sent.sent_at, generation, key)));
+        while self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
+            let mut evicted = false;
+            while let Some(Reverse((_, entry_gen, oldest))) = self.sent_order.pop() {
+                if self
+                    .entries
+                    .get(&oldest)
+                    .is_some_and(|entry| entry.generation == entry_gen)
+                {
+                    self.remove(&oldest);
+                    evicted = true;
+                    break;
+                }
+            }
+            if !evicted {
+                break;
+            }
+        }
+        self.compact_heaps_if_needed();
     }
 
     pub(super) fn set_rtt_sample(&mut self, key: &(DatagramFlowId, DatagramId), sample: bool) {
-        if let Some(sent) = self.entries.get_mut(key) {
-            sent.sample_rtt = sample;
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.sent.sample_rtt = sample;
         }
     }
 
     pub(super) fn remove(&mut self, key: &(DatagramFlowId, DatagramId)) -> Option<SentDatagram> {
-        let sent = self.entries.remove(key)?;
-        self.bytes = self.bytes.saturating_sub(sent.bytes);
-        Some(sent)
+        let entry = self.entries.remove(key)?;
+        self.bytes = self.bytes.saturating_sub(entry.sent.bytes);
+        Some(entry.sent)
     }
 
+    #[cfg(test)]
     pub(super) fn keys(&self) -> impl Iterator<Item = &(DatagramFlowId, DatagramId)> {
         self.entries.keys()
     }
 
+    pub(super) fn drain_in_ranges(
+        &mut self,
+        flow_id: DatagramFlowId,
+        ranges: &[OffsetRange],
+        mut visit: impl FnMut((DatagramFlowId, DatagramId), SentDatagram),
+    ) {
+        if self.entries.is_empty() || ranges.is_empty() {
+            return;
+        }
+        let mut matched = SmallVec::<[(DatagramFlowId, DatagramId); 16]>::new();
+        for range in ranges {
+            if range.start >= range.end {
+                continue;
+            }
+            let start = (flow_id, DatagramId(range.start));
+            let end = (flow_id, DatagramId(range.end));
+            for (&key, _) in self.entries.range(start..end) {
+                matched.push(key);
+            }
+        }
+        for key in matched {
+            if let Some(sent) = self.remove(&key) {
+                visit(key, sent);
+            }
+        }
+        self.compact_heaps_if_needed();
+    }
+
     pub(super) fn expire(&mut self, now: Instant) -> u64 {
-        let expired = self
-            .entries
-            .iter()
-            .filter_map(|(key, sent)| {
-                (now.duration_since(sent.sent_at) >= sent.ttl).then_some(*key)
-            })
-            .collect::<Vec<_>>();
-        let lost = expired.len() as u64;
-        for key in expired {
-            self.remove(&key);
+        let mut lost = 0u64;
+        while let Some(&Reverse((deadline, entry_gen, key))) = self.expirations.peek() {
+            if deadline > now {
+                break;
+            }
+            self.expirations.pop();
+            if self
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.generation == entry_gen)
+            {
+                self.remove(&key);
+                lost += 1;
+            }
+        }
+        if lost > 0 {
+            self.compact_heaps_if_needed();
         }
         lost
+    }
+
+    fn compact_heaps_if_needed(&mut self) {
+        let limit = self.entries.len().saturating_mul(2).max(64);
+        if self.expirations.len() > limit || self.sent_order.len() > limit {
+            self.expirations.clear();
+            self.sent_order.clear();
+            for (&key, entry) in &self.entries {
+                if let Some(deadline) = entry.sent.sent_at.checked_add(entry.sent.ttl) {
+                    self.expirations
+                        .push(Reverse((deadline, entry.generation, key)));
+                }
+                self.sent_order
+                    .push(Reverse((entry.sent.sent_at, entry.generation, key)));
+            }
+        }
     }
 }
 
@@ -179,12 +258,6 @@ pub(in crate::runtime) fn datagram_feedback_range(
 ) -> Result<OffsetRange, RuntimeError> {
     protocol_datagram_feedback_range(datagram_id)
         .ok_or(RuntimeError::Protocol("datagram feedback range overflow"))
-}
-
-pub(super) fn datagram_id_is_in_ranges(datagram_id: DatagramId, ranges: &[OffsetRange]) -> bool {
-    ranges
-        .iter()
-        .any(|range| datagram_id.0 >= range.start && datagram_id.0 < range.end)
 }
 
 pub async fn client_udp_datagram_round_trip(

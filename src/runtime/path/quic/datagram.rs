@@ -35,6 +35,7 @@ use crate::transport::quic::DatagramFlowView;
 #[cfg(feature = "lab-diagnostics")]
 use std::time::Instant;
 use std::{
+    collections::HashMap,
     future::Future,
     pin::Pin,
     sync::{
@@ -63,13 +64,13 @@ enum ServerUdpDatagramOpenOutcome {
 /// Locks cover synchronous lookup/publication only; attachment destructors are
 /// deliberately invoked after the lock has been released.
 #[derive(Default)]
-struct ServerUdpDatagramFlows(Mutex<Vec<AcceptedServerDatagramFlow>>);
+struct ServerUdpDatagramFlows(Mutex<HashMap<DatagramFlowId, AcceptedServerDatagramFlow>>);
 impl ServerUdpDatagramFlows {
     fn len(&self) -> usize {
         self.0.lock().expect("datagram membership").len()
     }
     fn contains(&self, id: DatagramFlowId) -> bool {
-        self.with_flow(id, |_| ()).is_some()
+        self.0.lock().expect("datagram membership").contains_key(&id)
     }
     fn with_flow<T>(
         &self,
@@ -77,30 +78,29 @@ impl ServerUdpDatagramFlows {
         f: impl FnOnce(&AcceptedServerDatagramFlow) -> T,
     ) -> Option<T> {
         let flows = self.0.lock().expect("datagram membership");
-        flows.iter().find(|flow| flow.flow_id() == id).map(f)
+        flows.get(&id).map(f)
     }
     fn insert(&self, flow: AcceptedServerDatagramFlow) {
-        self.0.lock().expect("datagram membership").push(flow);
+        self.0
+            .lock()
+            .expect("datagram membership")
+            .insert(flow.flow_id(), flow);
     }
     fn remove(&self, id: DatagramFlowId) {
-        let retired = {
-            let mut flows = self.0.lock().expect("datagram membership");
-            flows
-                .iter()
-                .position(|flow| flow.flow_id() == id)
-                .map(|index| flows.swap_remove(index))
-        };
+        let retired = self.0.lock().expect("datagram membership").remove(&id);
         drop(retired);
     }
     fn take_terminal(&self, view: &DatagramFlowView) -> Vec<AcceptedServerDatagramFlow> {
         let mut retired = Vec::new();
         let mut flows = self.0.lock().expect("datagram membership");
-        let mut index = 0;
-        while index < flows.len() {
-            if view.is_terminal(flows[index].flow_id()) {
-                retired.push(flows.swap_remove(index));
-            } else {
-                index += 1;
+        let terminal_ids = flows
+            .keys()
+            .copied()
+            .filter(|id| view.is_terminal(*id))
+            .collect::<smallvec::SmallVec<[DatagramFlowId; 8]>>();
+        for id in terminal_ids {
+            if let Some(flow) = flows.remove(&id) {
+                retired.push(flow);
             }
         }
         retired

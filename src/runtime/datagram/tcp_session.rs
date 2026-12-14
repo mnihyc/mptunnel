@@ -4,7 +4,7 @@ use super::policy::{DatagramPathSendError, datagram_remaining_ttl_ms};
 use super::tcp::tcp_datagram_response_timeout;
 use super::{
     DatagramClientFlow, DatagramSessionEvent, ReceivedDatagram, SentDatagram, SentDatagramEvidence,
-    datagram_feedback_range, datagram_id_is_in_ranges,
+    datagram_feedback_range,
 };
 use crate::model::capacity::TRANSPORT_TIMER_GRANULARITY;
 use crate::model::path::CarrierPathInstanceId;
@@ -305,20 +305,15 @@ impl TcpDatagramClientSession {
     ) -> Result<(), RuntimeError> {
         let now = Instant::now();
         self.expire_datagrams_without_feedback(now);
-        let feedback_keys = self
-            .sent_datagrams
-            .keys()
-            .copied()
-            .filter(|(pending_flow_id, datagram_id)| {
-                *pending_flow_id == flow_id && datagram_id_is_in_ranges(*datagram_id, ranges)
-            })
-            .collect::<Vec<_>>();
-        for key in feedback_keys {
-            if let Some(sent) = self.sent_datagrams.remove(&key)
-                && sent.sample_rtt
-            {
-                self.observe_datagram_response(sent, now);
-            }
+        let mut rtt_samples = smallvec::SmallVec::<[SentDatagram; 16]>::new();
+        self.sent_datagrams
+            .drain_in_ranges(flow_id, ranges, |_, sent| {
+                if sent.sample_rtt {
+                    rtt_samples.push(sent);
+                }
+            });
+        for sent in rtt_samples {
+            self.observe_datagram_response(sent, now);
         }
         Ok(())
     }

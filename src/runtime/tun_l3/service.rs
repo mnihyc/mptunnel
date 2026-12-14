@@ -730,7 +730,7 @@ struct ServerIpDispatchCapture {
     tunnel_generation: u64,
     dispatch_generation: u64,
     current: Option<ServerIpCarrierKey>,
-    attachments: Vec<(ServerIpAttachment, u32)>,
+    attachments: smallvec::SmallVec<[(ServerIpAttachment, u32); 8]>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -881,7 +881,7 @@ fn select_server_carrier(
         .attachments
         .iter()
         .map(|(attachment, _)| attachment.key.path_identity())
-        .collect::<Vec<_>>();
+        .collect::<smallvec::SmallVec<[_; 8]>>();
     let statuses = paths.carrier_path_statuses(&identities);
     let mut saw_stale = false;
     let mut candidates = capture
@@ -898,7 +898,7 @@ fn select_server_carrier(
                 ServerIpCarrierEvaluation::Unavailable => None,
             }
         })
-        .collect::<Vec<_>>();
+        .collect::<smallvec::SmallVec<[_; 8]>>();
     candidates.sort_by(|left, right| {
         left.current_mismatch
             .cmp(&right.current_mismatch)
@@ -1427,11 +1427,11 @@ fn prune_dead_attachments(tunnel: &mut ServerLogicalIpTunnel) -> bool {
     tunnel
         .attachments
         .retain(|_, attachment| attachment.lifetime.upgrade().is_some());
-    let attachments = &tunnel.attachments;
-    tunnel
-        .flows
-        .retain_carriers(|carrier| attachments.contains_key(&carrier));
     if tunnel.attachments.len() != previous_len {
+        let attachments = &tunnel.attachments;
+        tunnel
+            .flows
+            .retain_carriers(|carrier| attachments.contains_key(&carrier));
         tunnel.advance_dispatch_generation();
     }
     previous_len > 0 && tunnel.attachments.is_empty()

@@ -134,6 +134,11 @@ pub async fn connect_addr_with_configurator(
     };
     let socket = std::net::UdpSocket::bind(local_addr)?;
     socket.set_nonblocking(true)?;
+    // Best-effort socket buffer sizing for high-PPS UDP bursts; OS clamps to rmem_max/wmem_max.
+    const UDP_SOCKET_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+    let sock_ref = socket2::SockRef::from(&socket);
+    let _ = sock_ref.set_recv_buffer_size(UDP_SOCKET_BUFFER_BYTES);
+    let _ = sock_ref.set_send_buffer_size(UDP_SOCKET_BUFFER_BYTES);
     configurator.configure_udp(
         &socket,
         NativeSocketRequest {

@@ -424,6 +424,7 @@ async fn run_client_tcp_path_session_active(
 ) {
     let mut draining = false;
     let mut drain_deadline = None;
+    let mut last_handoff_check_at = None::<std::time::Instant>;
     let drain_signal = commands.path_drain_signal();
     let drain_requested = drain_signal.wait();
     tokio::pin!(drain_requested);
@@ -520,10 +521,19 @@ async fn run_client_tcp_path_session_active(
             .connection
             .as_mut()
             .expect("checked connected TCP path session");
+        let has_reliable_work = !state.streams.is_empty() || commands.has_prepared_activity();
         let may_publish_original = !draining && command_may_recv;
-        let native_handoff_allowed = if may_publish_original {
+        let need_handoff_poll = may_publish_original
+            && (has_reliable_work
+                || last_handoff_check_at.is_none_or(|prev| {
+                    prev.elapsed() >= std::time::Duration::from_millis(5)
+                }));
+        let native_handoff_allowed = if need_handoff_poll {
             match connection.carrier.allows_original_handoff() {
-                Ok(allowed) => allowed,
+                Ok(allowed) => {
+                    last_handoff_check_at = Some(std::time::Instant::now());
+                    allowed
+                }
                 Err(err) => {
                     commands.withdraw_writer_ready();
                     fail_client_tcp_products(
@@ -550,7 +560,7 @@ async fn run_client_tcp_path_session_active(
                 }
             }
         } else {
-            false
+            may_publish_original && !has_reliable_work
         };
         commands.publish_tcp_peer_service(
             connection.path_instance_id,
@@ -558,6 +568,7 @@ async fn run_client_tcp_path_session_active(
             connection.peer_service.custody(),
         );
         if may_publish_original
+            && has_reliable_work
             && native_handoff_allowed
             && connection.peer_service.allows_handoff()
         {
@@ -859,7 +870,9 @@ async fn run_client_tcp_path_session_active(
                                 runtime.stream_frame_queue,
                                 runtime.mux_limits,
                                 pending_frames,
-                                native_handoff_allowed && connection.peer_service.allows_handoff(),
+                                need_handoff_poll
+                                    && native_handoff_allowed
+                                    && connection.peer_service.allows_handoff(),
                             )
                             .await
                         };

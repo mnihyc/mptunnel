@@ -445,6 +445,7 @@ struct ReliablePathCommandQueueMetrics {
     /// Exact capability for this exclusive FIFO, when supplied by its adapter.
     /// Absence means unavailable, never an empty native queue observation.
     has_native_commitment: AtomicBool,
+    has_prepared_activity: AtomicBool,
     native_commitment: Mutex<Option<NativeOperationCommitment>>,
     /// Upper/lower 32 bits hold total and latency-sensitive live flows.
     flow_counts: AtomicU64,
@@ -1101,6 +1102,10 @@ impl ReliablePathCommandReceivers {
     /// Called by the physical writer only at an idle/imminent-action boundary.
     /// Metadata refusal does not end idleness. Borrow the one current capability
     /// synchronously; never retain this borrow across receiver I/O or await.
+    pub(in crate::runtime) fn has_prepared_activity(&self) -> bool {
+        self.metrics.has_prepared_activity.load(Ordering::Acquire)
+    }
+
     pub(in crate::runtime) fn writer_ready_boundary(
         &mut self,
         instance: CarrierPathInstanceId,
@@ -1487,6 +1492,11 @@ impl ReliablePathCommandSender {
     pub(in crate::runtime::path) fn enqueue_prepared_work(&self, work: PreparedOriginalWork) {
         if !self.metrics.lifecycle.admits_new_command(true) {
             return;
+        }
+        if !self.metrics.has_prepared_activity.load(Ordering::Relaxed) {
+            self.metrics
+                .has_prepared_activity
+                .store(true, Ordering::Release);
         }
         let queue = if reliable_path_frame_uses_priority_queue(work.lane()) {
             &self.priority

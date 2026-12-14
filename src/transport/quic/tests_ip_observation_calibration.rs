@@ -30,6 +30,7 @@ impl IpCalibration {
             max_routes: 1,
             max_pending_packets_per_route: 4,
             reassemblies: Mutex::new(ReassemblyPool::default()),
+            active_partials: AtomicUsize::new(0),
             max_payload_bytes: CodecLimits::default().max_payload_bytes,
             max_active_reassemblies: 2,
             dropped_packets: AtomicU64::new(0),

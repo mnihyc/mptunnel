@@ -839,6 +839,20 @@ pub(crate) struct OutboundUdpControlHalf<'a> {
 }
 
 impl OutboundUdpSendHalf<'_> {
+    pub(crate) fn try_send_direct(
+        self,
+        payload: &[u8],
+    ) -> Option<Result<usize, OutboundConnectError>> {
+        if self.target.is_some() {
+            return None;
+        }
+        match self.socket.try_send(payload) {
+            Ok(written) => Some(Ok(written)),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => None,
+            Err(error) => Some(Err(OutboundConnectError::Io(error))),
+        }
+    }
+
     pub(crate) async fn send(self, payload: &[u8]) -> Result<usize, OutboundConnectError> {
         match self.target {
             None => Ok(self.socket.send(payload).await?),

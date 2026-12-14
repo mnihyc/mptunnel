@@ -1,7 +1,7 @@
 //! Exact-incarnation evidence shared by one retained writer and its reader.
 //! The short mutex protects only bounded metadata; no I/O or await occurs in it.
 
-use super::{SentDatagram, SentDatagramEvidence, datagram_id_is_in_ranges};
+use super::{SentDatagram, SentDatagramEvidence};
 use crate::model::capacity::TRANSPORT_TIMER_GRANULARITY;
 use crate::model::path::{CarrierPathInstanceId, RelayPathKey};
 use crate::mux::MuxLimits;
@@ -139,39 +139,29 @@ impl RouteEvidence {
                 }
             }
             Kind::Tcp(_) => {
-                state.sent.expire(now);
-                // Preserve released HashMap iteration/sample order and exact smoothing.
-                let keys = state
-                    .sent
-                    .keys()
-                    .copied()
-                    .filter(|(f, id)| *f == flow && datagram_id_is_in_ranges(*id, ranges))
-                    .collect::<Vec<_>>();
-                for key in keys {
-                    if let Some(sent) = state.sent.remove(&key)
-                        && sent.sample_rtt
-                    {
-                        let rtt = now
-                            .duration_since(sent.sent_at)
+                let Evidence {
+                    sent, rtt, rttvar, ..
+                } = &mut *state;
+                sent.expire(now);
+                sent.drain_in_ranges(flow, ranges, |_, item| {
+                    if item.sample_rtt {
+                        let sample = now
+                            .duration_since(item.sent_at)
                             .max(TRANSPORT_TIMER_GRANULARITY);
-                        let sample_var = state
-                            .rtt
-                            .map(|old| old.abs_diff(rtt))
-                            .unwrap_or_else(|| rtt.div_f64(2.0));
-                        state.rttvar = Some(
-                            state
-                                .rttvar
+                        let sample_var = rtt
+                            .map(|old| old.abs_diff(sample))
+                            .unwrap_or_else(|| sample.div_f64(2.0));
+                        *rttvar = Some(
+                            rttvar
                                 .map(|old| old.mul_f64(0.75) + sample_var.mul_f64(0.25))
                                 .unwrap_or(sample_var),
                         );
-                        state.rtt = Some(
-                            state
-                                .rtt
-                                .map(|old| old.mul_f64(0.875) + rtt.mul_f64(0.125))
-                                .unwrap_or(rtt),
+                        *rtt = Some(
+                            rtt.map(|old| old.mul_f64(0.875) + sample.mul_f64(0.125))
+                                .unwrap_or(sample),
                         );
                     }
-                }
+                });
             }
         }
     }

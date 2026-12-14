@@ -627,6 +627,46 @@ async fn run_mpp_udp_edge_lane<M>(
                 }
             }
         }
+        // Fast-path synchronous publication when completion channel has capacity,
+        // avoiding an extra tokio::select! round-trip per packet.
+        while report.is_some() || owner.has_delivery() {
+            let Ok(permit) = completions.try_reserve() else {
+                break;
+            };
+            if owner.has_delivery() && (publish_response_next || report.is_none()) {
+                let gate = retirement.lock().expect("UDP edge retirement gate poisoned");
+                if !gate.accepting || *cancelled.borrow() {
+                    drop(permit);
+                    break;
+                }
+                if owner.publish_delivery(permit, |payload| UdpEdgeCompletion::Received {
+                    target: reported_target.clone(),
+                    metadata: local_metadata.clone(),
+                    payload,
+                }) {
+                    activity.record();
+                }
+                drop(gate);
+                publish_response_next = false;
+            } else if let Some(completion) = report.take() {
+                permit.send(completion);
+                publish_response_next = true;
+            } else {
+                drop(permit);
+                break;
+            }
+        }
+        if *cancelled.borrow() {
+            break;
+        }
+        if active_metadata.is_none()
+            && report.is_none()
+            && owner.can_start()
+            && let Ok(request) = requests.try_recv()
+        {
+            incoming = Some(request);
+            continue;
+        }
         let may_request = active_metadata.is_none() && report.is_none() && owner.can_start();
         let may_publish = report.is_some() || owner.has_delivery();
         // Randomized readiness keeps an always-ready carrier from starving an
@@ -848,6 +888,8 @@ async fn run_native_udp_edge_lane<M, S>(
         .max_payload_bytes
         .clamp(1, NATIVE_UDP_RECV_BUFFER_BYTES);
     let mut buffer = vec![0; buffer_len];
+    let recv_slab_cap = (256 * 1024).max(buffer_len);
+    let mut recv_slab = bytes::BytesMut::with_capacity(recv_slab_cap);
     loop {
         if activity.is_idle(idle_timeout) {
             match fence_udp_edge_idle(idle_timeout, &mut requests, &retirement) {
@@ -896,13 +938,18 @@ async fn run_native_udp_edge_lane<M, S>(
                 match received {
                     Ok(len) => {
                         activity.record();
+                        if recv_slab.capacity() - recv_slab.len() < len {
+                            recv_slab = bytes::BytesMut::with_capacity(recv_slab_cap);
+                        }
+                        recv_slab.extend_from_slice(&buffer[..len]);
+                        let payload = recv_slab.split_to(len).freeze();
                         if !send_udp_edge_completion(
                             &completions,
                             &mut cancelled,
                             UdpEdgeCompletion::Received {
                                 target: target.clone(),
                                 metadata: local_metadata.clone(),
-                                payload: Bytes::copy_from_slice(&buffer[..len]),
+                                payload,
                             },
                         ).await {
                             break;
@@ -1046,6 +1093,14 @@ async fn send_udp_edge_completion<M>(
     cancelled: &mut tokio::sync::watch::Receiver<bool>,
     completion: UdpEdgeCompletion<M>,
 ) -> bool {
+    if *cancelled.borrow() {
+        return false;
+    }
+    let completion = match completions.try_send(completion) {
+        Ok(()) => return true,
+        Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        Err(mpsc::error::TrySendError::Full(completion)) => completion,
+    };
     tokio::select! {
         result = completions.send(completion) => result.is_ok(),
         result = cancelled.changed() => result.is_ok() && !*cancelled.borrow(),

@@ -23,13 +23,11 @@ use crate::runtime::path::tcp::client::ClientTcpIpTunnelAttachment;
 use crate::runtime::path::{ClientPathContext, PacketPathAttachment, PacketPathSelectionInput};
 use crate::runtime::readiness::RequiredServiceReadiness;
 use bytes::{Bytes, BytesMut};
-use futures::{SinkExt, StreamExt};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
-use tun_rs::async_framed::{BytesCodec, DeviceFramed};
 
 const MIN_TUN_L3_MTU: usize = 576;
 const LIFECYCLE_RECORDS_PER_CARRIER: usize = 4;
@@ -788,16 +786,17 @@ pub(in crate::runtime) async fn run_client_tun_l3(
         .interface_name
         .as_deref()
         .unwrap_or("host-selected interface");
+    let recv_buf_len = usize::from(parameters.mtu)
+        .saturating_add(128)
+        .clamp(2048, 65_536);
     let (device, mut managed) = device.into_parts();
-    let framed = DeviceFramed::new(device, BytesCodec::new());
-    let (mut tun_sink, mut tun_stream) = framed.split();
+    let device = Arc::new(device);
+    let device_tx = device.clone();
     let (tun_writes, mut pending_tun_writes) = mpsc::unbounded_channel::<BudgetedTunWrite>();
     let mut tun_writer = tokio::task::JoinSet::new();
     tun_writer.spawn(async move {
         while let Some(write) = pending_tun_writes.recv().await {
-            tun_sink
-                .send(BytesMut::from(write.payload.as_ref()))
-                .await?;
+            device_tx.send(&write.payload).await?;
         }
         Ok::<(), RuntimeError>(())
     });
@@ -821,13 +820,35 @@ pub(in crate::runtime) async fn run_client_tun_l3(
         readiness.ready();
     })?;
 
+    enum ClientTunIoEvent {
+        Input(Option<ClientIpTunnelInput>),
+        DeviceRead(std::io::Result<usize>),
+        Writer(Option<Result<Result<(), RuntimeError>, tokio::task::JoinError>>),
+    }
+
+    let mut recv_scratch = vec![0u8; recv_buf_len];
+    let slab_cap = (64 * 1024).max(recv_buf_len);
+    let mut recv_slab = BytesMut::with_capacity(slab_cap);
+
     loop {
-        tokio::select! {
-            biased;
-            reason = &mut session_retirement => {
-                return Err(RuntimeError::RemoteClosed(reason));
+        let io_event = {
+            let fair_io = async {
+                tokio::select! {
+                    input = events_rx.recv() => ClientTunIoEvent::Input(input),
+                    read = device.recv(&mut recv_scratch) => ClientTunIoEvent::DeviceRead(read),
+                    result = tun_writer.join_next() => ClientTunIoEvent::Writer(result),
+                }
+            };
+            tokio::select! {
+                biased;
+                reason = &mut session_retirement => {
+                    return Err(RuntimeError::RemoteClosed(reason));
+                }
+                event = fair_io => event,
             }
-            input = events_rx.recv() => {
+        };
+        match io_event {
+            ClientTunIoEvent::Input(input) => {
                 let Some(input) = input else {
                     return Err(RuntimeError::Protocol("TUN-L3 carrier event source closed"));
                 };
@@ -853,14 +874,19 @@ pub(in crate::runtime) async fn run_client_tun_l3(
                     }
                 }
             }
-            packet = tun_stream.next() => {
-                let Some(packet) = packet else {
+            ClientTunIoEvent::DeviceRead(read) => {
+                let len = read?;
+                if len == 0 {
                     return Err(RuntimeError::Protocol("TUN-L3 device packet source closed"));
-                };
-                let packet = packet?;
-                let _ = state.send_packet(&context, packet.freeze())?;
+                }
+                if recv_slab.capacity() - recv_slab.len() < len {
+                    recv_slab = BytesMut::with_capacity(slab_cap);
+                }
+                recv_slab.extend_from_slice(&recv_scratch[..len]);
+                let packet = recv_slab.split_to(len).freeze();
+                let _ = state.send_packet(&context, packet)?;
             }
-            result = tun_writer.join_next() => {
+            ClientTunIoEvent::Writer(result) => {
                 return match result {
                     Some(Ok(result)) => result,
                     Some(Err(error)) => Err(RuntimeError::TaskJoin(error)),

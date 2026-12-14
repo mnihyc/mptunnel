@@ -275,6 +275,7 @@ impl ServerTcpPathSession {
     }
 
     async fn run_active(&mut self) -> Result<(), RuntimeError> {
+        let mut last_handoff_check_at = None::<std::time::Instant>;
         loop {
             // A deferred requalification barrier can retry without reaching
             // event receive. Cooperate between completed writer runs, before
@@ -290,10 +291,23 @@ impl ServerTcpPathSession {
                     self.evidence.peer_service.snapshot(),
                     self.evidence.peer_service.custody(),
                 );
+                let has_reliable_work =
+                    !self.streams.is_empty() || self.commands_rx.has_prepared_activity();
                 let peer_handoff = self.evidence.peer_service.allows_handoff();
-                let may_handoff = peer_handoff && self.writer.allows_original_handoff()?;
-                handoff_verified = may_handoff;
-                if may_handoff {
+                let need_handoff_poll = peer_handoff
+                    && (has_reliable_work
+                        || last_handoff_check_at.is_none_or(|prev| {
+                            prev.elapsed() >= std::time::Duration::from_millis(5)
+                        }));
+                let may_handoff = if need_handoff_poll {
+                    let allowed = self.writer.allows_original_handoff()?;
+                    last_handoff_check_at = Some(std::time::Instant::now());
+                    allowed
+                } else {
+                    peer_handoff && !has_reliable_work
+                };
+                handoff_verified = need_handoff_poll && may_handoff;
+                if has_reliable_work && may_handoff {
                     let _ = self
                         .commands_rx
                         .writer_ready_boundary(self.path_registration.path_instance_id());

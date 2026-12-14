@@ -26,6 +26,7 @@ use crate::scheduler::{
     self, PathRateScope, PathSnapshot, PathState as SchedulerPathState, TrafficClass,
 };
 use crate::transport::{PathSpec, RateHint};
+use smallvec::SmallVec;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Ranked UDP path value shared with the product datagram association.
@@ -137,6 +138,16 @@ pub(in crate::runtime) fn health_observations(
     records: &[ClientPathHealthRecord],
     now: Instant,
 ) -> Vec<ClientPathObservation> {
+    records
+        .iter()
+        .map(|record| record.observation_at(now))
+        .collect()
+}
+
+pub(in crate::runtime) fn health_observations_inline(
+    records: &[ClientPathHealthRecord],
+    now: Instant,
+) -> SmallVec<[ClientPathObservation; 4]> {
     records
         .iter()
         .map(|record| record.observation_at(now))
@@ -404,7 +415,7 @@ pub(in crate::runtime) fn ordered_path_scores(
             scheduler::score_path(snapshot, lane, payload_bytes)
                 .map(|score| (index, score.eta_ms, scheduler::path_is_backup(snapshot)))
         })
-        .collect::<Vec<_>>();
+        .collect::<SmallVec<[(usize, f64, bool); 4]>>();
     scores.sort_by(|left, right| {
         left.2.cmp(&right.2).then_with(|| {
             left.1

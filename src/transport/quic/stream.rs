@@ -1470,10 +1470,29 @@ pub async fn read_frame_with_deadline(
             return Ok(received);
         }
         if !recv.pending_h3_data.is_empty() {
-            if recv.read_buffer.is_empty()
-                && let Some(frame) = recv.pop_pending_h3_frame(limits)?
-            {
-                return Ok(ReceivedFrame::decoded(frame));
+            if recv.read_buffer.is_empty() {
+                if let Some(frame) = recv.pop_pending_h3_frame(limits)? {
+                    return Ok(ReceivedFrame::decoded(frame));
+                }
+                if recv.pending_h3_data.len() >= FRAME_LEN_BYTES {
+                    // `pop_pending_h3_frame` validated the header and saw the
+                    // frame spans multiple H3 chunks. Allocate the exact record
+                    // size once so we avoid a 4-byte header allocation + realloc
+                    // without pinning multiple frames in an oversized slab.
+                    let frame_len = u32::from_be_bytes([
+                        recv.pending_h3_data[0],
+                        recv.pending_h3_data[1],
+                        recv.pending_h3_data[2],
+                        recv.pending_h3_data[3],
+                    ]) as usize;
+                    let record_len = FRAME_LEN_BYTES.saturating_add(frame_len);
+                    if recv.read_buffer.capacity() < record_len {
+                        recv.read_buffer = BytesMut::with_capacity(record_len);
+                    }
+                    let chunk = std::mem::take(&mut recv.pending_h3_data);
+                    recv.read_buffer.extend_from_slice(&chunk);
+                    continue;
+                }
             }
             let required = match recv.buffered_frame_len(limits)? {
                 Some(frame_len) => {

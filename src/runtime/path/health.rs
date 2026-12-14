@@ -1211,14 +1211,21 @@ impl ClientPathHealthRecord {
     /// carrier. A stable configured path may publish a replacement instance at
     /// any time, so attachment owners must never infer this identity from its
     /// current record after opening.
+    pub(in crate::runtime) fn matches_live_instance(
+        &self,
+        path_instance_id: CarrierPathInstanceId,
+    ) -> bool {
+        self.path_instance_id == Some(path_instance_id)
+            && self.data_plane_failure_instance_id != Some(path_instance_id)
+    }
+
     pub(in crate::runtime) fn observation_for_instance_at(
         &self,
         path_instance_id: CarrierPathInstanceId,
         now: Instant,
     ) -> Option<ClientPathObservation> {
-        (self.path_instance_id == Some(path_instance_id)
-            && self.data_plane_failure_instance_id != Some(path_instance_id))
-        .then(|| self.observation_at(now))
+        self.matches_live_instance(path_instance_id)
+            .then(|| self.observation_at(now))
     }
 
     pub(in crate::runtime) fn mark_success(&mut self, elapsed: Duration) {

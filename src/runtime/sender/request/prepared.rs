@@ -448,6 +448,11 @@ fn select_current_original(
             .multipath
             .reconcile_original_claim(context, &state.remotes);
     }
+    let current_ready = current_ready_instances(state);
+    let ready = commitments.original_ready(&current_ready, waits);
+    if ready.is_empty() {
+        return None;
+    }
     let full_authority = if lane.is_bulk() && !include_bulk {
         Some(state.sender.multipath.observe_original_claim_from_inputs(
             context,
@@ -460,8 +465,6 @@ fn select_current_original(
     } else {
         None
     };
-    let current_ready = current_ready_instances(state);
-    let ready = commitments.original_ready(&current_ready, waits);
     state
         .sender
         .multipath

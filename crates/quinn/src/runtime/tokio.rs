@@ -12,7 +12,7 @@ use tokio::{
     time::{Sleep, sleep_until},
 };
 
-use super::{AsyncTimer, AsyncUdpSocket, Runtime};
+use super::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPollHelper};
 
 /// A Quinn runtime for Tokio
 #[derive(Debug)]
@@ -54,18 +54,12 @@ struct UdpSocket {
     inner: udp::UdpSocketState,
 }
 
-#[derive(Debug)]
-struct TokioUdpPoller(Arc<UdpSocket>);
-
-impl super::UdpPoller for TokioUdpPoller {
-    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
-        self.0.io.poll_send_ready(cx)
-    }
-}
-
 impl AsyncUdpSocket for UdpSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn super::UdpPoller>> {
-        Box::pin(TokioUdpPoller(self))
+        Box::pin(UdpPollHelper::new(move || {
+            let socket = self.clone();
+            async move { socket.io.writable().await }
+        }))
     }
 
     fn try_send(&self, transmit: &udp::Transmit) -> io::Result<()> {

@@ -200,3 +200,41 @@ fn destination_port_mapping_rejects_server_ip_changes() {
     .expect_err("server IP changes are not port migration");
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn shared_udp_socket_wakes_each_connection_waiting_for_writable() {
+    use quinn::Runtime as _;
+    use std::{task::Wake, time::Duration};
+
+    struct Signal(tokio::sync::Notify);
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    // Register before the current-thread reactor first observes this socket.
+    // The two pollers represent different connections on a shared endpoint.
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let socket = quinn::TokioRuntime.wrap_udp_socket(socket).unwrap();
+    let mut a = socket.clone().create_io_poller();
+    let mut b = socket.create_io_poller();
+    let first = Arc::new(Signal(tokio::sync::Notify::new()));
+    let second = Arc::new(Signal(tokio::sync::Notify::new()));
+    for (poller, signal) in [(&mut a, &first), (&mut b, &second)] {
+        let waker = Waker::from(signal.clone());
+        assert!(
+            poller
+                .as_mut()
+                .poll_writable(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(first.0.notified(), second.0.notified());
+    })
+    .await
+    .expect("one connection lost its write wakeup to another");
+}

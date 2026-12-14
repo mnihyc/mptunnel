@@ -112,7 +112,6 @@ pin_project_lite::pin_project! {
     }
 }
 
-#[cfg(feature = "async-io")]
 impl<MakeFut, Fut> UdpPollHelper<MakeFut, Fut> {
     /// Construct a [`UdpPoller`] that calls `make_fut` to get the future to poll, storing it until
     /// it yields [`Poll::Ready`], then creating a new one on the next

@@ -1196,7 +1196,7 @@ enum NoiseServerHandshakeFailure {
 
 struct NoiseReadState {
     nonce: u64,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     length_key: [u8; 32],
     header_mac: HmacSha256,
     wire_buf: Vec<u8>,
@@ -1230,6 +1230,7 @@ impl NoiseReadState {
         header_mac.update(b"mptunnel noise record header v1");
         Self {
             nonce: 0,
+            #[cfg(test)]
             length_key,
             header_mac,
             wire_buf: Vec::new(),
@@ -1260,8 +1261,6 @@ impl NoiseReadState {
 
 struct NoiseWriteState {
     nonce: u64,
-    #[cfg_attr(not(test), allow(dead_code))]
-    length_key: [u8; 32],
     header_mac: HmacSha256,
     wire: Vec<u8>,
     poisoned: bool,
@@ -1274,7 +1273,6 @@ impl NoiseWriteState {
         header_mac.update(b"mptunnel noise record header v1");
         Self {
             nonce: 0,
-            length_key,
             header_mac,
             wire: Vec::new(),
             poisoned: false,

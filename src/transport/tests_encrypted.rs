@@ -273,6 +273,7 @@ async fn write_noise_plaintext_legacy<W>(
     stream: &mut W,
     transport: &RwLock<snow::StatelessTransportState>,
     state: &mut NoiseWriteState,
+    length_key: &[u8; 32],
     plaintext: &[u8],
 ) -> Result<(), EncryptedFramedTransportError>
 where
@@ -308,7 +309,7 @@ where
         let ciphertext_len = u16::try_from(ciphertext_len)
             .map_err(|_| EncryptedFramedTransportError::InvalidNoiseRecordLength(ciphertext_len))?;
         let encoded_len = masked_length(
-            &state.length_key,
+            length_key,
             b"mptunnel noise record header v1",
             &nonce.to_be_bytes(),
             ciphertext_len,
@@ -326,6 +327,7 @@ async fn write_noise_frames_legacy<W>(
     stream: &mut W,
     transport: &RwLock<snow::StatelessTransportState>,
     state: &mut NoiseWriteState,
+    length_key: &[u8; 32],
     limits: CodecLimits,
     frames: &[Frame],
     encode_buffer: &mut Vec<u8>,
@@ -342,7 +344,7 @@ where
     for frame in frames {
         encode_frame_into(frame, limits, encode_buffer)?;
     }
-    write_noise_plaintext_legacy(stream, transport, state, encode_buffer).await?;
+    write_noise_plaintext_legacy(stream, transport, state, length_key, encode_buffer).await?;
     #[cfg(feature = "lab-diagnostics")]
     lab_perf_record(
         "transport.tcp.noise_write_frames_total",
@@ -386,6 +388,7 @@ async fn run_noise_frame_lifecycle<const LEGACY_WRITER: bool>(
                     &mut client.stream,
                     &client.transport,
                     &mut client.write,
+                    &server.read.length_key,
                     client.limits,
                     std::slice::from_ref(frame),
                     &mut client.encode_buffer,

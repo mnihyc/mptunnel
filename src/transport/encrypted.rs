@@ -592,10 +592,62 @@ struct TlsFramedStream<S> {
     encode_buffer: Vec<u8>,
 }
 
+/// Extraction from rustls fixes record order. The same owner serializes
+/// extraction and socket writes, including post-handshake output driven by
+/// the reader. A cancelled control flush leaves its exact cursor here.
+struct TlsWireWriter<S> {
+    socket: CarrierWriteHalf<S>,
+    wire: Vec<u8>,
+    sent: usize,
+    frame_in_progress: bool,
+}
+
+impl<S: AsyncWrite + Unpin> TlsWireWriter<S> {
+    fn collect(&mut self, conn: &mut rustls::Connection) -> io::Result<()> {
+        while conn.wants_write() {
+            if conn.write_tls(&mut self.wire)? == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+        }
+        Ok(())
+    }
+
+    async fn drain(&mut self) -> io::Result<()> {
+        while self.sent < self.wire.len() {
+            let n = self.socket.write(&self.wire[self.sent..]).await?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            self.sent += n;
+        }
+        self.sent = 0;
+        self.wire.clear();
+        Ok(())
+    }
+
+    async fn flush_control(
+        &mut self,
+        conn: &Mutex<rustls::Connection>,
+    ) -> Result<(), EncryptedFramedTransportError> {
+        if self.frame_in_progress {
+            return Err(EncryptedFramedTransportError::WriteStatePoisoned);
+        }
+        {
+            let mut connection = conn
+                .lock()
+                .map_err(|_| io::Error::other("tls connection lock poisoned"))?;
+            self.collect(&mut connection)?;
+        }
+        self.drain().await?;
+        Ok(())
+    }
+}
+
 struct TlsFramedReader<S> {
-    read_half: NoiseReadHalf<S>,
-    write_half: Arc<tokio::sync::Mutex<NoiseWriteHalf<S>>>,
+    read_half: CarrierReadHalf<S>,
+    write_half: Arc<tokio::sync::Mutex<TlsWireWriter<S>>>,
     conn: Arc<Mutex<rustls::Connection>>,
+    control_pending: bool,
     wire_buf: Vec<u8>,
     wire_pos: usize,
     wire_len: usize,
@@ -605,14 +657,12 @@ struct TlsFramedReader<S> {
 }
 
 struct TlsFramedWriter<S> {
-    write_half: Arc<tokio::sync::Mutex<NoiseWriteHalf<S>>>,
+    write_half: Arc<tokio::sync::Mutex<TlsWireWriter<S>>>,
     conn: Arc<Mutex<rustls::Connection>>,
     limits: CodecLimits,
     wire_bytes: WireByteCounter,
     wire_baseline: u64,
-    write_poisoned: bool,
     encode_buffer: Vec<u8>,
-    wire_write_buf: Vec<u8>,
 }
 
 impl<S> TlsFramedStream<S>
@@ -732,6 +782,16 @@ where
     }
 
     fn split(self) -> (TlsFramedReader<S>, TlsFramedWriter<S>) {
+        self.split_with(|stream| {
+            let (read, write) = tokio::io::split(stream);
+            (CarrierReadHalf::Split(read), CarrierWriteHalf::Split(write))
+        })
+    }
+
+    fn split_with(
+        self,
+        split: impl FnOnce(CountingIo<S>) -> (CarrierReadHalf<S>, CarrierWriteHalf<S>),
+    ) -> (TlsFramedReader<S>, TlsFramedWriter<S>) {
         let (counting, conn) = match self.stream {
             TlsStream::Client(stream) => {
                 let (io, conn) = stream.into_inner();
@@ -742,15 +802,21 @@ where
                 (io, rustls::Connection::Server(conn))
             }
         };
-        let (reader, writer) = tokio::io::split(counting);
+        let (read_half, socket) = split(counting);
         let baseline = self.wire_bytes.load();
         let conn = Arc::new(Mutex::new(conn));
-        let write_half = Arc::new(tokio::sync::Mutex::new(NoiseWriteHalf::Split(writer)));
+        let write_half = Arc::new(tokio::sync::Mutex::new(TlsWireWriter {
+            socket,
+            wire: Vec::new(),
+            sent: 0,
+            frame_in_progress: false,
+        }));
         (
             TlsFramedReader {
-                read_half: NoiseReadHalf::Split(reader),
+                read_half,
                 write_half: write_half.clone(),
                 conn: conn.clone(),
+                control_pending: false,
                 wire_buf: Vec::new(),
                 wire_pos: 0,
                 wire_len: 0,
@@ -764,9 +830,7 @@ where
                 limits: self.limits,
                 wire_bytes: self.wire_bytes,
                 wire_baseline: baseline,
-                write_poisoned: false,
                 encode_buffer: self.encode_buffer,
-                wire_write_buf: Vec::new(),
             },
         )
     }
@@ -779,45 +843,13 @@ impl TlsFramedStream<tokio::net::TcpStream> {
         TlsFramedReader<tokio::net::TcpStream>,
         TlsFramedWriter<tokio::net::TcpStream>,
     ) {
-        let (counting, conn) = match self.stream {
-            TlsStream::Client(stream) => {
-                let (io, conn) = stream.into_inner();
-                (io, rustls::Connection::Client(conn))
-            }
-            TlsStream::Server(stream) => {
-                let (io, conn) = stream.into_inner();
-                (io, rustls::Connection::Server(conn))
-            }
-        };
-        let (read_half, write_half) = counting.inner.into_split();
-        let write_half = NoiseWriteHalf::OwnedTcp(CountingIo::new(write_half, counting.written));
-        let read_half = NoiseReadHalf::OwnedTcp(read_half);
-        let baseline = self.wire_bytes.load();
-        let conn = Arc::new(Mutex::new(conn));
-        let write_half = Arc::new(tokio::sync::Mutex::new(write_half));
-        (
-            TlsFramedReader {
-                read_half,
-                write_half: write_half.clone(),
-                conn: conn.clone(),
-                wire_buf: Vec::new(),
-                wire_pos: 0,
-                wire_len: 0,
-                decrypt_scratch: Vec::new(),
-                plaintext_buf: BytesMut::new(),
-                limits: self.limits,
-            },
-            TlsFramedWriter {
-                write_half,
-                conn,
-                limits: self.limits,
-                wire_bytes: self.wire_bytes,
-                wire_baseline: baseline,
-                write_poisoned: false,
-                encode_buffer: self.encode_buffer,
-                wire_write_buf: Vec::new(),
-            },
-        )
+        self.split_with(|stream| {
+            let (read, write) = stream.inner.into_split();
+            (
+                CarrierReadHalf::OwnedTcp(read),
+                CarrierWriteHalf::OwnedTcp(CountingIo::new(write, stream.written)),
+            )
+        })
     }
 }
 
@@ -825,20 +857,14 @@ impl<S> TlsFramedReader<S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    async fn flush_tls_writes(&self) -> Result<(), EncryptedFramedTransportError> {
-        let mut pending = Vec::new();
-        {
-            let mut conn = self.conn.lock().map_err(|_| {
-                EncryptedFramedTransportError::Io(io::Error::other("tls connection lock poisoned"))
-            })?;
-            while conn.wants_write() {
-                let _ = conn.write_tls(&mut pending)?;
-            }
-        }
-        if !pending.is_empty() {
-            let mut writer = self.write_half.lock().await;
-            writer.write_all(&pending).await?;
-        }
+    async fn flush_tls_writes(&mut self) -> Result<(), EncryptedFramedTransportError> {
+        self.control_pending = true;
+        self.write_half
+            .lock()
+            .await
+            .flush_control(&self.conn)
+            .await?;
+        self.control_pending = false;
         Ok(())
     }
 
@@ -847,6 +873,9 @@ where
         needed: usize,
     ) -> Result<(), EncryptedFramedTransportError> {
         use std::io::Read as _;
+        if self.control_pending {
+            self.flush_tls_writes().await?;
+        }
         if self.plaintext_buf.len() >= needed {
             return Ok(());
         }
@@ -971,7 +1000,10 @@ where
                 err_out
             };
             if needs_write {
-                let _ = self.flush_tls_writes().await;
+                let result = self.flush_tls_writes().await;
+                if process_err.is_none() {
+                    result?;
+                }
             }
             if let Some(err) = process_err {
                 return Err(EncryptedFramedTransportError::Io(err));
@@ -1016,9 +1048,6 @@ where
         frames: &[Frame],
     ) -> Result<(), EncryptedFramedTransportError> {
         use std::io::Write as _;
-        if self.write_poisoned {
-            return Err(EncryptedFramedTransportError::WriteStatePoisoned);
-        }
         if frames.is_empty() {
             return Ok(());
         }
@@ -1028,37 +1057,30 @@ where
         for frame in frames {
             encode_frame_into(frame, self.limits, &mut self.encode_buffer)?;
         }
-        self.write_poisoned = true;
-        let mut offset = 0usize;
+        let mut writer = self.write_half.lock().await;
+        if writer.frame_in_progress {
+            return Err(EncryptedFramedTransportError::WriteStatePoisoned);
+        }
+        // An interrupted frame may have only partly entered rustls. The next
+        // operation must reject it. A control record can instead be resumed.
+        writer.frame_in_progress = true;
+        let mut offset = 0;
         while offset < self.encode_buffer.len() {
-            self.wire_write_buf.clear();
             {
-                let mut conn = self.conn.lock().map_err(|_| {
-                    EncryptedFramedTransportError::Io(io::Error::other(
-                        "tls connection lock poisoned",
-                    ))
-                })?;
+                let mut conn = self
+                    .conn
+                    .lock()
+                    .map_err(|_| io::Error::other("tls connection lock poisoned"))?;
                 let written = conn.writer().write(&self.encode_buffer[offset..])?;
                 if written == 0 && !conn.wants_write() {
-                    return Err(EncryptedFramedTransportError::Io(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "tls writer returned zero bytes",
-                    )));
+                    return Err(io::Error::from(io::ErrorKind::WriteZero).into());
                 }
                 offset += written;
-                while conn.wants_write() {
-                    let n = conn.write_tls(&mut self.wire_write_buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                }
+                writer.collect(&mut conn)?;
             }
-            if !self.wire_write_buf.is_empty() {
-                let mut writer = self.write_half.lock().await;
-                writer.write_all(&self.wire_write_buf).await?;
-            }
+            writer.drain().await?;
         }
-        self.write_poisoned = false;
+        writer.frame_in_progress = false;
         #[cfg(feature = "lab-diagnostics")]
         lab_perf_record(
             "transport.tcp.tls_write_frames_total",
@@ -1069,23 +1091,9 @@ where
     }
 
     async fn flush(&mut self) -> Result<(), EncryptedFramedTransportError> {
-        self.wire_write_buf.clear();
-        {
-            let mut conn = self.conn.lock().map_err(|_| {
-                EncryptedFramedTransportError::Io(io::Error::other("tls connection lock poisoned"))
-            })?;
-            while conn.wants_write() {
-                let n = conn.write_tls(&mut self.wire_write_buf)?;
-                if n == 0 {
-                    break;
-                }
-            }
-        }
         let mut writer = self.write_half.lock().await;
-        if !self.wire_write_buf.is_empty() {
-            writer.write_all(&self.wire_write_buf).await?;
-        }
-        writer.flush().await?;
+        writer.flush_control(&self.conn).await?;
+        writer.socket.flush().await?;
         Ok(())
     }
 }
@@ -1294,12 +1302,12 @@ enum NoiseServerStreamAdmission<S> {
     Rejected(RejectedEncryptedStream<S>),
 }
 
-enum NoiseReadHalf<S> {
+enum CarrierReadHalf<S> {
     Split(ReadHalf<CountingIo<S>>),
     OwnedTcp(tokio::net::tcp::OwnedReadHalf),
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for NoiseReadHalf<S> {
+impl<S: AsyncRead + Unpin> AsyncRead for CarrierReadHalf<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -1312,12 +1320,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for NoiseReadHalf<S> {
     }
 }
 
-enum NoiseWriteHalf<S> {
+enum CarrierWriteHalf<S> {
     Split(WriteHalf<CountingIo<S>>),
     OwnedTcp(CountingIo<tokio::net::tcp::OwnedWriteHalf>),
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for NoiseWriteHalf<S> {
+impl<S: AsyncWrite + Unpin> AsyncWrite for CarrierWriteHalf<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -1363,14 +1371,14 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for NoiseWriteHalf<S> {
 }
 
 struct NoiseFramedReader<S> {
-    stream: NoiseReadHalf<S>,
+    stream: CarrierReadHalf<S>,
     transport: Arc<RwLock<StatelessTransportState>>,
     read: NoiseReadState,
     limits: CodecLimits,
 }
 
 struct NoiseFramedWriter<S> {
-    stream: NoiseWriteHalf<S>,
+    stream: CarrierWriteHalf<S>,
     transport: Arc<RwLock<StatelessTransportState>>,
     write: NoiseWriteState,
     limits: CodecLimits,
@@ -1540,13 +1548,13 @@ where
         let (reader, writer) = tokio::io::split(self.stream);
         Ok((
             NoiseFramedReader {
-                stream: NoiseReadHalf::Split(reader),
+                stream: CarrierReadHalf::Split(reader),
                 transport: self.transport.clone(),
                 read: self.read,
                 limits: self.limits,
             },
             NoiseFramedWriter {
-                stream: NoiseWriteHalf::Split(writer),
+                stream: CarrierWriteHalf::Split(writer),
                 transport: self.transport,
                 write: self.write,
                 limits: self.limits,
@@ -1579,13 +1587,13 @@ impl NoiseFramedStream<tokio::net::TcpStream> {
         let counting_write = CountingIo::new(tcp_write, self.stream.written);
         Ok((
             NoiseFramedReader {
-                stream: NoiseReadHalf::OwnedTcp(tcp_read),
+                stream: CarrierReadHalf::OwnedTcp(tcp_read),
                 transport: self.transport.clone(),
                 read: self.read,
                 limits: self.limits,
             },
             NoiseFramedWriter {
-                stream: NoiseWriteHalf::OwnedTcp(counting_write),
+                stream: CarrierWriteHalf::OwnedTcp(counting_write),
                 transport: self.transport,
                 write: self.write,
                 limits: self.limits,

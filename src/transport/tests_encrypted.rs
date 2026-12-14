@@ -1577,3 +1577,71 @@ async fn transport_profiles_never_negotiate_or_fall_back() {
     assert!(client_result.is_err());
     assert!(server_result.is_err());
 }
+
+#[tokio::test]
+async fn split_tls_cancelled_control_turn_keeps_the_record_order() {
+    // Both the read task (post-handshake messages) and writer can drive
+    // pending rustls output. Stop the read task while the socket writer is
+    // occupied, then submit an ordinary frame on the other half.
+    let (client, mut server) = connected_pair(64 * 1024).await;
+    let (mut reader, mut writer) = client.split().unwrap();
+    let EncryptedFramedReaderInner::Tls(tls) = &mut reader.inner else {
+        unreachable!();
+    };
+    {
+        let mut connection = tls.conn.lock().unwrap();
+        let rustls::Connection::Client(client) = &mut *connection else {
+            unreachable!();
+        };
+        client.refresh_traffic_keys().unwrap();
+        assert!(client.wants_write());
+    }
+    let socket = tls.write_half.clone();
+    let turn = socket.lock().await;
+    {
+        let flush = tls.flush_tls_writes();
+        tokio::pin!(flush);
+        assert!(futures::poll!(&mut flush).is_pending());
+    }
+    drop(turn);
+    let frame = Frame::Ping { nonce: 71 };
+    writer.write_frame(&frame).await.unwrap();
+    writer.flush().await.unwrap();
+    assert_eq!(server.read_frame().await.unwrap(), frame);
+}
+
+#[tokio::test]
+async fn split_tls_cancelled_control_flush_resumes_after_partial_write() {
+    // Populate rustls output using an ordinary frame larger than the pipe
+    // to force a deterministic short write in the shared flush path.
+    let (client, mut server) = connected_pair(4096).await;
+    let (mut reader, mut writer) = client.split().unwrap();
+    let EncryptedFramedReaderInner::Tls(tls) = &mut reader.inner else {
+        unreachable!();
+    };
+    let first = Frame::StreamData {
+        stream_id: StreamId(99),
+        offset: 0,
+        payload: Bytes::from(vec![0x4d; 32768]),
+    };
+    let mut encoded = Vec::new();
+    encode_frame_into(&first, CodecLimits::default(), &mut encoded).unwrap();
+    std::io::Write::write_all(&mut tls.conn.lock().unwrap().writer(), &encoded).unwrap();
+    {
+        let flush = tls.flush_tls_writes();
+        tokio::pin!(flush);
+        assert!(futures::poll!(&mut flush).is_pending());
+    }
+    let second = Frame::Ping { nonce: 72 };
+    let send = async {
+        writer.write_frame(&second).await.unwrap();
+        writer.flush().await.unwrap();
+        drop(writer);
+        drop(reader);
+    };
+    let receive = async {
+        assert_eq!(server.read_frame().await.unwrap(), first);
+        assert_eq!(server.read_frame().await.unwrap(), second);
+    };
+    tokio::join!(send, receive);
+}

@@ -303,6 +303,7 @@ impl ResponseStreamBinding {
     }
 
     pub(in crate::runtime) fn response_requalification_deadline(&self) -> Option<Instant> {
+        let now = Instant::now();
         self.outputs
             .lock()
             .expect("server reliable stream binding lock")
@@ -310,6 +311,7 @@ impl ResponseStreamBinding {
             .iter()
             .filter_map(|entry| match entry.qualification {
                 StreamPathQualification::Requalifying { retry_at, .. } => Some(retry_at),
+                StreamPathQualification::Stale { retry_at } if retry_at > now => Some(retry_at),
                 _ => None,
             })
             .min()
@@ -1514,6 +1516,124 @@ mod tests {
                 .entries
                 .iter()
                 .all(|entry| matches!(entry.qualification, StreamPathQualification::Stale { .. }))
+        );
+    }
+
+    #[test]
+    fn failed_bulk_trial_transitions_to_stale_with_backoff_only_with_qualified_regular_peer() {
+        let stream_id = StreamId(799);
+        let limits = MuxLimits::default();
+        let floor = crate::model::capacity::reliable_path_startup_sample_limit_bytes(limits);
+        let chunk = crate::model::capacity::reliable_relay_buffer_len(limits);
+        let healthy = key(UnderlayProtocol::Tcp, 0);
+        let impaired = key(UnderlayProtocol::Udp, 1);
+        let (healthy_commands, _healthy_rx) = reliable_path_command_channels(16);
+        let (impaired_commands, _impaired_rx) = reliable_path_command_channels(16);
+        let binding = ResponseStreamBinding::new(
+            SessionId(799),
+            healthy.underlay,
+            healthy.path_id,
+            healthy_commands,
+            TrafficClass::Throughput,
+        );
+        assert!(matches!(
+            binding.attach(
+                impaired.underlay,
+                impaired.path_id,
+                impaired_commands,
+                TrafficClass::Throughput,
+            ),
+            crate::runtime::stream::response::ResponseStreamAttachOutcome::Attached
+        ));
+
+        // 1. Before any regular peer is qualified, competing copies on impaired
+        //    must NOT mark it stale (sole-survivor / startup safety).
+        let mut offset = 0_u64;
+        while offset < floor {
+            let len = (floor - offset).min(chunk as u64) as usize;
+            let frame = Frame::StreamData {
+                stream_id,
+                offset,
+                payload: Bytes::from(vec![0x11; len]),
+            };
+            binding.record_original_flight(impaired, &frame);
+            binding.record_reinjected_flight(healthy, &frame);
+            offset += len as u64;
+        }
+        assert!(
+            !binding
+                .outputs
+                .lock()
+                .expect("outputs")
+                .entries
+                .iter()
+                .find(|e| e.key == impaired)
+                .unwrap()
+                .qualification
+                .stale_for_original_data(),
+            "without a qualified regular peer, failed trials must remain eligible"
+        );
+
+        // 2. Now qualify `healthy` through exact Data ACKs.
+        let mut healthy_offset = floor;
+        let healthy_end = floor * 2;
+        while healthy_offset < healthy_end {
+            let len = (healthy_end - healthy_offset).min(chunk as u64) as usize;
+            let frame = Frame::StreamData {
+                stream_id,
+                offset: healthy_offset,
+                payload: Bytes::from(vec![0x22; len]),
+            };
+            binding.record_original_flight(healthy, &frame);
+            healthy_offset += len as u64;
+        }
+        binding.release_normalized_acked_ranges(&[OffsetRange {
+            start: floor,
+            end: healthy_end,
+        }]);
+        assert!(
+            binding
+                .outputs
+                .lock()
+                .expect("outputs")
+                .entries
+                .iter()
+                .find(|e| e.key == healthy)
+                .unwrap()
+                .product_qualification
+                .qualified()
+        );
+
+        // 3. Release impaired's earlier ambiguous flights so trial_failed is evaluated
+        //    with `healthy` now qualified -> `impaired` transitions to Stale with future retry_at.
+        let before = Instant::now();
+        binding.release_normalized_acked_ranges(&[OffsetRange {
+            start: 0,
+            end: floor,
+        }]);
+        let (qual, failed_count, authority) = {
+            let outputs = binding.outputs.lock().expect("outputs");
+            let entry = outputs.entries.iter().find(|e| e.key == impaired).unwrap();
+            (
+                entry.qualification,
+                entry.consecutive_failed_trials,
+                entry.product_qualification.authority(),
+            )
+        };
+        assert_eq!(failed_count, 1);
+        assert_eq!(authority, ProductQualificationAuthority::Revoked);
+        match qual {
+            StreamPathQualification::Stale { retry_at } => {
+                assert!(
+                    retry_at > before,
+                    "failed trial must enter RTT-scaled cooldown instead of retrying at now"
+                );
+            }
+            other => panic!("expected Stale with backoff, got {other:?}"),
+        }
+        assert!(
+            binding.response_requalification_deadline().is_some(),
+            "future Stale cooldown deadline must be exposed to wake the relay actor"
         );
     }
 }

@@ -84,6 +84,7 @@ pub(crate) struct ProductQualificationLedger {
     epoch: ProductQualificationEpoch,
     authority: ProductQualificationAuthority,
     generation: Option<ProductQualificationGeneration>,
+    copied_without_verification: u64,
     verified_bytes: u64,
     outstanding_tag_bytes: u64,
     tags: Vec<OffsetRange>,
@@ -95,6 +96,7 @@ impl Default for ProductQualificationLedger {
             epoch: ProductQualificationEpoch(1),
             authority: ProductQualificationAuthority::Active,
             generation: None,
+            copied_without_verification: 0,
             verified_bytes: 0,
             outstanding_tag_bytes: 0,
             tags: Vec::new(),
@@ -109,6 +111,7 @@ pub(crate) struct ProductQualificationInvariant {
     pub(crate) authority: ProductQualificationAuthority,
     pub(crate) floor_bytes: Option<u64>,
     pub(crate) max_quantum_bytes: Option<u64>,
+    pub(crate) copied_without_verification: u64,
     pub(crate) verified_bytes: u64,
     pub(crate) outstanding_tag_bytes: u64,
     pub(crate) tagged_range_bytes: u64,
@@ -120,7 +123,8 @@ impl ProductQualificationInvariant {
     /// Active: `|T| <= M <= F`, `V + M <= F`, and `F` is addressable by `Vec`.
     /// Revoked/exhausted states own no evidence.
     pub(crate) fn holds(self) -> bool {
-        let empty = self.verified_bytes == 0
+        let empty = self.copied_without_verification == 0
+            && self.verified_bytes == 0
             && self.outstanding_tag_bytes == 0
             && self.tagged_range_bytes == 0
             && self.tagged_range_count == 0
@@ -136,6 +140,7 @@ impl ProductQualificationInvariant {
                             && max_quantum_bytes > 0
                             && usize::try_from(floor_bytes).is_ok()
                             && self.tags_are_normalized
+                            && self.copied_without_verification <= floor_bytes
                             && self.outstanding_tag_bytes == self.tagged_range_bytes
                             && u64::try_from(self.tagged_range_count)
                                 .is_ok_and(|count| count <= self.outstanding_tag_bytes)
@@ -265,6 +270,58 @@ impl ProductQualificationLedger {
         released
     }
 
+    /// Records an actual competing copy against still-tagged trial bytes.
+    ///
+    /// Cleanup, duplicate callbacks, and stale epochs call `release_ambiguous`
+    /// and never spend this causal failure counter.
+    pub(crate) fn release_competing_copy(
+        &mut self,
+        receipt: ProductQualificationReceipt,
+        event_range: OffsetRange,
+    ) -> u64 {
+        let released = self.release_ambiguous(receipt, event_range);
+        if released > 0
+            && !self.qualified()
+            && let Some(generation) = self.generation
+        {
+            self.copied_without_verification = self
+                .copied_without_verification
+                .saturating_add(released)
+                .min(generation.floor_bytes);
+        }
+        debug_assert!(self.invariant().holds());
+        released
+    }
+
+    /// True once at least one qualification floor `F` of tagged trial bytes
+    /// has settled without reaching qualification (`V < F`, `M == 0`) and
+    /// strictly more trial bytes were beaten by competing repairs than were
+    /// uniquely verified (`copied > verified`, `verified + copied >= F`).
+    ///
+    /// A healthy carrier that suffers a single competing copy while verifying
+    /// the majority of `F` does not trigger this predicate and qualifies on
+    /// its next unique delivery.
+    pub(crate) fn trial_failed_without_verification(&self) -> bool {
+        self.authority == ProductQualificationAuthority::Active
+            && self.outstanding_tag_bytes == 0
+            && self.generation.is_some_and(|generation| {
+                self.verified_bytes < generation.floor_bytes
+                    && self.copied_without_verification > self.verified_bytes
+                    && self
+                        .verified_bytes
+                        .saturating_add(self.copied_without_verification)
+                        >= generation.floor_bytes
+            })
+    }
+
+    /// True when at least one tagged trial byte has already been beaten by a
+    /// competing copy while the path remains unqualified (`V < F`).
+    pub(crate) fn has_competing_copy_without_verification(&self) -> bool {
+        self.authority == ProductQualificationAuthority::Active
+            && !self.qualified()
+            && self.copied_without_verification > self.verified_bytes
+    }
+
     /// Removes receipt coverage that cannot prove unique generation delivery.
     ///
     /// Ambiguity, accepted reinjection, and cleanup reduce `M` without advancing
@@ -369,6 +426,7 @@ impl ProductQualificationLedger {
             max_quantum_bytes: self
                 .generation
                 .map(|generation| generation.max_quantum_bytes),
+            copied_without_verification: self.copied_without_verification,
             verified_bytes: self.verified_bytes,
             outstanding_tag_bytes: self.outstanding_tag_bytes,
             tagged_range_bytes,
@@ -403,6 +461,7 @@ impl ProductQualificationLedger {
     fn revoke_evidence(&mut self, authority: ProductQualificationAuthority) {
         debug_assert!(authority != ProductQualificationAuthority::Active);
         self.authority = authority;
+        self.copied_without_verification = 0;
         self.generation = None;
         self.verified_bytes = 0;
         self.outstanding_tag_bytes = 0;

@@ -82,6 +82,7 @@ pub(in crate::runtime) struct PreparedResponseSource {
     pub(in crate::runtime) last_claimed_at: Option<Instant>,
     pub(super) last_original_winner: Option<ResponseAcquisitionOutputId>,
     pub(super) recovery_watcher: Option<ResponseAcquisitionOutputId>,
+    pub(super) targeted_wake_pending: bool,
 }
 
 impl PreparedResponseSource {
@@ -105,6 +106,7 @@ impl PreparedResponseSource {
             last_claimed_at: None,
             last_original_winner: None,
             recovery_watcher: None,
+            targeted_wake_pending: false,
         }
     }
 }
@@ -187,13 +189,15 @@ pub(in crate::runtime) fn publish_prepared_response_work(
     }
     if changed || policy_changed || membership_changed {
         let data_bytes = state.sender.data_bytes();
-        // For a single-quantum steady-state write with no ACK gap or credit
-        // exhaustion, wake only ONE ready writer (preferring the last winner)
-        // without broadcast-waking all N-1 parked writers via `work_changed`.
-        // `PreparedOriginalWork::after_wait` also listens to `registration.notified`,
-        // and if another output has a better ETA, the woken writer immediately
-        // hands off to `selected_identity` via `selected.notify()`.
-        let targeted = if !policy_changed
+        // For a single-quantum steady-state Throughput write with no ACK gap
+        // or credit exhaustion, wake only ONE ready unloaded TCP writer
+        // (preferring the last winner) without broadcast-waking all N-1 parked
+        // writers via `work_changed`. Latency-sensitive streams always wake
+        // all ready outputs immediately so they can never strand behind a busy
+        // carrier. If the targeted writer defers or cannot commit,
+        // `targeted_wake_pending` immediately broadcasts to all siblings.
+        let targeted = if lane == TrafficClass::Throughput
+            && !policy_changed
             && !membership_changed
             && data_bytes > 0
             && data_bytes <= state.prepared.data_quantum_bytes
@@ -206,21 +210,28 @@ pub(in crate::runtime) fn publish_prepared_response_work(
                     .prepared
                     .registrations
                     .iter()
-                    .find(|reg| reg.response_instance() == Some(winner) && reg.is_writer_ready())
+                    .find(|reg| {
+                        reg.response_instance() == Some(winner)
+                            && reg.is_writer_ready()
+                            && reg.is_tcp_writer_unloaded()
+                    })
                     .or_else(|| {
                         state
                             .prepared
                             .registrations
                             .iter()
-                            .find(|reg| reg.is_writer_ready())
+                            .find(|reg| reg.is_writer_ready() && reg.is_tcp_writer_unloaded())
                     })
             })
         } else {
             None
         };
         if let Some(registration) = targeted {
+            let registration = registration.clone();
+            state.prepared.targeted_wake_pending = true;
             registration.notify();
         } else {
+            state.prepared.targeted_wake_pending = false;
             state.prepared.work_changed.notify_waiters();
             // A newly attached writer must also discover retained recovery work
             // when the source has gone quiet. Notifications remain coalesced.
@@ -638,16 +649,44 @@ fn source_error(state: &mut ResponseProductState, error: RuntimeError) {
     state.prepared.pending_error = Some(error);
     state.prepared.claims_active = false;
     state.prepared.recovery_watcher = None;
+    state.prepared.targeted_wake_pending = false;
     state.prepared.work_changed.notify_waiters();
     state.prepared.actor_changed.notify_waiters();
     state.prepared.actor_urgent.notify_waiters();
 }
 
+fn flush_targeted_wake_to_peers(
+    state: &mut ResponseProductState,
+    skip: Option<ResponseAcquisitionOutputId>,
+) {
+    if !state.prepared.targeted_wake_pending {
+        return;
+    }
+    state.prepared.targeted_wake_pending = false;
+    state.prepared.work_changed.notify_waiters();
+    for reg in &state.prepared.registrations {
+        if skip.is_none_or(|id| reg.response_instance() != Some(id)) {
+            reg.notify();
+        }
+    }
+}
+
+pub(in crate::runtime) fn notify_response_peers_if_targeted(
+    owner: &SharedResponseProduct,
+    deferred_writer: ResponseAcquisitionOutputId,
+) {
+    let Ok(mut state) = owner.arm_claim().try_lock() else {
+        return;
+    };
+    flush_targeted_wake_to_peers(&mut state, Some(deferred_writer));
+}
+
 fn notify_after_original_commit(
-    state: &ResponseProductState,
+    state: &mut ResponseProductState,
     committer: ResponseAcquisitionOutputId,
     had_no_uncovered_before: bool,
 ) {
+    state.prepared.targeted_wake_pending = false;
     state.prepared.actor_changed.notify_waiters();
     let data_bytes = state.sender.data_bytes();
     let credit_exhausted = state.send_stream.next_offset() == state.send_stream.peer_max_offset();
@@ -655,9 +694,16 @@ fn notify_after_original_commit(
         state.prepared.work_changed.notify_waiters();
     } else if state.prepared.response_lane == TrafficClass::Latency {
         // Immediate Latency early-completion copy needs at most one distinct
-        // ready peer; if another output is faster, that peer hands off via
-        // `selected.notify()`.
-        let targeted_copy = if state.prepared.registrations.len() > 2 {
+        // ready peer on quiet pure-TCP topologies; under mixed/loaded carriers,
+        // broadcast to all ready peers so copy placement never stalls behind a
+        // busy carrier.
+        let all_idle_tcp = state.prepared.registrations.len() > 2
+            && state
+                .prepared
+                .registrations
+                .iter()
+                .all(|reg| reg.is_idle_tcp_writer());
+        let targeted_copy = if all_idle_tcp {
             state
                 .prepared
                 .registrations
@@ -854,6 +900,7 @@ fn claim_prepared_response_data_inner(
         (commitments, inputs, state)
     };
     if state.prepared.data_quantum_bytes != quantum || !ready.receipt().is_current() {
+        flush_targeted_wake_to_peers(&mut state, Some(identity));
         // A handover can invalidate Ready during Native capture. Recheck
         // changes between the initial proof and arming even on this exit.
         let deadline = refusal.map(|proof| {
@@ -938,6 +985,7 @@ fn claim_prepared_response_data_inner(
             .binding()
             .observe_prepared_original(&inputs, lane, offset)
         else {
+            flush_targeted_wake_to_peers(&mut state, Some(identity));
             wake.ensure_captured(&state, owner.binding(), identity, &outputs);
             drop(state);
             return PreparedOriginalClaim::Blocked(wake.into_wait(
@@ -1312,6 +1360,7 @@ fn claim_prepared_response_data_inner(
         frontier(&state),
         &original_ready,
     ) else {
+        flush_targeted_wake_to_peers(&mut state, Some(identity));
         wake.ensure_captured(&state, owner.binding(), identity, &outputs);
         drop(state);
         return PreparedOriginalClaim::Blocked(wake.into_wait(
@@ -1327,6 +1376,7 @@ fn claim_prepared_response_data_inner(
     };
     let selected_identity = ResponseAcquisitionOutputId::from(&selection.target);
     if selected_identity != identity {
+        state.prepared.targeted_wake_pending = false;
         let selected = state
             .prepared
             .registrations
@@ -1415,7 +1465,7 @@ fn claim_prepared_response_data_inner(
                 state.prepared.first_claimed_at.get_or_insert(claimed_at);
                 state.prepared.last_claimed_at = Some(claimed_at);
                 state.prepared.last_original_winner = Some(identity);
-                notify_after_original_commit(&state, identity, had_no_uncovered_before);
+                notify_after_original_commit(&mut state, identity, had_no_uncovered_before);
                 let data_bytes = state.sender.data_bytes();
                 let requeue_needed = data_bytes > 0
                     || !state.last_send_ack.gaps().is_empty()
@@ -1441,6 +1491,7 @@ fn claim_prepared_response_data_inner(
                 }
             }
             Err(ResponsePreparedCommitError::Blocked) => {
+                flush_targeted_wake_to_peers(&mut state, Some(identity));
                 wake.ensure_captured(&state, owner.binding(), identity, &outputs);
                 drop(state);
                 PreparedOriginalClaim::Blocked(wake.into_wait(
@@ -1614,7 +1665,7 @@ fn claim_prepared_response_data_inner(
                 state.prepared.first_claimed_at.get_or_insert(claimed_at);
                 state.prepared.last_claimed_at = Some(claimed_at);
                 state.prepared.last_original_winner = Some(identity);
-                notify_after_original_commit(&state, identity, had_no_uncovered_before);
+                notify_after_original_commit(&mut state, identity, had_no_uncovered_before);
                 let data_bytes = state.sender.data_bytes();
                 #[cfg(feature = "lab-diagnostics")]
                 if let Frame::StreamData {

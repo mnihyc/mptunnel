@@ -37,6 +37,10 @@ pub(crate) struct ResponsePathObservation {
     /// Fresh exact Product delivery at the configured qualification floor.
     /// Native carrier evidence cannot set this bit.
     pub(crate) product_assignment_qualified: bool,
+    /// True when this unqualified output is re-acquiring after a stale
+    /// transition or has already lost tagged trial bytes to a competing copy
+    /// with zero verified delivery (`V == 0`).
+    pub(crate) unproven_trial_restricted: bool,
     /// Fresh achieved-service evidence usable for completion ranking.
     pub(crate) has_bulk_rate_evidence: bool,
 }

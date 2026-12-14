@@ -99,3 +99,64 @@ fn repair_ordering_independent_stream_does_not_mint_send_credit() {
         repair
     );
 }
+
+#[test]
+fn connection_blocked_wakes_higher_priority_stream_before_bulk() {
+    let mut state = StreamsState::new(
+        Side::Server,
+        4u32.into(),
+        4u32.into(),
+        u64::from(WINDOW),
+        WINDOW.into(),
+        WINDOW.into(),
+    );
+    state.set_params(&TransportParameters {
+        initial_max_streams_bidi: 4u32.into(),
+        initial_max_data: (WINDOW * 4).into(),
+        initial_max_stream_data_bidi_remote: (WINDOW * 4).into(),
+        ..TransportParameters::default()
+    });
+    let mut streams = Streams {
+        state: &mut state,
+        conn_state: &ConnState::Established,
+    };
+    let bulk_a = streams.open(Dir::Bi).unwrap();
+    let priority_stream = streams.open(Dir::Bi).unwrap();
+    let bulk_b = streams.open(Dir::Bi).unwrap();
+
+    // Fill the entire send_window with bulk_a, then block priority_stream
+    // followed by bulk_b (so bulk_b sits at the tail of connection_blocked).
+    assert_eq!(
+        write(&mut state, bulk_a, 0, &vec![1; WINDOW as usize]),
+        Ok(WINDOW as usize)
+    );
+    assert_eq!(
+        write(&mut state, priority_stream, 1, b"latency"),
+        Err(WriteError::Blocked)
+    );
+    assert_eq!(
+        write(&mut state, bulk_b, 0, b"bulk"),
+        Err(WriteError::Blocked)
+    );
+
+    let mut packet = Vec::new();
+    let first = state
+        .write_stream_frames(&mut packet, 1200, true)
+        .into_iter()
+        .next()
+        .unwrap();
+    state.received_ack_of(first);
+
+    assert_eq!(
+        state.poll(),
+        Some(StreamEvent::Writable {
+            id: priority_stream
+        }),
+        "priority > 0 stream must wake before bulk streams when send_window opens"
+    );
+    assert_eq!(
+        state.poll(),
+        Some(StreamEvent::Writable { id: bulk_b }),
+        "blocked bulk streams still wake after higher-priority streams"
+    );
+}

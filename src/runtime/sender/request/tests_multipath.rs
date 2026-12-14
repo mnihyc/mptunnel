@@ -7922,3 +7922,66 @@ async fn tcp_owner_custody_never_holds_request_repair() {
     );
     assert_eq!(hold(&f, now, 0), None, "nor does delivered TCP custody");
 }
+
+#[tokio::test]
+async fn request_failed_bulk_trial_transitions_to_stale_with_backoff_only_with_qualified_regular_peer()
+ {
+    let mut f = PreparedCompletionFixture::new();
+    let limits = f.context.mux_limits;
+    let floor = crate::model::capacity::reliable_path_startup_sample_limit_bytes(limits);
+    let chunk = crate::model::capacity::reliable_relay_buffer_len(limits);
+    let stream_id = f.sender.multipath.stream_id;
+    let impaired = f.owner;
+    let healthy = f.target;
+
+    // 1. Before `healthy` is qualified, competing copies on `impaired` cannot stale it.
+    // Release the fixture's initial 4 KiB original on `impaired` via a competing copy too.
+    let initial_frame = Frame::StreamData {
+        stream_id,
+        offset: 0,
+        payload: Bytes::from(vec![0x5a; 4096]),
+    };
+    f.sender
+        .multipath
+        .record_reinjected_frame_for_test(healthy, &initial_frame);
+    let mut offset = 4096_u64;
+    while offset < floor {
+        let len = (floor - offset).min(chunk as u64) as usize;
+        let frame = Frame::StreamData {
+            stream_id,
+            offset,
+            payload: Bytes::from(vec![0x33; len]),
+        };
+        f.sender
+            .multipath
+            .record_original_frame_with_qualification(impaired, &frame, true, limits)
+            .expect("tag impaired original");
+        f.sender
+            .multipath
+            .record_reinjected_frame_for_test(healthy, &frame);
+        offset += len as u64;
+    }
+    assert!(
+        !f.sender
+            .requalify_failed_trials(&f.context, &f.remotes, TrafficClass::Throughput),
+        "must not stale impaired path before a qualified regular peer exists"
+    );
+    assert!(!f.sender.request_path_is_stale(impaired));
+
+    // 2. Qualify `healthy` via exact Data ACK.
+    f.sender
+        .multipath
+        .request
+        .path_states
+        .qualify_product_assignment_for_test(healthy);
+    assert!(
+        f.sender
+            .requalify_failed_trials(&f.context, &f.remotes, TrafficClass::Throughput),
+        "failed bulk trial must transition to Stale once a qualified regular peer exists"
+    );
+    assert!(f.sender.request_path_is_stale(impaired));
+    assert!(
+        f.sender.requalification_deadline().is_some(),
+        "failed trial cooldown must expose a future requalification wake deadline"
+    );
+}

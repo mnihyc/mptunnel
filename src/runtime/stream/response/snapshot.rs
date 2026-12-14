@@ -256,6 +256,11 @@ pub(super) fn server_sender_path_target_at(
             product_assignment_qualified: server_output_product_assignment_qualified(
                 entry, mux_limits,
             ),
+            unproven_trial_restricted: !entry.product_qualification.qualified()
+                && (entry.qualification.acquiring()
+                    || entry
+                        .product_qualification
+                        .has_competing_copy_without_verification()),
             has_bulk_rate_evidence: server_output_has_bulk_rate_evidence_at(entry, mux_limits, now),
         },
         product_admission_active: entry.commands.product_admission_active(),

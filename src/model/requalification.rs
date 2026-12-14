@@ -61,7 +61,6 @@ impl StreamPathQualification {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn acquiring(self) -> bool {
         matches!(self, Self::Acquiring { .. })
     }
@@ -81,6 +80,19 @@ impl StreamPathQualification {
             _ => false,
         }
     }
+}
+
+/// RTT-scaled exponential cooldown after a failed qualification trial.
+///
+/// Uses the carrier's existing `reliable_path_stale_interval` (3 PTO) scaled
+/// by `1x, 2x, 4x, 8x` across consecutive failed trials without verification.
+/// Resets once the attachment reaches durable Product qualification.
+pub(crate) fn failed_trial_requalification_backoff(
+    base_stale_interval: Duration,
+    consecutive_failed_trials: u32,
+) -> Duration {
+    let shift = consecutive_failed_trials.saturating_sub(1).min(3);
+    base_stale_interval.saturating_mul(1_u32 << shift)
 }
 
 /// One stream direction's exact-attachment qualification ledger.
@@ -137,11 +149,15 @@ impl<Candidate: Copy + Eq> StreamPathRequalification<Candidate> {
     }
 
     pub(crate) fn mark_stale(&mut self, candidate: Candidate, now: Instant) -> bool {
+        self.mark_stale_until(candidate, now)
+    }
+
+    pub(crate) fn mark_stale_until(&mut self, candidate: Candidate, retry_at: Instant) -> bool {
         let state = self.state_mut(candidate);
         if state.stale_for_original_data() {
             return false;
         }
-        *state = StreamPathQualification::Stale { retry_at: now };
+        *state = StreamPathQualification::Stale { retry_at };
         true
     }
 
@@ -282,10 +298,15 @@ impl<Candidate: Copy + Eq> StreamPathRequalification<Candidate> {
     }
 
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.next_deadline_at(Instant::now())
+    }
+
+    pub(crate) fn next_deadline_at(&self, now: Instant) -> Option<Instant> {
         self.entries
             .iter()
-            .filter_map(|(_, state)| match state {
-                StreamPathQualification::Requalifying { retry_at, .. } => Some(*retry_at),
+            .filter_map(|(_, state)| match *state {
+                StreamPathQualification::Requalifying { retry_at, .. } => Some(retry_at),
+                StreamPathQualification::Stale { retry_at } if retry_at > now => Some(retry_at),
                 _ => None,
             })
             .min()
@@ -412,5 +433,24 @@ mod tests {
             state.state(7),
             StreamPathQualification::Stale { retry_at: deadline }
         );
+    }
+
+    #[test]
+    fn failed_trial_backoff_scales_exponentially_and_exposes_future_stale_deadline() {
+        let base = Duration::from_millis(250);
+        assert_eq!(failed_trial_requalification_backoff(base, 1), base);
+        assert_eq!(failed_trial_requalification_backoff(base, 2), base * 2);
+        assert_eq!(failed_trial_requalification_backoff(base, 3), base * 4);
+        assert_eq!(failed_trial_requalification_backoff(base, 4), base * 8);
+        assert_eq!(failed_trial_requalification_backoff(base, 9), base * 8);
+
+        let now = Instant::now();
+        let retry_at = now + Duration::from_secs(2);
+        let mut state = StreamPathRequalification::<u8>::default();
+        assert!(state.mark_stale_until(3, retry_at));
+        assert_eq!(state.next_deadline_at(now), Some(retry_at));
+        assert_eq!(state.eligible_probe_candidate(now), None);
+        assert_eq!(state.next_deadline_at(retry_at), None);
+        assert_eq!(state.eligible_probe_candidate(retry_at), Some(3));
     }
 }

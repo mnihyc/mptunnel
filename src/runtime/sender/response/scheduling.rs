@@ -11,7 +11,9 @@ use crate::model::admission::{
     bulk_contiguous_frontier_can_accept_enqueue, bulk_product_candidate_resource_suppression,
     original_data_assignment_has_product_headroom,
 };
-use crate::model::capacity::reliable_unproven_path_startup_flight_limit_bytes;
+use crate::model::capacity::{
+    reliable_path_startup_sample_limit_bytes, reliable_unproven_path_startup_flight_limit_bytes,
+};
 use crate::model::path::carrier_path_key_order;
 #[cfg(test)]
 use crate::model::response::CarrierPathFlightDebt;
@@ -189,6 +191,14 @@ fn select_response_data_path_with_service(
     if connection_credit == 0 {
         return None;
     }
+    let has_qualified_regular_peer = targets.iter().any(|target| {
+        target.product_admission_active
+            && !target.observation.stale_for_original_data
+            && target.observation.product_assignment_qualified
+            && !scheduler::path_is_backup(target.observation.snapshot)
+            && !target.observation.snapshot.policy.expensive
+            && scheduler::path_is_schedulable(target.observation.snapshot, lane)
+    });
     let lower_owner = debt_projection.oldest_owner();
     let select = |allow_backup: bool, allow_stale: bool| {
         let candidates = targets
@@ -272,11 +282,23 @@ fn select_response_data_path_with_service(
                 let key = target.observation.key;
                 let owns_lower_frontier =
                     lower_owner == Some((key, target.observation.incarnation));
+                // Do not reward a slow/unqualified path with full `P` via
+                // `ContiguousFrontier` or `FirstPath` once a live qualified
+                // regular peer exists (or this path has already lost tagged
+                // bytes to competing repairs with zero verified delivery / is
+                // re-acquiring). Sole-survivor (`single_live_path`) keeps full
+                // work-conserving headroom.
+                let restrict_unqualified_frontier = !single_live_path
+                    && !target.observation.product_assignment_qualified
+                    && (has_qualified_regular_peer
+                        || target.observation.unproven_trial_restricted);
                 let position = if owns_lower_frontier
                     && frontier_state.owner_has_live_contiguous_frontier()
+                    && !restrict_unqualified_frontier
                 {
                     BulkCandidatePosition::ContiguousFrontier
-                } else if lower_owner.is_none() && key == lead_key {
+                } else if lower_owner.is_none() && key == lead_key && !restrict_unqualified_frontier
+                {
                     BulkCandidatePosition::FirstPath
                 } else {
                     BulkCandidatePosition::AdditionalPath
@@ -285,14 +307,23 @@ fn select_response_data_path_with_service(
                 // startup flight until exact Data ACKs prove progress. A live
                 // contiguous owner may enter admission directly, but still
                 // requires Product and (for QUIC) native window headroom.
+                // When restricted above, cap unproven flight at the exact
+                // qualification floor `F` so an impaired carrier cannot absorb
+                // megabytes before proving delivery.
+                let unproven_flight_limit = if restrict_unqualified_frontier {
+                    reliable_path_startup_sample_limit_bytes(mux_limits)
+                } else {
+                    reliable_unproven_path_startup_flight_limit_bytes(mux_limits)
+                };
                 let may_attempt_product_admission = (owns_lower_frontier
-                    && frontier_state.owner_has_live_contiguous_frontier())
+                    && frontier_state.owner_has_live_contiguous_frontier()
+                    && !restrict_unqualified_frontier)
                     || snapshot.has_durable_product_progress
                     || target
                         .observation
                         .original_data_in_flight_bytes
                         .saturating_add(target_payload_bytes as u64)
-                        <= reliable_unproven_path_startup_flight_limit_bytes(mux_limits);
+                        <= unproven_flight_limit;
                 // Exact Product resources govern admission; ETA is used only
                 // by the finite order below. A sole enqueueable contiguous
                 // output may use a work-conserving gate that still checks

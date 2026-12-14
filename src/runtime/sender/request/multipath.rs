@@ -2404,10 +2404,18 @@ impl RequestMultipathController {
     }
 
     pub(super) fn mark_path_stale(&mut self, instance: RelayPathInstance) -> bool {
+        self.mark_path_stale_until(instance, Instant::now())
+    }
+
+    pub(super) fn mark_path_stale_until(
+        &mut self,
+        instance: RelayPathInstance,
+        retry_at: Instant,
+    ) -> bool {
         let changed = self
             .request
             .requalification
-            .mark_stale(instance, Instant::now());
+            .mark_stale_until(instance, retry_at);
         if changed {
             self.request.flights.invalidate_original_evidence(instance);
             self.request
@@ -2421,6 +2429,94 @@ impl RequestMultipathController {
             {
                 self.request.ack_clock_operation = None;
             }
+        }
+        changed
+    }
+
+    /// Transitions any non-stale bulk request attachment whose full tagged
+    /// qualification trial failed without verification (`V == 0`) into `Stale`
+    /// with RTT-scaled exponential cooldown, provided a live qualified regular
+    /// inexpensive peer remains schedulable.
+    pub(super) fn requalify_failed_trials(
+        &mut self,
+        context: &ClientPathContext,
+        remotes: &ReliableRelayRemoteSet,
+        lane: TrafficClass,
+        now: Instant,
+    ) -> bool {
+        if !lane.is_bulk() {
+            return false;
+        }
+        let has_failed_trial = self
+            .request
+            .path_states
+            .iter()
+            .any(|(_, state)| state.trial_failed_without_verification());
+        if !has_failed_trial {
+            return false;
+        }
+        let has_qualified_regular_peer = remotes.paths.iter().any(|path| {
+            let instance = path.instance();
+            if self
+                .request
+                .requalification
+                .stale_for_original_data(instance)
+                || !self.path_is_payload_schedulable(context, path, lane)
+            {
+                return false;
+            }
+            if !self
+                .request
+                .path_states
+                .get(instance)
+                .is_some_and(|state| state.product_assignment_qualified())
+            {
+                return false;
+            }
+            context
+                .reliable_path_snapshot_for_instance(instance)
+                .is_some_and(|snapshot| {
+                    !scheduler::path_is_backup(snapshot) && !snapshot.policy.expensive
+                })
+        });
+        if !has_qualified_regular_peer {
+            return false;
+        }
+        let candidates = remotes
+            .paths
+            .iter()
+            .filter_map(|path| {
+                let instance = path.instance();
+                (!self
+                    .request
+                    .requalification
+                    .stale_for_original_data(instance)
+                    && self.path_is_payload_schedulable(context, path, lane)
+                    && self
+                        .request
+                        .path_states
+                        .get(instance)
+                        .is_some_and(|state| state.trial_failed_without_verification()))
+                .then_some(instance)
+            })
+            .collect::<SmallVec<[RelayPathInstance; 4]>>();
+        let mut changed = false;
+        for instance in candidates {
+            let failed_trials = self
+                .request
+                .path_states
+                .get_mut(instance)
+                .record_failed_trial();
+            let base_interval = reliable_path_stale_interval(
+                Some(instance.key.underlay),
+                context.reliable_path_snapshot_for_instance(instance),
+            );
+            let backoff = crate::model::requalification::failed_trial_requalification_backoff(
+                base_interval,
+                failed_trials,
+            );
+            let retry_at = now.checked_add(backoff).unwrap_or(now);
+            changed |= self.mark_path_stale_until(instance, retry_at);
         }
         changed
     }
@@ -2856,7 +2952,7 @@ impl RequestMultipathController {
                 for authority in authorities {
                     self.request
                         .path_states
-                        .release_ambiguous_product_qualification(authority, duplicate_range);
+                        .release_competing_copy_product_qualification(authority, duplicate_range);
                 }
             }
             let suppression_interval = reliable_data_retransmission_interval(
@@ -4188,7 +4284,7 @@ impl RequestMultipathController {
             for authority in authorities {
                 self.request
                     .path_states
-                    .release_ambiguous_product_qualification(authority, duplicate_range);
+                    .release_competing_copy_product_qualification(authority, duplicate_range);
             }
         }
         self.request

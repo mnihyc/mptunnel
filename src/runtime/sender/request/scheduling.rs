@@ -18,7 +18,9 @@ use crate::model::admission::{
     bulk_product_candidate_resource_suppression, bulk_scheduling_horizon_bytes,
     bulk_striping_admitted_candidates, original_data_assignment_has_product_headroom,
 };
-use crate::model::capacity::reliable_product_feedback_window_bytes;
+use crate::model::capacity::{
+    reliable_path_startup_sample_limit_bytes, reliable_product_feedback_window_bytes,
+};
 use crate::model::path::{RelayPathInstance, RelayPathKey, RelayPathProofEpoch};
 use crate::model::request_evidence::RequestProductRateEpoch;
 use crate::mux::MuxLimits;
@@ -263,6 +265,14 @@ impl<'a> RequestSchedulingState<'a> {
     ) -> bool {
         self.path_state(instance)
             .is_some_and(RequestPathState::product_assignment_qualified)
+    }
+
+    fn unproven_trial_restricted(self, instance: RelayPathInstance) -> bool {
+        self.path_state(instance).is_some_and(|state| {
+            !state.product_assignment_qualified()
+                && (state.has_competing_copy_without_verification()
+                    || state.consecutive_failed_trials() > 0)
+        })
     }
 
     #[cfg(feature = "lab-diagnostics")]
@@ -1384,6 +1394,17 @@ fn choose_bulk_relay_path_for_extent_with_mode(
     let lead_key = lead.map(|lead| lead.key);
     #[cfg(feature = "lab-diagnostics")]
     let lead_baseline = lead.map(|lead| (lead.snapshot, lead.eta_ms));
+    let has_qualified_regular_peer = normal_bulk_send
+        && request_state.is_some_and(|request| {
+            paths.iter().any(|path| {
+                request.product_assignment_qualified(path.instance(), observation.observed_at)
+                    && path.shared_snapshot.is_some_and(|snapshot| {
+                        !scheduler::path_is_backup(snapshot)
+                            && !snapshot.policy.expensive
+                            && scheduler::path_is_schedulable(snapshot, lane)
+                    })
+            })
+        });
     let mut best: Option<(usize, f64, usize, PathSnapshot)> = None;
     let mut old_lead_candidate: Option<(usize, f64, PathSnapshot)> = None;
     #[cfg(feature = "lab-diagnostics")]
@@ -1661,16 +1682,32 @@ fn choose_bulk_relay_path_for_extent_with_mode(
                 .map(|flights| flights.ordering_debt_bytes_before_offset(key, offset))
                 .unwrap_or(0);
             let owns_lower_frontier = lower_flight_owner == Some(key);
-            let position =
-                if owns_lower_frontier && frontier_state.owner_has_live_contiguous_frontier() {
-                    BulkCandidatePosition::ContiguousFrontier
-                } else if Some(key) == lead_key && cross_path_ordering_debt == 0 {
-                    BulkCandidatePosition::FirstPath
-                } else if lower_flight_owner.is_some() || lead_key.is_some() {
-                    BulkCandidatePosition::AdditionalPath
-                } else {
-                    BulkCandidatePosition::FirstPath
-                };
+            let product_assignment_qualified = request_state.is_some_and(|request| {
+                request.product_assignment_qualified(path.instance(), observation.observed_at)
+            });
+            let unproven_trial_restricted = request_state
+                .is_some_and(|request| request.unproven_trial_restricted(path.instance()));
+            let restrict_unqualified_frontier = paths.len() > 1
+                && !product_assignment_qualified
+                && (has_qualified_regular_peer || unproven_trial_restricted);
+            let position = if owns_lower_frontier
+                && frontier_state.owner_has_live_contiguous_frontier()
+                && !restrict_unqualified_frontier
+            {
+                BulkCandidatePosition::ContiguousFrontier
+            } else if Some(key) == lead_key
+                && cross_path_ordering_debt == 0
+                && !restrict_unqualified_frontier
+            {
+                BulkCandidatePosition::FirstPath
+            } else if lower_flight_owner.is_some()
+                || lead_key.is_some()
+                || restrict_unqualified_frontier
+            {
+                BulkCandidatePosition::AdditionalPath
+            } else {
+                BulkCandidatePosition::FirstPath
+            };
             let admission_ordering_debt = cross_path_ordering_debt;
             #[cfg(feature = "lab-diagnostics")]
             {
@@ -1709,11 +1746,19 @@ fn choose_bulk_relay_path_for_extent_with_mode(
                 mux_limits,
                 position,
                 stream_ordering_debt_bytes: admission_ordering_debt,
-                product_assignment_qualified: request_state.is_some_and(|request| {
-                    request.product_assignment_qualified(path.instance(), observation.observed_at)
-                }),
+                product_assignment_qualified,
             };
-            let ordering_suppression = bulk_product_candidate_resource_suppression(admission_check);
+            let restricted_trial_exceeded = restrict_unqualified_frontier
+                && request_state
+                    .and_then(|request| request.original_data_in_flight_bytes(path.instance()))
+                    .unwrap_or(snapshot.data_level_bytes_in_flight)
+                    .saturating_add(payload_bytes as u64)
+                    > reliable_path_startup_sample_limit_bytes(mux_limits);
+            let ordering_suppression = if restricted_trial_exceeded {
+                Some("unproven_trial_floor")
+            } else {
+                bulk_product_candidate_resource_suppression(admission_check)
+            };
             if let Some(reason) = ordering_suppression {
                 #[cfg(feature = "lab-diagnostics")]
                 if let Some(diagnostics) = candidate_diagnostics {

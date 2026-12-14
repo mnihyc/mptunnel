@@ -31,7 +31,8 @@ pub(in crate::runtime) use request::{
 pub(in crate::runtime) use response::{
     PreparedResponseSource, ResponsePreparedCommitError, ResponsePreparedSourceCommit,
     ResponseProductState, ServerResponseSenderService, SharedResponseProduct,
-    WeakSharedResponseProduct, claim_prepared_response_data, publish_prepared_response_work,
+    WeakSharedResponseProduct, claim_prepared_response_data, notify_response_peers_if_targeted,
+    publish_prepared_response_work,
 };
 #[cfg(not(test))]
 pub(in crate::runtime) use work::{

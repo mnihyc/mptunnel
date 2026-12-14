@@ -1134,6 +1134,7 @@ impl ServerTcpPathSession {
                         if !self.evidence.peer_service.allows_handoff()
                             || !self.writer.allows_original_handoff()?
                         {
+                            work.notify_peers_on_writer_defer();
                             self.commands_rx.defer_prepared_work(work, wait);
                             break;
                         }

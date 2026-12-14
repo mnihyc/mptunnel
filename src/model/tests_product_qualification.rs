@@ -329,3 +329,48 @@ fn exhaustive_small_transition_sequences_preserve_the_invariant() {
         }
     }
 }
+
+#[test]
+fn competing_copies_fail_trial_when_majority_of_floor_is_beaten_but_not_on_single_glitch() {
+    // 1. All F bytes beaten with V == 0 -> failed trial.
+    let mut impaired = ProductQualificationLedger::default();
+    let r1 = tag(&mut impaired, 8, 4, range(0, 4));
+    let r2 = tag(&mut impaired, 8, 4, range(4, 8));
+    assert_eq!(impaired.release_competing_copy(r1, range(0, 4)), 4);
+    assert!(impaired.has_competing_copy_without_verification());
+    assert!(!impaired.trial_failed_without_verification());
+    assert_eq!(impaired.release_competing_copy(r2, range(4, 8)), 4);
+    assert!(impaired.trial_failed_without_verification());
+    assert_invariant(&impaired);
+
+    // 2. Partial verification (V = 2) with majority beaten (A = 6, V + A = 8 == F) -> failed trial.
+    let mut partial = ProductQualificationLedger::default();
+    let p1 = tag(&mut partial, 8, 4, range(0, 4));
+    let p2 = tag(&mut partial, 8, 4, range(4, 8));
+    assert_eq!(partial.release_exact(p1, range(0, 2)), 2);
+    assert_eq!(partial.release_competing_copy(p1, range(2, 4)), 2);
+    assert_eq!(partial.release_competing_copy(p2, range(4, 8)), 4);
+    assert!(!partial.qualified());
+    assert!(partial.trial_failed_without_verification());
+    assert_invariant(&partial);
+
+    // 3. Healthy path with one small competing copy (A = 2, V = 6) -> NOT failed, finishes qualifying.
+    let mut healthy = ProductQualificationLedger::default();
+    let h1 = tag(&mut healthy, 8, 4, range(0, 4));
+    let h2 = tag(&mut healthy, 8, 4, range(4, 8));
+    assert_eq!(healthy.release_competing_copy(h1, range(0, 2)), 2);
+    assert_eq!(healthy.release_exact(h1, range(2, 4)), 2);
+    assert_eq!(healthy.release_exact(h2, range(4, 8)), 4);
+    assert!(!healthy.trial_failed_without_verification());
+    let h3 = tag(&mut healthy, 8, 4, range(8, 10));
+    assert_eq!(healthy.release_exact(h3, range(8, 10)), 2);
+    assert!(healthy.qualified());
+    assert!(!healthy.trial_failed_without_verification());
+    assert_invariant(&healthy);
+
+    // 4. Revoke resets competing-copy evidence cleanly.
+    impaired.revoke();
+    assert!(!impaired.trial_failed_without_verification());
+    assert_eq!(impaired.invariant().copied_without_verification, 0);
+    assert_invariant(&impaired);
+}

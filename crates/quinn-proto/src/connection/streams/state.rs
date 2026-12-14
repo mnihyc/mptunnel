@@ -837,11 +837,31 @@ impl StreamsState {
             return Some(StreamEvent::Opened { dir });
         }
 
-        if self.write_limit() > 0 {
-            while let Some(id) = self.connection_blocked.pop() {
-                let stream = match self.send.get_mut(&id).and_then(|s| s.as_mut()) {
-                    None => continue,
-                    Some(s) => s,
+        if self.write_limit() > 0 && !self.connection_blocked.is_empty() {
+            loop {
+                // Wake the highest-priority blocked stream first so priority > 0
+                // (Control/Latency/Repair) streams are never starved behind bulk
+                // writers when connection credit or `send_window` opens up.
+                let mut best: Option<(usize, i32)> = None;
+                let mut idx = 0;
+                while idx < self.connection_blocked.len() {
+                    let id = self.connection_blocked[idx];
+                    let Some(stream) = self.send.get(&id).and_then(|s| s.as_ref()) else {
+                        self.connection_blocked.swap_remove(idx);
+                        continue;
+                    };
+                    let prio = stream.priority;
+                    if best.is_none_or(|(_, best_prio)| prio > best_prio) {
+                        best = Some((idx, prio));
+                    }
+                    idx += 1;
+                }
+                let Some((wake_idx, _)) = best else {
+                    break;
+                };
+                let id = self.connection_blocked.swap_remove(wake_idx);
+                let Some(stream) = self.send.get_mut(&id).and_then(|s| s.as_mut()) else {
+                    continue;
                 };
 
                 debug_assert!(stream.connection_blocked);

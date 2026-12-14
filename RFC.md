@@ -1330,6 +1330,15 @@ deadline applies throughout. Keep enabled pending slots within the selected
 tier. No later readiness change can rebuild the plan of a possibly submitted
 `CREATE`.
 
+Within the elected tier the reference requester prefers a currently
+reservable authenticated carrier over an establishing member of the same
+usage and cost class. Apply this preference to the frozen candidates,
+including those omitted by ordinary discovery. Evaluate temporary cooldown
+at observation time, then revalidate lifecycle and any frozen positive
+instance at reservation. A ranking observation grants no load reservation,
+proof, or permission to settle a skipped ordinal. Local launch order
+affects setup budgets at actual entry and leaves the wire ordinals intact.
+
 The return plan freezes one requester-selected usage tier and a finite set of
 candidate ordinals for the first response prefix. It owns no Product credit,
 rate authority, carrier health, or later ordinary scheduling preference. Its
@@ -5706,6 +5715,29 @@ allowance.  Integer implementations round compensated volume and rate down
 and use checked widened arithmetic; inability to represent an input or result
 takes the raw-authority transition below rather than wrapping, saturating
 optimistically, panicking, or dropping evidence.
+
+The reference sender can further restrict `a` for service estimation when
+a queue persists. If every queue drop is credited as independent loss, at
+20% compensation the down phase can still send at
+`0.90 * 0.99 / 0.80 = 1.11375` times the bottleneck rate. A full queue
+then need never drain. The implementation uses RTT relative to the
+controller's existing inflight RTT reference, falling back to minimum RTT.
+It never raises that reference for this decision.
+
+For the native QUIC profile, a data sample above 1.25 times the reference
+raises a queue indication. Once lower-delay evidence exists, cap the
+service correction by the loss fraction learned on lower-delay rounds.
+Keep that cap until two clean round boundaries follow the affected round
+so delayed loss declarations cannot immediately feed the same estimate.
+Only a boundary sample at or below 1.15 times the reference (or with no
+reference yet) can teach a new fraction. The gap between the two levels
+avoids learning from a marginal drain. A positive sample initializes the
+estimate or receives half the weight. Four loss-free learning rounds halve
+the estimate, discarding residue below 0.001. These are empirical
+sender-local choices. RTT inflation can also arise from a changing route
+or reverse delay, so this signal cannot classify individual packet losses.
+The configured `p0`, residual congestion objective and burst accounting
+below remain independent. Setting `p0` to zero disables the correction.
 
 Loss-only observations also cannot distinguish an arbitrarily correlated
 erasure burst from a drop-only policer. A nonzero `p0` profile therefore needs

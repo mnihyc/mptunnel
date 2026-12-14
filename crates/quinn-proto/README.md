@@ -157,15 +157,16 @@ deviations from upstream 0.11.17 are:
   fragments are defragmented, full-size packet slices stay zero-copy, and an
   oversized heap is released after defragmentation or stream reuse;
 - sent-packet tracking (`SentPacketMap`) and retained-loss tracking
-  (`RetainedLosses`) use 64-packet-number bitmap blocks for O(1) ACK/loss scans
-  and bounded retained-loss matching;
+  (`RetainedLosses`) use bitmaps to skip empty runs of packet numbers in
+  blocks of 64 when matching ACKs and retained losses;
 - ACK encoding supports up to 512 ACK blocks (`MAX_ACK_BLOCKS`) with
   MTU-bounded `Ack::encode_bounded` serialization, adaptive `ACK_FREQUENCY`
   scales with `cwnd / 32` (capped at max 7 packets, reorder threshold 3), and
   pacing uses `send_quantum` GSO bursts; and
-- BBR3 maintains an O(1) dirty-gated compaction/loss-journal index and guards
-  shallow-FIFO loss-floor inflation without changing draft-06 recovery or
-  spurious-loss semantics.
+- BBR3 indexes loss epochs and skips compaction when the journal has no
+  pending changes. During elevated RTT it can reduce the service correction
+  for packet loss to the fraction observed at low delay. This local policy
+  leaves the configured congestion-loss budget unchanged.
 
 The private-Initial extension keeps QUIC packet framing and TLS unchanged while
 allowing both endpoints to supply the same 32-byte input to Initial key

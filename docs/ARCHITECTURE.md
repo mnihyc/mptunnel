@@ -86,7 +86,7 @@ the packet-copy boundary.
 
 ## MPP neutral-attachment model (v9–v16)
 
-`OPEN_STREAM` contains only `stream_id`, `target`, and initial `demand`. Opening
+`OPEN_STREAM` carries `stream_id`, `target`, initial `demand`, and `return_plan`. Opening
 or attaching a stream does not assign a persistent primary, validation, or
 recovery role to the path. Every accepted attachment is neutral membership in
 the connection's path set.
@@ -544,29 +544,30 @@ Shared locks protect one coherent aggregate. Scheduling does not hold them
 while doing I/O. Hot frame and ACK paths use local actor state or immutable
 snapshots rather than a session-wide lock for each packet.
 
-Within that ownership boundary, runtime hot paths avoid avoidable allocation,
-wake storms, and coarse-lock contention:
+The requester selects a return tier before opening a stream. The plan keeps
+its wire ordinals even if the order of local attempts changes. Within the
+same usage and cost preference, an eligible joined carrier can submit a
+request before a configured member still waiting for its handshake. The
+requester checks identity and health again at reservation. A busy writer
+can still delay local submission. Only the peer can grant admission.
 
-- `ReliableWriterBoundary` separates readiness changes (`changed`) from slot
-  consumption (`occupied`) and scopes waiter notifications to competing writers,
-  while `PreparedWaitLimit` bounds queued prepared-work notices on single-writer
-  carriers.
-- Steady-state TCP FIFO service custody (`tcp_peer_service` and
-  `carrier_fifo_position`) and `PeerRoundTrip` timing snapshots use wait-free
-  atomic/seqlock reads without taking writer locks on the scheduling path.
-- Response delivery tracks per-output lower-range hole debt incrementally and
-  drains acknowledged prefixes without rescanning the full map; per-stream
-  registrations, active path sets, and request bulk-observation caches stay
-  inline on the stack (`SmallVec`) for common path counts.
-- Noise TCP and TLS 1.3 TCP carriers split socket read/write halves cleanly and
-  share a process-wide `OnceLock`-initialized `rustls` crypto provider.
-- Once HTTP/3 `DATAGRAM` negotiation completes on a QUIC carrier, datagram
-  payload emission executes synchronously without per-packet boxed futures or
-  timer-wheel entries, while server datagram actors reuse pinned expiry timers
-  and SOCKS5 UDP ingress drains ready bursts in bounded batches.
-- Both TUN-L4 and experimental TUN-L3 drive `tun-rs` through a lock-free
-  `Arc<AsyncDevice>` with zero-copy transmit and reusable receive buffers, and
-  TUN-L3 maintains flow affinity in an O(1) indexed table.
+Each physical writer owns its service and FIFO observations. Advancing
+the written cursor alone during a busy period avoids waking all competing
+streams. A new receipt, delivery estimate or owner publishes a coherent
+version before notification. Readers take the locked snapshot when an
+update overlaps an optimistic read. Prepared work waits for changes to
+the selected output, its service, or the underlying resource.
+
+TCP carriers use independent socket halves. For TLS the reader can generate
+a protocol reply while the application is also sending. One writer owns
+the ordered records and the exact offset across a partial control flush.
+QUIC connections sharing a UDP socket retain independent write waiters.
+
+SOCKS5 UDP processes bounded batches of ready packets. After HTTP/3
+datagrams have been negotiated, eligible datagrams can be handed to the
+transport immediately. Both TUN modes use separate read and write tasks
+on one device. The L3 flow table refreshes an unchanged active binding
+without adding another expiry entry.
 
 The single authenticated TCP connection multiplexes path-control,
 reliable-stream, and datagram frames. QUIC applies the selector gate, then

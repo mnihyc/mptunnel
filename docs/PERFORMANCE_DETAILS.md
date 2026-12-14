@@ -284,39 +284,3 @@ gaps and recovery accompany throughput because each affects ordinary use.
 The measurements use one Linux host. Native platform builds and tests are
 available through [CI](https://github.com/mnihyc/mptunnel/actions/workflows/ci.yml),
 but they do not establish identical performance on Windows, macOS or Android.
-
-<a name="post-0610-runtime-and-transport-optimizations"></a>
-
-## Post-0.6.10 runtime and transport optimizations
-
-Interleaved A-B-B-A Linux loopback and `linkemu` WAN comparisons between
-baseline `bb3d3e67` (v0.6.10) and the post-0.6.10 optimized build (Rust 1.96.0,
-upgraded dependencies, vendored Tokio 1.54.1 fork, thin LTO) across 23 daily-use
-scenarios (`err = 0` on all runs). Rows marked `*` report 6-trial A-B-B-A-A-B
-medians taken to filter transient host load spikes.
-
-| Scenario | Primary metric | Baseline | Optimized | Throughput / rate delta | Total CPU (base → opt) | CPU delta | Latency / wire notes |
-| --- | --- | ---: | ---: | ---: | --- | ---: | --- |
-| `loop-tcp-noise` `*` | avg Mbps | 1,450.9 | 1,444.2 | -0.5% | 8.13 → 7.81 s/GiB | -3.9% | Peaks >2.0 Gbps |
-| `loop-tcp-tls` | avg Mbps | 1,222.7 | 1,268.5 | +3.7% | 9.02 → 8.75 s/GiB | -3.0% | 1s 886 → 922 Mbps |
-| `loop-quic` | avg Mbps | 782.8 | 1,167.1 | +49.1% | 16.80 → 10.70 s/GiB | -36.3% | 1s 559 → 755 Mbps |
-| `loop-mixed-dl` | avg Mbps | 639.8 | 805.5 | +25.9% | 17.82 → 14.20 s/GiB | -20.4% | echo p50 53.4 → 35.3 ms |
-| `loop-mixed-ul` `*` | avg Mbps | 700.9 | 886.3 | +26.5% | 16.64 → 13.43 s/GiB | -19.3% | echo p50 68.9 → 48.0 ms |
-| `loop-multi12` | avg Mbps | 462.5 | 695.4 | +50.4% | 27.19 → 17.45 s/GiB | -35.8% | echo p95 225.6 → 113.7 ms |
-| `loop-multi64` | avg Mbps | 95.8 | 413.8 | +331.8% | 131.52 → 29.33 s/GiB | -77.7% | echo p95 420.8 → 231.9 ms |
-| `loop-churn` | conn/s | 300.7 | 373.2 | +24.1% | 3.70 → 3.31 ms/conn | -10.6% | p99 138.9 → 105.9 ms |
-| `loop-bidir` | total Mbps | 1,067.1 | 1,237.3 | +15.9% | 13.82 → 11.55 s/GiB | -16.5% | echo p50 86.6 → 85.4 ms |
-| `loop-udp-quic` | pps | 5,155.1 | 6,753.6 | +31.0% | 3.01 → 2.23 s/10k pkt | -25.8% | RTT p50 73.5 → 68.3 ms |
-| `loop-udp-tcp` | pps | 2,570.3 | 3,035.1 | +18.1% | 5.66 → 5.03 s/10k pkt | -11.2% | RTT p50 145.0 → 91.0 ms |
-| `wan-quic-500m` | avg Mbps | 269.1 | 287.8 | +6.9% | 31.14 → 27.26 s/GiB | -12.4% | echo p95 366.3 → 324.9 ms |
-| `wan-quic-500m-cold` `*` | avg Mbps | 251.6 | 297.1 | +18.1% | 34.27 → 25.29 s/GiB | -26.2% | 3s 195.6 → 243.2 Mbps |
-| `wan-mixed-500m` | avg Mbps | 319.1 | 345.7 | +8.3% | 34.50 → 31.23 s/GiB | -9.5% | 1s 142 → 157 Mbps |
-| `wan-tcp-tls-500m` | avg Mbps | 432.9 | 436.1 | +0.8% | 20.29 → 18.02 s/GiB | -11.2% | echo p50 169.2 → 154.2 ms |
-| `wan-ttfb-mixed` | TTFB p50 ms | 169.8 | 168.9 | -0.5% | 0.58 → 0.47 s | -19.7% | total p95 481.7 → 387.6 ms |
-| `wan-udp-quic` | pps | 964.3 | 960.0 | -0.4% | 8.00 → 7.25 s/10k pkt | -9.5% | RTT p95 111.8 → 96.5 ms |
-| `imp-loss5-quic` | avg Mbps | 162.8 | 157.9 | -3.0% | 51.02 → 37.50 s/GiB | -26.5% | echo p50 171.9 → 121.6 ms |
-| `imp-loss15-quic` | avg Mbps | 148.2 | 160.6 | +8.4% | 58.30 → 45.12 s/GiB | -22.6% | wire 1.090 → 1.082 |
-| `imp-jitter-quic` | avg Mbps | 94.2 | 242.8 | +157.8% | 97.08 → 36.34 s/GiB | -62.6% | wire 1.292 → 1.066 |
-| `imp-asym-quic` | avg Mbps | 205.0 | 245.6 | +19.8% | 45.69 → 41.59 s/GiB | -9.0% | echo p95 275.7 → 204.5 ms |
-| `imp-failover-mixed` | avg Mbps | 183.5 | 197.1 | +7.4% | 46.32 → 46.25 s/GiB | -0.2% | echo p95 164.4 → 124.7 ms |
-| `imp-broken-first` | avg Mbps | 164.1 | 158.9 | -3.2% | 68.42 → 58.88 s/GiB | -13.9% | wire 1.033 → 1.033 |

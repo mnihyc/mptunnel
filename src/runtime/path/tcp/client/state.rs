@@ -209,6 +209,31 @@ impl ClientTcpPathSessionRuntime {
         else {
             return;
         };
+        self.record_sender_transport_observation(connection, observation);
+    }
+
+    pub(in crate::runtime::path::tcp) fn observe_sender_transport_state_on_inbound(
+        &self,
+        connection: &mut ClientTcpPathConnection,
+    ) {
+        let Some(observation) = connection
+            .carrier
+            .tcp_metrics
+            .as_mut()
+            .and_then(|publisher| {
+                publisher.maybe_observe_inbound(self.path_id(), PathMetricDirection::ClientToServer)
+            })
+        else {
+            return;
+        };
+        self.record_sender_transport_observation(connection, observation);
+    }
+
+    fn record_sender_transport_observation(
+        &self,
+        connection: &mut ClientTcpPathConnection,
+        observation: crate::runtime::path::tcp::metrics::TcpNativeObservation,
+    ) {
         if observation.retransmission_advanced() == Some(true) {
             connection
                 .peer_service

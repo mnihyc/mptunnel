@@ -107,6 +107,8 @@ struct DatagramUnderlayCandidate {
     eta_ms: f64,
     underlay_rank: usize,
     backup: bool,
+    expensive: bool,
+    live_carrier: bool,
     stable_order: (u16, usize, usize, UnderlayProtocol),
 }
 
@@ -718,6 +720,7 @@ impl DatagramClientAssociation {
             }
             None => udp.ranked_path_candidates_for_purpose(payload_bytes, ttl_ms, purpose),
         };
+        let now = std::time::Instant::now();
         candidates.retain_mut(|candidate| {
             if candidate.key.underlay != UnderlayProtocol::Udp {
                 return true;
@@ -729,6 +732,9 @@ impl DatagramClientAssociation {
                 return false;
             };
             candidate.underlay_rank = rank;
+            if udp.path_is_temporarily_suppressed(candidate.key.index, now) {
+                candidate.live_carrier = false;
+            }
             true
         });
         sort_datagram_underlay_candidates(&mut candidates);
@@ -1390,6 +1396,16 @@ fn datagram_underlay_candidates(
         }
     }
 
+    if !candidates.is_empty() {
+        let now = std::time::Instant::now();
+        let health = context.health().lock().expect("client path health lock");
+        for candidate in &mut candidates {
+            candidate.live_carrier = health
+                .path_record(candidate.key)
+                .is_some_and(|record| record.can_open_on_current_carrier(now));
+        }
+    }
+
     sort_datagram_underlay_candidates(&mut candidates);
     candidates
 }
@@ -1411,6 +1427,8 @@ fn datagram_underlay_candidate(
         eta_ms,
         underlay_rank,
         backup: path_is_backup(snapshot),
+        expensive: snapshot.policy.expensive,
+        live_carrier: false,
         stable_order: (
             context.relay_path_member_ordinal(key),
             context.relay_path_config_ordinal(key),
@@ -1427,6 +1445,8 @@ fn sort_datagram_underlay_candidates(candidates: &mut [DatagramUnderlayCandidate
             .underlay
             .cmp(&right.key.underlay)
             .then_with(|| left.backup.cmp(&right.backup))
+            .then_with(|| left.expensive.cmp(&right.expensive))
+            .then_with(|| right.live_carrier.cmp(&left.live_carrier))
             .then_with(|| left.underlay_rank.cmp(&right.underlay_rank))
             .then_with(|| left.stable_order.cmp(&right.stable_order))
     });
@@ -1439,6 +1459,9 @@ fn sort_datagram_underlay_candidates(candidates: &mut [DatagramUnderlayCandidate
     // Mixing local-rank and cross-family ETA comparisons in one sort permits
     // cycles. The merge instead produces one deterministic attempt order from
     // frozen values, without reading mutable health inside a comparator.
+    // Within each `(backup, expensive)` tier, an already-authenticated live
+    // carrier precedes a cold prospective carrier so live datagrams never block
+    // behind a cold or blackholed handshake while standby opens cold peers.
     let mut tcp = tcp.iter().copied().peekable();
     let mut udp = udp.iter().copied().peekable();
     for candidate in candidates {
@@ -1446,6 +1469,8 @@ fn sort_datagram_underlay_candidates(candidates: &mut [DatagramUnderlayCandidate
             (Some(left), Some(right)) => left
                 .backup
                 .cmp(&right.backup)
+                .then_with(|| left.expensive.cmp(&right.expensive))
+                .then_with(|| right.live_carrier.cmp(&left.live_carrier))
                 .then_with(|| left.eta_ms.total_cmp(&right.eta_ms))
                 .then_with(|| left.stable_order.cmp(&right.stable_order))
                 .is_le(),
@@ -2026,8 +2051,74 @@ mod tests {
             eta_ms,
             underlay_rank,
             backup,
+            expensive: false,
+            live_carrier: false,
             stable_order: (0, index, index, underlay),
         }
+    }
+
+    #[tokio::test]
+    async fn live_authenticated_carrier_precedes_cold_peer_within_policy_tier() {
+        let cold_quic: crate::transport::PathSpec =
+            "quic://127.0.0.1:16240?initial-srtt-s=0.01&initial-rate-mbps=100"
+                .parse()
+                .expect("cold quic");
+        let live_tcp: crate::transport::PathSpec =
+            "tcp://127.0.0.1:16241?max-tcp-carriers=1&initial-srtt-s=0.10&initial-rate-mbps=100"
+                .parse()
+                .expect("live tcp");
+        let context = candidate_context(vec![cold_quic.clone(), live_tcp.clone()]);
+        let tcp_key = RelayPathKey {
+            underlay: UnderlayProtocol::Tcp,
+            index: 0,
+        };
+        let udp_key = RelayPathKey {
+            underlay: UnderlayProtocol::Udp,
+            index: 0,
+        };
+        // Both cold: faster cold QUIC precedes slower cold TCP.
+        let both_cold =
+            datagram_underlay_candidates(&context, 200, 30_000, TrafficClass::RealtimeDatagram);
+        assert_eq!(both_cold[0].key, udp_key);
+
+        // Once TCP is live and authenticated, it precedes cold QUIC in the same tier.
+        context.install_relay_path_instance_for_test(crate::model::path::RelayPathInstance {
+            key: tcp_key,
+            path_instance_id: crate::model::path::next_carrier_path_instance_id(),
+            attachment_id: 1,
+        });
+        let tcp_live =
+            datagram_underlay_candidates(&context, 200, 30_000, TrafficClass::RealtimeDatagram);
+        assert_eq!(tcp_live[0].key, tcp_key);
+        assert!(tcp_live[0].live_carrier);
+        assert!(!tcp_live[1].live_carrier);
+
+        // Once QUIC also authenticates, both are live and faster QUIC wins on ETA.
+        context.install_relay_path_instance_for_test(crate::model::path::RelayPathInstance {
+            key: udp_key,
+            path_instance_id: crate::model::path::next_carrier_path_instance_id(),
+            attachment_id: 2,
+        });
+        let both_live =
+            datagram_underlay_candidates(&context, 200, 30_000, TrafficClass::RealtimeDatagram);
+        assert_eq!(both_live[0].key, udp_key);
+        assert!(both_live[0].live_carrier && both_live[1].live_carrier);
+
+        // Policy tiers (backup / expensive) remain stricter than live readiness.
+        let mut expensive_tcp = live_tcp;
+        expensive_tcp.metadata.policy.expensive = true;
+        let tiered_ctx = candidate_context(vec![cold_quic, expensive_tcp]);
+        tiered_ctx.install_relay_path_instance_for_test(crate::model::path::RelayPathInstance {
+            key: tcp_key,
+            path_instance_id: crate::model::path::next_carrier_path_instance_id(),
+            attachment_id: 3,
+        });
+        let tiered =
+            datagram_underlay_candidates(&tiered_ctx, 200, 30_000, TrafficClass::RealtimeDatagram);
+        assert_eq!(
+            tiered[0].key, udp_key,
+            "live expensive carrier must not overtake a cold inexpensive carrier"
+        );
     }
 
     #[tokio::test]

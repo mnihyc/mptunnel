@@ -17,6 +17,8 @@ use std::sync::Once;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 
+const TCP_METRIC_DRAIN_MIN_INTERVAL: Duration = Duration::from_millis(5);
+const TCP_METRIC_DRAIN_FAST_THRESHOLD_BYTES: u64 = 1_460;
 const TCP_METRIC_MIN_INTERVAL: Duration = Duration::from_millis(25);
 const TCP_METRIC_MAX_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -315,16 +317,21 @@ pub(in crate::runtime) struct TcpMetricPublisher {
     tracker: Option<TcpSenderMetricTracker>,
     timing_epochs: DirectionalTimingEpochIssuer,
     next_sample_at: Instant,
+    next_drain_sample_at: Instant,
+    last_inflight_bytes: u64,
 }
 
 impl TcpMetricPublisher {
     pub(in crate::runtime) fn capture(socket: &TcpStream) -> Option<Self> {
+        let now = Instant::now();
         match TcpTelemetrySocket::capture(socket) {
             Ok(Some(socket)) => Some(Self {
                 socket,
                 tracker: None,
                 timing_epochs: DirectionalTimingEpochIssuer::default(),
-                next_sample_at: Instant::now(),
+                next_sample_at: now,
+                next_drain_sample_at: now,
+                last_inflight_bytes: 0,
             }),
             Ok(None) => {
                 warn_portable_tcp_capacity_fallback(None);
@@ -362,7 +369,10 @@ impl TcpMetricPublisher {
             (None, Some(snapshot)) => Some(TcpSenderMetricTracker::new(snapshot)),
             (_, None) => None,
         };
-        self.next_sample_at = Instant::now();
+        let now = Instant::now();
+        self.next_sample_at = now;
+        self.next_drain_sample_at = now;
+        self.last_inflight_bytes = 0;
     }
 
     /// Queries exact sender queues without advancing periodic metric cadence.
@@ -380,6 +390,26 @@ impl TcpMetricPublisher {
         self.next_sample_at
     }
 
+    /// Next drain refresh deadline when the latest published observation still
+    /// had nonzero sender flight/queue that kernel ACKs may have drained.
+    pub(in crate::runtime) fn pending_drain_observation_at(&self) -> Option<Instant> {
+        (self.last_inflight_bytes > 0).then_some(self.next_sample_at)
+    }
+
+    /// Refreshes native sender state on inbound peer frames (e.g., feedback or
+    /// responses). When prior flight was at least one MSS, uses the shorter
+    /// drain floor so low-RTT links clear material `bytes_in_flight` promptly
+    /// upon ACK arrival while small feedback-only sockets keep the 25 ms floor.
+    pub(in crate::runtime) fn maybe_observe_inbound(
+        &mut self,
+        path_id: PathId,
+        direction: PathMetricDirection,
+    ) -> Option<TcpNativeObservation> {
+        let drain_ready = self.last_inflight_bytes >= TCP_METRIC_DRAIN_FAST_THRESHOLD_BYTES
+            && Instant::now() >= self.next_drain_sample_at;
+        self.maybe_observe(path_id, direction, drain_ready)
+    }
+
     pub(in crate::runtime) fn maybe_observe(
         &mut self,
         path_id: PathId,
@@ -393,9 +423,16 @@ impl TcpMetricPublisher {
         // A missing or failed snapshot must not turn every carrier event into a
         // native syscall. Successful RTT evidence may shorten this backoff.
         self.next_sample_at = now.checked_add(TCP_METRIC_MAX_INTERVAL).unwrap_or(now);
-        let current = self.socket.snapshot().ok().flatten()?;
+        self.next_drain_sample_at = now
+            .checked_add(TCP_METRIC_DRAIN_MIN_INTERVAL)
+            .unwrap_or(now);
+        let Some(current) = self.socket.snapshot().ok().flatten() else {
+            self.last_inflight_bytes = 0;
+            return None;
+        };
         if self.tracker.is_none() {
             self.tracker = Some(TcpSenderMetricTracker::new(current));
+            self.last_inflight_bytes = 0;
             return None;
         }
         let mut observation = self
@@ -406,9 +443,13 @@ impl TcpMetricPublisher {
         observation.timing_epoch = observation
             .srtt_us()
             .and_then(|_| self.timing_epochs.issue());
-        let outbound_active = observation.newly_acked_bytes().unwrap_or(0) > 0
-            || observation.bytes_in_flight().unwrap_or(0) > 0
-            || observation.queue_bytes().unwrap_or(0) > 0;
+        let inflight_bytes = observation
+            .bytes_in_flight()
+            .unwrap_or(0)
+            .saturating_add(observation.queue_bytes().unwrap_or(0));
+        self.last_inflight_bytes = inflight_bytes;
+        let outbound_active =
+            observation.newly_acked_bytes().unwrap_or(0) > 0 || inflight_bytes > 0;
         let interval = if outbound_active {
             observation
                 .srtt_us()

@@ -1,5 +1,7 @@
 use super::TcpTelemetrySocket;
-use super::linux::{TCP_INFO_V4_9_PREFIX_BYTES, parse_tcp_info_prefix};
+use super::linux::{
+    TCP_INFO_V4_9_PREFIX_BYTES, TCP_INFO_V4_19_PREFIX_BYTES, parse_tcp_info_prefix,
+};
 use std::mem::{offset_of, size_of};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -109,6 +111,50 @@ fn parser_normalizes_unbounded_ssthresh_to_current_cwnd() {
         .expect("flight group");
     assert_eq!(flight.inflight_limit_bytes, 10 * 1_460);
     assert_eq!(flight.inflight_hi_bytes, Some(10 * 1_460));
+}
+
+#[test]
+fn parser_uses_exact_v419_bytes_in_flight_for_small_segments_on_large_mss() {
+    let mut bytes = [0u8; TCP_INFO_V4_19_PREFIX_BYTES];
+    bytes[16..20].copy_from_slice(&65_483u32.to_ne_bytes()); // loopback MSS
+    bytes[24..28].copy_from_slice(&1u32.to_ne_bytes()); // 1 unacked segment
+    bytes[80..84].copy_from_slice(&10u32.to_ne_bytes()); // cwnd
+    bytes[120..128].copy_from_slice(&1_001u64.to_ne_bytes()); // SYN(1) + 1000 acked
+    bytes[200..208].copy_from_slice(&1_240u64.to_ne_bytes()); // 1240 sent (240 in flight)
+    bytes[208..216].copy_from_slice(&0u64.to_ne_bytes()); // 0 retrans
+
+    let parsed =
+        parse_tcp_info_prefix(&bytes, TCP_INFO_V4_19_PREFIX_BYTES).expect("complete v4.19 prefix");
+    assert_eq!(
+        parsed.flight.expect("flight group").bytes_in_flight,
+        Some(240),
+        "small unacked segment must report exact wire bytes instead of full loopback MSS"
+    );
+
+    // Retransmitted bytes are excluded from current unacked flight.
+    bytes[200..208].copy_from_slice(&1_480u64.to_ne_bytes());
+    bytes[208..216].copy_from_slice(&240u64.to_ne_bytes());
+    let retrans =
+        parse_tcp_info_prefix(&bytes, TCP_INFO_V4_19_PREFIX_BYTES).expect("retrans v4.19 prefix");
+    assert_eq!(
+        retrans.flight.expect("flight group").bytes_in_flight,
+        Some(240)
+    );
+
+    // When unacked == 0, bytes_in_flight is always exact 0.
+    bytes[24..28].copy_from_slice(&0u32.to_ne_bytes());
+    let idle =
+        parse_tcp_info_prefix(&bytes, TCP_INFO_V4_19_PREFIX_BYTES).expect("idle v4.19 prefix");
+    assert_eq!(idle.flight.expect("flight group").bytes_in_flight, Some(0));
+
+    // Pre-4.19 168-byte prefix falls back to unacked * mss.
+    bytes[24..28].copy_from_slice(&1u32.to_ne_bytes());
+    let legacy =
+        parse_tcp_info_prefix(&bytes, TCP_INFO_V4_9_PREFIX_BYTES).expect("v4.9 fallback prefix");
+    assert_eq!(
+        legacy.flight.expect("flight group").bytes_in_flight,
+        Some(65_483)
+    );
 }
 
 #[tokio::test]

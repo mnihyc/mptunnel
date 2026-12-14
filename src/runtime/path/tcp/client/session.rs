@@ -428,6 +428,9 @@ async fn run_client_tcp_path_session_active(
     let drain_signal = commands.path_drain_signal();
     let drain_requested = drain_signal.wait();
     tokio::pin!(drain_requested);
+    let sender_metrics_timer = tokio::time::sleep_until(tokio::time::Instant::now());
+    tokio::pin!(sender_metrics_timer);
+    let mut armed_sender_metrics_deadline: Option<tokio::time::Instant> = None;
 
     loop {
         if state.connection.is_none() {
@@ -515,6 +518,24 @@ async fn run_client_tcp_path_session_active(
         let command_may_recv = (receivers_open || draining) && !request_probe_pending;
         let path_drain_timer = tokio::time::sleep_until(drain_deadline.unwrap_or(heartbeat_at));
         tokio::pin!(path_drain_timer);
+        let sender_metrics_deadline = (!draining)
+            .then(|| {
+                state.connection.as_ref().and_then(|connection| {
+                    connection
+                        .carrier
+                        .tcp_metrics
+                        .as_ref()
+                        .and_then(|publisher| publisher.pending_drain_observation_at())
+                })
+            })
+            .flatten()
+            .map(tokio::time::Instant::from_std);
+        if sender_metrics_deadline != armed_sender_metrics_deadline {
+            if let Some(deadline) = sender_metrics_deadline {
+                sender_metrics_timer.as_mut().reset(deadline);
+            }
+            armed_sender_metrics_deadline = sender_metrics_deadline;
+        }
         let mut drop_connection = false;
         let mut finish_drain = false;
         let connection = state
@@ -683,6 +704,10 @@ async fn run_client_tcp_path_session_active(
                         drop_connection = true;
                     }
                 }
+            }
+            _ = &mut sender_metrics_timer, if sender_metrics_deadline.is_some() && !draining => {
+                armed_sender_metrics_deadline = None;
+                runtime.observe_sender_transport_state(connection, true);
             }
             _ = std::future::poll_fn(|cx| state.datagrams.poll_closes(cx)) => {}
             frame = connection.carrier.frames.recv_received() => {

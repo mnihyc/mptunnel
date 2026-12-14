@@ -43,7 +43,7 @@ pub(in crate::runtime::path::tcp) async fn handle_client_tcp_path_frame(
     expire_client_tcp_pending_opens(connection, streams, closed_streams).await?;
     let frame = match frame {
         ReceivedPathFrame::Datagram(data) => {
-            runtime.observe_sender_transport_state(connection, false);
+            runtime.observe_sender_transport_state_on_inbound(connection);
             // route_inbound checks the original deadline again after the await.
             return datagrams.route_inbound(ReceivedPathFrame::Datagram(data));
         }
@@ -60,7 +60,7 @@ pub(in crate::runtime::path::tcp) async fn handle_client_tcp_path_frame(
         } if *proof_path_id == path_id => {
             runtime.observe_sender_transport_state(connection, true);
         }
-        _ => runtime.observe_sender_transport_state(connection, false),
+        _ => runtime.observe_sender_transport_state_on_inbound(connection),
     }
     match frame {
         frame if client_tcp_inbound_frame_is_product_stream(&frame) => {

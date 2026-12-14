@@ -6,6 +6,7 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use tokio::net::TcpStream;
 
 pub(super) const TCP_INFO_V4_9_PREFIX_BYTES: usize = 168;
+pub(super) const TCP_INFO_V4_19_PREFIX_BYTES: usize = 216;
 const TCP_INFINITE_SSTHRESH: u32 = 0x7fff_ffff;
 
 #[derive(Debug)]
@@ -23,7 +24,7 @@ impl PlatformTcpTelemetrySocket {
 
     /// Missing or truncated kernel telemetry is not a carrier failure.
     pub(super) fn snapshot(&self) -> io::Result<Option<TcpNativeSnapshot>> {
-        let mut bytes = [0u8; TCP_INFO_V4_9_PREFIX_BYTES];
+        let mut bytes = [0u8; TCP_INFO_V4_19_PREFIX_BYTES];
         let mut returned = libc::socklen_t::try_from(bytes.len()).unwrap_or(libc::socklen_t::MAX);
         // SAFETY: `bytes` is writable for `returned` bytes and `returned` points
         // to initialized storage. The duplicated fd remains owned by `self`.
@@ -69,10 +70,36 @@ pub(super) fn parse_tcp_info_prefix(bytes: &[u8], returned: usize) -> Option<Tcp
     });
     let flight = (available >= 84).then(|| {
         let mss = u64::from(u32_at(16).max(1));
+        let unacked = u32_at(24);
+        let mss_flight = u64::from(unacked).saturating_mul(mss);
+        let bytes_in_flight = if unacked == 0 {
+            0
+        } else if available >= TCP_INFO_V4_19_PREFIX_BYTES {
+            // Linux 4.19+ exposes cumulative tcpi_bytes_sent (offset 200) and
+            // tcpi_bytes_retrans (offset 208) alongside tcpi_bytes_acked (120).
+            // Subtracting retransmits and ACKed bytes avoids inflating a single
+            // small segment (e.g., 200 B datagram or DNS query) to a full MSS
+            // (1,448 B on Ethernet or 65,483 B on loopback). Active opens start
+            // tcpi_bytes_acked at 1 for SYN, so saturating_sub(1) keeps the
+            // exact active-open byte count without underestimating passive opens.
+            let bytes_sent = u64_at(200);
+            let bytes_retrans = u64_at(208);
+            let bytes_acked = u64_at(120);
+            if bytes_sent > 0 {
+                bytes_sent
+                    .saturating_sub(bytes_retrans)
+                    .saturating_sub(bytes_acked.saturating_sub(1))
+                    .clamp(1, mss_flight)
+            } else {
+                mss_flight
+            }
+        } else {
+            mss_flight
+        };
         let ssthresh_packets = u32_at(76);
         let inflight_limit_bytes = u64::from(u32_at(80)).saturating_mul(mss);
         TcpNativeFlight {
-            bytes_in_flight: Some(u64::from(u32_at(24)).saturating_mul(mss)),
+            bytes_in_flight: Some(bytes_in_flight),
             inflight_limit_bytes,
             inflight_hi_bytes: Some(if ssthresh_packets >= TCP_INFINITE_SSTHRESH {
                 inflight_limit_bytes

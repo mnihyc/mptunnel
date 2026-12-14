@@ -489,7 +489,7 @@ impl UdpDatagramClientAssociation {
             .retain(|_, suppressed_until| *suppressed_until > now);
     }
 
-    fn path_is_temporarily_suppressed(&self, path_index: usize, now: Instant) -> bool {
+    pub(super) fn path_is_temporarily_suppressed(&self, path_index: usize, now: Instant) -> bool {
         self.suppressed_paths
             .get(&path_index)
             .is_some_and(|suppressed_until| *suppressed_until > now)

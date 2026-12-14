@@ -176,8 +176,7 @@ impl RequestWorkChangeSnapshot {
                 match boundary_scope {
                     BoundaryWakeScope::None => {}
                     BoundaryWakeScope::Competitor(winner) => {
-                        if let Some(snapped) =
-                            self.remotes.iter().find(|r| r.instance == winner)
+                        if let Some(snapped) = self.remotes.iter().find(|r| r.instance == winner)
                             && let Some(gen0) = snapped.boundary_gen
                         {
                             let boundary = snapped.commands.writer_boundary();
@@ -225,9 +224,10 @@ impl RequestWorkChangeSnapshot {
                         }
                         tcp_watches.push(changes);
                     }
-                    if let (Some(native), Some(stamp0)) =
-                        (snapped.commands.native_rate_authority(), snapped.native_stamp)
-                    {
+                    if let (Some(native), Some(stamp0)) = (
+                        snapped.commands.native_rate_authority(),
+                        snapped.native_stamp,
+                    ) {
                         let changes = native.accepted_change_cursor();
                         if *changes.borrow() != stamp0 {
                             already_changed = true;
@@ -718,7 +718,8 @@ pub(in crate::runtime) fn claim_prepared_request_data(
         // invoking Native failure independent of the assignment owner.
         drop(state);
         let terminal = commitments.selected_terminal_wait(instance);
-        let with_term = prepared_wait_with_native_commitment(changed, terminal.into_iter().collect());
+        let with_term =
+            prepared_wait_with_native_commitment(changed, terminal.into_iter().collect());
         return PreparedOriginalClaim::Blocked(prepared_wait_with_recovery_deadline(
             with_term,
             recovery.next_deadline,
@@ -828,15 +829,17 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             selected.notify();
         }
         return result.unwrap_or_else(|| {
-            PreparedOriginalClaim::Blocked(wake.arm_or_ready(
-                context,
-                instance,
-                Some(&commitments),
-                Vec::new(),
-                recovery_deadline,
-                other_selected_id
-                    .map_or(BoundaryWakeScope::AnyReady, BoundaryWakeScope::Competitor),
-            ))
+            PreparedOriginalClaim::Blocked(
+                wake.arm_or_ready(
+                    context,
+                    instance,
+                    Some(&commitments),
+                    Vec::new(),
+                    recovery_deadline,
+                    other_selected_id
+                        .map_or(BoundaryWakeScope::AnyReady, BoundaryWakeScope::Competitor),
+                ),
+            )
         });
     }
     let Some(frame) = frame else {

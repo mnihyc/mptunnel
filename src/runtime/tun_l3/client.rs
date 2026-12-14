@@ -857,13 +857,16 @@ pub(in crate::runtime) async fn run_client_tun_l3(
                         let _ = handle_client_event(&mut state, &supervisors, event)?;
                     }
                     ClientIpTunnelInput::Packet { event, budget } => {
-                        if let Some(payload) = handle_client_event(&mut state, &supervisors, event)? {
+                        if let Some(payload) = handle_client_event(&mut state, &supervisors, event)?
+                        {
                             tun_writes
                                 .send(BudgetedTunWrite {
                                     payload,
                                     _budget: budget,
                                 })
-                                .map_err(|_| RuntimeError::Protocol("TUN-L3 device packet sink closed"))?;
+                                .map_err(|_| {
+                                    RuntimeError::Protocol("TUN-L3 device packet sink closed")
+                                })?;
                         }
                     }
                     ClientIpTunnelInput::CarrierUpdate {

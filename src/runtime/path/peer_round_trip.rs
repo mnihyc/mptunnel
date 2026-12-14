@@ -253,7 +253,9 @@ impl PeerRoundTrip {
                 return now
                     .checked_duration_since(observed_at)
                     .is_some_and(|age| age <= self.max_age)
-                    .then(|| PeerTiming::new(f64::from_bits(srtt_bits), f64::from_bits(rttvar_bits)));
+                    .then(|| {
+                        PeerTiming::new(f64::from_bits(srtt_bits), f64::from_bits(rttvar_bits))
+                    });
             }
         }
         self.state

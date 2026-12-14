@@ -400,7 +400,13 @@ fn bucket_latest_original(entries: &[CarrierPathFlight]) -> Option<(CarrierPathK
         .iter()
         .rev()
         .find(|flight| flight.kind.is_original_transmission())
-        .map(|original| (original.key, original.output_incarnation, original.bytes as u64))
+        .map(|original| {
+            (
+                original.key,
+                original.output_incarnation,
+                original.bytes as u64,
+            )
+        })
 }
 
 fn add_original_debt(
@@ -911,8 +917,9 @@ impl ResponseAckOrderingState {
                     self.tracked_hole_bucket_count += 1;
                 }
                 if hole.kind.is_original_transmission() {
-                    let prev_orig = response_latest_original_hole(holes)
-                        .map(|previous| (previous.key, previous.output_incarnation, previous.bytes));
+                    let prev_orig = response_latest_original_hole(holes).map(|previous| {
+                        (previous.key, previous.output_incarnation, previous.bytes)
+                    });
                     let previous = prev_orig.map_or(0, |(_, _, bytes)| bytes);
                     hole_bytes_delta = hole_bytes_delta
                         .wrapping_sub(previous)
@@ -3243,7 +3250,8 @@ impl ResponseStreamBinding {
                     }
                     let Some((member_index, entry)) =
                         outputs.entries.iter().enumerate().find(|(_, entry)| {
-                            entry.key == flight.key && entry.incarnation == flight.output_incarnation
+                            entry.key == flight.key
+                                && entry.incarnation == flight.output_incarnation
                         })
                     else {
                         continue;
@@ -3746,7 +3754,9 @@ impl ResponseStreamBinding {
                               key: CarrierPathKey,
                               incarnation: u64,
                               delta: i128| {
-                    if let Some((_, sum)) = totals.iter_mut().find(|(id, _)| *id == (key, incarnation)) {
+                    if let Some((_, sum)) =
+                        totals.iter_mut().find(|(id, _)| *id == (key, incarnation))
+                    {
                         *sum += delta;
                     } else if delta != 0 {
                         totals.push(((key, incarnation), delta));

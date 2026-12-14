@@ -71,7 +71,10 @@ impl ServerUdpDatagramFlows {
         self.0.lock().expect("datagram membership").len()
     }
     fn contains(&self, id: DatagramFlowId) -> bool {
-        self.0.lock().expect("datagram membership").contains_key(&id)
+        self.0
+            .lock()
+            .expect("datagram membership")
+            .contains_key(&id)
     }
     fn with_flow<T>(
         &self,
@@ -957,17 +960,21 @@ async fn write_server_udp_datagram_response(
     // any error/timeout returned here affirmatively admits no fragment.
     // Avoid registering a Tokio timer wheel entry once H3 DATAGRAM negotiation
     // has completed and the native write is strictly synchronous.
-    let attempt =
-        match udp_path_try_write_datagram_frame_observed_if_ready(send, frame, codec_limits, expires_at) {
-            Some(result) => Ok(result),
-            None => {
-                tokio::time::timeout_at(
-                    expires_at,
-                    udp_path_try_write_datagram_frame_observed(send, frame, codec_limits, expires_at),
-                )
-                .await
-            }
-        };
+    let attempt = match udp_path_try_write_datagram_frame_observed_if_ready(
+        send,
+        frame,
+        codec_limits,
+        expires_at,
+    ) {
+        Some(result) => Ok(result),
+        None => {
+            tokio::time::timeout_at(
+                expires_at,
+                udp_path_try_write_datagram_frame_observed(send, frame, codec_limits, expires_at),
+            )
+            .await
+        }
+    };
     match attempt {
         Ok(Ok(observation)) => {
             let reason = match observation.admission {

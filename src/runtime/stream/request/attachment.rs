@@ -1152,7 +1152,11 @@ impl ReliableRelayRemoteSet {
         context: &ClientPathContext,
         payload_bytes: usize,
         resolve_lanes: F,
-    ) -> (Option<PathSnapshot>, Option<PathSnapshot>, Option<PathSnapshot>)
+    ) -> (
+        Option<PathSnapshot>,
+        Option<PathSnapshot>,
+        Option<PathSnapshot>,
+    )
     where
         F: FnOnce(Option<PathSnapshot>) -> (TrafficClass, TrafficClass),
     {

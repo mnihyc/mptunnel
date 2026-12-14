@@ -525,9 +525,8 @@ async fn run_client_tcp_path_session_active(
         let may_publish_original = !draining && command_may_recv;
         let need_handoff_poll = may_publish_original
             && (has_reliable_work
-                || last_handoff_check_at.is_none_or(|prev| {
-                    prev.elapsed() >= std::time::Duration::from_millis(5)
-                }));
+                || last_handoff_check_at
+                    .is_none_or(|prev| prev.elapsed() >= std::time::Duration::from_millis(5)));
         let native_handoff_allowed = if need_handoff_poll {
             match connection.carrier.allows_original_handoff() {
                 Ok(allowed) => {

@@ -1401,9 +1401,7 @@ fn decode_ready_h3_frame(
             break;
         }
         let next = match decode_frame_bytes(
-            pending.slice(
-                scan_offset + FRAME_LEN_BYTES..scan_offset + next_record_len,
-            ),
+            pending.slice(scan_offset + FRAME_LEN_BYTES..scan_offset + next_record_len),
             limits,
         ) {
             Ok(frame) => frame,

@@ -703,9 +703,9 @@ where
                             64 * 1024,
                             64 * 1024,
                         )
-                            .await
-                            .map(|_| ())
-                            .map_err(RuntimeError::from)
+                        .await
+                        .map(|_| ())
+                        .map_err(RuntimeError::from)
                     })
                     .await
                 }
@@ -718,9 +718,9 @@ where
                             64 * 1024,
                             64 * 1024,
                         )
-                            .await
-                            .map(|_| ())
-                            .map_err(RuntimeError::from)
+                        .await
+                        .map(|_| ())
+                        .map_err(RuntimeError::from)
                     })
                     .await
                 }

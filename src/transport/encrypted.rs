@@ -842,13 +842,17 @@ where
         Ok(())
     }
 
-    async fn ensure_plaintext(&mut self, needed: usize) -> Result<(), EncryptedFramedTransportError> {
+    async fn ensure_plaintext(
+        &mut self,
+        needed: usize,
+    ) -> Result<(), EncryptedFramedTransportError> {
         use std::io::Read as _;
         if self.plaintext_buf.len() >= needed {
             return Ok(());
         }
         if self.decrypt_scratch.is_empty() {
-            self.decrypt_scratch.resize(TCP_TLS_DECRYPT_SCRATCH_BYTES, 0);
+            self.decrypt_scratch
+                .resize(TCP_TLS_DECRYPT_SCRATCH_BYTES, 0);
         }
         while self.plaintext_buf.len() < needed {
             let mut got_eof = false;
@@ -1646,6 +1650,10 @@ enum EncryptedFramedStreamInner<S> {
     Noise(NoiseFramedStream<S>),
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one reader per carrier connection; kept inline to avoid indirection on hot reads"
+)]
 enum EncryptedFramedReaderInner<S> {
     Tls(TlsFramedReader<S>),
     Noise(NoiseFramedReader<S>),
@@ -1984,7 +1992,9 @@ where
     if state.wire_buf.len() - state.wire_pos < needed {
         let remaining = state.wire_len - state.wire_pos;
         if remaining > 0 {
-            state.wire_buf.copy_within(state.wire_pos..state.wire_len, 0);
+            state
+                .wire_buf
+                .copy_within(state.wire_pos..state.wire_len, 0);
         }
         state.wire_pos = 0;
         state.wire_len = remaining;
@@ -2541,12 +2551,8 @@ where
                     .peak_plaintext_capacity
                     .max(state.plaintext.capacity());
             }
-            let plaintext_len = read_noise_message(
-                transport,
-                nonce,
-                ciphertext_slice,
-                &mut state.plaintext,
-            )?;
+            let plaintext_len =
+                read_noise_message(transport, nonce, ciphertext_slice, &mut state.plaintext)?;
             state.plaintext.truncate(plaintext_len);
             state.plaintext_offset = 0;
         }

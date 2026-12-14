@@ -634,7 +634,9 @@ async fn run_mpp_udp_edge_lane<M>(
                 break;
             };
             if owner.has_delivery() && (publish_response_next || report.is_none()) {
-                let gate = retirement.lock().expect("UDP edge retirement gate poisoned");
+                let gate = retirement
+                    .lock()
+                    .expect("UDP edge retirement gate poisoned");
                 if !gate.accepting || *cancelled.borrow() {
                     drop(permit);
                     break;

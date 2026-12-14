@@ -340,7 +340,10 @@ impl ReassemblyPool {
         if deadline > now {
             return None;
         }
-        Some((key, self.remove(state, key).expect("indexed partial exists")))
+        Some((
+            key,
+            self.remove(state, key).expect("indexed partial exists"),
+        ))
     }
 
     fn clear_owner(&mut self, state: &HubState, stream: u64, generation: u64) {

@@ -18,6 +18,8 @@ use crate::model::path::{
 };
 use crate::protocol::{PathMetricDirection, PathMetrics, UnderlayProtocol};
 use crate::runtime::path::health::{ClientPathHealthRecord, RelayPathLoadOwner};
+#[cfg(test)]
+use crate::runtime::path::model::path_allows_automatic_bulk_use;
 use crate::runtime::path::model::{
     ClientPathObservation, PacketPathCandidate, PacketPathSelectionInput, UdpPathCandidate,
     UdpPathRuntimeModel, apply_bulk_latency_isolation, bulk_candidate_has_bulk_rate_evidence,
@@ -25,20 +27,24 @@ use crate::runtime::path::model::{
     configured_order_path_indices, configured_order_path_scores,
     endpoint_only_reliable_startup_should_preserve_configured_order, health_observations,
     health_observations_inline, ordered_path_scores, ordered_path_scores_for_ttl,
-    packet_path_snapshot,
-    path_can_be_auto_discovered, path_is_endpoint_only, path_metrics_from_snapshot, path_snapshot,
+    packet_path_snapshot, path_can_be_auto_discovered, path_is_endpoint_only,
+    path_metrics_from_snapshot, path_snapshot,
     reliable_reservation_should_use_endpoint_only_startup_order, reliable_stream_path_candidates,
     reliable_stream_startup_path_scores, udp_datagram_payload_limit_bytes,
     udp_observation_has_datagram_feedback, udp_path_has_realtime_model,
     udp_reliable_stream_loss_reinjection_penalty_ms,
 };
-#[cfg(test)]
-use crate::runtime::path::model::path_allows_automatic_bulk_use;
 use crate::runtime::path::state::RelayPathLoadLease;
 use crate::scheduler::{self, PathSnapshot, PathState as SchedulerPathState, TrafficClass};
 use crate::transport::RateHint;
 use smallvec::SmallVec;
 use std::time::Instant;
+
+struct BulkPathCandidatesWithSnapshots {
+    candidates: SmallVec<[BulkPathCandidate; 4]>,
+    tcp_snapshots: SmallVec<[PathSnapshot; 4]>,
+    udp_snapshots: SmallVec<[PathSnapshot; 4]>,
+}
 
 /// Queue and peer service belong to the attachment, outside the health lock.
 /// Until the sender samples that output, both command lanes remain closed.
@@ -726,7 +732,7 @@ impl ClientPathContext {
             &tcp_observations,
             &udp_observations,
         )
-        .0
+        .candidates
     }
 
     fn reliable_bulk_path_candidates_and_snapshots_from_observations(
@@ -734,11 +740,7 @@ impl ClientPathContext {
         payload_bytes: usize,
         tcp_observations: &[ClientPathObservation],
         udp_observations: &[ClientPathObservation],
-    ) -> (
-        SmallVec<[BulkPathCandidate; 4]>,
-        SmallVec<[PathSnapshot; 4]>,
-        SmallVec<[PathSnapshot; 4]>,
-    ) {
+    ) -> BulkPathCandidatesWithSnapshots {
         let scoring_payload_bytes = bulk_scheduling_horizon_bytes(payload_bytes, self.mux_limits);
         let per_output_limit =
             reliable_bulk_product_windows(self.mux_limits).per_output_product_limit_bytes;
@@ -830,7 +832,11 @@ impl ClientPathContext {
                 ))
             }))
             .collect::<SmallVec<[BulkPathCandidate; 4]>>();
-        (candidates, tcp_snapshots, udp_snapshots)
+        BulkPathCandidatesWithSnapshots {
+            candidates,
+            tcp_snapshots,
+            udp_snapshots,
+        }
     }
 
     /// Captures carrier health for one request decision under one state lock.
@@ -865,12 +871,15 @@ impl ClientPathContext {
             if let RequestPathEvidenceScope::BulkAdmission(payload_bytes) = scope {
                 let tcp = health_observations_inline(&health.tcp, now);
                 let udp = health_observations_inline(&health.udp, now);
-                let (candidates, tcp_snapshots, udp_snapshots) = self
-                    .reliable_bulk_path_candidates_and_snapshots_from_observations(
-                        payload_bytes,
-                        &tcp,
-                        &udp,
-                    );
+                let BulkPathCandidatesWithSnapshots {
+                    candidates,
+                    tcp_snapshots,
+                    udp_snapshots,
+                } = self.reliable_bulk_path_candidates_and_snapshots_from_observations(
+                    payload_bytes,
+                    &tcp,
+                    &udp,
+                );
                 let pressure = health
                     .tcp_records()
                     .chain(&health.udp)
@@ -892,30 +901,27 @@ impl ClientPathContext {
                         .tcp_path_spec(key.index)
                         .zip(health.tcp_record(key.index))
                         .and_then(|(path, record)| {
-                            let (observation, cached_snapshot) = if let Some((
-                                ref tcp_obs,
-                                _,
-                                ref tcp_snapshots,
-                                _,
-                            )) = bulk_cache
-                            {
-                                if !record.matches_live_instance(instance.path_instance_id) {
-                                    return None;
-                                }
-                                (
-                                    tcp_obs
-                                        .get(key.index)
-                                        .copied()
-                                        .unwrap_or_else(|| record.observation_at(now)),
-                                    tcp_snapshots.get(key.index).copied(),
-                                )
-                            } else {
-                                (
-                                    record
-                                        .observation_for_instance_at(instance.path_instance_id, now)?,
-                                    None,
-                                )
-                            };
+                            let (observation, cached_snapshot) =
+                                if let Some((ref tcp_obs, _, ref tcp_snapshots, _)) = bulk_cache {
+                                    if !record.matches_live_instance(instance.path_instance_id) {
+                                        return None;
+                                    }
+                                    (
+                                        tcp_obs
+                                            .get(key.index)
+                                            .copied()
+                                            .unwrap_or_else(|| record.observation_at(now)),
+                                        tcp_snapshots.get(key.index).copied(),
+                                    )
+                                } else {
+                                    (
+                                        record.observation_for_instance_at(
+                                            instance.path_instance_id,
+                                            now,
+                                        )?,
+                                        None,
+                                    )
+                                };
                             Some((path, observation, record, cached_snapshot))
                         }),
                     UnderlayProtocol::Udp => self
@@ -923,30 +929,27 @@ impl ClientPathContext {
                         .get(key.index)
                         .zip(health.udp.get(key.index))
                         .and_then(|(path, record)| {
-                            let (observation, cached_snapshot) = if let Some((
-                                _,
-                                ref udp_obs,
-                                _,
-                                ref udp_snapshots,
-                            )) = bulk_cache
-                            {
-                                if !record.matches_live_instance(instance.path_instance_id) {
-                                    return None;
-                                }
-                                (
-                                    udp_obs
-                                        .get(key.index)
-                                        .copied()
-                                        .unwrap_or_else(|| record.observation_at(now)),
-                                    udp_snapshots.get(key.index).copied(),
-                                )
-                            } else {
-                                (
-                                    record
-                                        .observation_for_instance_at(instance.path_instance_id, now)?,
-                                    None,
-                                )
-                            };
+                            let (observation, cached_snapshot) =
+                                if let Some((_, ref udp_obs, _, ref udp_snapshots)) = bulk_cache {
+                                    if !record.matches_live_instance(instance.path_instance_id) {
+                                        return None;
+                                    }
+                                    (
+                                        udp_obs
+                                            .get(key.index)
+                                            .copied()
+                                            .unwrap_or_else(|| record.observation_at(now)),
+                                        udp_snapshots.get(key.index).copied(),
+                                    )
+                                } else {
+                                    (
+                                        record.observation_for_instance_at(
+                                            instance.path_instance_id,
+                                            now,
+                                        )?,
+                                        None,
+                                    )
+                                };
                             Some((path, observation, record, cached_snapshot))
                         }),
                 };

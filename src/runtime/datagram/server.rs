@@ -1122,10 +1122,9 @@ async fn run_server_datagram_flow_worker(
                         {
                             match sync_result {
                                 Ok(_) => {
-                                    state.received_requests.record_fresh(
-                                        queued.request.datagram_id.0,
-                                        identity,
-                                    );
+                                    state
+                                        .received_requests
+                                        .record_fresh(queued.request.datagram_id.0, identity);
                                     product_counter.record_datagram_from_peer(
                                         queued.request.payload.len() as u64,
                                     );

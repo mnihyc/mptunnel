@@ -144,11 +144,12 @@ fn active_flow_penalty_ms(path: CompletionPath<'_>, lane: TrafficClass) -> f64 {
                 // Independent priority-0 QUIC bulk streams do not multiply HOL
                 // contention against a prioritized latency stream; count peer
                 // latency flows plus at most one unit for concurrent bulk load.
-                UnderlayProtocol::Udp => path
-                    .active_latency_sensitive_flows()
-                    .saturating_add(u32::from(
-                        path.active_flows() > path.active_latency_sensitive_flows(),
-                    )),
+                UnderlayProtocol::Udp => {
+                    path.active_latency_sensitive_flows()
+                        .saturating_add(u32::from(
+                            path.active_flows() > path.active_latency_sensitive_flows(),
+                        ))
+                }
                 UnderlayProtocol::Tcp => path.active_flows(),
             };
             f64::from(contending_flows) * path_pto_ms(path) / QUIC_INITIAL_WINDOW_PACKETS

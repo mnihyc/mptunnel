@@ -108,10 +108,12 @@ struct SentDatagramEntry {
     generation: u64,
 }
 
+type SentDatagramHeapEntry = Reverse<(Instant, u64, (DatagramFlowId, DatagramId))>;
+
 pub(super) struct SentDatagramEvidence {
     entries: BTreeMap<(DatagramFlowId, DatagramId), SentDatagramEntry>,
-    expirations: BinaryHeap<Reverse<(Instant, u64, (DatagramFlowId, DatagramId))>>,
-    sent_order: BinaryHeap<Reverse<(Instant, u64, (DatagramFlowId, DatagramId))>>,
+    expirations: BinaryHeap<SentDatagramHeapEntry>,
+    sent_order: BinaryHeap<SentDatagramHeapEntry>,
     next_generation: u64,
     bytes: usize,
     max_entries: usize,
@@ -141,14 +143,18 @@ impl SentDatagramEvidence {
         }
         let generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
-        if let Some(previous) = self.entries.insert(key, SentDatagramEntry { sent, generation }) {
+        if let Some(previous) = self
+            .entries
+            .insert(key, SentDatagramEntry { sent, generation })
+        {
             self.bytes = self.bytes.saturating_sub(previous.sent.bytes);
         }
         self.bytes = self.bytes.saturating_add(sent.bytes);
         if let Some(deadline) = sent.sent_at.checked_add(sent.ttl) {
             self.expirations.push(Reverse((deadline, generation, key)));
         }
-        self.sent_order.push(Reverse((sent.sent_at, generation, key)));
+        self.sent_order
+            .push(Reverse((sent.sent_at, generation, key)));
         while self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
             let mut evicted = false;
             while let Some(Reverse((_, entry_gen, oldest))) = self.sent_order.pop() {

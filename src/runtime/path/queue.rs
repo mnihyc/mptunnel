@@ -1020,7 +1020,8 @@ fn tcp_peer_service_only_sent_advanced(
         (Some(prev), Some(next)) => {
             sync_snapshot
                 && prev.rate_bps == next.rate_bps
-                && next.outstanding_bytes == custody.sent_bytes.saturating_sub(custody.delivered_bytes)
+                && next.outstanding_bytes
+                    == custody.sent_bytes.saturating_sub(custody.delivered_bytes)
         }
         _ => false,
     }
@@ -1542,7 +1543,10 @@ impl ReliablePathCommandSender {
             let rate_bits = self.metrics.tcp_fifo_rate_bits.load(Ordering::Acquire);
             if rate_bits != 0 {
                 let sent = self.metrics.tcp_fifo_sent_bytes.load(Ordering::Acquire);
-                let delivered = self.metrics.tcp_fifo_delivered_bytes.load(Ordering::Acquire);
+                let delivered = self
+                    .metrics
+                    .tcp_fifo_delivered_bytes
+                    .load(Ordering::Acquire);
                 if self.metrics.tcp_fifo_instance.load(Ordering::Acquire) == raw_id {
                     return Some(super::tcp::peer_service::TcpPeerServiceSnapshot {
                         rate_bps: f64::from_bits(rate_bits),
@@ -1999,7 +2003,8 @@ impl ReliablePathCommandSender {
     /// queue, avoiding a timer registration when the channel has capacity.
     #[allow(
         clippy::type_complexity,
-        reason = "returns original frame and response channel intact on backpressure"
+        clippy::result_large_err,
+        reason = "returns original frame and response channel intact on backpressure without boxing"
     )]
     pub(in crate::runtime) fn try_send_datagram_frame(
         &self,

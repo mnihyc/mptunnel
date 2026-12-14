@@ -275,7 +275,8 @@ impl ResponseWorkChangeSnapshot {
         let mut updates = binding.subscribe_updates();
         let work_wait = arm_owned_notified(self.work_changed.notified_owned());
         let updates_gen_after = *updates.borrow();
-        if self.work_changed.generation() != self.work_gen0 || updates_gen_after != self.updates_gen0
+        if self.work_changed.generation() != self.work_gen0
+            || updates_gen_after != self.updates_gen0
         {
             return Box::pin(std::future::ready(()));
         }
@@ -331,9 +332,10 @@ impl ResponseWorkChangeSnapshot {
                 }
                 tcp_watches.push(changes);
             }
-            if let (Some(authority), Some(stamp0)) =
-                (output.commands.native_rate_authority(), snapped.native_stamp)
-            {
+            if let (Some(authority), Some(stamp0)) = (
+                output.commands.native_rate_authority(),
+                snapped.native_stamp,
+            ) {
                 let cursor = authority.accepted_change_cursor();
                 if *cursor.borrow() != stamp0 {
                     return Box::pin(std::future::ready(()));
@@ -354,6 +356,10 @@ impl ResponseWorkChangeSnapshot {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "kept inline on the stack to avoid heap boxing when falling back to a lazy wake"
+)]
 enum LazyResponseWake {
     Scoped(PreparedOriginalWait),
     Lazy(ResponseWorkChangeSnapshot),
@@ -438,9 +444,7 @@ fn arm_assignment_clock(
     }))
 }
 
-fn ready_outputs(
-    outputs: &[ResponsePreparedOutput],
-) -> SmallVec<[ResponseAcquisitionOutputId; 8]> {
+fn ready_outputs(outputs: &[ResponsePreparedOutput]) -> SmallVec<[ResponseAcquisitionOutputId; 8]> {
     outputs
         .iter()
         .filter(|output| {
@@ -911,15 +915,18 @@ fn claim_prepared_response_data_inner(
             selected.notify();
         }
         return result.unwrap_or_else(|| {
-            PreparedOriginalClaim::Blocked(wake.into_wait(
-                owner.binding(),
-                &outputs,
-                identity,
-                &commitments,
-                Vec::new(),
-                recovery_deadline,
-                other_selected_id.map_or(BoundaryWakeScope::AnyReady, BoundaryWakeScope::Competitor),
-            ))
+            PreparedOriginalClaim::Blocked(
+                wake.into_wait(
+                    owner.binding(),
+                    &outputs,
+                    identity,
+                    &commitments,
+                    Vec::new(),
+                    recovery_deadline,
+                    other_selected_id
+                        .map_or(BoundaryWakeScope::AnyReady, BoundaryWakeScope::Competitor),
+                ),
+            )
         });
     }
     let Some(source) = source else {
@@ -1284,15 +1291,18 @@ fn claim_prepared_response_data_inner(
         selected.notify();
     }
     result.unwrap_or_else(|| {
-        PreparedOriginalClaim::Blocked(wake.into_wait(
-            owner.binding(),
-            &outputs,
-            identity,
-            &commitments,
-            commitment_waits,
-            recovery_deadline,
-            selected_elsewhere_id.map_or(BoundaryWakeScope::AnyReady, BoundaryWakeScope::Competitor),
-        ))
+        PreparedOriginalClaim::Blocked(
+            wake.into_wait(
+                owner.binding(),
+                &outputs,
+                identity,
+                &commitments,
+                commitment_waits,
+                recovery_deadline,
+                selected_elsewhere_id
+                    .map_or(BoundaryWakeScope::AnyReady, BoundaryWakeScope::Competitor),
+            ),
+        )
     })
 }
 

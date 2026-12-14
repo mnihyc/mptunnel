@@ -86,10 +86,8 @@ impl Endpoint {
         path_metadata: &PathMetadata,
     ) -> Result<Self, QuicCarrierError> {
         let socket = bind_server_udp_socket(addr)?;
-        let endpoint = endpoint_from_udp_socket(
-            socket,
-            Some(server_config(tls, mux_limits, path_metadata)?),
-        )?;
+        let endpoint =
+            endpoint_from_udp_socket(socket, Some(server_config(tls, mux_limits, path_metadata)?))?;
         Ok(Self {
             endpoint,
             role: EndpointRole::Server { candidate_verifier },

@@ -194,7 +194,9 @@ async fn h3_unacknowledged_native_bytes_gate_exact_ready_fifo_until_packetizatio
     ]);
     let mut waits = Vec::new();
     assert_eq!(
-        inputs.original_ready(&[fifo, independent], &mut waits).as_slice(),
+        inputs
+            .original_ready(&[fifo, independent], &mut waits)
+            .as_slice(),
         &[independent]
     );
     assert!(receipt.is_current() && other_receipt.is_current());
@@ -216,7 +218,10 @@ async fn h3_unacknowledged_native_bytes_gate_exact_ready_fifo_until_packetizatio
     assert_eq!(product_send.reinjection_bytes(), payload.len());
     let mut waits = Vec::new();
     let inputs = PreparedNativeCommitmentInputs::capture([(fifo, commands.native_commitment())]);
-    assert_eq!(inputs.original_ready(&[fifo], &mut waits).as_slice(), &[fifo]);
+    assert_eq!(
+        inputs.original_ready(&[fifo], &mut waits).as_slice(),
+        &[fifo]
+    );
     assert!(waits.is_empty());
     // Only the new native opportunity permits another Product assignment.
     // No Product ACK was sent or applied to make this opportunity available.

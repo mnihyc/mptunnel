@@ -200,6 +200,37 @@ interactive connection received all 160 probes within one second during a
 An explicit `allow-bulk=false` can leave a bulk stream paused when that
 carrier is its only survivor. [Client example](../examples/client.toml)
 
+## Runtime and transport optimizations after 0.6.10
+
+Subsequent runtime, dependency, and transport work (updating the vendored Tokio
+fork to 1.54.1 and upgrading all workspace crates for Rust 1.96.0) reduced
+hot-path CPU, multi-stream contention, jitter stalls, and datagram latency
+without altering the MPP wire protocol or security boundaries:
+
+- **Multi-stream concurrency**: directional `ReliableWriterBoundary` wakes,
+  demand-driven `PreparedWaitLimit` queuing, wait-free atomic TCP FIFO service
+  snapshots, O(1) incremental response hole-debt tracking, and cached prepared
+  registrations cut 64-stream loopback CPU by **77.7%** and raised throughput
+  **4.3×** while halving loaded echo latency.
+- **QUIC and impaired links**: 64-PN bitmap `SentPacketMap`/`RetainedLosses`,
+  MTU-bounded 512-block ACKs, `cwnd/32` adaptive `ACK_FREQUENCY`, GSO/GRO
+  batching, exact-record QUIC RX preallocation, and shallow-FIFO BBR3
+  loss-floor protection raised loopback QUIC throughput by **49.1%** (-36.3%
+  CPU), jittered WAN QUIC by **157.8%** (-62.6% CPU), and cold-start 500 Mbps
+  WAN QUIC by **18.1%** (-26.2% CPU).
+- **Browsing, uploads, and UDP**: cached per-call client path observations cut
+  mixed upload CPU by **19.3%** (+26.5% throughput), short-connection churn
+  rose **24.1%**, WAN TTFB p95 total time dropped **19.5%**, and synchronous
+  post-negotiation QUIC datagram admission plus pinned server timers and
+  batched SOCKS5 UDP reads lifted UDP-over-QUIC packet rate by **31.0%**
+  (-25.8% CPU/packet) and UDP-over-TCP by **18.1%**.
+- **TUN packet pumps**: both TUN-L4 and experimental TUN-L3 now drive `tun-rs`
+  2.8.21 through a lock-free `Arc<AsyncDevice>` with zero-copy transmit, and
+  TUN-L3 uses an O(1) flow-affinity table.
+
+The matched 23-scenario A-B-B-A table is recorded in
+[benchmark details](PERFORMANCE_DETAILS.md#post-0610-runtime-and-transport-optimizations).
+
 ## Setup and data
 
 The two main demonstrations use a Linux MPTUNNEL 0.6.0 development build

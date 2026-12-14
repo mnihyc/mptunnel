@@ -84,7 +84,7 @@ outbound. The authenticated principal selects a server-configured address
 allocation. Host routing, forwarding, DNS, firewall policy, and NAT are outside
 the packet-copy boundary.
 
-## MPP v9 model
+## MPP neutral-attachment model (v9–v16)
 
 `OPEN_STREAM` contains only `stream_id`, `target`, and initial `demand`. Opening
 or attaching a stream does not assign a persistent primary, validation, or
@@ -543,6 +543,30 @@ deadline.
 Shared locks protect one coherent aggregate. Scheduling does not hold them
 while doing I/O. Hot frame and ACK paths use local actor state or immutable
 snapshots rather than a session-wide lock for each packet.
+
+Within that ownership boundary, runtime hot paths avoid avoidable allocation,
+wake storms, and coarse-lock contention:
+
+- `ReliableWriterBoundary` separates readiness changes (`changed`) from slot
+  consumption (`occupied`) and scopes waiter notifications to competing writers,
+  while `PreparedWaitLimit` bounds queued prepared-work notices on single-writer
+  carriers.
+- Steady-state TCP FIFO service custody (`tcp_peer_service` and
+  `carrier_fifo_position`) and `PeerRoundTrip` timing snapshots use wait-free
+  atomic/seqlock reads without taking writer locks on the scheduling path.
+- Response delivery tracks per-output lower-range hole debt incrementally and
+  drains acknowledged prefixes without rescanning the full map; per-stream
+  registrations, active path sets, and request bulk-observation caches stay
+  inline on the stack (`SmallVec`) for common path counts.
+- Noise TCP and TLS 1.3 TCP carriers split socket read/write halves cleanly and
+  share a process-wide `OnceLock`-initialized `rustls` crypto provider.
+- Once HTTP/3 `DATAGRAM` negotiation completes on a QUIC carrier, datagram
+  payload emission executes synchronously without per-packet boxed futures or
+  timer-wheel entries, while server datagram actors reuse pinned expiry timers
+  and SOCKS5 UDP ingress drains ready bursts in bounded batches.
+- Both TUN-L4 and experimental TUN-L3 drive `tun-rs` through a lock-free
+  `Arc<AsyncDevice>` with zero-copy transmit and reusable receive buffers, and
+  TUN-L3 maintains flow affinity in an O(1) indexed table.
 
 The single authenticated TCP connection multiplexes path-control,
 reliable-stream, and datagram frames. QUIC applies the selector gate, then

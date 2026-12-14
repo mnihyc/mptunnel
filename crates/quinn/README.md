@@ -17,8 +17,10 @@ The project was founded by [Dirkjan Ochtman](https://github.com/djc) and
 
 ## MPTUNNEL vendored additions
 
-This copy exposes timed atomic datagram batches and observed native-capacity
-cursors. Existing send, wait and untimed-batch method signatures remain, but
+This copy exposes timed atomic datagram batches, observed native-capacity
+cursors, GSO/GRO transmit/receive batching via `TokioUdpPoller`, and contiguous
+`RecvStream` chunk coalescing that preserves stream FIN boundaries. Existing
+send, wait and untimed-batch method signatures remain, but
 `SendDatagramBatchError::Expired` is a new public enum variant: external
 exhaustive matches need updating, including callers that use only untimed
 batches. A capacity cursor reports changes on its exact connection; it reserves

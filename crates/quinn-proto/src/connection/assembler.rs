@@ -235,12 +235,15 @@ impl Assembler {
         // of memory allocated. This limits over-allocation in proportion to the
         // buffered data. The constants are chosen somewhat arbitrarily and try to
         // balance between defragmentation overhead and over-allocation.
-        // One Buffer per genuine span is irreducible and independently bounded by MAX_SPANS.
-        // Count only additional heap slots as fragmentation overhead, including spare capacity.
-        let excess_buffer_slots = self
-            .data
-            .capacity()
-            .saturating_sub(self.buffered_ranges.len());
+        // One Buffer per genuine span is irreducible and independently bounded by MAX_SPANS,
+        // and BinaryHeap grows geometrically to the next power of two. Count only heap slots
+        // beyond that irreducible power-of-two capacity as fragmentation overhead.
+        let min_span_capacity = if self.buffered_ranges.is_empty() {
+            0
+        } else {
+            self.buffered_ranges.len().next_power_of_two()
+        };
+        let excess_buffer_slots = self.data.capacity().saturating_sub(min_span_capacity);
         let retained = self.allocated.saturating_add(
             excess_buffer_slots.saturating_mul(mem::size_of::<Buffer>()),
         );
@@ -403,8 +406,10 @@ pub struct IllegalOrderedRead;
 #[derive(Debug)]
 pub(crate) struct TooManyChunks;
 
-/// Bound on genuine disjoint received spans, independent of packet-buffer fragmentation
-const MAX_SPANS: usize = 1024;
+/// Bound on genuine disjoint received spans, independent of packet-buffer fragmentation.
+/// Sized for high-BDP WAN and 15-20% lossy links where 1-2 RTTs of comb tail-drops or
+/// independent erasures legitimately produce >1024 disjoint ranges before retransmission heals.
+const MAX_SPANS: usize = 8192;
 
 /// Fixed retained-memory overhead tolerated before allocation-pressure defragmentation
 const MIN_DEFRAGMENT_OVERHEAD: usize = 32 * 1024;

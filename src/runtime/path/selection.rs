@@ -199,10 +199,23 @@ impl ClientPathContext {
                 .iter_mut()
                 .filter(|candidate| candidate.snapshot.peer_usage.is_some())
             {
-                if let Some(score) = scheduler::score_path(candidate.snapshot, lane, payload_bytes)
+                // During evidence-free startup, idle TCP and active QUIC paths have asymmetric
+                // handshake rttvar/confidence even on identical-RTT links. Rank authenticated
+                // paths by measured transport SRTT plus a bulk-sharing isolation margin so
+                // interactive flows avoid active bulk queues on equal-RTT paths while still
+                // preferring a genuinely lower-RTT busy path over a much slower idle path.
+                let srtt_ms = candidate.snapshot.transport_timing().srtt_ms();
+                if srtt_ms.is_finite() && srtt_ms > 0.0 {
+                    let busy_margin_ms = if candidate.snapshot.active_flows > 0 {
+                        (srtt_ms * 0.5).max(15.0)
+                    } else {
+                        0.0
+                    };
+                    let loss_penalty_ms = candidate.snapshot.loss_rate.clamp(0.0, 1.0) * 100.0;
+                    candidate.eta_ms = srtt_ms + busy_margin_ms + loss_penalty_ms;
+                } else if let Some(score) =
+                    scheduler::score_path(candidate.snapshot, lane, payload_bytes)
                 {
-                    // Authenticated readiness qualifies exact-instance timing
-                    // for latency ranking, but never promotes capacity.
                     candidate.eta_ms = score.eta_ms;
                 }
             }

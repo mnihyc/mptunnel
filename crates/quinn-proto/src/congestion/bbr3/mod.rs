@@ -811,6 +811,17 @@ pub struct Bbr3 {
     /// Used when computing `offload_budget` per
     /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.8.2>.
     max_ack_delay: Duration,
+    /// Learned baseline exogenous loss fraction from cleanly unqueued rounds.
+    /// Caps `sample_explained_loss` during standing-queue samples (`rtt > 1.25 * base_rtt`) and
+    /// their post-drain loss-detection cooldown so shallow-FIFO tail drops on clean WAN links
+    /// cannot falsely inflate `max_bw` above physical capacity and stall `ProbeBW_DOWN` draining,
+    /// while flat-RTT random loss retains full compensation.
+    low_queue_loss_floor: f64,
+    has_low_queue_sample: bool,
+    seen_standing_queue: bool,
+    saw_standing_queue_in_round: bool,
+    consecutive_low_queue_rounds: u32,
+    low_queue_clean_rounds: u32,
 }
 
 impl Bbr3 {
@@ -1019,11 +1030,18 @@ impl Bbr3 {
             // when the connection supplies peer ACK-frequency parameters.
             ack_eliciting_threshold: 1,
             max_ack_delay: Duration::from_millis(25),
+            low_queue_loss_floor: 0.0,
+            has_low_queue_sample: false,
+            seen_standing_queue: false,
+            saw_standing_queue_in_round: false,
+            consecutive_low_queue_rounds: 0,
+            low_queue_clean_rounds: 0,
         }
     }
 
     /// equivalent to BBRUpdateModelAndState <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.2.3>
     fn update_model_and_state(&mut self, p: BbrPacket, now: Instant) {
+        self.update_standing_queue_loss_floor(p);
         self.update_latest_delivery_signals();
         self.update_congestion_signals(p, now);
         self.update_ack_aggregation(now);
@@ -1564,6 +1582,15 @@ impl Bbr3 {
         (!self.loss_journal_raw_only).then_some(round_high)
     }
 
+    fn standing_queue_reference_rtt(&self) -> Option<Duration> {
+        let base = if self.inflight_rtt < Duration::from_secs(u64::MAX) {
+            self.inflight_rtt
+        } else {
+            self.min_rtt
+        };
+        (base < Duration::from_secs(u64::MAX) && base > Duration::ZERO).then_some(base)
+    }
+
     /// Return the portion of this rate sample's observed loss that the configured floor can
     /// explain. `RS.delivered` and `RS.lost` cover the same packet-send-to-ACK interval. Capping the
     /// configured floor by that observed ratio prevents clean samples from being inflated. An
@@ -1577,8 +1604,19 @@ impl Bbr3 {
         if volume == 0 {
             return 0.0;
         }
-        self.loss_compensation_floor
-            .min(rate_sample.lost as f64 / volume as f64)
+        let is_currently_queued = rate_sample.last_packet.space == SpaceId::Data
+            && self
+                .standing_queue_reference_rtt()
+                .is_some_and(|base| rate_sample.rtt > base.mul_f64(1.25));
+        let queue_tainted = self.has_low_queue_sample
+            && (is_currently_queued
+                || (self.seen_standing_queue && self.consecutive_low_queue_rounds < 2));
+        let effective_floor = if queue_tainted {
+            self.loss_compensation_floor.min(self.low_queue_loss_floor)
+        } else {
+            self.loss_compensation_floor
+        };
+        effective_floor.min(rate_sample.lost as f64 / volume as f64)
     }
 
     /// Infer the serviced rate only for bytes covered by the current sample's aligned loss
@@ -1887,6 +1925,67 @@ impl Bbr3 {
         };
         let aligned = self.delivered >= anchor.delivered && self.lost >= anchor.lost;
         !aligned
+    }
+
+    fn update_standing_queue_loss_floor(&mut self, p: BbrPacket) {
+        if self.loss_compensation_floor == 0.0 {
+            return;
+        }
+        let Some(rate_sample) = self.rs else {
+            return;
+        };
+        if rate_sample.rtt == Duration::ZERO || rate_sample.last_packet.space != SpaceId::Data {
+            return;
+        }
+        let round_starting = p.delivered >= self.next_round_delivered;
+        let ref_rtt = self.standing_queue_reference_rtt();
+        let is_standing_queue = ref_rtt.is_some_and(|base| rate_sample.rtt > base.mul_f64(1.25));
+        let is_strict_low_queue = ref_rtt.is_none_or(|base| rate_sample.rtt <= base.mul_f64(1.15));
+        if is_standing_queue {
+            self.seen_standing_queue = true;
+            self.saw_standing_queue_in_round = true;
+            self.consecutive_low_queue_rounds = 0;
+        } else {
+            self.has_low_queue_sample = true;
+            if round_starting {
+                let round_was_clean_low_queue = !self.saw_standing_queue_in_round;
+                self.saw_standing_queue_in_round = false;
+                if round_was_clean_low_queue {
+                    self.consecutive_low_queue_rounds =
+                        self.consecutive_low_queue_rounds.saturating_add(1);
+                } else {
+                    self.consecutive_low_queue_rounds = 0;
+                }
+                if round_was_clean_low_queue
+                    && is_strict_low_queue
+                    && (!self.seen_standing_queue || self.consecutive_low_queue_rounds >= 2)
+                {
+                    let volume = rate_sample.delivered.saturating_add(rate_sample.lost);
+                    if volume > 0 {
+                        let sample_loss = (rate_sample.lost as f64 / volume as f64)
+                            .min(self.loss_compensation_floor);
+                        if sample_loss > 0.0 {
+                            self.low_queue_loss_floor = if self.low_queue_loss_floor == 0.0 {
+                                sample_loss
+                            } else {
+                                0.5 * self.low_queue_loss_floor + 0.5 * sample_loss
+                            };
+                            self.low_queue_clean_rounds = 0;
+                        } else {
+                            self.low_queue_clean_rounds =
+                                self.low_queue_clean_rounds.saturating_add(1);
+                            if self.low_queue_clean_rounds >= 4 {
+                                self.low_queue_loss_floor *= 0.5;
+                                if self.low_queue_loss_floor < 0.001 {
+                                    self.low_queue_loss_floor = 0.0;
+                                }
+                                self.low_queue_clean_rounds = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// equivalent to BBRUpdateLatestDeliverySignals <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.10.3-8>
@@ -14954,6 +15053,118 @@ mod test {
         assert!(
             shadow_late_peak > live_late_peak.saturating_mul(4),
             "shadow-fed Quinn did not separate from circular live underfeeding: live={live_late_peak}, shadow={shadow_late_peak}",
+        );
+    }
+
+    #[test]
+    fn shallow_fifo_wan_500m_default_loss_profile_does_not_collapse() {
+        const MSS: u64 = 1200;
+        const RTT_NS: u64 = 80_000_000;
+        const BW: f64 = 62_500_000.0; // 500 Mbps
+        const BUFFER_BYTES: f64 = 4.0 * 1024.0 * 1024.0; // 4 MiB = 0.84 BDP
+        const FWD_NS: u64 = RTT_NS / 2;
+        const RET_NS: u64 = RTT_NS / 2;
+        let service_ns = (MSS as f64 / BW * 1e9).round() as u64;
+        let mut config = Bbr3Config {
+            probe_rng_seed: Some([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
+            ..Bbr3Config::default()
+        };
+        config.loss_compensation_floor(0.20);
+        let mut bbr = Bbr3::new(Arc::new(config), MSS as u16);
+        let base = Instant::now();
+        let at = |off_ns: u64| base + Duration::from_nanos(off_ns);
+        let mut rtt_est = RttEstimator::new(Duration::from_nanos(RTT_NS));
+        struct Pkt {
+            pn: u64,
+            send_ns: u64,
+            event_ns: u64,
+            lost: bool,
+        }
+        let mut flight: VecDeque<Pkt> = VecDeque::new();
+        let mut now_ns: u64 = 0;
+        let mut next_send_ns: u64 = 0;
+        let mut btl_free_ns: u64 = 0;
+        let mut inflight: u64 = 0;
+        let mut pn: u64 = 0;
+        let mut total_lost: u64 = 0;
+        let mut total_sent: u64 = 0;
+
+        while now_ns < 10_000_000_000 {
+            let cwnd = bbr.window();
+            let can_send = inflight + MSS <= cwnd;
+            if !can_send {
+                bbr.on_cwnd_limited();
+            }
+            let next_ack = flight.front().map(|p| p.event_ns);
+            let do_send = can_send && next_ack.is_none_or(|ev| next_send_ns <= ev);
+            if do_send {
+                let send_ns = now_ns.max(next_send_ns);
+                now_ns = send_ns;
+                let arrival = send_ns + FWD_NS;
+                let service_start = arrival.max(btl_free_ns);
+                let queue_bytes =
+                    service_start.saturating_sub(arrival) as f64 / service_ns as f64 * MSS as f64;
+                let lost = queue_bytes > BUFFER_BYTES;
+                if lost {
+                    total_lost += MSS;
+                }
+                total_sent += MSS;
+                let event_ns = if lost {
+                    service_start + RET_NS
+                } else {
+                    let finish = service_start + service_ns;
+                    btl_free_ns = finish;
+                    finish + RET_NS
+                };
+                bbr.on_packet_sent(at(send_ns), MSS as u16, pn, SpaceId::Data);
+                inflight += MSS;
+                flight.push_back(Pkt {
+                    pn,
+                    send_ns,
+                    event_ns,
+                    lost,
+                });
+                let pacing = bbr.pacing_rate.max(1.0);
+                next_send_ns = send_ns + (MSS as f64 / pacing * 1e9).round() as u64;
+                pn += 1;
+            } else if let Some(p) = flight.pop_front() {
+                now_ns = now_ns.max(p.event_ns);
+                inflight -= MSS;
+                if p.lost {
+                    let tx = bbr.on_packet_lost(MSS as u16, p.pn, SpaceId::Data, at(now_ns));
+                    bbr.on_congestion_event(
+                        at(now_ns),
+                        at(p.send_ns),
+                        false,
+                        false,
+                        MSS,
+                        p.pn,
+                        SpaceId::Data,
+                    );
+                    if let Some(tx) = tx {
+                        retire_test_transaction(&mut bbr, tx);
+                    }
+                } else {
+                    rtt_est.update(Duration::ZERO, Duration::from_nanos(now_ns - p.send_ns));
+                    bbr.on_ack(
+                        at(now_ns),
+                        at(p.send_ns),
+                        MSS,
+                        p.pn,
+                        SpaceId::Data,
+                        false,
+                        &rtt_est,
+                    );
+                    bbr.on_end_acks(at(now_ns), inflight, false, Some(p.pn), SpaceId::Data);
+                }
+            }
+        }
+        let loss_frac = total_lost as f64 / total_sent.max(1) as f64;
+        let avg_goodput_mbps = bbr.delivered as f64 * 8.0 / 10e6;
+        assert!(loss_frac < 0.05, "excessive tail-drop loss {loss_frac:.4}");
+        assert!(
+            avg_goodput_mbps > 420.0,
+            "shallow FIFO goodput collapsed: {avg_goodput_mbps:.1} Mbps"
         );
     }
 }

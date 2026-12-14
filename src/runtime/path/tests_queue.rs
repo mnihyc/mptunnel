@@ -1692,3 +1692,84 @@ async fn queued_feedback_joins_its_head_and_any_other_head_is_returned_unchanged
         payload: Bytes::from_static(b"x"),
     }));
 }
+
+#[test]
+fn tcp_peer_service_version_is_visible_at_notification() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    use std::task::{Context, Wake, Waker};
+    struct Subscriber {
+        sender: super::ReliablePathCommandSender,
+        captured: AtomicU64,
+    }
+    impl Wake for Subscriber {
+        fn wake(self: Arc<Self>) {
+            self.captured
+                .store(self.sender.tcp_peer_service_version(), Ordering::Release);
+        }
+    }
+
+    // The pending future is an old subscriber. As soon as it wakes, a new
+    // subscriber can observe this watch value as already seen. The version
+    // that fences the gap between observation and subscription must be live.
+    let (commands, receiver) = reliable_path_command_channels(1);
+    let id = crate::model::path::CarrierPathInstanceId::from_raw(8301);
+    let subscriber = Arc::new(Subscriber {
+        sender: commands.clone(),
+        captured: AtomicU64::new(u64::MAX),
+    });
+    let wake = Waker::from(subscriber.clone());
+    let mut changes = commands.tcp_peer_service_changes();
+    let mut wait = Box::pin(changes.changed());
+    assert!(
+        wait.as_mut()
+            .poll(&mut Context::from_waker(&wake))
+            .is_pending()
+    );
+    let before = commands.tcp_peer_service_version();
+    receiver.publish_tcp_peer_service(id, None, Default::default());
+    let after = commands.tcp_peer_service_version();
+    assert_ne!(before, after);
+    assert_eq!(subscriber.captured.load(Ordering::Acquire), after);
+}
+
+#[test]
+fn tcp_peer_service_silent_fifo_advance_preserves_feedback_and_owner() {
+    use crate::model::path::CarrierPathInstanceId;
+    use crate::runtime::path::custody::CarrierCustody;
+    use crate::runtime::path::tcp::peer_service::TcpPeerServiceSnapshot;
+    let (commands, receiver) = reliable_path_command_channels(1);
+    let id = CarrierPathInstanceId::from_raw(8302);
+    let replacement = CarrierPathInstanceId::from_raw(8303);
+    let publish = |instance, sent, delivered| {
+        let custody = CarrierCustody {
+            sent_bytes: sent,
+            delivered_bytes: delivered,
+            ..Default::default()
+        };
+        let snapshot = TcpPeerServiceSnapshot {
+            rate_bps: 1_000_000.0,
+            outstanding_bytes: sent - delivered,
+        };
+        receiver.publish_tcp_peer_service(instance, Some(snapshot), custody);
+        assert_eq!(commands.carrier_fifo_position(instance), Some(sent));
+        assert_eq!(commands.tcp_peer_service(instance), Some(snapshot));
+        assert_eq!(commands.carrier_custody(instance), Some(custody));
+    };
+    publish(id, 10, 0);
+    let changes = commands.tcp_peer_service_changes();
+    let start = commands.tcp_peer_service_version();
+    publish(id, 20, 0);
+    assert_eq!(commands.tcp_peer_service_version(), start);
+    assert!(!changes.has_changed().unwrap());
+    publish(id, 20, 10);
+    assert!(changes.has_changed().unwrap());
+    let changes = commands.tcp_peer_service_changes();
+    publish(replacement, 0, 0);
+    assert!(changes.has_changed().unwrap());
+    assert_eq!(commands.tcp_peer_service(id), None);
+    assert_eq!(commands.carrier_custody(id), None);
+    assert_eq!(commands.carrier_fifo_position(id), None);
+}

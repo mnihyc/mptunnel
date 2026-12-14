@@ -57,11 +57,9 @@ pub(in crate::runtime) struct ReliablePathCommandSender {
     native_rate_authority: Option<Arc<NativeCarrierRateAuthorityHandle>>,
     attachment: Option<Arc<ReliablePathAttachmentFence>>,
     peer_timing: Option<super::peer_round_trip::PeerRoundTripReader>,
-    tcp_peer_service: watch::Sender<TcpPeerServiceValue>,
 }
 
 pub(in crate::runtime) struct ReliablePathCommandReceivers {
-    tcp_peer_service: watch::Sender<TcpPeerServiceValue>,
     // These Send-only waits belong to the exclusive physical writer. Async
     // writer helpers retain &mut Self, not a shared receiver across await.
     prepared_waits: mpsc::UnboundedReceiver<PreparedOriginalWait>,
@@ -449,17 +447,7 @@ struct ReliablePathCommandQueueMetrics {
     native_commitment: Mutex<Option<NativeOperationCommitment>>,
     /// Upper/lower 32 bits hold total and latency-sensitive live flows.
     flow_counts: AtomicU64,
-    tcp_peer_service_version: AtomicU64,
-    tcp_peer_service_cache: RwLock<TcpPeerServiceValue>,
-    /// Wait-free atomic mirror of `custody.sent_bytes` for the currently cached
-    /// TCP path instance. Frame writes that only advance `sent_bytes` while
-    /// bytes are already outstanding update this atomic directly without taking
-    /// the write lock or waking every blocked stream's `watch` receiver.
-    tcp_fifo_instance: AtomicU64,
-    tcp_fifo_sent_bytes: AtomicU64,
-    tcp_fifo_delivered_bytes: AtomicU64,
-    tcp_fifo_rate_bits: AtomicU64,
-    tcp_fifo_sync_snapshot: AtomicBool,
+    peer_service: TcpPeerServicePublication,
     capacity_released: Arc<Notify>,
     tcp_capacity_probe: TcpCapacityProbeLeaseState,
     lifecycle: ReliablePathCarrierLifecycle,
@@ -992,7 +980,6 @@ fn tcp_peer_service_only_sent_advanced(
     instance: CarrierPathInstanceId,
     snapshot: Option<super::tcp::peer_service::TcpPeerServiceSnapshot>,
     custody: super::custody::CarrierCustody,
-    sync_snapshot: bool,
 ) -> bool {
     let Some((cached_instance, cached_snapshot, cached_custody)) = cached else {
         return false;
@@ -1018,12 +1005,122 @@ fn tcp_peer_service_only_sent_advanced(
     match (cached_snapshot, snapshot) {
         (None, None) => true,
         (Some(prev), Some(next)) => {
-            sync_snapshot
+            prev.outstanding_bytes
+                == cached_custody
+                    .sent_bytes
+                    .saturating_sub(cached_custody.delivered_bytes)
                 && prev.rate_bps == next.rate_bps
                 && next.outstanding_bytes
                     == custody.sent_bytes.saturating_sub(custody.delivered_bytes)
         }
         _ => false,
+    }
+}
+
+/// Both sides of the command channel refer to the same physical writer.
+/// Keep the cold custody record and its hot projections in a single publication.
+/// Only the sent cursor can advance independently, while work stays outstanding.
+#[derive(Debug, Default)]
+struct TcpPeerServicePublication {
+    cached: RwLock<TcpPeerServiceValue>,
+    changed: watch::Sender<()>,
+    version: AtomicU64,
+    instance: AtomicU64,
+    sent: AtomicU64,
+    delivered: AtomicU64,
+    rate_bits: AtomicU64,
+}
+
+impl TcpPeerServicePublication {
+    fn publish(
+        &self,
+        id: CarrierPathInstanceId,
+        snapshot: Option<super::tcp::peer_service::TcpPeerServiceSnapshot>,
+        custody: super::custody::CarrierCustody,
+    ) {
+        let next = Some((id, snapshot, custody));
+        {
+            let cache = self.cached.read().expect("tcp peer service cache");
+            if *cache == next || tcp_peer_service_only_sent_advanced(*cache, id, snapshot, custody)
+            {
+                self.sent.store(custody.sent_bytes, Ordering::Release);
+                return;
+            }
+        }
+
+        let rate_bits = snapshot
+            .filter(|s| {
+                s.outstanding_bytes == custody.sent_bytes.saturating_sub(custody.delivered_bytes)
+                    && s.rate_bps.is_finite()
+                    && s.rate_bps > 0.0
+            })
+            .map_or(0, |s| s.rate_bps.to_bits());
+        {
+            let mut cache = self.cached.write().expect("tcp peer service cache");
+            let previous = self.version.load(Ordering::Relaxed);
+            // Readers observing any new field must also see the odd version
+            // or the complete publication. Contention falls back to the lock.
+            self.version
+                .store(previous.wrapping_add(1), Ordering::Release);
+            *cache = next;
+            self.instance.store(id.as_u64(), Ordering::Release);
+            self.sent.store(custody.sent_bytes, Ordering::Release);
+            self.delivered
+                .store(custody.delivered_bytes, Ordering::Release);
+            self.rate_bits.store(rate_bits, Ordering::Release);
+            self.version
+                .store(previous.wrapping_add(2), Ordering::Release);
+        }
+        // A waiter subscribing after this notification sees the new version
+        // when it rechecks the value sampled before its scheduling decision.
+        self.changed.send_replace(());
+    }
+
+    fn observe(&self, id: CarrierPathInstanceId) -> TcpPeerServiceValue {
+        let cache = self.cached.read().expect("tcp peer service cache");
+        let (current, mut service, mut custody) = (*cache)?;
+        if current != id {
+            return None;
+        }
+        let sent = self.sent.load(Ordering::Acquire);
+        if sent != custody.sent_bytes {
+            // The silent update requires a synchronized service snapshot.
+            if let Some(snapshot) = &mut service {
+                snapshot.outstanding_bytes = sent.saturating_sub(custody.delivered_bytes);
+            }
+            custody.sent_bytes = sent;
+        }
+        Some((current, service, custody))
+    }
+
+    fn service(
+        &self,
+        id: CarrierPathInstanceId,
+    ) -> Option<super::tcp::peer_service::TcpPeerServiceSnapshot> {
+        let version = self.version.load(Ordering::Acquire);
+        if version & 1 == 0 && self.instance.load(Ordering::Acquire) == id.as_u64() {
+            let rate = self.rate_bits.load(Ordering::Acquire);
+            let sent = self.sent.load(Ordering::Acquire);
+            let delivered = self.delivered.load(Ordering::Acquire);
+            if rate != 0 && self.version.load(Ordering::Acquire) == version {
+                return Some(super::tcp::peer_service::TcpPeerServiceSnapshot {
+                    rate_bps: f64::from_bits(rate),
+                    outstanding_bytes: sent.saturating_sub(delivered),
+                });
+            }
+        }
+        self.observe(id)?.1
+    }
+
+    fn position(&self, id: CarrierPathInstanceId) -> Option<u64> {
+        let version = self.version.load(Ordering::Acquire);
+        if version & 1 == 0 && self.instance.load(Ordering::Acquire) == id.as_u64() {
+            let sent = self.sent.load(Ordering::Acquire);
+            if self.version.load(Ordering::Acquire) == version {
+                return Some(sent);
+            }
+        }
+        self.observe(id).map(|(_, _, custody)| custody.sent_bytes)
     }
 }
 
@@ -1034,77 +1131,9 @@ impl ReliablePathCommandReceivers {
         snapshot: Option<super::tcp::peer_service::TcpPeerServiceSnapshot>,
         custody: super::custody::CarrierCustody,
     ) {
-        let next = Some((instance, snapshot, custody));
-        {
-            let cached = *self
-                .metrics
-                .tcp_peer_service_cache
-                .read()
-                .expect("tcp peer service cache");
-            if cached == next {
-                if self.metrics.tcp_fifo_instance.load(Ordering::Acquire) == instance.as_u64() {
-                    self.metrics
-                        .tcp_fifo_sent_bytes
-                        .store(custody.sent_bytes, Ordering::Release);
-                }
-                return;
-            }
-            if self.metrics.tcp_fifo_instance.load(Ordering::Acquire) == instance.as_u64()
-                && tcp_peer_service_only_sent_advanced(
-                    cached,
-                    instance,
-                    snapshot,
-                    custody,
-                    self.metrics.tcp_fifo_sync_snapshot.load(Ordering::Acquire),
-                )
-            {
-                self.metrics
-                    .tcp_fifo_sent_bytes
-                    .store(custody.sent_bytes, Ordering::Release);
-                return;
-            }
-        }
-        let sync_snapshot = snapshot.is_some_and(|s| {
-            s.outstanding_bytes == custody.sent_bytes.saturating_sub(custody.delivered_bytes)
-        });
-        let rate_bits = snapshot
-            .filter(|s| sync_snapshot && s.rate_bps.is_finite() && s.rate_bps > 0.0)
-            .map_or(0, |s| s.rate_bps.to_bits());
-        {
-            let mut cache = self
-                .metrics
-                .tcp_peer_service_cache
-                .write()
-                .expect("tcp peer service cache");
-            *cache = next;
-            self.metrics
-                .tcp_fifo_sent_bytes
-                .store(custody.sent_bytes, Ordering::Release);
-            self.metrics
-                .tcp_fifo_delivered_bytes
-                .store(custody.delivered_bytes, Ordering::Release);
-            self.metrics
-                .tcp_fifo_rate_bits
-                .store(rate_bits, Ordering::Release);
-            self.metrics
-                .tcp_fifo_sync_snapshot
-                .store(sync_snapshot, Ordering::Release);
-            self.metrics
-                .tcp_fifo_instance
-                .store(instance.as_u64(), Ordering::Release);
-        }
-        let modified = self.tcp_peer_service.send_if_modified(|current| {
-            if *current == next {
-                return false;
-            }
-            *current = next;
-            true
-        });
-        if modified {
-            self.metrics
-                .tcp_peer_service_version
-                .fetch_add(1, Ordering::Release);
-        }
+        self.metrics
+            .peer_service
+            .publish(instance, snapshot, custody);
     }
 
     pub(in crate::runtime) fn bind_native_commitment(
@@ -1449,129 +1478,24 @@ impl ReliablePathCommandSender {
         snapshot: Option<super::tcp::peer_service::TcpPeerServiceSnapshot>,
         custody: super::custody::CarrierCustody,
     ) {
-        let next = Some((instance, snapshot, custody));
-        {
-            let cached = *self
-                .metrics
-                .tcp_peer_service_cache
-                .read()
-                .expect("tcp peer service cache");
-            if cached == next {
-                if self.metrics.tcp_fifo_instance.load(Ordering::Acquire) == instance.as_u64() {
-                    self.metrics
-                        .tcp_fifo_sent_bytes
-                        .store(custody.sent_bytes, Ordering::Release);
-                }
-                return;
-            }
-            if self.metrics.tcp_fifo_instance.load(Ordering::Acquire) == instance.as_u64()
-                && tcp_peer_service_only_sent_advanced(
-                    cached,
-                    instance,
-                    snapshot,
-                    custody,
-                    self.metrics.tcp_fifo_sync_snapshot.load(Ordering::Acquire),
-                )
-            {
-                self.metrics
-                    .tcp_fifo_sent_bytes
-                    .store(custody.sent_bytes, Ordering::Release);
-                return;
-            }
-        }
-        let sync_snapshot = snapshot.is_some_and(|s| {
-            s.outstanding_bytes == custody.sent_bytes.saturating_sub(custody.delivered_bytes)
-        });
-        let rate_bits = snapshot
-            .filter(|s| sync_snapshot && s.rate_bps.is_finite() && s.rate_bps > 0.0)
-            .map_or(0, |s| s.rate_bps.to_bits());
-        {
-            let mut cache = self
-                .metrics
-                .tcp_peer_service_cache
-                .write()
-                .expect("tcp peer service cache");
-            *cache = next;
-            self.metrics
-                .tcp_fifo_sent_bytes
-                .store(custody.sent_bytes, Ordering::Release);
-            self.metrics
-                .tcp_fifo_delivered_bytes
-                .store(custody.delivered_bytes, Ordering::Release);
-            self.metrics
-                .tcp_fifo_rate_bits
-                .store(rate_bits, Ordering::Release);
-            self.metrics
-                .tcp_fifo_sync_snapshot
-                .store(sync_snapshot, Ordering::Release);
-            self.metrics
-                .tcp_fifo_instance
-                .store(instance.as_u64(), Ordering::Release);
-        }
-        let modified = self.tcp_peer_service.send_if_modified(|current| {
-            if *current == next {
-                return false;
-            }
-            *current = next;
-            true
-        });
-        if modified {
-            self.metrics
-                .tcp_peer_service_version
-                .fetch_add(1, Ordering::Release);
-        }
-    }
-    pub(in crate::runtime) fn tcp_peer_service_version(&self) -> u64 {
         self.metrics
-            .tcp_peer_service_version
-            .load(Ordering::Acquire)
+            .peer_service
+            .publish(instance, snapshot, custody);
     }
-    pub(in crate::runtime) fn tcp_peer_service_changes(
-        &self,
-    ) -> watch::Receiver<TcpPeerServiceValue> {
-        self.tcp_peer_service.subscribe()
+
+    pub(in crate::runtime) fn tcp_peer_service_version(&self) -> u64 {
+        self.metrics.peer_service.version.load(Ordering::Acquire)
+    }
+
+    pub(in crate::runtime) fn tcp_peer_service_changes(&self) -> watch::Receiver<()> {
+        self.metrics.peer_service.changed.subscribe()
     }
 
     pub(in crate::runtime) fn tcp_peer_service(
         &self,
         instance: CarrierPathInstanceId,
     ) -> Option<super::tcp::peer_service::TcpPeerServiceSnapshot> {
-        let raw_id = instance.as_u64();
-        if self.metrics.tcp_fifo_instance.load(Ordering::Acquire) == raw_id
-            && self.metrics.tcp_fifo_sync_snapshot.load(Ordering::Acquire)
-        {
-            let rate_bits = self.metrics.tcp_fifo_rate_bits.load(Ordering::Acquire);
-            if rate_bits != 0 {
-                let sent = self.metrics.tcp_fifo_sent_bytes.load(Ordering::Acquire);
-                let delivered = self
-                    .metrics
-                    .tcp_fifo_delivered_bytes
-                    .load(Ordering::Acquire);
-                if self.metrics.tcp_fifo_instance.load(Ordering::Acquire) == raw_id {
-                    return Some(super::tcp::peer_service::TcpPeerServiceSnapshot {
-                        rate_bps: f64::from_bits(rate_bits),
-                        outstanding_bytes: sent.saturating_sub(delivered),
-                    });
-                }
-            }
-        }
-        let cached = *self
-            .metrics
-            .tcp_peer_service_cache
-            .read()
-            .expect("tcp peer service cache");
-        let (id, snapshot, custody) = cached?;
-        if id != instance {
-            return None;
-        }
-        let mut snapshot = snapshot?;
-        if self.metrics.tcp_fifo_instance.load(Ordering::Acquire) == raw_id
-            && self.metrics.tcp_fifo_sync_snapshot.load(Ordering::Acquire)
-        {
-            let sent = self.metrics.tcp_fifo_sent_bytes.load(Ordering::Acquire);
-            snapshot.outstanding_bytes = sent.saturating_sub(custody.delivered_bytes);
-        }
-        Some(snapshot)
+        self.metrics.peer_service.service(instance)
     }
 
     /// Payload position after every StreamData byte this exact carrier FIFO
@@ -1581,17 +1505,7 @@ impl ReliablePathCommandSender {
         &self,
         instance: CarrierPathInstanceId,
     ) -> Option<u64> {
-        if self.metrics.tcp_fifo_instance.load(Ordering::Acquire) == instance.as_u64() {
-            return Some(self.metrics.tcp_fifo_sent_bytes.load(Ordering::Acquire));
-        }
-        (*self
-            .metrics
-            .tcp_peer_service_cache
-            .read()
-            .expect("tcp peer service cache"))
-        .filter(|(id, _, _)| *id == instance)
-        .map(|(_, _, custody)| custody.sent_bytes)
-        .or_else(|| {
+        self.metrics.peer_service.position(instance).or_else(|| {
             self.native_commitment()
                 .map(|commitment| commitment.fifo_position())
         })
@@ -1603,21 +1517,14 @@ impl ReliablePathCommandSender {
         &self,
         instance: CarrierPathInstanceId,
     ) -> Option<super::custody::CarrierCustody> {
-        let cached = *self
-            .metrics
-            .tcp_peer_service_cache
-            .read()
-            .expect("tcp peer service cache");
-        if let Some((id, _, mut custody)) = cached
-            && id == instance
-        {
-            if self.metrics.tcp_fifo_instance.load(Ordering::Acquire) == instance.as_u64() {
-                custody.sent_bytes = self.metrics.tcp_fifo_sent_bytes.load(Ordering::Acquire);
-            }
-            return Some(custody);
-        }
-        self.native_commitment()
-            .and_then(|commitment| commitment.carrier_custody())
+        self.metrics
+            .peer_service
+            .observe(instance)
+            .map(|(_, _, custody)| custody)
+            .or_else(|| {
+                self.native_commitment()
+                    .and_then(|commitment| commitment.carrier_custody())
+            })
     }
 
     pub(in crate::runtime) fn with_peer_timing(
@@ -2720,7 +2627,6 @@ pub(in crate::runtime) fn reliable_path_command_channels(
     queue: usize,
 ) -> (ReliablePathCommandSender, ReliablePathCommandReceivers) {
     let queue = queue.max(1);
-    let (tcp_peer_service, _) = watch::channel(None);
     let (retirement_tx, retirement_rx) = mpsc::unbounded_channel();
     let (control_tx, control_rx) = mpsc::channel(queue);
     let (priority_tx, priority_rx) = mpsc::channel(queue);
@@ -2741,10 +2647,8 @@ pub(in crate::runtime) fn reliable_path_command_channels(
             native_rate_authority: None,
             attachment: None,
             peer_timing: None,
-            tcp_peer_service: tcp_peer_service.clone(),
         },
         ReliablePathCommandReceivers {
-            tcp_peer_service,
             prepared_waits: prepared_waits_rx,
             deferred_prepared: FuturesUnordered::new(),
             writer_ready: None,

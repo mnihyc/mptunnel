@@ -544,22 +544,7 @@ fn packaged_management_api_validates_applies_persists_and_reloads_one_generation
         fs::read_to_string(&config_path).expect("persisted canonical config"),
         candidate
     );
-    let deadline = Instant::now() + PROCESS_START_TIMEOUT;
-    loop {
-        let contents = fs::read_to_string(&applied_log_path).unwrap_or_default();
-        if contents.lines().any(|line| {
-            serde_json::from_str::<serde_json::Value>(line)
-                .is_ok_and(|record| record["event"] == "generation_activated")
-        }) {
-            break;
-        }
-        process.assert_running("runtime-applied logging configuration");
-        assert!(
-            Instant::now() < deadline,
-            "runtime-applied file logger did not record activation:\n{contents}"
-        );
-        thread::sleep(Duration::from_millis(25));
-    }
+    wait_for_logged_activation(&mut process, &applied_log_path, &candidate_revision);
 
     let unusable_logging_candidate = candidate.replacen(
         "file = \"applied-runtime.jsonl\"",
@@ -740,19 +725,33 @@ fn packaged_management_api_validates_applies_persists_and_reloads_one_generation
         PROCESS_START_TIMEOUT,
         "listener retained after non-logging generation replacement",
     );
-    let rotated_contents =
-        fs::read_to_string(&rotated_log_path).expect("read host-rotated active log");
-    assert!(
-        rotated_contents.lines().any(|line| {
+    wait_for_logged_activation(&mut process, &rotated_log_path, &non_logging_revision);
+}
+
+fn wait_for_logged_activation(process: &mut MptunnelProcess, path: &Path, revision: &str) {
+    // The generation is published before its activation event is written.
+    // Listener readiness and the config API can both win that race.
+    let deadline = Instant::now() + PROCESS_START_TIMEOUT;
+    loop {
+        let contents = fs::read_to_string(path).expect("read active log");
+        if contents.lines().any(|line| {
             serde_json::from_str::<serde_json::Value>(line).is_ok_and(|record| {
                 record["event"] == "generation_activated"
                     && record["message"]
                         .as_str()
-                        .is_some_and(|message| message.contains(&non_logging_revision))
+                        .is_some_and(|message| message.contains(revision))
             })
-        }),
-        "an unchanged live logger must remain installed across an unrelated generation reload:\n{rotated_contents}"
-    );
+        }) {
+            return;
+        }
+        process.assert_running("waiting for activation on the installed log descriptor");
+        assert!(
+            Instant::now() < deadline,
+            "missing activation for {revision} on {}:\n{contents}",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
 #[test]

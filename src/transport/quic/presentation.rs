@@ -345,6 +345,17 @@ impl H3SendStream {
         true
     }
 
+    pub(super) fn datagrams_negotiated_ready(&self) -> bool {
+        if self.finished || self.response_state == ResponseState::ServerPending {
+            return false;
+        }
+        match self.inner.as_ref() {
+            Some(H3SendHalf::Client(stream)) => stream.settings().enable_datagram(),
+            Some(H3SendHalf::Server(stream)) => stream.settings().enable_datagram(),
+            None => false,
+        }
+    }
+
     pub(super) async fn ensure_datagrams_negotiated(&mut self) -> Result<(), QuicCarrierError> {
         if self.finished {
             return Err(QuicCarrierError::H3StreamFinished);

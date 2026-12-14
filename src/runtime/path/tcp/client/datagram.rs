@@ -698,17 +698,38 @@ async fn send_datagram_frame_with_outcome(
     expires_at: Option<tokio::time::Instant>,
 ) -> Result<(), ClientTcpDatagramWriteError> {
     let (response_tx, response_rx) = oneshot::channel();
-    tokio::select! {
-        biased;
-        result = commands.send_datagram_frame(
-            attachment_id,
-            frame,
-            write_deadline,
-            expires_at,
-            response_tx,
-        ) => result.map_err(|_| ClientTcpDatagramWriteError::NotAdmitted(RuntimeError::ReliablePathSessionClosed))?,
-        _ = tokio::time::sleep_until(write_deadline) => {
-            return Err(ClientTcpDatagramWriteError::NotAdmitted(RuntimeError::PathOpenTimedOut));
+    if write_deadline <= tokio::time::Instant::now() {
+        return Err(ClientTcpDatagramWriteError::NotAdmitted(
+            RuntimeError::PathOpenTimedOut,
+        ));
+    }
+    match commands.try_send_datagram_frame(
+        attachment_id,
+        frame,
+        write_deadline,
+        expires_at,
+        response_tx,
+    ) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            return Err(ClientTcpDatagramWriteError::NotAdmitted(
+                RuntimeError::ReliablePathSessionClosed,
+            ));
+        }
+        Err(mpsc::error::TrySendError::Full((frame, response_tx))) => {
+            tokio::select! {
+                biased;
+                result = commands.send_datagram_frame(
+                    attachment_id,
+                    frame,
+                    write_deadline,
+                    expires_at,
+                    response_tx,
+                ) => result.map_err(|_| ClientTcpDatagramWriteError::NotAdmitted(RuntimeError::ReliablePathSessionClosed))?,
+                _ = tokio::time::sleep_until(write_deadline) => {
+                    return Err(ClientTcpDatagramWriteError::NotAdmitted(RuntimeError::PathOpenTimedOut));
+                }
+            }
         }
     }
     tokio::select! {

@@ -16,7 +16,8 @@ use crate::runtime::path::quic::client::{
     ClientUdpDatagramStream, ClientUdpPathSessionHandle, ClientUdpPathSessionRuntime,
 };
 use crate::runtime::path::quic::io::{
-    UdpPathSendStream, udp_path_try_write_datagram_frame, udp_path_write_frame,
+    UdpPathSendStream, udp_path_try_write_datagram_frame,
+    udp_path_try_write_datagram_frame_if_ready, udp_path_write_frame,
 };
 use crate::runtime::path::received::ReceivedPathFrame;
 use crate::runtime::path::tcp::client::{
@@ -38,6 +39,15 @@ use tokio::time::Instant;
 type Opening = Pin<Box<dyn Future<Output = Result<OpenedRoute, RuntimeError>> + Send>>;
 type Writing =
     Pin<Box<dyn Future<Output = (NativeWriter, Result<(), DatagramPathSendError>, bool)> + Send>>;
+
+#[allow(
+    clippy::large_enum_variant,
+    reason = "synchronous QUIC datagram completion avoids per-packet Box::pin and timer allocation"
+)]
+enum PendingRouteWrite {
+    Ready(Option<(NativeWriter, Result<(), DatagramPathSendError>, bool)>),
+    Future(Writing),
+}
 
 /// A capability for one association/flow/slot incarnation, not a Vec position.
 #[derive(Clone)]
@@ -182,7 +192,7 @@ struct RouteRow {
     // Declaration order is cancellation order: close the reader and every
     // native writer before releasing the already-reserved exact member lease.
     reader: Option<NativeReader>,
-    writing: Option<Writing>,
+    writing: Option<PendingRouteWrite>,
     writer: Option<NativeWriter>,
     write_custody: Option<Arc<DatagramPayloadLease>>,
     write_kind: Option<OwnedWriteKind>,
@@ -285,6 +295,68 @@ enum NativeWriterKind {
 }
 
 impl NativeWriter {
+    fn can_write_payload_sync(&self) -> bool {
+        self.opened_flow
+            && matches!(
+                &self.native,
+                NativeWriterKind::Quic { send, .. } if send.datagrams_negotiated_ready()
+            )
+    }
+
+    fn write_payload_sync(
+        &mut self,
+        send: DatagramPathSend,
+        custody: &DatagramPayloadLease,
+    ) -> Result<(), DatagramPathSendError> {
+        let key = (send.flow_id, send.datagram_id);
+        let sample = send.allow_rtt_sample;
+        let result = self.payload_sync_inner(send, custody);
+        if let Some(evidence) = &self.evidence {
+            evidence.settled(key.0, key.1, &result, sample);
+        }
+        result
+    }
+
+    fn payload_sync_inner(
+        &mut self,
+        send: DatagramPathSend,
+        custody: &DatagramPayloadLease,
+    ) -> Result<(), DatagramPathSendError> {
+        let now = Instant::now();
+        if !custody.is_interested() || send.product_deadline <= now || send.setup_deadline <= now {
+            return Err(DatagramPathSendError::Timeout);
+        }
+        let ttl_ms = datagram_remaining_ttl_ms(send.product_deadline);
+        if ttl_ms == 0 || !custody.is_interested() {
+            return Err(DatagramPathSendError::Timeout);
+        }
+        if let Some(evidence) = &self.evidence {
+            evidence.started(send.flow_id, send.datagram_id, send.payload.len(), ttl_ms);
+        }
+        let frame = Frame::DatagramData {
+            flow_id: send.flow_id,
+            datagram_id: send.datagram_id,
+            ttl_ms,
+            payload: send.payload,
+        };
+        let NativeWriterKind::Quic {
+            send: writer,
+            runtime,
+        } = &mut self.native
+        else {
+            unreachable!("can_write_payload_sync verified negotiated QUIC writer");
+        };
+        let outcome = udp_path_try_write_datagram_frame_if_ready(
+            writer,
+            &frame,
+            runtime.codec_limits,
+            send.product_deadline,
+        )
+        .expect("negotiated QUIC writer supports synchronous datagram send")
+        .map_err(DatagramPathSendError::runtime)?;
+        map_native_datagram_admission(outcome)
+    }
+
     async fn write(
         mut self,
         work: NativeWriteWork,
@@ -444,31 +516,27 @@ impl NativeWriter {
                 send: writer,
                 runtime,
             } => {
-                let outcome = tokio::time::timeout_at(
-                    send.setup_deadline,
-                    udp_path_try_write_datagram_frame(
-                        writer,
-                        &frame,
-                        runtime.codec_limits,
-                        send.product_deadline,
-                    ),
-                )
-                .await
-                .map_err(|_| DatagramPathSendError::Timeout)?
-                .map_err(DatagramPathSendError::runtime)?;
-                match outcome {
-                    NativeDatagramAdmission::Admitted => Ok(()),
-                    NativeDatagramAdmission::Blocked => Err(DatagramPathSendError::NotAdmitted(
-                        DatagramLocalRefusal::QueuePressure,
-                    )),
-                    NativeDatagramAdmission::QueueTooSmall => Err(
-                        DatagramPathSendError::NotAdmitted(DatagramLocalRefusal::QueueTooSmall),
-                    ),
-                    NativeDatagramAdmission::TooLarge => Err(DatagramPathSendError::NotAdmitted(
-                        DatagramLocalRefusal::PacketTooLarge,
-                    )),
-                    NativeDatagramAdmission::Expired => Err(DatagramPathSendError::Timeout),
-                }
+                let outcome = match udp_path_try_write_datagram_frame_if_ready(
+                    writer,
+                    &frame,
+                    runtime.codec_limits,
+                    send.product_deadline,
+                ) {
+                    Some(result) => result.map_err(DatagramPathSendError::runtime)?,
+                    None => tokio::time::timeout_at(
+                        send.setup_deadline,
+                        udp_path_try_write_datagram_frame(
+                            writer,
+                            &frame,
+                            runtime.codec_limits,
+                            send.product_deadline,
+                        ),
+                    )
+                    .await
+                    .map_err(|_| DatagramPathSendError::Timeout)?
+                    .map_err(DatagramPathSendError::runtime)?,
+                };
+                map_native_datagram_admission(outcome)
             }
             #[cfg(test)]
             NativeWriterKind::Test { release, .. } => {
@@ -495,6 +563,24 @@ impl Drop for NativeWriterKind {
                 observed.store(custody.upgrade().is_some(), Ordering::Release);
             }
         }
+    }
+}
+
+fn map_native_datagram_admission(
+    outcome: NativeDatagramAdmission,
+) -> Result<(), DatagramPathSendError> {
+    match outcome {
+        NativeDatagramAdmission::Admitted => Ok(()),
+        NativeDatagramAdmission::Blocked => Err(DatagramPathSendError::NotAdmitted(
+            DatagramLocalRefusal::QueuePressure,
+        )),
+        NativeDatagramAdmission::QueueTooSmall => Err(DatagramPathSendError::NotAdmitted(
+            DatagramLocalRefusal::QueueTooSmall,
+        )),
+        NativeDatagramAdmission::TooLarge => Err(DatagramPathSendError::NotAdmitted(
+            DatagramLocalRefusal::PacketTooLarge,
+        )),
+        NativeDatagramAdmission::Expired => Err(DatagramPathSendError::Timeout),
     }
 }
 
@@ -723,7 +809,7 @@ impl OwnedDatagramRoutes {
         if row.failed {
             return Err(StartOwnedRouteWriteError::Retired(work));
         }
-        let Some(writer) = row.writer.take() else {
+        let Some(mut writer) = row.writer.take() else {
             return Err(StartOwnedRouteWriteError::Busy(work));
         };
         row.write_kind = Some(match &work {
@@ -731,25 +817,34 @@ impl OwnedDatagramRoutes {
             OwnedRouteWrite::Payload { send, .. } => OwnedWriteKind::Payload(send.datagram_id),
             OwnedRouteWrite::Control { .. } => OwnedWriteKind::Control,
         });
-        let work = match work {
-            OwnedRouteWrite::Bind {
-                flow_id,
-                target,
-                deadline,
-            } => NativeWriteWork::Bind {
-                flow_id,
-                target,
-                deadline,
-            },
-            OwnedRouteWrite::Payload { send, custody } => {
-                row.write_custody = Some(custody.clone());
-                NativeWriteWork::Payload(send, custody)
+        row.writing = match work {
+            OwnedRouteWrite::Payload { send, custody } if writer.can_write_payload_sync() => {
+                let result = writer.write_payload_sync(send, &custody);
+                row.write_custody = Some(custody);
+                Some(PendingRouteWrite::Ready(Some((writer, result, true))))
             }
-            OwnedRouteWrite::Control { frame, deadline } => {
-                NativeWriteWork::Control { frame, deadline }
+            other => {
+                let work = match other {
+                    OwnedRouteWrite::Bind {
+                        flow_id,
+                        target,
+                        deadline,
+                    } => NativeWriteWork::Bind {
+                        flow_id,
+                        target,
+                        deadline,
+                    },
+                    OwnedRouteWrite::Payload { send, custody } => {
+                        row.write_custody = Some(custody.clone());
+                        NativeWriteWork::Payload(send, custody)
+                    }
+                    OwnedRouteWrite::Control { frame, deadline } => {
+                        NativeWriteWork::Control { frame, deadline }
+                    }
+                };
+                Some(PendingRouteWrite::Future(Box::pin(writer.write(work))))
             }
         };
-        row.writing = Some(Box::pin(writer.write(work)));
         row.ready.schedule();
         self.reset_scan();
         Ok(())
@@ -948,9 +1043,15 @@ impl OwnedDatagramRoutes {
                             };
                             budget.made_progress();
                             row.prefer_write = false;
-                            if let Poll::Ready((writer, result, reusable)) =
-                                writing.as_mut().poll(&mut child_cx)
-                            {
+                            let poll_result = match writing {
+                                PendingRouteWrite::Ready(ready) => {
+                                    Poll::Ready(ready.take().expect("ready route write result"))
+                                }
+                                PendingRouteWrite::Future(future) => {
+                                    future.as_mut().poll(&mut child_cx)
+                                }
+                            };
+                            if let Poll::Ready((writer, result, reusable)) = poll_result {
                                 row.writing = None;
                                 let reusable = reusable && !row.failed;
                                 if reusable {

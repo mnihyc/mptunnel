@@ -1995,6 +1995,76 @@ impl ReliablePathCommandSender {
             .await
     }
 
+    /// Non-blocking fast path for datagram frame admission onto the priority
+    /// queue, avoiding a timer registration when the channel has capacity.
+    #[allow(
+        clippy::type_complexity,
+        reason = "returns original frame and response channel intact on backpressure"
+    )]
+    pub(in crate::runtime) fn try_send_datagram_frame(
+        &self,
+        attachment_id: u64,
+        frame: Frame,
+        write_deadline: tokio::time::Instant,
+        expires_at: Option<tokio::time::Instant>,
+        response: tokio::sync::oneshot::Sender<Result<(), RuntimeError>>,
+    ) -> Result<
+        (),
+        mpsc::error::TrySendError<(
+            Frame,
+            tokio::sync::oneshot::Sender<Result<(), RuntimeError>>,
+        )>,
+    > {
+        let command = ReliablePathCommand::SendDatagramFrame {
+            attachment_id,
+            frame,
+            write_deadline,
+            expires_at,
+            response,
+        };
+        let requires_product_admission = reliable_path_command_requires_product_admission(&command);
+        let extract = |command: ReliablePathCommand| match command {
+            ReliablePathCommand::SendDatagramFrame {
+                frame, response, ..
+            } => (frame, response),
+            _ => unreachable!("send_datagram_frame command variant"),
+        };
+        if !self
+            .metrics
+            .lifecycle
+            .admits_new_command(requires_product_admission)
+        {
+            return Err(mpsc::error::TrySendError::Closed(extract(command)));
+        }
+        let permit = match self.priority.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                return Err(mpsc::error::TrySendError::Full(extract(command)));
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                return Err(mpsc::error::TrySendError::Closed(extract(command)));
+            }
+        };
+        if !self
+            .metrics
+            .lifecycle
+            .admits_new_command(requires_product_admission)
+        {
+            drop(permit);
+            return Err(mpsc::error::TrySendError::Closed(extract(command)));
+        }
+        let pending_bytes = reliable_path_command_pending_bytes(&command);
+        self.metrics.add_pending_bytes(pending_bytes);
+        let queued = QueuedReliablePathCommand::new(
+            command,
+            pending_bytes,
+            self.metrics.clone(),
+            self.attachment.clone(),
+        );
+        permit.send(queued);
+        Ok(())
+    }
+
     pub(in crate::runtime) async fn send_datagram_frame(
         &self,
         attachment_id: u64,

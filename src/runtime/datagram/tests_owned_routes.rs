@@ -552,9 +552,9 @@ async fn failed_protected_writer_settlement_destroys_native_before_refund_and_ne
     pending.write_kind = Some(OwnedWriteKind::Payload(crate::protocol::DatagramId(11)));
     // The real QUIC adapter marks reuse false before its protected OPEN/control
     // await. This controlled result isolates owner settlement/drop ordering.
-    pending.writing = Some(Box::pin(async move {
+    pending.writing = Some(PendingRouteWrite::Future(Box::pin(async move {
         (writer, Err(DatagramPathSendError::Timeout), false)
-    }));
+    })));
     routes.rows.insert((0, 0), pending);
     assert!(matches!(
         routes.next_event().await,
@@ -622,10 +622,12 @@ async fn thousand_idle_routes_settlement_writer_and_reader_reach_quiescence() {
             Poll::Pending
         })));
         let count = writers.clone();
-        entry.writing = Some(Box::pin(std::future::poll_fn(move |_| {
-            count.fetch_add(1, Ordering::Relaxed);
-            Poll::Pending
-        })));
+        entry.writing = Some(PendingRouteWrite::Future(Box::pin(std::future::poll_fn(
+            move |_| {
+                count.fetch_add(1, Ordering::Relaxed);
+                Poll::Pending
+            },
+        ))));
         entry.reader = Some(NativeReader::TestIdle(readers.clone()));
         routes.rows.insert((0, index), entry);
     }
@@ -789,7 +791,7 @@ async fn reader_unpause_visits_original_suffix_when_new_rows_arrive_ahead_of_cur
                 evidence: None,
             });
             entry.reader = Some(NativeReader::Test(rx));
-            entry.writing = Some(Box::pin(std::future::pending()));
+            entry.writing = Some(PendingRouteWrite::Future(Box::pin(std::future::pending())));
             routes.reset_scan();
             routes.rows.insert((0, index), entry);
             senders.push(tx);

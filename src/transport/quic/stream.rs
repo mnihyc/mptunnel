@@ -171,6 +171,10 @@ impl SendStream {
             == DatagramFlowState::Closed
     }
 
+    pub fn datagrams_negotiated_ready(&self) -> bool {
+        self.stream.datagrams_negotiated_ready()
+    }
+
     #[cfg(test)]
     pub(crate) fn native_connection_for_test(&self) -> quinn::Connection {
         self.connection.clone()
@@ -645,6 +649,18 @@ pub async fn try_write_datagram_frame(
         .map(|result| result.admission)
 }
 
+/// Synchronous fast path when H3 DATAGRAM negotiation has already completed.
+/// Returns `None` only while initial H3 SETTINGS/response negotiation is pending.
+pub fn try_write_datagram_frame_if_ready(
+    send: &mut SendStream,
+    frame: &Frame,
+    limits: CodecLimits,
+    expires_at: tokio::time::Instant,
+) -> Option<Result<super::NativeDatagramAdmission, QuicCarrierError>> {
+    try_write_datagram_frame_ready(send, frame, limits, expires_at, false)
+        .map(|result| result.map(|observed| observed.admission))
+}
+
 /// Same atomic native ownership, with exact refusal progress retained for responses.
 pub async fn try_write_datagram_frame_observed(
     send: &mut SendStream,
@@ -653,6 +669,101 @@ pub async fn try_write_datagram_frame_observed(
     expires_at: tokio::time::Instant,
 ) -> Result<super::ObservedNativeDatagramAdmission, QuicCarrierError> {
     try_write_datagram_frame_inner(send, frame, limits, expires_at, true).await
+}
+
+/// Synchronous fast path for observed native datagram admission when H3
+/// DATAGRAM negotiation has already completed.
+pub fn try_write_datagram_frame_observed_if_ready(
+    send: &mut SendStream,
+    frame: &Frame,
+    limits: CodecLimits,
+    expires_at: tokio::time::Instant,
+) -> Option<Result<super::ObservedNativeDatagramAdmission, QuicCarrierError>> {
+    try_write_datagram_frame_ready(send, frame, limits, expires_at, true)
+}
+
+fn try_write_datagram_frame_ready(
+    send: &mut SendStream,
+    frame: &Frame,
+    limits: CodecLimits,
+    expires_at: tokio::time::Instant,
+    observed: bool,
+) -> Option<Result<super::ObservedNativeDatagramAdmission, QuicCarrierError>> {
+    if !send.stream.datagrams_negotiated_ready() {
+        return None;
+    }
+    let Frame::DatagramData {
+        flow_id,
+        datagram_id,
+        payload,
+        ..
+    } = frame
+    else {
+        return Some(Err(QuicCarrierError::InvalidNativeDatagram(
+            "expected DATAGRAM_DATA",
+        )));
+    };
+    let now = tokio::time::Instant::now();
+    if expires_at <= now {
+        return Some(Ok(super::ObservedNativeDatagramAdmission::plain(
+            super::NativeDatagramAdmission::Expired,
+        )));
+    }
+    if send
+        .known_datagram_flows
+        .lock()
+        .expect("HTTP Datagram flow lock")
+        .state(*flow_id)
+        != DatagramFlowState::Active
+    {
+        return Some(Err(QuicCarrierError::InvalidNativeDatagram(
+            "DATAGRAM_DATA preceded its reliable OPEN_DATAGRAM_FLOW",
+        )));
+    }
+    Some(emit_negotiated_datagram_frame(
+        send,
+        *flow_id,
+        *datagram_id,
+        payload,
+        limits,
+        expires_at,
+        now,
+        observed,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_negotiated_datagram_frame(
+    send: &mut SendStream,
+    flow_id: DatagramFlowId,
+    datagram_id: crate::protocol::DatagramId,
+    payload: &Bytes,
+    limits: CodecLimits,
+    expires_at: tokio::time::Instant,
+    now: tokio::time::Instant,
+    observed: bool,
+) -> Result<super::ObservedNativeDatagramAdmission, QuicCarrierError> {
+    let remaining = expires_at.saturating_duration_since(now);
+    if remaining.is_zero() {
+        return Ok(super::ObservedNativeDatagramAdmission::plain(
+            super::NativeDatagramAdmission::Expired,
+        ));
+    }
+    let frame = Frame::DatagramData {
+        flow_id,
+        datagram_id,
+        ttl_ms: remaining.as_millis().max(1).min(u128::from(u32::MAX)) as u32,
+        payload: payload.clone(),
+    };
+    // No await follows the atomic native admission operation.
+    if observed {
+        send.native
+            .try_send_frame_observed(&frame, limits, expires_at)
+    } else {
+        send.native
+            .try_send_frame(&frame, limits, expires_at)
+            .map(super::ObservedNativeDatagramAdmission::plain)
+    }
 }
 
 async fn try_write_datagram_frame_inner(
@@ -690,27 +801,16 @@ async fn try_write_datagram_frame_inner(
         ));
     }
     send.stream.ensure_datagrams_negotiated().await?;
-    let remaining = expires_at.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
-        return Ok(super::ObservedNativeDatagramAdmission::plain(
-            super::NativeDatagramAdmission::Expired,
-        ));
-    }
-    let frame = Frame::DatagramData {
-        flow_id: *flow_id,
-        datagram_id: *datagram_id,
-        ttl_ms: remaining.as_millis().max(1).min(u128::from(u32::MAX)) as u32,
-        payload: payload.clone(),
-    };
-    // No await follows the atomic native admission operation.
-    if observed {
-        send.native
-            .try_send_frame_observed(&frame, limits, expires_at)
-    } else {
-        send.native
-            .try_send_frame(&frame, limits, expires_at)
-            .map(super::ObservedNativeDatagramAdmission::plain)
-    }
+    emit_negotiated_datagram_frame(
+        send,
+        *flow_id,
+        *datagram_id,
+        payload,
+        limits,
+        expires_at,
+        tokio::time::Instant::now(),
+        observed,
+    )
 }
 
 pub async fn write_frame(

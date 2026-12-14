@@ -1058,6 +1058,12 @@ async fn run_server_datagram_flow_worker(
     let product_idle = activity.wait_until_idle(flow_idle_timeout);
     tokio::pin!(product_idle);
     let mut detached_deadline = Some(Instant::now() + session_retention_timeout);
+    let local_expiry_sleep = tokio::time::sleep_until(Instant::now());
+    tokio::pin!(local_expiry_sleep);
+    let mut armed_local_expiry: Option<Instant> = None;
+    let detached_sleep = tokio::time::sleep_until(Instant::now());
+    tokio::pin!(detached_sleep);
+    let mut armed_detached_deadline: Option<Instant> = None;
     let session_retirement = target_owner.realtime_registration.retirement().wait();
     tokio::pin!(session_retirement);
     loop {
@@ -1215,6 +1221,18 @@ async fn run_server_datagram_flow_worker(
         let has_pending_target = pending_target.is_some();
         let has_pending_attach = pending_attach.is_some();
         let can_start_deferred = !has_pending_target && !deferred_requests.is_empty();
+        if local_expiry != armed_local_expiry {
+            if let Some(deadline) = local_expiry {
+                local_expiry_sleep.as_mut().reset(deadline);
+            }
+            armed_local_expiry = local_expiry;
+        }
+        if detached_deadline != armed_detached_deadline {
+            if let Some(deadline) = detached_deadline {
+                detached_sleep.as_mut().reset(deadline);
+            }
+            armed_detached_deadline = detached_deadline;
+        }
         let event = {
             // Fair nonterminal categories keep hot request input from always
             // preceding response receive. Their native operations are retained.
@@ -1227,12 +1245,10 @@ async fn run_server_datagram_flow_worker(
                     return ServerDatagramIoEvent::Owner(result);
                 }
                 tokio::select! {
-                    _ = async {
-                        match local_expiry {
-                            Some(deadline) => tokio::time::sleep_until(deadline).await,
-                            None => std::future::pending::<()>().await,
-                        }
-                    } => ServerDatagramIoEvent::Wake,
+                    _ = &mut local_expiry_sleep, if local_expiry.is_some() => {
+                        armed_local_expiry = None;
+                        ServerDatagramIoEvent::Wake
+                    }
                     result = state.responses.step() => ServerDatagramIoEvent::Owner(result),
                     _ = std::future::ready(()), if can_start_deferred => ServerDatagramIoEvent::Wake,
                     result = async {
@@ -1243,12 +1259,10 @@ async fn run_server_datagram_flow_worker(
                         if has_pending_attach => ServerDatagramIoEvent::AttachmentCancelled,
                     received = target_recv.recv(&mut recv_scratch[..]), if can_receive_response => ServerDatagramIoEvent::TargetRead(received),
                     _ = wait_for_server_datagram_attachment_change(attachment_changes), if has_attachment_changes => ServerDatagramIoEvent::AttachmentChanged,
-                    _ = async {
-                        match detached_deadline {
-                            Some(deadline) => tokio::time::sleep_until(deadline).await,
-                            None => std::future::pending::<()>().await,
-                        }
-                    } => ServerDatagramIoEvent::DetachedExpired,
+                    _ = &mut detached_sleep, if detached_deadline.is_some() => {
+                        armed_detached_deadline = None;
+                        ServerDatagramIoEvent::DetachedExpired
+                    }
                     () = &mut product_idle => ServerDatagramIoEvent::ProductIdle,
                 }
             };

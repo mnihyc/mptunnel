@@ -33,7 +33,8 @@ pub(crate) use stream::{
 };
 pub use stream::{
     ReceivedFrame, RecvStream, SendStream, finish_stream, read_frame, read_frame_with_deadline,
-    retain_datagram_denial, try_write_datagram_frame, try_write_datagram_frame_observed,
+    retain_datagram_denial, try_write_datagram_frame, try_write_datagram_frame_if_ready,
+    try_write_datagram_frame_observed, try_write_datagram_frame_observed_if_ready,
     write_datagram_refusal, write_frame, write_frames,
 };
 

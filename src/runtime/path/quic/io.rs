@@ -101,6 +101,10 @@ impl UdpPathSendStream {
         self.stream.datagram_flow_is_terminal(flow_id)
     }
 
+    pub(in crate::runtime) fn datagrams_negotiated_ready(&self) -> bool {
+        self.stream.datagrams_negotiated_ready()
+    }
+
     #[cfg(test)]
     pub(super) fn from_transport_for_test(stream: quic_transport::SendStream) -> Self {
         Self {
@@ -496,6 +500,21 @@ pub(in crate::runtime) async fn udp_path_try_write_datagram_frame(
     )
 }
 
+pub(in crate::runtime) fn udp_path_try_write_datagram_frame_if_ready(
+    send: &mut UdpPathSendStream,
+    frame: &Frame,
+    codec_limits: CodecLimits,
+    expires_at: tokio::time::Instant,
+) -> Option<Result<quic_transport::NativeDatagramAdmission, RuntimeError>> {
+    quic_transport::try_write_datagram_frame_if_ready(
+        &mut send.stream,
+        frame,
+        codec_limits,
+        expires_at,
+    )
+    .map(|result| result.map_err(RuntimeError::from))
+}
+
 pub(in crate::runtime) async fn udp_path_try_write_datagram_frame_observed(
     send: &mut UdpPathSendStream,
     frame: &Frame,
@@ -509,6 +528,21 @@ pub(in crate::runtime) async fn udp_path_try_write_datagram_frame_observed(
         expires_at,
     )
     .await?)
+}
+
+pub(in crate::runtime) fn udp_path_try_write_datagram_frame_observed_if_ready(
+    send: &mut UdpPathSendStream,
+    frame: &Frame,
+    codec_limits: CodecLimits,
+    expires_at: tokio::time::Instant,
+) -> Option<Result<quic_transport::ObservedNativeDatagramAdmission, RuntimeError>> {
+    quic_transport::try_write_datagram_frame_observed_if_ready(
+        &mut send.stream,
+        frame,
+        codec_limits,
+        expires_at,
+    )
+    .map(|result| result.map_err(RuntimeError::from))
 }
 
 pub(super) fn udp_path_prepare_datagram_refusal(

@@ -4,7 +4,8 @@ use super::io::{
     UdpPathRecvStream, UdpPathSendStream, flush_udp_frame_batch,
     spawn_quic_path_reader_with_received, udp_path_command_queue, udp_path_finish_stream,
     udp_path_prepare_datagram_refusal, udp_path_try_write_datagram_frame_observed,
-    udp_path_write_frame, udp_path_write_prepared_datagram_refusal,
+    udp_path_try_write_datagram_frame_observed_if_ready, udp_path_write_frame,
+    udp_path_write_prepared_datagram_refusal,
 };
 #[cfg(feature = "lab-diagnostics")]
 use crate::lab_diagnostics::lab_diagnostic;
@@ -954,12 +955,20 @@ async fn write_server_udp_datagram_response(
     }
     // This operation performs all awaits before its single atomic native commit;
     // any error/timeout returned here affirmatively admits no fragment.
-    match tokio::time::timeout_at(
-        expires_at,
-        udp_path_try_write_datagram_frame_observed(send, frame, codec_limits, expires_at),
-    )
-    .await
-    {
+    // Avoid registering a Tokio timer wheel entry once H3 DATAGRAM negotiation
+    // has completed and the native write is strictly synchronous.
+    let attempt =
+        match udp_path_try_write_datagram_frame_observed_if_ready(send, frame, codec_limits, expires_at) {
+            Some(result) => Ok(result),
+            None => {
+                tokio::time::timeout_at(
+                    expires_at,
+                    udp_path_try_write_datagram_frame_observed(send, frame, codec_limits, expires_at),
+                )
+                .await
+            }
+        };
+    match attempt {
         Ok(Ok(observation)) => {
             let reason = match observation.admission {
                 Admission::Admitted => {

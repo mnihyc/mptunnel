@@ -1505,80 +1505,104 @@ where
                 break Err(RuntimeError::Protocol("unexpected data on SOCKS5 UDP control stream"));
             }
             received = relay_socket.recv_from(&mut packet) => {
-                let (len, peer) = match received {
+                let first_received = match received {
                     Ok(received) => received,
                     Err(err) => break Err(RuntimeError::Io(err)),
                 };
-                if !peer_binding.accept(peer) {
-                    // A UDP relay can be reachable by more than the associated
-                    // client. Foreign packets are untrusted noise: they cannot
-                    // bind the wildcard port or tear down the authenticated
-                    // TCP-owned association.
-                    continue;
-                }
-                let parts = match socks5::parse_udp_datagram_parts(&packet[..len]) {
-                    Ok(parsed) => parsed,
-                    Err(err) => break Err(RuntimeError::Socks5(err)),
-                };
-                if parts.consumed != len {
-                    break Err(RuntimeError::Protocol("trailing SOCKS5 UDP datagram bytes"));
-                }
-                activity.record();
-                let target = parts.target;
-                let payload_slice = &packet[parts.payload_offset..len];
-                if ingress_slab.capacity() - ingress_slab.len() < payload_slice.len() {
-                    ingress_slab = bytes::BytesMut::with_capacity(ingress_slab_cap);
-                }
-                ingress_slab.extend_from_slice(payload_slice);
-                let payload = ingress_slab.split_to(payload_slice.len()).freeze();
-                let route_position = match resolve_socks_udp_target_route(
-                    &mut routes,
-                    route_limit,
-                    &target,
-                    &policy,
-                ) {
-                    Ok(Some(position)) => position,
-                    Ok(None) => {
-                        crate::observability::process_event!(
-                            Warn,
-                            "socks5_udp",
-                            "target_limit",
-                            "SOCKS5 UDP target limit reached; dropping datagram from {peer}"
-                        );
-                        continue;
+                let mut next_received = Some(first_received);
+                let mut drained = 0usize;
+                let mut recv_err: Option<RuntimeError> = None;
+                while let Some((len, peer)) = next_received.take() {
+                    if peer_binding.accept(peer) {
+                        let parts = match socks5::parse_udp_datagram_parts(&packet[..len]) {
+                            Ok(parsed) => parsed,
+                            Err(err) => {
+                                recv_err = Some(RuntimeError::Socks5(err));
+                                break;
+                            }
+                        };
+                        if parts.consumed != len {
+                            recv_err = Some(RuntimeError::Protocol(
+                                "trailing SOCKS5 UDP datagram bytes",
+                            ));
+                            break;
+                        }
+                        activity.record();
+                        let target = parts.target;
+                        let payload_slice = &packet[parts.payload_offset..len];
+                        if ingress_slab.capacity() - ingress_slab.len() < payload_slice.len() {
+                            ingress_slab = bytes::BytesMut::with_capacity(ingress_slab_cap);
+                        }
+                        ingress_slab.extend_from_slice(payload_slice);
+                        let payload = ingress_slab.split_to(payload_slice.len()).freeze();
+                        let route_position = match resolve_socks_udp_target_route(
+                            &mut routes,
+                            route_limit,
+                            &target,
+                            &policy,
+                        ) {
+                            Ok(Some(position)) => Some(position),
+                            Ok(None) => {
+                                crate::observability::process_event!(
+                                    Warn,
+                                    "socks5_udp",
+                                    "target_limit",
+                                    "SOCKS5 UDP target limit reached; dropping datagram from {peer}"
+                                );
+                                None
+                            }
+                            Err(error) => {
+                                recv_err = Some(error);
+                                break;
+                            }
+                        };
+                        if let Some(route_position) = route_position
+                            && let Some(binding) = routes[route_position].binding.as_mut()
+                        {
+                            let lane_key = SocksUdpLaneKey {
+                                peer,
+                                target_slot: route_position,
+                            };
+                            if dispatch_udp_edge_request_with_idle_timeout(
+                                &mut lanes,
+                                &mut next_lane_id,
+                                &binding.plan,
+                                mux_limits,
+                                policy.idle_timeout,
+                                &completion_tx,
+                                UdpEdgeRequest::new(
+                                    target,
+                                    payload,
+                                    DEFAULT_SOCKS5_UDP_TTL_MS,
+                                    lane_key,
+                                ),
+                            )
+                            .is_err()
+                            {
+                                crate::observability::process_event!(
+                                    Warn,
+                                    "socks5_udp",
+                                    "queue_full",
+                                    "SOCKS5 UDP lane queue full; dropping datagram from {peer}"
+                                );
+                            }
+                        }
                     }
-                    Err(error) => break Err(error),
-                };
-                let Some(binding) = routes[route_position].binding.as_mut() else {
-                    // SOCKS UDP is connectionless: every Product deny outcome is a silent drop.
-                    continue;
-                };
-                let lane_key = SocksUdpLaneKey {
-                    peer,
-                    target_slot: route_position,
-                };
-                if dispatch_udp_edge_request_with_idle_timeout(
-                    &mut lanes,
-                    &mut next_lane_id,
-                    &binding.plan,
-                    mux_limits,
-                    policy.idle_timeout,
-                    &completion_tx,
-                    UdpEdgeRequest::new(
-                        target,
-                        payload,
-                        DEFAULT_SOCKS5_UDP_TTL_MS,
-                        lane_key,
-                    ),
-                )
-                .is_err()
-                {
-                    crate::observability::process_event!(
-                        Warn,
-                        "socks5_udp",
-                        "queue_full",
-                        "SOCKS5 UDP lane queue full; dropping datagram from {peer}"
-                    );
+                    drained += 1;
+                    if drained >= 16 {
+                        break;
+                    }
+                    match relay_socket.try_recv_from(&mut packet) {
+                        Ok(next) => next_received = Some(next),
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(err) => {
+                            recv_err = Some(RuntimeError::Io(err));
+                            break;
+                        }
+                    }
+                }
+                if let Some(err) = recv_err {
+                    break Err(err);
                 }
             }
             completion = completion_rx.recv() => {

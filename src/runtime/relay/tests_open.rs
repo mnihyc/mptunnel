@@ -1248,3 +1248,112 @@ async fn renewed_setup_fence_releases_prepared_load_and_keeps_ordinal_available(
     drop(reserved_again);
     assert_eq!(context.health().lock().unwrap().tcp[1].active_flows, 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn initial_open_ranks_the_elected_standbys_even_if_regular_discovery_is_nonempty() {
+    for lane in [TrafficClass::Throughput, TrafficClass::Latency] {
+        let context = ClientPathContext::new(
+            [
+                "tcp://127.0.0.1:11151?max-tcp-carriers=1",
+                "tcp://127.0.0.1:11152?backup=true&max-tcp-carriers=1",
+                "quic://127.0.0.1:11153?backup=true",
+            ]
+            .into_iter()
+            .map(|s| s.parse::<PathSpec>().unwrap())
+            .collect(),
+            security(),
+            ResourceLimits::default(),
+        )
+        .unwrap();
+        let live = RelayPathInstance {
+            key: RelayPathKey {
+                underlay: UnderlayProtocol::Udp,
+                index: 0,
+            },
+            path_instance_id: next_carrier_path_instance_id(),
+            attachment_id: 0,
+        };
+        context.install_relay_path_instance_for_test(live);
+        let (whole, admission) = reliable_initial_open_budgets(
+            &context,
+            RelayPathKey {
+                underlay: UnderlayProtocol::Tcp,
+                index: 0,
+            },
+            true,
+        );
+        let election = freeze_reliable_relay_return_plan(&context, lane);
+        tokio::pin!(election);
+        assert!(futures::poll!(&mut election).is_pending());
+        tokio::time::advance(whole - admission).await;
+        let plan = election.await.unwrap();
+        assert_eq!(plan.candidate_tier(), PathUsage::Backup);
+        let frozen = plan.candidates();
+        assert_eq!(frozen.len(), 2);
+        assert_eq!(frozen[0].path_instance_id, None);
+        let order = context.initial_open_order(frozen, lane);
+        assert_eq!(order, [frozen[1], frozen[0]]);
+        let held =
+            reserve_reliable_initial_plan_attempt(&context, StreamId(1), lane, order[0]).unwrap();
+        assert_eq!(held.key, live.key);
+        assert_eq!(order[0].ordinal, 1);
+        assert_eq!(frozen[0].ordinal, 0);
+    }
+}
+
+#[tokio::test]
+async fn initial_open_promotes_recoverable_carriers_without_crossing_cost_or_identity() {
+    for (suffix, promote) in [("", true), ("&expensive=true", false)] {
+        let context = ClientPathContext::new(
+            [
+                "tcp://127.0.0.1:11154?max-tcp-carriers=1".to_owned(),
+                format!("tcp://127.0.0.1:11155?max-tcp-carriers=1{suffix}"),
+            ]
+            .into_iter()
+            .map(|s| s.parse::<PathSpec>().unwrap())
+            .collect(),
+            security(),
+            ResourceLimits::default(),
+        )
+        .unwrap();
+        let endpoint = RelayPathInstance {
+            key: RelayPathKey {
+                underlay: UnderlayProtocol::Tcp,
+                index: 1,
+            },
+            path_instance_id: next_carrier_path_instance_id(),
+            attachment_id: 0,
+        };
+        let lane = TrafficClass::Latency;
+        let pending = freeze_reliable_relay_return_plan(&context, lane)
+            .await
+            .unwrap();
+        assert_eq!(
+            context.initial_open_order(pending.candidates(), lane),
+            pending.candidates()
+        );
+        context.install_relay_path_instance_for_test(endpoint);
+        context.set_tcp_endpoint_control(1, ClientTcpEndpointControlState::Suspect);
+        let frozen = freeze_reliable_relay_return_plan(&context, lane)
+            .await
+            .unwrap();
+        for plan in [&pending, &frozen] {
+            let order = context.initial_open_order(plan.candidates(), lane);
+            assert_eq!(order[0].key.index, usize::from(promote));
+        }
+        let replacement = RelayPathInstance {
+            path_instance_id: next_carrier_path_instance_id(),
+            ..endpoint
+        };
+        context.install_relay_path_instance_for_test(replacement);
+        assert!(
+            reserve_reliable_initial_plan_attempt(
+                &context,
+                StreamId(2),
+                lane,
+                frozen.candidates()[1]
+            )
+            .is_none()
+        );
+    }
+}

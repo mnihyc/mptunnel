@@ -1020,8 +1020,8 @@ impl ClientPathHealthRecord {
         }
     }
 
-    pub(in crate::runtime) fn observation_at(&self, now: Instant) -> ClientPathObservation {
-        let state = if self.manual_disabled {
+    fn state_at(&self, now: Instant) -> SchedulerPathState {
+        if self.manual_disabled {
             SchedulerPathState::Failed
         } else if self.state == SchedulerPathState::Failed
             && self.failed_until.is_some_and(|deadline| now >= deadline)
@@ -1029,7 +1029,36 @@ impl ClientPathHealthRecord {
             SchedulerPathState::Suspect
         } else {
             self.state
-        };
+        }
+    }
+
+    /// The owner a new reservation could take at this observation. The actual
+    /// lease still revalidates under the health lock at commit.
+    pub(super) fn available_load_owner_at(&self, now: Instant) -> Option<RelayPathLoadOwner> {
+        if !matches!(
+            self.state_at(now),
+            SchedulerPathState::Active | SchedulerPathState::Suspect
+        ) {
+            return None;
+        }
+        match self.path_instance_id {
+            Some(id) if self.has_live_authenticated_carrier() => {
+                Some(RelayPathLoadOwner::ExactInstance(id))
+            }
+            Some(_) => None,
+            None => Some(RelayPathLoadOwner::ProspectiveOpen),
+        }
+    }
+
+    pub(in crate::runtime) fn can_open_on_current_carrier(&self, now: Instant) -> bool {
+        matches!(
+            self.available_load_owner_at(now),
+            Some(RelayPathLoadOwner::ExactInstance(_))
+        )
+    }
+
+    pub(in crate::runtime) fn observation_at(&self, now: Instant) -> ClientPathObservation {
+        let state = self.state_at(now);
         let tcp_proof = (!self.manual_disabled)
             .then(|| self.tcp_capacity.proof_candidate_at(now))
             .flatten();
@@ -1414,22 +1443,8 @@ impl ClientPathHealthRecord {
         // reservation commit point so a concurrent disable or failure cannot
         // publish load onto a path that is no longer schedulable.
         self.maintain(now);
-        if self.manual_disabled
-            || !matches!(
-                self.state,
-                SchedulerPathState::Active | SchedulerPathState::Suspect
-            )
-        {
+        if self.available_load_owner_at(now) != Some(owner) {
             return false;
-        }
-        match owner {
-            RelayPathLoadOwner::ProspectiveOpen if self.path_instance_id.is_some() => return false,
-            RelayPathLoadOwner::ExactInstance(path_instance_id)
-                if !self.accepts_product_commit(path_instance_id) =>
-            {
-                return false;
-            }
-            RelayPathLoadOwner::ProspectiveOpen | RelayPathLoadOwner::ExactInstance(_) => {}
         }
         self.active_flows = self.active_flows.saturating_add(1);
         if lane.is_latency_sensitive() {

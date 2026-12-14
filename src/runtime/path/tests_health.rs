@@ -2053,3 +2053,30 @@ fn tcp_peer_timing_survives_native_and_target_updates_but_not_replacement() {
         333.0
     );
 }
+
+#[test]
+fn same_instant_open_projection_and_reservation_agree_on_exact_cooldown() {
+    let now = Instant::now();
+    for terminal in [false, true] {
+        let id = crate::model::path::next_carrier_path_instance_id();
+        let mut record = ClientPathHealthRecord {
+            state: SchedulerPathState::Failed,
+            failed_until: Some(now),
+            path_instance_id: Some(id),
+            data_plane_failure_instance_id: terminal.then_some(id),
+            ..ClientPathHealthRecord::default()
+        };
+        assert!(!record.can_open_on_current_carrier(now - Duration::from_nanos(1)));
+        assert_eq!(record.can_open_on_current_carrier(now), !terminal);
+        assert_eq!(record.state, SchedulerPathState::Failed);
+        let observed = record.available_load_owner_at(now);
+        assert_eq!(
+            observed,
+            record.reserve_current_load(TrafficClass::Latency, now)
+        );
+        assert_eq!(
+            observed,
+            (!terminal).then_some(RelayPathLoadOwner::ExactInstance(id))
+        );
+    }
+}

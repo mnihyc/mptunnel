@@ -182,14 +182,10 @@ fn initial_return_tiers(
                 &mut regular
             };
             let instance = record.path_instance_id();
-            tier.ready |= instance.is_some_and(|id| record.accepts_product_commit(id));
+            tier.ready |= record.can_open_on_current_carrier(now.into_std());
             if let Some(until) = record.live_carrier_cooldown() {
-                // The load reservation applies elapsed cooldowns under
-                // this same health lock. Election only observes the due time.
                 let at = tokio::time::Instant::from_std(until);
-                if at <= now {
-                    tier.ready = true;
-                } else {
+                if at > now {
                     retry_at = Some(retry_at.unwrap_or(at).min(at));
                 }
             }
@@ -547,14 +543,7 @@ async fn open_remote_stream_in_scope(
         .with_terminal_scope(Some(terminal.clone()));
     let mut failed_ordinals = Vec::new();
     let mut last_retryable_error = None;
-    let ranked_keys = context.ordered_reliable_path_keys(lane, PATH_OPEN_SCORE_BYTES);
-    let mut opening_candidates = startup_plan.candidates().to_vec();
-    opening_candidates.sort_by_key(|candidate| {
-        ranked_keys
-            .iter()
-            .position(|key| *key == candidate.key)
-            .unwrap_or(ranked_keys.len() + usize::from(candidate.ordinal))
-    });
+    let opening_candidates = context.initial_open_order(startup_plan.candidates(), lane);
     if let Some(deadline) = deadline {
         return open_submitted_initial_candidates(
             context,

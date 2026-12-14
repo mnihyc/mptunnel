@@ -17,7 +17,7 @@ use crate::model::path::{
     CarrierPathInstanceId, RelayPathInstance, RelayPathKey, RelayPathProofEpoch,
 };
 use crate::protocol::{PathMetricDirection, PathMetrics, UnderlayProtocol};
-use crate::runtime::path::health::{ClientPathHealthRecord, RelayPathLoadOwner};
+use crate::runtime::path::health::{ClientPathHealth, ClientPathHealthRecord, RelayPathLoadOwner};
 #[cfg(test)]
 use crate::runtime::path::model::path_allows_automatic_bulk_use;
 use crate::runtime::path::model::{
@@ -35,6 +35,7 @@ use crate::runtime::path::model::{
     udp_reliable_stream_loss_reinjection_penalty_ms,
 };
 use crate::runtime::path::state::RelayPathLoadLease;
+use crate::runtime::stream::ReliableRelayReturnCandidate;
 use crate::scheduler::{self, PathSnapshot, PathState as SchedulerPathState, TrafficClass};
 use crate::transport::RateHint;
 use smallvec::SmallVec;
@@ -194,53 +195,57 @@ impl ClientPathContext {
         candidates
     }
 
-    fn sort_reliable_path_candidates(
+    fn ranked_reliable_paths(
         &self,
-        candidates: &mut [BulkPathCandidate],
+        health: &ClientPathHealth,
+        now: Instant,
         lane: TrafficClass,
         payload_bytes: usize,
-        evidence_free_startup: bool,
-    ) {
+    ) -> Vec<BulkPathCandidate> {
+        let mut tcp = health_observations(&health.tcp, now);
+        let mut udp = health_observations(&health.udp, now);
+        apply_bulk_latency_isolation(&mut tcp, lane, self.mux_limits);
+        apply_bulk_latency_isolation(&mut udp, lane, self.mux_limits);
+        let mut candidates = reliable_stream_path_candidates(
+            &self.tcp_paths,
+            &tcp,
+            &self.udp_paths,
+            &udp,
+            lane,
+            payload_bytes,
+        );
+        let evidence_free_startup = reliable_reservation_should_use_endpoint_only_startup_order(
+            &self.tcp_paths,
+            &tcp,
+            &self.udp_paths,
+            &udp,
+        );
+        let joined = |key| {
+            health
+                .path_record(key)
+                .is_some_and(|record| record.can_open_on_current_carrier(now))
+        };
         if evidence_free_startup && lane.is_latency_sensitive() {
-            for candidate in candidates
-                .iter_mut()
-                .filter(|candidate| candidate.snapshot.peer_usage.is_some())
-            {
-                // During evidence-free startup, idle TCP and active QUIC paths have asymmetric
-                // handshake rttvar/confidence even on identical-RTT links. Rank authenticated
-                // paths by measured transport SRTT plus a bulk-sharing isolation margin so
-                // interactive flows avoid active bulk queues on equal-RTT paths while still
-                // preferring a genuinely lower-RTT busy path over a much slower idle path.
-                let srtt_ms = candidate.snapshot.peer_timing().srtt_ms();
-                if srtt_ms.is_finite() && srtt_ms > 0.0 {
-                    let busy_margin_ms = if candidate.snapshot.active_flows > 0 {
-                        let base_margin = (srtt_ms * 0.5).max(15.0);
-                        let per_extra_flow = (srtt_ms * 0.25).max(2.0);
-                        base_margin + (candidate.snapshot.active_flows - 1) as f64 * per_extra_flow
-                    } else {
-                        0.0
-                    };
-                    let loss_penalty_ms = candidate.snapshot.loss_rate.clamp(0.0, 1.0) * 100.0;
-                    candidate.eta_ms = srtt_ms + busy_margin_ms + loss_penalty_ms;
-                } else if let Some(score) =
-                    scheduler::score_path(candidate.snapshot, lane, payload_bytes)
-                {
-                    candidate.eta_ms = score.eta_ms;
-                }
+            for candidate in candidates.iter_mut().filter(|c| joined(c.key)) {
+                candidate.eta_ms = scheduler::initial_open_cost_ms(candidate.snapshot, lane);
             }
         }
         candidates.sort_by(|left, right| {
+            let left_live = joined(left.key);
+            let right_live = joined(right.key);
             let common = scheduler::path_is_backup(left.snapshot)
-                .cmp(&scheduler::path_is_backup(right.snapshot));
-            let left_authenticated = left.snapshot.peer_usage.is_some();
-            let right_authenticated = right.snapshot.peer_usage.is_some();
-            if evidence_free_startup && lane.is_latency_sensitive() {
+                .cmp(&scheduler::path_is_backup(right.snapshot))
+                .then_with(|| {
+                    left.snapshot
+                        .policy
+                        .expensive
+                        .cmp(&right.snapshot.policy.expensive)
+                })
+                .then_with(|| right_live.cmp(&left_live));
+            let ranked = if evidence_free_startup {
                 common
-                    // A latency-sensitive application flow is not a carrier probe:
-                    // prefer authenticated service over an establishing path.
-                    .then_with(|| right_authenticated.cmp(&left_authenticated))
                     .then_with(|| {
-                        if left_authenticated && right_authenticated {
+                        if lane.is_latency_sensitive() && left_live && right_live {
                             left.eta_ms.total_cmp(&right.eta_ms)
                         } else {
                             std::cmp::Ordering::Equal
@@ -252,29 +257,12 @@ impl ClientPathContext {
                             .cmp(&right.snapshot.active_latency_sensitive_flows)
                     })
                     .then_with(|| left.snapshot.active_flows.cmp(&right.snapshot.active_flows))
-                    .then_with(|| self.relay_path_key_order(left.key, right.key))
-            } else if evidence_free_startup {
-                common
-                    // Prefer already-authenticated carriers over unjoined or
-                    // blackholed paths even on explicit throughput opens; when
-                    // authentication status matches, keep load and configured order.
-                    .then_with(|| right_authenticated.cmp(&left_authenticated))
-                    .then_with(|| {
-                        left.snapshot
-                            .active_latency_sensitive_flows
-                            .cmp(&right.snapshot.active_latency_sensitive_flows)
-                    })
-                    .then_with(|| left.snapshot.active_flows.cmp(&right.snapshot.active_flows))
-                    .then_with(|| self.relay_path_key_order(left.key, right.key))
             } else {
-                common
-                    // Even after another path completes proof/delivery, prefer
-                    // authenticated carriers over an establishing/blackholed path.
-                    .then_with(|| right_authenticated.cmp(&left_authenticated))
-                    .then_with(|| left.eta_ms.total_cmp(&right.eta_ms))
-                    .then_with(|| self.relay_path_key_order(left.key, right.key))
-            }
+                common.then_with(|| left.eta_ms.total_cmp(&right.eta_ms))
+            };
+            ranked.then_with(|| self.relay_path_key_order(left.key, right.key))
         });
+        candidates
     }
 
     #[cfg(test)]
@@ -410,33 +398,10 @@ impl ClientPathContext {
         payload_bytes: usize,
         excluded: &[RelayPathKey],
     ) -> Option<RelayPathLoadLease> {
-        let now = Instant::now();
         let mut health = self.state.health().lock().expect("client path health lock");
-        let mut tcp_observations = health_observations(&health.tcp, now);
-        apply_bulk_latency_isolation(&mut tcp_observations, lane, self.mux_limits);
-        let mut udp_observations = health_observations(&health.udp, now);
-        apply_bulk_latency_isolation(&mut udp_observations, lane, self.mux_limits);
-        let mut candidates = reliable_stream_path_candidates(
-            &self.tcp_paths,
-            &tcp_observations,
-            &self.udp_paths,
-            &udp_observations,
-            lane,
-            payload_bytes,
-        );
+        let now = Instant::now();
+        let mut candidates = self.ranked_reliable_paths(&health, now, lane, payload_bytes);
         candidates.retain(|candidate| !excluded.contains(&candidate.key));
-        let evidence_free_startup = reliable_reservation_should_use_endpoint_only_startup_order(
-            &self.tcp_paths,
-            &tcp_observations,
-            &self.udp_paths,
-            &udp_observations,
-        );
-        self.sort_reliable_path_candidates(
-            &mut candidates,
-            lane,
-            payload_bytes,
-            evidence_free_startup,
-        );
         #[cfg(feature = "lab-diagnostics")]
         for (rank, candidate) in candidates.iter().enumerate() {
             lab_diagnostic(
@@ -505,36 +470,74 @@ impl ClientPathContext {
         lane: TrafficClass,
         payload_bytes: usize,
     ) -> Vec<RelayPathKey> {
-        let now = Instant::now();
         let health = self.state.health().lock().expect("client path health lock");
-        let mut tcp_observations = health_observations(&health.tcp, now);
-        apply_bulk_latency_isolation(&mut tcp_observations, lane, self.mux_limits);
-        let mut udp_observations = health_observations(&health.udp, now);
-        apply_bulk_latency_isolation(&mut udp_observations, lane, self.mux_limits);
-        let mut candidates = reliable_stream_path_candidates(
-            &self.tcp_paths,
-            &tcp_observations,
-            &self.udp_paths,
-            &udp_observations,
-            lane,
-            payload_bytes,
-        );
-        let evidence_free_startup = reliable_reservation_should_use_endpoint_only_startup_order(
-            &self.tcp_paths,
-            &tcp_observations,
-            &self.udp_paths,
-            &udp_observations,
-        );
-        self.sort_reliable_path_candidates(
-            &mut candidates,
-            lane,
-            payload_bytes,
-            evidence_free_startup,
-        );
-        candidates
+        self.ranked_reliable_paths(&health, Instant::now(), lane, payload_bytes)
             .into_iter()
             .map(|candidate| candidate.key)
             .collect()
+    }
+
+    /// Initial CREATE uses every elected ordinal. Ordinary discovery can
+    /// exclude all backups while a regular carrier is still establishing.
+    /// Keep the discovery preference, then compare actual owners inside a
+    /// shared usage and cost class without changing the return plan.
+    pub(in crate::runtime) fn initial_open_order(
+        &self,
+        frozen: &[ReliableRelayReturnCandidate],
+        lane: TrafficClass,
+    ) -> Vec<ReliableRelayReturnCandidate> {
+        let health = self.state.health().lock().expect("client path health lock");
+        let now = Instant::now();
+        let ranked = self.ranked_reliable_paths(&health, now, lane, PATH_OPEN_SCORE_BYTES);
+        let mut rows = frozen
+            .iter()
+            .map(|&candidate| {
+                let key = candidate.key;
+                let record = health.path_record(key).expect("configured return slot");
+                let policy = match key.underlay {
+                    UnderlayProtocol::Tcp => self.tcp_paths[key.index].metadata.policy,
+                    UnderlayProtocol::Udp => self.udp_paths[key.index].metadata.policy,
+                };
+                let class = (
+                    policy.backup || record.peer_usage == Some(crate::protocol::PathUsage::Backup),
+                    policy.expensive,
+                );
+                let owner = record.available_load_owner_at(now).filter(|_| {
+                    candidate
+                        .path_instance_id
+                        .is_none_or(|id| record.path_instance_id() == Some(id))
+                });
+                let priority = ranked
+                    .iter()
+                    .position(|row| row.key == key)
+                    .unwrap_or(ranked.len() + usize::from(candidate.ordinal));
+                (priority, class, owner, candidate)
+            })
+            .collect::<Vec<_>>();
+        drop(health);
+        rows.sort_unstable_by_key(|row| row.0);
+        let mut order = Vec::with_capacity(frozen.len());
+        for group in rows.chunk_by(|a, b| a.1 == b.1) {
+            let mut eligible = group
+                .iter()
+                .filter(|row| matches!(row.2, Some(RelayPathLoadOwner::ExactInstance(_))))
+                .chain(
+                    group
+                        .iter()
+                        .filter(|row| row.2 == Some(RelayPathLoadOwner::ProspectiveOpen)),
+                );
+            for row in group {
+                // Ineligible slots retain their position for independent
+                // reservation checks. No scoring observation settles a slot.
+                let selected = if row.2.is_some() {
+                    eligible.next().expect("one row for each eligible ordinal")
+                } else {
+                    row
+                };
+                order.push(selected.3);
+            }
+        }
+        order
     }
 
     pub(in crate::runtime) fn ordered_tcp_reinjection_path_indices(

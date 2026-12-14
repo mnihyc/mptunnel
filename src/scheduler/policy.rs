@@ -134,6 +134,15 @@ pub(super) fn score_path(
     })
 }
 
+/// Before delivery evidence, the next operation is one authenticated peer
+/// exchange. Price the existing contention and loss in the same time units.
+/// Startup rate and variation priors do not describe an occupied writer.
+pub(super) fn initial_open_cost_ms(path: CompletionPath<'_>, lane: TrafficClass) -> f64 {
+    path.timing().srtt_ms()
+        + active_flow_penalty_ms(path, lane)
+        + adaptive_loss_reinjection_penalty_ms(path)
+}
+
 fn active_flow_penalty_ms(path: CompletionPath<'_>, lane: TrafficClass) -> f64 {
     match lane {
         TrafficClass::Throughput => {

@@ -489,12 +489,19 @@ async fn future_fallback_region_folds_models_and_preserves_expiry_service() {
             .attach_candidate(opened_test_relay_stream(f.remotes.stream_id(), 2, commands));
         consume_client_path_proof_for_test(&mut receiver);
         let target = f.remotes.paths.last().unwrap().instance();
-        seed_client_bulk_evidence_for_test(&f.context, target);
+        // The Product sample freezes its lifetime when it is recorded.
+        // Install the exact carrier and its simulated timing first. Otherwise
+        // the bootstrap lifetime can expire during the large reference scan.
+        f.context.install_relay_path_instance_for_test(target);
         {
             let mut health = f.context.health().lock().unwrap();
             health.tcp[f.owner.key.index].set_peer_timing_for_test(2_000.0, 250.0);
             health.tcp[target.key.index].set_peer_timing_for_test(10_000.0, 1_250.0);
         }
+        f.context.mark_relay_path_rate_sample(
+            target,
+            PathRateSample::new(4 * 1024 * 1024, Duration::from_millis(20)).unwrap(),
+        );
         let at = Instant::now();
         let (future, _, _, fast, canonical) = compare_discovery(&mut f, at);
         assert!(future.has_measured_target && !future.ready && !future.due_recovery_work);
@@ -506,6 +513,10 @@ async fn future_fallback_region_folds_models_and_preserves_expiry_service() {
         assert!(canonical.0 > fast.0);
         let deadline = future.next_deadline.unwrap();
         assert!(deadline > at);
+        let target_expiry = f.context.health().lock().unwrap().tcp[target.key.index]
+            .product_delivery_rate_expires_at
+            .expect("target sample owns a fixed deadline");
+        assert!(target_expiry > deadline);
         eprintln!(
             "future_fallback_cost fragments={fragments} models={} canonical_models={}",
             fast.0, canonical.0
@@ -550,6 +561,7 @@ async fn future_fallback_region_folds_models_and_preserves_expiry_service() {
             fast.0, canonical.0,
             "invalid bound keeps ordinary candidate questions"
         );
+        let before_due = f.sender.multipath.request.flights.clone();
         let (due, _, _, _, _) = compare_discovery(&mut f, deadline);
         assert!(due.ready && due.has_measured_target && due.due_recovery_work);
         assert_eq!(
@@ -557,6 +569,16 @@ async fn future_fallback_region_folds_models_and_preserves_expiry_service() {
             target
         );
         assert_eq!(due.range.unwrap().start, 0);
+        // A due repair alone grants no permission to use a stale target.
+        // Hold the original assignment and synthetic recovery time constant.
+        if fragments == 1024 {
+            f.sender.multipath.request.flights = before_due;
+            f.context.health().lock().unwrap().tcp[target.key.index]
+                .product_delivery_rate_expires_at = Some(Instant::now());
+            let (expired, _, _, _, _) = compare_discovery(&mut f, deadline);
+            assert!(expired.due_recovery_work);
+            assert!(!expired.ready && !expired.has_measured_target);
+        }
         if fragments == 4 {
             tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
             seed_client_bulk_evidence_for_test(&f.context, f.owner);

@@ -510,6 +510,7 @@ pub(super) mod tests {
     }
 
     impl HeldDatagramBackend {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         pub(in crate::runtime::path) fn available_request_slots(&self) -> usize {
             self.slots.available_permits()
         }

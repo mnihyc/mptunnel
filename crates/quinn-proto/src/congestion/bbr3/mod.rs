@@ -15057,6 +15057,41 @@ mod test {
     }
 
     #[test]
+    fn standing_queue_limits_only_the_service_credit_supported_by_low_delay_rounds() {
+        let mut config = Bbr3Config::default();
+        config.loss_compensation_floor(0.20);
+        let mut bbr = Bbr3::new(Arc::new(config), BASE_DATAGRAM_SIZE as u16);
+        let mut sample = max_bw_epoch_sample(Instant::now(), false);
+        bbr.inflight_rtt = sample.rtt;
+        let low = sample.rtt;
+        let mut round = |controller: &mut Bbr3, rtt, lost| {
+            sample.rtt = rtt;
+            sample.lost = lost;
+            sample.delivered = 100 - lost;
+            sample.last_packet.delivered = controller.next_round_delivered;
+            controller.rs = Some(sample);
+            controller.update_standing_queue_loss_floor(sample.last_packet);
+            controller.sample_explained_loss(sample)
+        };
+        // At the reference RTT the configured cap applies. During a
+        // standing queue only the independently observed fraction survives.
+        assert_eq!(round(&mut bbr, low, 5), 0.05);
+        assert_eq!(round(&mut bbr, low * 2, 25), 0.05);
+        assert_eq!(round(&mut bbr, low * 2, 1), 0.01);
+        assert_eq!(round(&mut bbr, low, 20), 0.05);
+        assert_eq!(round(&mut bbr, low, 20), 0.05);
+        assert_eq!(round(&mut bbr, low, 25), 0.20);
+        assert_eq!(round(&mut bbr, low, 0), 0.0);
+        assert_eq!(bbr.loss_compensation_floor, 0.20);
+
+        let mut raw = Bbr3::new(Arc::new(draft_bbr3_config()), BASE_DATAGRAM_SIZE as u16);
+        raw.inflight_rtt = low;
+        assert_eq!(round(&mut raw, low, 20), 0.0);
+        assert_eq!(round(&mut raw, low * 2, 20), 0.0);
+        assert!(!raw.has_low_queue_sample);
+    }
+
+    #[test]
     fn shallow_fifo_wan_500m_default_loss_profile_does_not_collapse() {
         const MSS: u64 = 1200;
         const RTT_NS: u64 = 80_000_000;

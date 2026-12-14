@@ -1934,3 +1934,127 @@ fn fixed_tcp_response_uses_exact_peer_exchange_for_recovery() {
         expires_at
     );
 }
+
+#[tokio::test]
+async fn lazy_carrier_capacity_wait_preserves_edges_before_and_after_arm() {
+    use super::LazyCarrierCapacityWait;
+    use crate::runtime::path::prepared::VersionedNotify;
+    use futures::FutureExt;
+
+    assert!(LazyCarrierCapacityWait::new().arm().is_none());
+
+    let n1 = VersionedNotify::new();
+    let n2 = VersionedNotify::new();
+    let mut lazy = LazyCarrierCapacityWait::new();
+    lazy.push_unique(n1.clone());
+    lazy.push_unique(n1.clone());
+    lazy.push_unique(n2.clone());
+    // Edge occurring between snapshot and arm must resolve immediately.
+    n1.notify_waiters();
+    let mut armed = lazy.arm().expect("non-empty lazy capacity wait");
+    assert!(armed.as_mut().now_or_never().is_some());
+
+    // Edge occurring after arm must wake the armed future.
+    let mut lazy2 = LazyCarrierCapacityWait::new();
+    lazy2.push_unique(n1.clone());
+    lazy2.push_unique(n2.clone());
+    let mut armed2 = lazy2.arm().expect("armed capacity wait");
+    assert!(armed2.as_mut().now_or_never().is_none());
+    n2.notify_waiters();
+    assert!(armed2.as_mut().now_or_never().is_some());
+}
+
+#[tokio::test]
+async fn server_stream_recv_skips_redundant_applied_ack_and_max_data_but_keeps_gaps() {
+    use super::{ReliablePathStreamInput, ResponseStreamBinding, ServerReliableStreamEvent};
+
+    let stream_id = StreamId(11);
+    let (commands, _rx) = reliable_path_command_channels(8);
+    let binding = ResponseStreamBinding::new(
+        crate::protocol::SessionId(9101),
+        UnderlayProtocol::Tcp,
+        PathId(0),
+        commands,
+        TrafficClass::Throughput,
+    );
+    let (tx, rx) = mpsc::channel(16);
+    let mut stream = ReliablePathStream {
+        stream_id,
+        max_offset: 65_536,
+        lane: TrafficClass::Throughput,
+        underlay: UnderlayProtocol::Tcp,
+        max_frame_payload_bytes: 16_384,
+        output: ReliablePathStreamOutput::Switchable(binding),
+        frames: ReliablePathStreamInput::Server {
+            events: rx,
+            pending: std::collections::VecDeque::new(),
+            applied_max_data: 0,
+            applied_cumulative_ack: 0,
+        },
+    };
+    stream.observe_applied_max_data(4096);
+    stream.observe_applied_cumulative_ack(2048);
+
+    // Redundant MAX_DATA and cumulative ACK at or below applied frontier are skipped.
+    tx.send(ServerReliableStreamEvent::Frame(Frame::StreamMaxData {
+        stream_id,
+        max_offset: 4096,
+    }))
+    .await
+    .unwrap();
+    tx.send(ServerReliableStreamEvent::Frame(Frame::StreamAck {
+        stream_id,
+        scope_start: Some(0),
+        ranges: vec![OffsetRange {
+            start: 0,
+            end: 2048,
+        }],
+    }))
+    .await
+    .unwrap();
+    // Non-redundant gap ACK and higher MAX_DATA MUST be delivered in order.
+    let gap_ack = Frame::StreamAck {
+        stream_id,
+        scope_start: Some(0),
+        ranges: vec![
+            OffsetRange {
+                start: 0,
+                end: 1024,
+            },
+            OffsetRange {
+                start: 2048,
+                end: 3072,
+            },
+        ],
+    };
+    tx.send(ServerReliableStreamEvent::Frame(gap_ack.clone()))
+        .await
+        .unwrap();
+    let higher_max = Frame::StreamMaxData {
+        stream_id,
+        max_offset: 8192,
+    };
+    tx.send(ServerReliableStreamEvent::Frame(higher_max.clone()))
+        .await
+        .unwrap();
+
+    // Non-redundant gap ACK and higher MAX_DATA MUST be delivered in order
+    // (ServerFeedbackBatch splits scoped gap ACKs into positive + scoped frames).
+    let expected_positive = Frame::StreamAck {
+        stream_id,
+        scope_start: None,
+        ranges: vec![
+            OffsetRange {
+                start: 0,
+                end: 1024,
+            },
+            OffsetRange {
+                start: 2048,
+                end: 3072,
+            },
+        ],
+    };
+    assert_eq!(stream.recv_frame().await.unwrap(), expected_positive);
+    assert_eq!(stream.recv_frame().await.unwrap(), gap_ack);
+    assert_eq!(stream.recv_frame().await.unwrap(), higher_max);
+}

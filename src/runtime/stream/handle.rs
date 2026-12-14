@@ -41,6 +41,7 @@ use crate::runtime::path::commands::{
 };
 #[cfg(test)]
 use crate::runtime::path::model::{default_path_rate_bps, default_path_srtt_ms};
+use crate::runtime::path::prepared::{VersionedNotify, await_any_notified};
 use crate::runtime::path::proof::enqueue_path_proof_frame;
 use crate::runtime::path::{CarrierNativeWindowSample, OpenedReliableCarrierStream};
 use crate::runtime::sender::ServerReinjectionOutputIdentity;
@@ -78,6 +79,8 @@ pub(in crate::runtime) enum ReliablePathStreamInput {
     Server {
         events: mpsc::Receiver<ServerReliableStreamEvent>,
         pending: VecDeque<ServerReliableStreamEvent>,
+        applied_max_data: u64,
+        applied_cumulative_ack: u64,
     },
 }
 
@@ -107,6 +110,8 @@ impl ReliablePathStreamInput {
         Self::Server {
             events,
             pending: VecDeque::new(),
+            applied_max_data: 0,
+            applied_cumulative_ack: 0,
         }
     }
 
@@ -281,7 +286,53 @@ impl ReliablePathStream {
         )
     }
 
+    pub(in crate::runtime) fn observe_applied_max_data(&mut self, max_offset: u64) {
+        if let ReliablePathStreamInput::Server {
+            applied_max_data, ..
+        } = &mut self.frames
+        {
+            *applied_max_data = (*applied_max_data).max(max_offset);
+        }
+    }
+
+    pub(in crate::runtime) fn observe_applied_cumulative_ack(&mut self, frontier: u64) {
+        if let ReliablePathStreamInput::Server {
+            applied_cumulative_ack,
+            ..
+        } = &mut self.frames
+        {
+            *applied_cumulative_ack = (*applied_cumulative_ack).max(frontier);
+        }
+    }
+
+    fn server_feedback_is_redundant(
+        stream_id: StreamId,
+        frame: &Frame,
+        applied_max_data: u64,
+        applied_cumulative_ack: u64,
+    ) -> bool {
+        match frame {
+            Frame::StreamMaxData {
+                stream_id: id,
+                max_offset,
+            } => *id == stream_id && *max_offset > 0 && *max_offset <= applied_max_data,
+            Frame::StreamAck {
+                stream_id: id,
+                scope_start: None | Some(0),
+                ranges,
+            } => {
+                *id == stream_id
+                    && ranges.len() == 1
+                    && ranges[0].start == 0
+                    && ranges[0].end > 0
+                    && ranges[0].end <= applied_cumulative_ack
+            }
+            _ => false,
+        }
+    }
+
     pub(in crate::runtime) async fn recv_frame(&mut self) -> Result<Frame, RuntimeError> {
+        let stream_id = self.stream_id;
         loop {
             match &mut self.frames {
                 ReliablePathStreamInput::Carrier(frames) => {
@@ -291,12 +342,27 @@ impl ReliablePathStream {
                         None => Err(RuntimeError::ReliablePathSessionClosed),
                     };
                 }
-                ReliablePathStreamInput::Server { events, pending } => {
+                ReliablePathStreamInput::Server {
+                    events,
+                    pending,
+                    applied_max_data,
+                    applied_cumulative_ack,
+                } => {
                     let (event, received_from_channel) = match pending.pop_front() {
                         Some(event) => (Some(event), false),
                         None => (events.recv().await, true),
                     };
                     match event {
+                        Some(ServerReliableStreamEvent::Frame(frame))
+                            if Self::server_feedback_is_redundant(
+                                stream_id,
+                                &frame,
+                                *applied_max_data,
+                                *applied_cumulative_ack,
+                            ) =>
+                        {
+                            continue;
+                        }
                         Some(ServerReliableStreamEvent::Frame(frame))
                             if received_from_channel && ServerFeedbackBatch::accepts(&frame) =>
                         {
@@ -311,7 +377,14 @@ impl ReliablePathStream {
                                     Ok(ServerReliableStreamEvent::Frame(frame))
                                         if ServerFeedbackBatch::accepts(&frame) =>
                                     {
-                                        batch.push(frame);
+                                        if !Self::server_feedback_is_redundant(
+                                            stream_id,
+                                            &frame,
+                                            *applied_max_data,
+                                            *applied_cumulative_ack,
+                                        ) {
+                                            batch.push(frame);
+                                        }
                                     }
                                     Ok(boundary) => {
                                         pending.push_back(boundary);
@@ -322,13 +395,17 @@ impl ReliablePathStream {
                                 }
                             }
                             let mut frames = batch.into_frames();
-                            let first = frames
-                                .pop_front()
-                                .expect("a feedback batch contains at least one frame");
                             while let Some(frame) = frames.pop_back() {
-                                pending.push_front(ServerReliableStreamEvent::Frame(frame));
+                                if !Self::server_feedback_is_redundant(
+                                    stream_id,
+                                    &frame,
+                                    *applied_max_data,
+                                    *applied_cumulative_ack,
+                                ) {
+                                    pending.push_front(ServerReliableStreamEvent::Frame(frame));
+                                }
                             }
-                            return Ok(first);
+                            continue;
                         }
                         Some(ServerReliableStreamEvent::Frame(frame)) => return Ok(frame),
                         Some(ServerReliableStreamEvent::FeedbackProbe {
@@ -375,9 +452,9 @@ impl ReliablePathStream {
     pub(in crate::runtime) fn ready_frame_count(&self) -> usize {
         match &self.frames {
             ReliablePathStreamInput::Carrier(frames) => frames.len(),
-            ReliablePathStreamInput::Server { events, pending } => {
-                pending.len().saturating_add(events.len())
-            }
+            ReliablePathStreamInput::Server {
+                events, pending, ..
+            } => pending.len().saturating_add(events.len()),
         }
     }
 
@@ -388,7 +465,9 @@ impl ReliablePathStream {
     pub(in crate::runtime) fn try_recv_frame(&mut self) -> Option<Result<Frame, RuntimeError>> {
         match &mut self.frames {
             ReliablePathStreamInput::Carrier(frames) => frames.try_recv().ok(),
-            ReliablePathStreamInput::Server { events, pending } => {
+            ReliablePathStreamInput::Server {
+                events, pending, ..
+            } => {
                 if matches!(
                     pending.front(),
                     Some(
@@ -623,12 +702,12 @@ impl ReliablePathStream {
         }
     }
 
-    pub(in crate::runtime) fn pending_max_data_capacity_notifies(&self) -> Vec<Arc<Notify>> {
-        match &self.output {
-            ReliablePathStreamOutput::Switchable(binding) => {
-                binding.pending_max_data_capacity_notifies()
-            }
-            ReliablePathStreamOutput::Fixed(_) => Vec::new(),
+    pub(in crate::runtime) fn push_pending_max_data_capacity_versioned_notifies(
+        &self,
+        wait: &mut LazyCarrierCapacityWait,
+    ) {
+        if let ReliablePathStreamOutput::Switchable(binding) = &self.output {
+            binding.push_pending_max_data_capacity_versioned_notifies(wait);
         }
     }
 
@@ -641,14 +720,12 @@ impl ReliablePathStream {
         }
     }
 
-    pub(in crate::runtime) fn pending_request_requalification_ack_capacity_notifies(
+    pub(in crate::runtime) fn push_pending_request_requalification_ack_capacity_versioned_notifies(
         &self,
-    ) -> Vec<Arc<Notify>> {
-        match &self.output {
-            ReliablePathStreamOutput::Switchable(binding) => {
-                binding.pending_request_requalification_ack_capacity_notifies()
-            }
-            ReliablePathStreamOutput::Fixed(_) => Vec::new(),
+        wait: &mut LazyCarrierCapacityWait,
+    ) {
+        if let ReliablePathStreamOutput::Switchable(binding) = &self.output {
+            binding.push_pending_request_requalification_ack_capacity_versioned_notifies(wait);
         }
     }
 
@@ -663,6 +740,16 @@ impl ReliablePathStream {
         }
     }
 
+    pub(in crate::runtime) fn push_response_recovery_capacity_versioned_notifies(
+        &self,
+        wait: &mut LazyCarrierCapacityWait,
+    ) {
+        if let ReliablePathStreamOutput::Switchable(binding) = &self.output {
+            binding.push_response_recovery_capacity_versioned_notifies(wait);
+        }
+    }
+
+    #[cfg(test)]
     pub(in crate::runtime) fn response_recovery_capacity_notifies(&self) -> Vec<Arc<Notify>> {
         match &self.output {
             ReliablePathStreamOutput::Switchable(binding) => {
@@ -1009,6 +1096,13 @@ impl ReliablePathStreamHandle {
     ) -> bool {
         self.output
             .can_enqueue_lane_now(reliable_work_lane_to_carrier_lane(work_lane, relay_lane))
+    }
+
+    pub(in crate::runtime) fn push_capacity_versioned_notifies(
+        &self,
+        wait: &mut LazyCarrierCapacityWait,
+    ) {
+        self.output.push_capacity_versioned_notifies(wait);
     }
 
     pub(in crate::runtime) fn capacity_notifies(&self) -> Vec<Arc<Notify>> {
@@ -1972,6 +2066,19 @@ impl ReliablePathStreamOutput {
         }
     }
 
+    pub(in crate::runtime) fn push_capacity_versioned_notifies(
+        &self,
+        wait: &mut LazyCarrierCapacityWait,
+    ) {
+        match self {
+            Self::Fixed(fixed) if !fixed.commands().is_closed() => {
+                wait.push_unique(fixed.commands().capacity_versioned_notify());
+            }
+            Self::Fixed(_) => {}
+            Self::Switchable(binding) => binding.push_capacity_versioned_notifies(wait),
+        }
+    }
+
     pub(in crate::runtime) fn capacity_notifies(&self) -> Vec<Arc<Notify>> {
         match self {
             Self::Fixed(fixed) if !fixed.commands().is_closed() => {
@@ -2451,6 +2558,57 @@ impl<T> RequalificationAttempt<T> {
         Some(Box::pin(async move {
             let _ = futures::future::select_all(waits).await;
         }))
+    }
+}
+
+/// Zero-allocation snapshot of carrier capacity `VersionedNotify` generations.
+///
+/// Captures generations BEFORE checking capacity so `arm()` can construct
+/// `OwnedNotified` waiters ONLY when capacity was actually exhausted, with zero
+/// lost-wake window (rechecking generations before and after enabling waiters).
+pub(in crate::runtime) struct LazyCarrierCapacityWait {
+    entries: SmallVec<[(VersionedNotify, u64); 12]>,
+}
+
+impl LazyCarrierCapacityWait {
+    pub(in crate::runtime) fn new() -> Self {
+        Self {
+            entries: SmallVec::new(),
+        }
+    }
+
+    pub(in crate::runtime) fn push_unique(&mut self, notify: VersionedNotify) {
+        if self.entries.iter().any(|(cur, _)| cur.ptr_eq(&notify)) {
+            return;
+        }
+        let gen0 = notify.generation();
+        self.entries.push((notify, gen0));
+    }
+
+    pub(in crate::runtime) fn arm(self) -> Option<ArmedCarrierCapacityWait> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        if self
+            .entries
+            .iter()
+            .any(|(notify, gen0)| notify.generation() != *gen0)
+        {
+            return Some(Box::pin(std::future::ready(())));
+        }
+        let mut waits =
+            SmallVec::<[Pin<Box<tokio::sync::futures::OwnedNotified>>; 4]>::with_capacity(
+                self.entries.len(),
+            );
+        for (notify, gen0) in &self.entries {
+            let mut wait = Box::pin(notify.notified_owned());
+            wait.as_mut().enable();
+            if notify.generation() != *gen0 {
+                return Some(Box::pin(std::future::ready(())));
+            }
+            waits.push(wait);
+        }
+        Some(Box::pin(await_any_notified(waits)))
     }
 }
 

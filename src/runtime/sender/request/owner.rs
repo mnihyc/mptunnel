@@ -131,6 +131,7 @@ impl Drop for RequestProductActorLifetime {
         state.prepared.published_membership = None;
         state.prepared.registrations.clear();
         state.prepared.work_changed.notify_waiters();
+        state.prepared.actor_changed.notify_waiters();
     }
 }
 

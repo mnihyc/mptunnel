@@ -406,11 +406,18 @@ impl TcpMetricPublisher {
         observation.timing_epoch = observation
             .srtt_us()
             .and_then(|_| self.timing_epochs.issue());
-        let interval = observation
-            .srtt_us()
-            .map(|srtt_us| Duration::from_micros(u64::from(srtt_us.max(1))) / 2)
-            .unwrap_or(TCP_METRIC_MAX_INTERVAL)
-            .clamp(TCP_METRIC_MIN_INTERVAL, TCP_METRIC_MAX_INTERVAL);
+        let outbound_active = observation.newly_acked_bytes().unwrap_or(0) > 0
+            || observation.bytes_in_flight().unwrap_or(0) > 0
+            || observation.queue_bytes().unwrap_or(0) > 0;
+        let interval = if outbound_active {
+            observation
+                .srtt_us()
+                .map(|srtt_us| Duration::from_micros(u64::from(srtt_us.max(1))) / 2)
+                .unwrap_or(TCP_METRIC_MAX_INTERVAL)
+                .clamp(TCP_METRIC_MIN_INTERVAL, TCP_METRIC_MAX_INTERVAL)
+        } else {
+            TCP_METRIC_MAX_INTERVAL
+        };
         self.next_sample_at = now.checked_add(interval).unwrap_or(now);
         Some(observation)
     }

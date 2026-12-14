@@ -19,8 +19,9 @@ use super::evidence::{
 };
 use crate::model::capacity::{
     PATH_OPEN_SCORE_BYTES, RELIABLE_INITIAL_WINDOW_PACKETS, ReliableOriginalDataOutput,
-    ReliableStreamSourceAdmission, reliable_product_feedback_window_bytes,
-    reliable_stream_source_admission, reliable_stream_source_path,
+    ReliableStreamSourceAdmission, reliable_bulk_product_windows,
+    reliable_product_feedback_window_bytes, reliable_stream_source_admission,
+    reliable_stream_source_path,
 };
 use crate::model::carrier_rate_authority::CarrierRateAuthorityBasis;
 use crate::model::path::CarrierPathKey;
@@ -33,8 +34,6 @@ use crate::runtime::path::model::{default_path_srtt_ms, startup_rate_prediction_
 use crate::runtime::sender::ServerReinjectionOutputIdentity;
 use crate::scheduler::{PathRateScope, PathSnapshot, TrafficClass};
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use tokio::sync::Notify;
@@ -65,6 +64,40 @@ impl ResponseStreamBinding {
         outputs.best_live_path_snapshot(lane, payload_bytes, self.mux_limits)
     }
 
+    pub(in crate::runtime::stream) fn push_capacity_versioned_notifies(
+        &self,
+        wait: &mut crate::runtime::stream::LazyCarrierCapacityWait,
+    ) {
+        for entry in &self
+            .outputs
+            .lock()
+            .expect("server reliable stream binding lock")
+            .entries
+        {
+            if !entry.commands.is_closed() {
+                wait.push_unique(entry.commands.capacity_versioned_notify());
+            }
+        }
+    }
+
+    pub(in crate::runtime::stream) fn push_response_recovery_capacity_versioned_notifies(
+        &self,
+        wait: &mut crate::runtime::stream::LazyCarrierCapacityWait,
+    ) {
+        for entry in &self
+            .outputs
+            .lock()
+            .expect("server reliable stream binding lock")
+            .entries
+        {
+            if !entry.qualification.stale_for_original_data()
+                && !entry.commands.reinjection_frame_queue_is_closed()
+            {
+                wait.push_unique(entry.commands.capacity_versioned_notify());
+            }
+        }
+    }
+
     pub(in crate::runtime::stream) fn capacity_notifies(&self) -> Vec<Arc<Notify>> {
         self.outputs
             .lock()
@@ -76,6 +109,7 @@ impl ResponseStreamBinding {
             .collect()
     }
 
+    #[cfg(test)]
     pub(in crate::runtime::stream) fn response_recovery_capacity_notifies(
         &self,
     ) -> Vec<Arc<Notify>> {
@@ -94,7 +128,42 @@ impl ResponseStreamBinding {
 
     #[cfg(test)]
     pub(in crate::runtime) fn response_model_generation(&self) -> u64 {
-        self.response_model_generation.load(Ordering::Acquire)
+        self.response_model_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(in crate::runtime) fn evidence_generation(&self) -> u64 {
+        self.evidence_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(in crate::runtime) fn request_feedback_ingress_instance(&self) -> u64 {
+        self.request_feedback_cache_instance
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Coherent stamp of `(evidence_generation, product_admission_active_mask)`
+    /// for short-lived relay-loop advisory snapshot caches. Any carrier drain,
+    /// close, metric update, staleness change, or qualification transition
+    /// invalidates the stamp immediately.
+    pub(in crate::runtime) fn admission_state_stamp(&self) -> Option<(u64, u64)> {
+        let outputs = self
+            .outputs
+            .lock()
+            .expect("server reliable stream binding lock");
+        if outputs.entries.len() > 64 {
+            return None;
+        }
+        let mut mask = 0u64;
+        for (idx, entry) in outputs.entries.iter().enumerate() {
+            if entry.commands.product_admission_active() {
+                mask |= 1u64 << idx;
+            }
+        }
+        let evidence_gen = self
+            .evidence_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        Some((evidence_gen, mask))
     }
 
     pub(in crate::runtime) fn response_output_snapshot(
@@ -123,28 +192,27 @@ impl ResponseStreamBinding {
             .expect("server reliable stream request feedback ingress lock");
         let now = Instant::now();
 
-        let targets = outputs
-            .entries
-            .iter()
-            .filter(|entry| !entry.commands.is_closed())
-            .map(|entry| {
-                let snapshot = server_bulk_output_snapshot_at(
-                    entry,
-                    outputs.data_level_queue_bytes,
-                    lane,
-                    self.mux_limits,
-                    now,
-                );
-                server_sender_path_target_at(
-                    entry,
-                    snapshot,
-                    lane,
-                    self.mux_limits,
-                    request_feedback_ingress,
-                    now,
-                )
-            })
-            .collect();
+        let mut targets = Vec::with_capacity(outputs.entries.len());
+        for entry in &outputs.entries {
+            if entry.commands.is_closed() {
+                continue;
+            }
+            let snapshot = server_bulk_output_snapshot_at(
+                entry,
+                outputs.data_level_queue_bytes,
+                lane,
+                self.mux_limits,
+                now,
+            );
+            targets.push(server_sender_path_target_at(
+                entry,
+                snapshot,
+                lane,
+                self.mux_limits,
+                request_feedback_ingress,
+                now,
+            ));
+        }
         drop(outputs);
         targets
     }
@@ -393,9 +461,13 @@ pub(super) fn server_bulk_output_snapshot_at(
             .flatten();
     // Startup configuration is a prior, not measured carrier capacity. Only
     // ACK-derived evidence may turn local metrics into a scheduling rate.
-    let diagnostic_local_rate = local_metrics
-        .filter(|metrics| server_path_metrics_has_bulk_rate_evidence_at(*metrics, now))
-        .map(server_path_metrics_estimate_rate_bps);
+    let local_has_bulk_rate = local_metrics
+        .is_some_and(|metrics| server_path_metrics_has_bulk_rate_evidence_at(metrics, now));
+    let diagnostic_local_rate = if local_has_bulk_rate {
+        local_metrics.map(server_path_metrics_estimate_rate_bps)
+    } else {
+        None
+    };
     // TCP has no named NativeMode adapter. Its kernel telemetry remains
     // writer-shape diagnostics. Legacy non-Native UDP retains its qualified
     // local transport sample as the scalar compatibility baseline.
@@ -405,20 +477,27 @@ pub(super) fn server_bulk_output_snapshot_at(
     // A partial native ACK epoch may expose current send intent before it has
     // covered the frozen delivery window. Preserve that value as pacing shape,
     // but never project it into achieved completion service below.
-    let native_startup_pacing_rate = local_metrics
-        .filter(|metrics| !server_path_metrics_has_bulk_rate_evidence_at(*metrics, now))
-        .filter(|metrics| {
-            !server_path_metrics_has_qualified_delivery_history(*metrics)
-                || server_path_metrics_rate_evidence_is_fresh_at(*metrics, now)
-        })
-        .filter(|metrics| {
-            metrics
+    let native_pacing_rate = local_metrics.and_then(|metrics| {
+        if local_has_bulk_rate {
+            let rate = metrics.carrier_delivery_rate_sample.map_or_else(
+                || {
+                    if metrics.metrics.pacing_rate_observed {
+                        metrics.metrics.pacing_rate_bps
+                    } else {
+                        metrics.metrics.delivery_rate_bps
+                    }
+                },
+                |sample| sample.pacing_rate_bps.unwrap_or(sample.delivery_rate_bps),
+            );
+            Some(rate.max(1) as f64)
+        } else if (!server_path_metrics_has_qualified_delivery_history(metrics)
+            || server_path_metrics_rate_evidence_is_fresh_at(metrics, now))
+            && metrics
                 .metrics
                 .inflight_limit_bytes
                 .max(metrics.metrics.inflight_hi_bytes)
                 > 0
-        })
-        .and_then(|metrics| {
+        {
             metrics.carrier_delivery_rate_sample.map_or_else(
                 || {
                     metrics
@@ -432,24 +511,10 @@ pub(super) fn server_bulk_output_snapshot_at(
                         .map(|pacing_rate_bps| pacing_rate_bps.max(1) as f64)
                 },
             )
-        });
-    let native_pacing_rate = diagnostic_local_rate
-        .and_then(|_| {
-            local_metrics.and_then(|metrics| {
-                metrics.carrier_delivery_rate_sample.map_or_else(
-                    || {
-                        Some(if metrics.metrics.pacing_rate_observed {
-                            metrics.metrics.pacing_rate_bps
-                        } else {
-                            metrics.metrics.delivery_rate_bps
-                        })
-                    },
-                    |sample| Some(sample.pacing_rate_bps.unwrap_or(sample.delivery_rate_bps)),
-                )
-            })
-        })
-        .map(|rate| rate.max(1) as f64)
-        .or(native_startup_pacing_rate);
+        } else {
+            None
+        }
+    });
     let legacy_peer_rate = (entry.key.underlay != crate::protocol::UnderlayProtocol::Tcp)
         .then(|| {
             peer_hint
@@ -582,12 +647,8 @@ pub(super) fn server_bulk_output_snapshot_at(
     snapshot.confidence = server_output_confidence_at(entry, now);
     // This scalar is `P`: total unique Product exposure released only by MPP
     // DataACK. Native TCP/QUIC admission remains writer/backpressure-owned.
-    snapshot.data_level_limit_bytes = u64::try_from(reliable_product_feedback_window_bytes(
-        Some(snapshot),
-        lane,
-        mux_limits,
-    ))
-    .unwrap_or(u64::MAX);
+    snapshot.data_level_limit_bytes =
+        reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes;
     snapshot
 }
 

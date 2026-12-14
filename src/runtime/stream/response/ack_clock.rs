@@ -12,6 +12,7 @@ use crate::model::path::CarrierPathKey;
 use crate::model::timing::transport_rate_sample_freshness_horizon;
 use crate::protocol::UnderlayProtocol;
 use crate::runtime::path::model::default_path_srtt_ms;
+#[cfg(test)]
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -185,7 +186,7 @@ fn install_response_product_rate_epoch(
 /// Applies exact Data ACK samples while the caller holds the output lock.
 pub(super) fn apply_response_ack_clock_release_samples(
     outputs: &mut ResponseStreamOutputs,
-    path_samples: HashMap<(CarrierPathKey, u64), (u64, u64, Instant, Instant)>,
+    path_samples: impl IntoIterator<Item = ((CarrierPathKey, u64), (u64, u64, Instant, Instant))>,
     now: Instant,
 ) {
     for ((key, output_incarnation), (bytes, _, first_sent_at, last_sent_at)) in path_samples {

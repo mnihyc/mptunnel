@@ -249,6 +249,7 @@ impl ResponseStreamBinding {
         if changed {
             self.response_model_generation
                 .fetch_add(1, Ordering::AcqRel);
+            self.evidence_generation.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -302,6 +303,7 @@ impl ResponseStreamBinding {
         entry.srtt_ms = Some(srtt_ms.max(1.0));
         self.response_model_generation
             .fetch_add(1, Ordering::AcqRel);
+        self.evidence_generation.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Installs fresh historical completion evidence while deliberately
@@ -330,6 +332,7 @@ impl ResponseStreamBinding {
             .max(reliable_path_startup_sample_limit_bytes(self.mux_limits));
         self.response_model_generation
             .fetch_add(1, Ordering::AcqRel);
+        self.evidence_generation.fetch_add(1, Ordering::AcqRel);
     }
 
     #[cfg(test)]
@@ -392,6 +395,7 @@ impl ResponseStreamBinding {
         entry.native_scheduling_shape = Some(shape);
         self.response_model_generation
             .fetch_add(1, Ordering::AcqRel);
+        self.evidence_generation.fetch_add(1, Ordering::AcqRel);
         drop(outputs);
         self.notify_update();
         true
@@ -480,6 +484,7 @@ impl ResponseStreamBinding {
         if changed {
             self.response_model_generation
                 .fetch_add(1, Ordering::AcqRel);
+            self.evidence_generation.fetch_add(1, Ordering::AcqRel);
         }
         drop(outputs);
         if changed && notify {
@@ -536,8 +541,8 @@ pub(in crate::runtime::stream) fn server_path_metrics_entries_scheduling_equival
 ) -> bool {
     if previous.source != replacement.source
         || previous.native_drain_observed != replacement.native_drain_observed
-        || previous.carrier_delivery_rate_sample != replacement.carrier_delivery_rate_sample
         || previous.carrier_native_window_sample != replacement.carrier_native_window_sample
+        || previous.carrier_delivery_rate_sample != replacement.carrier_delivery_rate_sample
         || !server_path_metrics_scheduling_equivalent(previous.metrics, replacement.metrics)
     {
         return false;

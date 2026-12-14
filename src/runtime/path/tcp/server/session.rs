@@ -1145,6 +1145,7 @@ impl ServerTcpPathSession {
                         PreparedOriginalClaim::Claimed {
                             frame,
                             source_backlogged,
+                            requeue_needed,
                         } => {
                             self.evidence
                                 .peer_service
@@ -1164,7 +1165,11 @@ impl ServerTcpPathSession {
                                 sent_items = sent_items.saturating_add(1);
                             }
                             self.writer.stage_transaction_frame(frame)?;
-                            work.requeue();
+                            if requeue_needed {
+                                work.requeue();
+                            } else {
+                                drop(work);
+                            }
                             if matches!(
                                 self.commit_transaction_respecting_deferred_input(
                                     &mut writer_pending_bytes

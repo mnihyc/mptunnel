@@ -42,7 +42,7 @@ use crate::model::work::{
 use crate::mux::MuxLimits;
 use crate::mux::stream::ReliableSendStream;
 use crate::performance::MppPerformanceConfig;
-use crate::protocol::frame::{offset_ranges_not_covered, reliable_stream_frame_accounted_bytes};
+use crate::protocol::frame::reliable_stream_frame_accounted_bytes;
 #[cfg(feature = "lab-diagnostics")]
 use crate::protocol::frame::{reliable_path_frame_pacing_bytes, reliable_stream_frame_extent};
 use crate::protocol::{Frame, OffsetRange, SessionId, StreamId};
@@ -315,6 +315,140 @@ fn reported_head_window(
 }
 
 impl ServerResponseSenderService {
+    /// Single-owner fast check for steady-state quiet TCP Throughput recovery
+    /// wakes, avoiding an N-path `observe_prepared_recovery` snapshot fan-out
+    /// when the headmost retained flight is unmature and has no ACK gap.
+    /// Returns `None` whenever canonical N-path discovery is needed.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn fast_unmature_tcp_recovery_check(
+        &self,
+        binding: &ResponseStreamBinding,
+        send_stream: &ReliableSendStream,
+        authoritative_ack: &AuthoritativeStreamAckSnapshot,
+        lane: TrafficClass,
+        observed_at: Instant,
+    ) -> Option<ResponsePreparedRecoveryObservation> {
+        let mux_limits = binding.mux_limits();
+        if !self.is_empty()
+            || !authoritative_ack.gaps().is_empty()
+            || send_stream.next_offset() == send_stream.peer_max_offset()
+            || send_stream.reinjection_bytes() == 0
+            || mux_limits.max_repair_bytes == 0
+            || mux_limits.max_path_flight_bytes == 0
+        {
+            return None;
+        }
+        let scope = OffsetRange {
+            start: send_stream.data_ack_frontier(),
+            end: send_stream.next_offset(),
+        };
+        let first_retained = send_stream.first_retained_range_in_scope(scope)?;
+        let copy_work = binding.observe_prepared_copy_work(observed_at, false);
+        let covered = copy_work.covered.as_slice();
+        let mut next_deadline = copy_work.next_deadline;
+        let Some(mut range) = send_stream.first_retained_range_not_covered(scope, covered) else {
+            return Some(ResponsePreparedRecoveryObservation {
+                candidate: None,
+                next_deadline,
+                refusal: ResponseRefusal::covered(
+                    send_stream,
+                    copy_work.recovery_revision,
+                    lane,
+                    first_retained.start,
+                    next_deadline,
+                    observed_at,
+                ),
+            });
+        };
+        if lane != TrafficClass::Throughput {
+            return None;
+        }
+        if flight_interval_bytes(range.start, range.end)
+            > crate::model::capacity::PATH_OPEN_SCORE_BYTES
+        {
+            return None;
+        }
+        let mut cached_owner: Option<(
+            ServerReinjectionOutputIdentity,
+            crate::scheduler::PathSnapshot,
+        )> = None;
+        loop {
+            let frontier = binding.live_owner_uniform_frontier(range)?;
+            if frontier.owners.len() != 1 {
+                return None;
+            }
+            let owner = frontier.owners[0];
+            if owner.key.underlay != crate::protocol::UnderlayProtocol::Tcp {
+                return None;
+            }
+            let owner_snapshot = match cached_owner {
+                Some((id, snap)) if id == owner => snap,
+                _ => {
+                    let snap = binding.response_output_snapshot(owner, lane)?;
+                    cached_owner = Some((owner, snap));
+                    snap
+                }
+            };
+            let scored = frontier.range;
+            let (timing, boundary, custody_mark) =
+                binding.observe_prepared_recovery_clock(scored, |identity| {
+                    if identity == owner {
+                        Some(owner_snapshot)
+                    } else {
+                        binding.response_output_snapshot(identity, lane)
+                    }
+                })?;
+            let owner_custody = custody_mark.and_then(|mark| {
+                binding.output_carrier_custody(owner, mark)?.project(
+                    timing.assignment_at,
+                    mark.fifo_end,
+                    reliable_data_retransmission_interval(
+                        Some(owner.key.underlay),
+                        Some(owner_snapshot),
+                    ),
+                    observed_at,
+                )
+            });
+            let effective_custody = owner_custody.filter(|custody| {
+                ordered_custody_bulk_regime(lane, self.data_bytes())
+                    || !matches!(custody, OrderedCarrierCustody::Progressing { .. })
+            });
+            let fast_deadline = match effective_custody {
+                None | Some(OrderedCarrierCustody::Stalled) => Some(timing.fallback_at),
+                Some(OrderedCarrierCustody::Delivered) => Some(
+                    timing
+                        .fallback_at
+                        .checked_add(
+                            timing
+                                .fallback_at
+                                .saturating_duration_since(timing.assignment_at),
+                        )
+                        .unwrap_or(timing.fallback_at),
+                ),
+                Some(OrderedCarrierCustody::Progressing { .. }) => None,
+            }?;
+            if fast_deadline <= observed_at {
+                return None;
+            }
+            next_deadline = Some(next_deadline.map_or(fast_deadline, |old| old.min(fast_deadline)));
+            if boundary < scored.end {
+                range.end = boundary;
+                continue;
+            }
+            return Some(ResponsePreparedRecoveryObservation {
+                candidate: None,
+                next_deadline,
+                refusal: ResponseRefusal::temporal_hint(
+                    send_stream,
+                    binding,
+                    lane,
+                    next_deadline,
+                    observed_at,
+                ),
+            });
+        }
+    }
+
     /// First offer a matured, covered contiguous frontier to a vacant target
     /// when credit is exhausted or an applied receiver report proves that head
     /// missing. Otherwise preserve the ordinary accepted-coverage pipeline.
@@ -329,16 +463,17 @@ impl ServerResponseSenderService {
         ready: &[ResponseAcquisitionOutputId],
         observed_at: Instant,
     ) -> ResponsePreparedRecoveryObservation {
-        let retained = send_stream.retained_ranges_in_scope(OffsetRange {
+        let scope = OffsetRange {
             start: send_stream.data_ack_frontier(),
             end: send_stream.next_offset(),
-        });
+        };
+        let first_retained = send_stream.first_retained_range_in_scope(scope);
         // The selection-quantum fold below is empty without a ready target,
         // and no recovery range exists when retained is empty. In either case
         // debt cannot reach an admission decision. Keep the same coherent
         // suppression/deadline observation for the remaining wake behavior.
         let copy_work = binding
-            .observe_prepared_copy_work(observed_at, !retained.is_empty() && !ready.is_empty());
+            .observe_prepared_copy_work(observed_at, first_retained.is_some() && !ready.is_empty());
         let covered = &copy_work.covered;
         let mut next_deadline = copy_work.next_deadline;
         // Both the exceptional frontier attempt and the ordinary fallback are
@@ -348,7 +483,7 @@ impl ServerResponseSenderService {
         let mut exceptional_attempted = false;
         if (send_stream.next_offset() == send_stream.peer_max_offset()
             || authoritative_ack.reports_frontier(send_stream))
-            && let Some(range) = retained.first().copied()
+            && let Some(range) = first_retained
             && range.start == send_stream.data_ack_frontier()
             && covered
                 .iter()
@@ -374,15 +509,12 @@ impl ServerResponseSenderService {
             }
             next_deadline = exceptional.next_deadline;
         }
-        let Some(range) = offset_ranges_not_covered(&retained, covered)
-            .first()
-            .copied()
-        else {
+        let Some(range) = send_stream.first_retained_range_not_covered(scope, covered) else {
             return ResponsePreparedRecoveryObservation {
                 candidate: None,
                 next_deadline,
                 refusal: if !exceptional_attempted && self.is_empty() {
-                    retained.first().and_then(|head| {
+                    first_retained.and_then(|head| {
                         ResponseRefusal::covered(
                             send_stream,
                             copy_work.recovery_revision,
@@ -454,22 +586,25 @@ impl ServerResponseSenderService {
         {
             range.end = range.end.min(gap.end);
         }
-        let selection_quantum = targets
-            .iter()
-            .filter(|target| ready.contains(&ResponseAcquisitionOutputId::from(*target)))
-            .map(|target| {
-                adaptive_reliable_relay_reinjection_bytes(
-                    Some(response_completion_snapshot(target)),
-                    lane,
-                    mux_limits,
-                )
-            })
-            .max()
-            .unwrap_or(0);
+        let range_bytes = flight_interval_bytes(range.start, range.end);
+        let mut selection_quantum = 0usize;
+        for target in targets {
+            if !ready.contains(&ResponseAcquisitionOutputId::from(target)) {
+                continue;
+            }
+            selection_quantum = selection_quantum.max(adaptive_reliable_relay_reinjection_bytes(
+                Some(response_completion_snapshot(target)),
+                lane,
+                mux_limits,
+            ));
+            if selection_quantum >= range_bytes {
+                break;
+            }
+        }
         let selection_quantum = reliable_live_frontier_reinjection_limit_bytes(
             selection_quantum,
             selection_quantum,
-            flight_interval_bytes(range.start, range.end),
+            range_bytes,
             send_stream.reinjection_bytes(),
             mux_limits,
         );
@@ -487,10 +622,6 @@ impl ServerResponseSenderService {
                 return result;
             }
             let scored = frontier.range;
-            let Some(frames) = exact_contiguous_retransmission_frames(send_stream, scored) else {
-                return result;
-            };
-            let preview = &frames[0];
             let proven = authoritative_ack
                 .gaps()
                 .iter()
@@ -514,6 +645,85 @@ impl ServerResponseSenderService {
             else {
                 return result;
             };
+            // The ordered owner's custody says whether in-transit bytes need
+            // repair; a later ACK behind a progressing FIFO is reordering.
+            // In the bulk regime a copy displaces this stream's own fresh
+            // data, so progressing custody is the authority. A short or
+            // completing transfer keeps the time-threshold race unless the
+            // owner has delivered or stalled. Credit-frontier repair keeps
+            // its own fallback authority.
+            let owner_custody = custody_mark.filter(|_| !credit_frontier).and_then(|mark| {
+                binding.output_carrier_custody(owner, mark)?.project(
+                    timing.assignment_at,
+                    mark.fifo_end,
+                    reliable_data_retransmission_interval(Some(owner.key.underlay), owner_snapshot),
+                    observed_at,
+                )
+            });
+            let effective_custody = owner_custody.filter(|custody| {
+                ordered_custody_bulk_regime(lane, self.data_bytes())
+                    || !matches!(custody, OrderedCarrierCustody::Progressing { .. })
+            });
+            // Fast path for steady-state bulk without an ACK gap or
+            // progressing custody: deadline depends solely on `timing` (and
+            // delivered/stalled custody), so return before extracting frames
+            // or scoring all alternates.
+            let fast_deadline = if !proven && !credit_frontier && lane == TrafficClass::Throughput {
+                match effective_custody {
+                    None | Some(OrderedCarrierCustody::Stalled) => Some(timing.fallback_at),
+                    Some(OrderedCarrierCustody::Delivered) => Some(
+                        timing
+                            .fallback_at
+                            .checked_add(
+                                timing
+                                    .fallback_at
+                                    .saturating_duration_since(timing.assignment_at),
+                            )
+                            .unwrap_or(timing.fallback_at),
+                    ),
+                    // For Progressing custody with !proven, `custody_deadline`
+                    // is always >= `timing.fallback_at.min(lapses_at)` for any
+                    // alternate completion. When source bytes are present (no
+                    // refusal proof is built), check that lower bound before
+                    // extracting frames or scoring all alternates.
+                    Some(OrderedCarrierCustody::Progressing { lapses_at, .. })
+                        if self.data_bytes() > 0 =>
+                    {
+                        Some(timing.fallback_at.min(lapses_at))
+                    }
+                    Some(OrderedCarrierCustody::Progressing { .. }) => None,
+                }
+            } else {
+                None
+            };
+            if let Some(deadline) = fast_deadline.filter(|&deadline| deadline > observed_at) {
+                result.next_deadline = Some(
+                    result
+                        .next_deadline
+                        .map_or(deadline, |old| old.min(deadline)),
+                );
+                if boundary < scored.end {
+                    range.end = boundary;
+                    continue;
+                }
+                if owner.key.underlay == crate::protocol::UnderlayProtocol::Tcp
+                    && self.is_empty()
+                    && authoritative_ack.gap_at(range.start).is_none()
+                {
+                    result.refusal = ResponseRefusal::temporal_hint(
+                        send_stream,
+                        binding,
+                        lane,
+                        result.next_deadline,
+                        observed_at,
+                    );
+                }
+                return result;
+            }
+            let Some(frames) = exact_contiguous_retransmission_frames(send_stream, scored) else {
+                return result;
+            };
+            let preview = &frames[0];
             let owner_completion = owner_snapshot
                 .and_then(|snapshot| scheduler::score_path(snapshot, lane, 0))
                 .filter(|score| score.eta_ms.is_finite())
@@ -594,25 +804,7 @@ impl ServerResponseSenderService {
             let scored_bytes = flight_interval_bytes(scored.start, scored.end);
             let completion =
                 target.and_then(|target| repair_completion(target, lane, scored_bytes));
-            // The ordered owner's custody says whether in-transit bytes need
-            // repair; a later ACK behind a progressing FIFO is reordering.
-            // In the bulk regime a copy displaces this stream's own fresh
-            // data, so progressing custody is the authority. A short or
-            // completing transfer keeps the time-threshold race unless the
-            // owner has delivered or stalled. Credit-frontier repair keeps
-            // its own fallback authority.
-            let owner_custody = custody_mark.filter(|_| !credit_frontier).and_then(|mark| {
-                binding.output_carrier_custody(owner, mark)?.project(
-                    timing.assignment_at,
-                    mark.fifo_end,
-                    reliable_data_retransmission_interval(Some(owner.key.underlay), owner_snapshot),
-                    observed_at,
-                )
-            });
-            let deadline = match owner_custody.filter(|custody| {
-                ordered_custody_bulk_regime(lane, self.data_bytes())
-                    || !matches!(custody, OrderedCarrierCustody::Progressing { .. })
-            }) {
+            let deadline = match effective_custody {
                 Some(custody) => {
                     // An ordered alternate queues the copy behind its own FIFO,
                     // as an exact owner's projection does: compare like with

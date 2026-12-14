@@ -147,6 +147,7 @@ pub(in crate::runtime::path::tcp) async fn handle_connected_client_tcp_command_r
                     PreparedOriginalClaim::Claimed {
                         frame,
                         source_backlogged,
+                        requeue_needed: _,
                     } => {
                         connection
                             .peer_service

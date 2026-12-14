@@ -100,8 +100,11 @@ impl Drop for ResponseProductActorLifetime {
         let mut state = self.0.lock();
         state.prepared.claims_active = false;
         state.prepared.published_membership = None;
+        state.prepared.recovery_watcher = None;
         state.prepared.registrations.clear();
         state.prepared.work_changed.notify_waiters();
+        state.prepared.actor_changed.notify_waiters();
+        state.prepared.actor_urgent.notify_waiters();
     }
 }
 

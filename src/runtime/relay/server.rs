@@ -76,8 +76,8 @@ use crate::runtime::sender::{
 };
 use crate::runtime::stream::response::ResponseDataAckRecoveryCandidate;
 use crate::runtime::stream::{
-    AcceptedServerReliableStream, AcceptedServerReliableStreamRetirement, ReliablePathStream,
-    ReliablePathStreamOutput, ReliableRecvProgress, RequalificationAttempt,
+    AcceptedServerReliableStream, AcceptedServerReliableStreamRetirement, LazyCarrierCapacityWait,
+    ReliablePathStream, ReliablePathStreamOutput, ReliableRecvProgress, RequalificationAttempt,
     ServerReliableStreamRegistry, StreamFeedbackPublication, arm_carrier_capacity_notifies,
     reliable_relay_recv_progress_resend_active, reliable_stream_recv_progress_interval,
     wait_for_carrier_capacity_notifies,
@@ -1074,6 +1074,7 @@ fn response_live_owner_recovery_interval_for_frame(
 /// observations with ACK-gap recovery and requires a distinct response output.
 /// Exact failed-owner recovery remains in the separate `failed_original_ranges`
 /// path.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn enqueue_live_response_retained_frontier_reinjection(
     response_sender: &mut ServerResponseSenderService,
@@ -1083,6 +1084,29 @@ fn enqueue_live_response_retained_frontier_reinjection(
     phase: ResponseRetainedFrontierPhase,
     mux_limits: MuxLimits,
     observed_at: Instant,
+) -> LiveResponseRetainedFrontierEnqueueOutcome {
+    enqueue_live_response_retained_frontier_reinjection_with_snapshot(
+        response_sender,
+        path_stream,
+        send_stream,
+        base_reinjection_limit,
+        phase,
+        mux_limits,
+        observed_at,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_live_response_retained_frontier_reinjection_with_snapshot(
+    response_sender: &mut ServerResponseSenderService,
+    path_stream: &ReliablePathStream,
+    send_stream: &ReliableSendStream,
+    base_reinjection_limit: usize,
+    phase: ResponseRetainedFrontierPhase,
+    mux_limits: MuxLimits,
+    observed_at: Instant,
+    precomputed_owner_snapshot: Option<(u64, Option<PathSnapshot>)>,
 ) -> LiveResponseRetainedFrontierEnqueueOutcome {
     if base_reinjection_limit == 0
         || mux_limits.max_repair_bytes == 0
@@ -1096,12 +1120,15 @@ fn enqueue_live_response_retained_frontier_reinjection(
     let base_reinjection_limit = match phase {
         ResponseRetainedFrontierPhase::Active => {
             let lane = path_stream.current_lane();
-            let owner_snapshot = path_stream.tail_reinjection_snapshot(
-                frontier,
-                lane,
-                relay_lane_startup_chunk_bytes(lane, mux_limits)
-                    .min(path_stream.max_frame_payload_bytes),
-            );
+            let owner_snapshot = match precomputed_owner_snapshot {
+                Some((snap_frontier, snap)) if snap_frontier == frontier => snap,
+                _ => path_stream.tail_reinjection_snapshot(
+                    frontier,
+                    lane,
+                    relay_lane_startup_chunk_bytes(lane, mux_limits)
+                        .min(path_stream.max_frame_payload_bytes),
+                ),
+            };
             adaptive_reliable_relay_chunk_bytes_with_frame_limit(
                 owner_snapshot,
                 TrafficClass::Throughput,
@@ -2433,7 +2460,36 @@ where
         binding,
     );
     let _response_actor_lifetime = response_product.actor_lifetime();
-    let prepared_work_notify = response_product.lock().prepared.work_changed.clone();
+    let (prepared_work_notify, actor_urgent_notify) = {
+        let product = response_product.lock();
+        (
+            product.prepared.actor_changed.clone(),
+            product.prepared.actor_urgent.clone(),
+        )
+    };
+    type CachedReqFbSnapshot = ((u64, u64), u64, TrafficClass, Instant, Option<PathSnapshot>);
+    type CachedSendSnapshot = (
+        (u64, u64),
+        TrafficClass,
+        usize,
+        Instant,
+        Option<PathSnapshot>,
+        usize,
+    );
+    type CachedRetainedFrontier = (
+        u64,
+        u64,
+        u64,
+        u64,
+        Option<std::num::NonZeroU64>,
+        ResponseRetainedFrontierPhase,
+        TrafficClass,
+        Instant,
+    );
+    let mut cached_req_fb_snapshot: Option<CachedReqFbSnapshot> = None;
+    let mut cached_send_snapshot: Option<CachedSendSnapshot> = None;
+    let mut cached_retained_frontier: Option<CachedRetainedFrontier> = None;
+    const SERVER_RELAY_SNAPSHOT_CACHE_TTL: Duration = Duration::from_millis(50);
     let mut observed_response_claimed_offset = 0;
     let mut deferred_path_frame = None::<Result<Frame, RuntimeError>>;
     let mut ready_path_data = super::io::ReadyStreamDataBatch::new();
@@ -2467,8 +2523,26 @@ where
             .and_then(|since| since.checked_add(session_retention_timeout))
             .map(tokio::time::Instant::from_std);
         let previous_request_lane = request_flow_demand.current_lane();
+        let admission_stamp = response_product.binding().admission_state_stamp();
+        let req_ingress_inst = response_product
+            .binding()
+            .request_feedback_ingress_instance();
         let request_classifier_path =
-            path_stream.request_feedback_path_snapshot(previous_request_lane);
+            if let (Some(stamp), Some((c_stamp, c_ingress, lane, at, snap))) =
+                (admission_stamp, cached_req_fb_snapshot)
+                && snap.is_some()
+                && c_stamp == stamp
+                && c_ingress == req_ingress_inst
+                && lane == previous_request_lane
+                && now.saturating_duration_since(at) < SERVER_RELAY_SNAPSHOT_CACHE_TTL
+            {
+                snap
+            } else {
+                let snap = path_stream.request_feedback_path_snapshot(previous_request_lane);
+                cached_req_fb_snapshot = admission_stamp
+                    .map(|stamp| (stamp, req_ingress_inst, previous_request_lane, now, snap));
+                snap
+            };
         let request_demand_update = request_flow_demand.refresh(
             ReliableRelayFlowSignals::new(recv_stream.next_offset())
                 .with_product_work(target_delivery.pending_bytes(), recv_stream.reorder_bytes()),
@@ -2560,7 +2634,6 @@ where
             response_classifier_path,
             send_path_snapshot,
             inflight_limit,
-            tail_reinjection_path_snapshot,
             response_requalification_capacity_blocked,
             tail_copy_due,
             response_recovery_due,
@@ -2614,11 +2687,34 @@ where
             let classifier_payload_hint =
                 relay_lane_startup_chunk_bytes(previous_response_lane, mux_limits)
                     .min(path_stream.max_frame_payload_bytes);
-            let (response_classifier_path, classifier_inflight_limit) = path_stream
-                .send_path_snapshot_and_source_window(
-                    previous_response_lane,
-                    classifier_payload_hint,
-                );
+            let send_stamp = response_product.binding().admission_state_stamp();
+            let (response_classifier_path, classifier_inflight_limit) =
+                if let (Some(stamp), Some((c_stamp, lane, hint, at, snap, limit))) =
+                    (send_stamp, cached_send_snapshot)
+                    && snap.is_some()
+                    && c_stamp == stamp
+                    && lane == previous_response_lane
+                    && hint == classifier_payload_hint
+                    && now.saturating_duration_since(at) < SERVER_RELAY_SNAPSHOT_CACHE_TTL
+                {
+                    (snap, limit)
+                } else {
+                    let (snap, limit) = path_stream.send_path_snapshot_and_source_window(
+                        previous_response_lane,
+                        classifier_payload_hint,
+                    );
+                    cached_send_snapshot = send_stamp.map(|stamp| {
+                        (
+                            stamp,
+                            previous_response_lane,
+                            classifier_payload_hint,
+                            now,
+                            snap,
+                            limit,
+                        )
+                    });
+                    (snap, limit)
+                };
             let response_demand_update = refresh_server_response_flow_demand(
                 &mut response_flow_demand,
                 response_sender,
@@ -2654,12 +2750,6 @@ where
             } else {
                 path_stream.send_path_snapshot_and_source_window(response_lane, payload_hint)
             };
-            let tail_reinjection_path_snapshot = path_stream.tail_reinjection_snapshot(
-                last_send_ack_frontier,
-                response_lane,
-                relay_lane_startup_chunk_bytes(response_lane, mux_limits)
-                    .min(path_stream.max_frame_payload_bytes),
-            );
             let response_path_staleness_due = response_path_staleness
                 .next_deadline()
                 .is_some_and(|deadline| deadline <= Instant::now());
@@ -2770,7 +2860,6 @@ where
                 response_classifier_path,
                 send_path_snapshot,
                 inflight_limit,
-                tail_reinjection_path_snapshot,
                 response_requalification_capacity_blocked,
                 tail_copy_due,
                 response_recovery_due,
@@ -2818,38 +2907,26 @@ where
         let max_data_publication_pending = path_stream.has_pending_max_data_publication();
         let request_requalification_ack_pending =
             path_stream.has_pending_request_requalification_ack();
-        let mut response_state_capacity_notifies = if response_recovery_due
+        let mut response_state_capacity_snapshot = LazyCarrierCapacityWait::new();
+        if response_recovery_due
             || response_recovery_capacity_blocked
             || ack_gap_capacity_wait_arm_active
             || retained_frontier_candidate
         {
-            path_stream.response_recovery_capacity_notifies()
-        } else {
-            Vec::new()
-        };
+            path_stream.push_response_recovery_capacity_versioned_notifies(
+                &mut response_state_capacity_snapshot,
+            );
+        }
         if max_data_publication_pending {
-            for notify in path_stream.pending_max_data_capacity_notifies() {
-                if !response_state_capacity_notifies
-                    .iter()
-                    .any(|current| Arc::ptr_eq(current, &notify))
-                {
-                    response_state_capacity_notifies.push(notify);
-                }
-            }
+            path_stream.push_pending_max_data_capacity_versioned_notifies(
+                &mut response_state_capacity_snapshot,
+            );
         }
         if request_requalification_ack_pending {
-            for notify in path_stream.pending_request_requalification_ack_capacity_notifies() {
-                if !response_state_capacity_notifies
-                    .iter()
-                    .any(|current| Arc::ptr_eq(current, &notify))
-                {
-                    response_state_capacity_notifies.push(notify);
-                }
-            }
+            path_stream.push_pending_request_requalification_ack_capacity_versioned_notifies(
+                &mut response_state_capacity_snapshot,
+            );
         }
-        let response_state_capacity_wait =
-            arm_carrier_capacity_notifies(response_state_capacity_notifies);
-        let has_response_state_capacity_wait = response_state_capacity_wait.is_some();
         if request_requalification_ack_pending {
             let _ = path_stream.retry_pending_request_requalification_ack()?;
         }
@@ -2887,8 +2964,11 @@ where
         );
         let recv_progress_ack_update_pending = remote_open && recv_progress.ack_update_pending();
         let mut prepared_work_wait = std::pin::pin!(prepared_work_notify.notified());
+        let mut actor_urgent_wait = std::pin::pin!(actor_urgent_notify.notified());
         let (
             response_state_capacity_blocked,
+            response_state_capacity_wait,
+            has_response_state_capacity_wait,
             has_request_ack_capacity_wait,
             response_path_recovery_deadline,
             failed_original_recovery,
@@ -2992,16 +3072,13 @@ where
                 .chain(response_range_recovery_deadline.map(tokio::time::Instant::from_std))
                 .chain(response_requalification_deadline)
                 .min();
-            let data_ack_recovery_candidate =
-                path_stream.data_ack_recovery_candidate(last_send_ack_frontier);
-            let data_ack_recovery_candidate =
-                data_ack_recovery_candidate.map(ReliableRelayTailRecoveryCandidate::Tracked);
-            let has_tail_reinjection_alternative = has_distinct_response_reinjection_alternative(
-                path_stream,
-                send_stream,
-                last_send_ack.gaps(),
-                last_send_ack_frontier,
-            );
+            let has_tail_reinjection_alternative = authoritative_data_ack_gap
+                && has_distinct_response_reinjection_alternative(
+                    path_stream,
+                    send_stream,
+                    last_send_ack.gaps(),
+                    last_send_ack_frontier,
+                );
             let failed_original_recovery = path_stream.failed_original_recovery_state();
             let accepted_copy_deadline = tail_copy_wake_at
                 .map(tokio::time::Instant::from_std)
@@ -3027,25 +3104,87 @@ where
             // The capacity edge above is armed before this helper checks target
             // credit. ACK-gap and exact failed/unknown-owner recovery retain their
             // separate authority; historical ACK completeness does not gate F.
-            let retained_frontier_outcome =
-                if !failed_original_tail_reinjection_ready && ack_gap_recovery.frame_count == 0 {
-                    enqueue_live_response_retained_frontier_reinjection(
+            let retained_frontier_outcome = if !failed_original_tail_reinjection_ready
+                && ack_gap_recovery.frame_count == 0
+            {
+                let rf_now = Instant::now();
+                let rf_frontier = send_stream.data_ack_frontier();
+                let rf_next = send_stream.next_offset();
+                let rf_mem_gen = path_stream.output_membership_generation();
+                let rf_ev_gen = response_product.binding().evidence_generation();
+                let rf_rec_rev = response_product.binding().response_recovery_revision();
+                if send_stream.reinjection_bytes() > 0
+                    && ack_gap_recovery.base_limit > 0
+                    && let Some((
+                        c_frontier,
+                        c_next,
+                        c_mem,
+                        c_ev,
+                        c_rev,
+                        c_phase,
+                        c_lane,
+                        c_deadline,
+                    )) = cached_retained_frontier
+                    && c_frontier == rf_frontier
+                    && c_next == rf_next
+                    && c_mem == rf_mem_gen
+                    && c_ev == rf_ev_gen
+                    && c_rev == rf_rec_rev
+                    && c_phase == retained_frontier_phase
+                    && c_lane == response_lane
+                    && rf_now < c_deadline
+                {
+                    LiveResponseRetainedFrontierEnqueueOutcome {
+                        owner_fallback_deadline: Some(c_deadline),
+                        ..LiveResponseRetainedFrontierEnqueueOutcome::default()
+                    }
+                } else {
+                    let outcome = enqueue_live_response_retained_frontier_reinjection_with_snapshot(
                         response_sender,
                         path_stream,
                         send_stream,
                         ack_gap_recovery.base_limit,
                         retained_frontier_phase,
                         mux_limits,
-                        Instant::now(),
-                    )
-                } else {
-                    LiveResponseRetainedFrontierEnqueueOutcome::default()
-                };
+                        rf_now,
+                        None,
+                    );
+                    cached_retained_frontier = if outcome.queued == 0
+                        && !outcome.pending
+                        && !outcome.blocked_for_carrier_capacity
+                        && let Some(deadline) = outcome.owner_fallback_deadline
+                        && rf_now < deadline
+                    {
+                        Some((
+                            rf_frontier,
+                            rf_next,
+                            rf_mem_gen,
+                            rf_ev_gen,
+                            rf_rec_rev,
+                            retained_frontier_phase,
+                            response_lane,
+                            deadline,
+                        ))
+                    } else {
+                        None
+                    };
+                    outcome
+                }
+            } else {
+                cached_retained_frontier = None;
+                LiveResponseRetainedFrontierEnqueueOutcome::default()
+            };
             if retained_frontier_outcome.queued > 0 {
                 response_sender_retry_at = None;
             }
             response_state_capacity_blocked |=
                 retained_frontier_outcome.blocked_for_carrier_capacity;
+            let response_state_capacity_wait = if response_state_capacity_blocked {
+                response_state_capacity_snapshot.arm()
+            } else {
+                None
+            };
+            let has_response_state_capacity_wait = response_state_capacity_wait.is_some();
             let tail_reinjection_candidate = has_tail_reinjection_alternative
                 && last_send_ack.has_gaps()
                 && stream_ack_ranges_expose_authoritative_gap(last_send_ack.gaps());
@@ -3055,23 +3194,35 @@ where
                 failed_original_tail_reinjection_ready,
             );
             let data_ack_recovery_candidate = tail_timer_active.then(|| {
-                data_ack_recovery_candidate.unwrap_or(
-                    ReliableRelayTailRecoveryCandidate::Untracked {
+                path_stream
+                    .data_ack_recovery_candidate(last_send_ack_frontier)
+                    .map(ReliableRelayTailRecoveryCandidate::Tracked)
+                    .unwrap_or(ReliableRelayTailRecoveryCandidate::Untracked {
                         start: last_send_ack_frontier,
                         end: send_stream.next_offset(),
                         sent_at: last_send_ack_progress_at,
-                    },
-                )
+                    })
             });
             let data_ack_outstanding_bytes = reliable_relay_current_data_ack_outstanding_bytes(
                 response_lane,
                 send_stream,
                 last_send_ack_frontier,
             );
+            let mut tail_reinjection_path_snapshot = None;
             let tail_timer_deadline = tail_reinjection_timer.observe(
                 data_ack_recovery_candidate,
                 last_send_ack_progress_at,
-                tail_reinjection_path_snapshot,
+                if tail_timer_active {
+                    tail_reinjection_path_snapshot = path_stream.tail_reinjection_snapshot(
+                        last_send_ack_frontier,
+                        response_lane,
+                        relay_lane_startup_chunk_bytes(response_lane, mux_limits)
+                            .min(path_stream.max_frame_payload_bytes),
+                    );
+                    tail_reinjection_path_snapshot
+                } else {
+                    None
+                },
                 failed_original_tail_reinjection_ready,
             );
             let ack_gap_candidate_deadline = (has_tail_reinjection_alternative
@@ -3111,6 +3262,18 @@ where
                 || failed_tail_deadline.is_some()
                 || accepted_copy_deadline.is_some();
             if tail_copy_due || live_tail_wake.due {
+                let tail_snap = tail_reinjection_path_snapshot.or_else(|| {
+                    (send_stream.reinjection_bytes() > 0)
+                        .then(|| {
+                            path_stream.tail_reinjection_snapshot(
+                                last_send_ack_frontier,
+                                response_lane,
+                                relay_lane_startup_chunk_bytes(response_lane, mux_limits)
+                                    .min(path_stream.max_frame_payload_bytes),
+                            )
+                        })
+                        .flatten()
+                });
                 let outcome = enqueue_reliable_tail_reinjection_with_ack_gaps(
                     response_sender,
                     path_stream,
@@ -3118,7 +3281,7 @@ where
                     stream_id,
                     send_stream,
                     last_send_ack.gaps(),
-                    tail_reinjection_path_snapshot,
+                    tail_snap,
                     response_lane,
                     mux_limits,
                     performance,
@@ -3290,8 +3453,11 @@ where
                     || recovery_work_changed,
             );
             prepared_work_wait.as_mut().enable();
+            actor_urgent_wait.as_mut().enable();
             (
                 response_state_capacity_blocked,
+                response_state_capacity_wait,
+                has_response_state_capacity_wait,
                 has_request_ack_capacity_wait,
                 response_path_recovery_deadline,
                 failed_original_recovery,
@@ -3324,6 +3490,16 @@ where
             send_buffer_updates.withdraw();
         }
 
+        let watch_prepared_commit = !can_read_local
+            || !local_open
+            || pending_local_fin
+            || response_lane != TrafficClass::Throughput
+            || !tail_reinjection_active
+            || response_recovery_capacity_blocked
+            || response_range_recovery_deadline.is_some()
+            || queued_send_blocked
+            || queued_send_ready;
+
         // Carrier input and target responses can both remain continuously
         // ready during an upload. Fair polling keeps response progress from
         // being hidden behind an unbounded run of incoming STREAM_DATA.
@@ -3331,7 +3507,11 @@ where
         _ = async move {
             if let Some(wait) = feedback_reply_capacity_wait { wait.await; }
         }, if has_feedback_reply_capacity_wait => { continue; }
-        () = prepared_work_wait => {
+        () = actor_urgent_wait => {
+            // Re-read urgent error, terminal, or recovery commit state.
+            continue;
+        }
+        () = prepared_work_wait, if watch_prepared_commit => {
             // Re-read C, source credit and error/terminal state under the owner.
             continue;
         }
@@ -3409,6 +3589,16 @@ where
                 None,
                 now.into_std(),
             );
+            let timer_tail_snap = (send_stream.reinjection_bytes() > 0)
+                .then(|| {
+                    path_stream.tail_reinjection_snapshot(
+                        last_send_ack_frontier,
+                        response_lane,
+                        relay_lane_startup_chunk_bytes(response_lane, mux_limits)
+                            .min(path_stream.max_frame_payload_bytes),
+                    )
+                })
+                .flatten();
             enqueue_reliable_tail_reinjection_with_ack_gaps(
                 response_sender,
                 path_stream,
@@ -3416,7 +3606,7 @@ where
                 stream_id,
                 send_stream,
                 last_send_ack.gaps(),
-                tail_reinjection_path_snapshot,
+                timer_tail_snap,
                 response_lane,
                 mux_limits,
                 performance,
@@ -3566,14 +3756,25 @@ where
                     );
                     target_apply_error = applied.into_apply_error();
                     target_delivery.append_batch(ready_path_data.take_delivery())?;
-                    // Publish receipt once per bounded input batch, before
-                    // target I/O. A ready sink must not withhold a subthreshold
-                    // ACK until half a peer PTO while a blocked sink sends it
-                    // immediately. MAX_DATA still follows successful flush.
+                    // Opportunistically flush a ready target sink in the same turn so
+                    // StreamAck and StreamMaxData coalesce into one carrier write per
+                    // attachment (RFC 8.4). A backpressured sink returns Pending and
+                    // leaves delivered_offset unchanged so ACK still publishes at once.
+                    if target_delivery.has_work()
+                        && let Poll::Ready(Err(error)) =
+                            poll_fn(|cx| Poll::Ready(target_delivery.poll_io(cx, &mut local_write)))
+                                .await
+                    {
+                        break Err(RuntimeError::Io(error));
+                    }
+                    let flushed_now = target_delivery.delivered_offset() != target_progress_offset;
+                    if flushed_now {
+                        target_progress_offset = target_delivery.delivered_offset();
+                    }
                     if enqueue_tcp_recv_progress(
                         path_stream, &mut recv_stream, &mut recv_progress,
                         &mut request_ack_publication, request_feedback_path_snapshot,
-                        request_lane, mux_limits, true, false, false,
+                        request_lane, mux_limits, true, flushed_now, false,
                         target_delivery.delivered_offset(),
                     ) {
                         response_sender_retry_at = None;
@@ -3641,6 +3842,7 @@ where
                     // scoped omissions update gap authority. Flow control follows
                     // the exact lowest outstanding Data Sequence offset.
                     last_send_ack_frontier = send_stream.data_ack_frontier();
+                    path_stream.observe_applied_cumulative_ack(last_send_ack_frontier);
                     let ack_made_progress = last_send_ack_frontier > previous_ack_frontier;
                     if ack_made_progress {
                         let progressed_at = Instant::now();
@@ -3680,16 +3882,39 @@ where
                     let retained_frontier_outcome = if reinjection.frame_count == 0
                         && !failed_original_tail_reinjection_ready
                     {
-                        enqueue_live_response_retained_frontier_reinjection(
-                            response_sender,
-                            path_stream,
-                            send_stream,
-                            base_reinjection_limit,
-                            retained_frontier_phase,
-                            mux_limits,
-                            retained_frontier_observed_at,
-                        )
+                        let outcome =
+                            enqueue_live_response_retained_frontier_reinjection_with_snapshot(
+                                response_sender,
+                                path_stream,
+                                send_stream,
+                                base_reinjection_limit,
+                                retained_frontier_phase,
+                                mux_limits,
+                                retained_frontier_observed_at,
+                                None,
+                            );
+                        cached_retained_frontier = if outcome.queued == 0
+                            && !outcome.pending
+                            && !outcome.blocked_for_carrier_capacity
+                            && let Some(deadline) = outcome.owner_fallback_deadline
+                            && retained_frontier_observed_at < deadline
+                        {
+                            Some((
+                                send_stream.data_ack_frontier(),
+                                send_stream.next_offset(),
+                                path_stream.output_membership_generation(),
+                                response_product.binding().evidence_generation(),
+                                response_product.binding().response_recovery_revision(),
+                                retained_frontier_phase,
+                                response_lane,
+                                deadline,
+                            ))
+                        } else {
+                            None
+                        };
+                        outcome
                     } else {
+                        cached_retained_frontier = None;
                         LiveResponseRetainedFrontierEnqueueOutcome::default()
                     };
                     if retained_frontier_outcome.queued > 0 {
@@ -3761,8 +3986,17 @@ where
                         pending_local_fin = false;
                     }
                     let released_bytes = ack.released_bytes;
+                    let wake_writers = product.sender.data_bytes() > 0
+                        || !product.last_send_ack.gaps().is_empty()
+                        || (product.send_stream.reinjection_bytes() > 0
+                            && product.send_stream.next_offset()
+                                == product.send_stream.peer_max_offset());
                     publish_prepared_response_work(
-                        &mut product, &response_product, response_lane, adaptive_chunk, true,
+                        &mut product,
+                        &response_product,
+                        response_lane,
+                        adaptive_chunk,
+                        wake_writers,
                     );
                     released_bytes
                     };
@@ -3795,7 +4029,13 @@ where
                     let mut product = response_product.lock();
                     let previous_credit = product.send_stream.send_credit_bytes();
                     product.send_stream.update_max_offset(max_offset);
-                    let changed = product.send_stream.send_credit_bytes() != previous_credit;
+                    path_stream.observe_applied_max_data(product.send_stream.peer_max_offset());
+                    let new_credit = product.send_stream.send_credit_bytes();
+                    let changed = new_credit != previous_credit
+                        && (previous_credit == 0
+                            || (product.sender.data_bytes() > 0
+                                && previous_credit
+                                    < product.sender.data_bytes().min(adaptive_chunk)));
                     publish_prepared_response_work(
                         &mut product, &response_product, response_lane, adaptive_chunk, changed,
                     );
@@ -3889,18 +4129,29 @@ where
             let retained_frontier_candidate = !failed_original_tail_reinjection_ready
                 && response_retained_frontier_candidate(path_stream, send_stream);
             let retained_frontier_outcome = if retained_frontier_candidate {
-                enqueue_live_response_retained_frontier_reinjection(
+                let output_tail_snap = (send_stream.reinjection_bytes() > 0)
+                    .then(|| {
+                        path_stream.tail_reinjection_snapshot(
+                            last_send_ack_frontier,
+                            response_lane,
+                            relay_lane_startup_chunk_bytes(response_lane, mux_limits)
+                                .min(path_stream.max_frame_payload_bytes),
+                        )
+                    })
+                    .flatten();
+                enqueue_live_response_retained_frontier_reinjection_with_snapshot(
                     response_sender,
                     path_stream,
                     send_stream,
                     adaptive_reliable_relay_reinjection_bytes(
-                        tail_reinjection_path_snapshot,
+                        output_tail_snap,
                         response_lane,
                         mux_limits,
                     ),
                     retained_frontier_phase,
                     mux_limits,
                     output_observed_at,
+                    Some((last_send_ack_frontier, output_tail_snap)),
                 )
             } else {
                 LiveResponseRetainedFrontierEnqueueOutcome::default()

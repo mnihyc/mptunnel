@@ -28,6 +28,13 @@ pub(in crate::runtime) struct ResponsePreparedNativeInputs {
 }
 
 impl ResponsePreparedNativeInputs {
+    pub(in crate::runtime) fn empty(membership: Arc<[ResponsePreparedOutput]>) -> Self {
+        Self {
+            membership,
+            shapes: SmallVec::new(),
+        }
+    }
+
     /// Membership supplies exact handles. Native values belong to this particular
     /// claim and are read only after releasing the Product owner.
     pub(in crate::runtime) fn resolve(membership: Arc<[ResponsePreparedOutput]>) -> Self {
@@ -194,6 +201,23 @@ impl ResponseStreamBinding {
         })
     }
 
+    pub(in crate::runtime) fn matches_prepared_membership(
+        &self,
+        inputs: &ResponsePreparedNativeInputs,
+    ) -> bool {
+        if !self.response_stream_open.load(Ordering::Acquire) {
+            return false;
+        }
+        let outputs = self
+            .outputs
+            .lock()
+            .expect("server reliable stream binding lock");
+        outputs
+            .prepared_membership
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &inputs.membership))
+    }
+
     /// Capture the exact same targets used by Original selection, without
     /// scanning lower flights and ACK holes. Recovery discovery consumes only
     /// targets; its accepted commit independently revalidates authority.
@@ -232,45 +256,41 @@ impl ResponseStreamBinding {
             .lock()
             .expect("server response ingress lock");
         let now = Instant::now();
-        let targets = outputs
+        let mut targets = Vec::with_capacity(outputs.entries.len());
+        for (entry, shape) in outputs
             .entries
             .iter()
             .zip(inputs.shapes_in_membership_order())
-            .filter(|(entry, _)| !entry.commands.is_closed())
-            .map(|(entry, shape)| {
-                let native = entry.key.underlay == UnderlayProtocol::Udp
-                    && entry.commands.native_rate_authority().is_some();
-                let snapshot = if native {
-                    server_native_bulk_output_snapshot_at(
-                        entry,
-                        outputs.data_level_queue_bytes,
-                        lane,
-                        self.mux_limits,
-                        shape,
-                    )
-                } else {
-                    server_bulk_output_snapshot_at(
-                        entry,
-                        outputs.data_level_queue_bytes,
-                        lane,
-                        self.mux_limits,
-                        now,
-                    )
-                };
-                let mut target = server_sender_path_target_at(
+        {
+            if entry.commands.is_closed() {
+                continue;
+            }
+            let native = entry.key.underlay == UnderlayProtocol::Udp
+                && entry.commands.native_rate_authority().is_some();
+            let snapshot = if native {
+                server_native_bulk_output_snapshot_at(
                     entry,
-                    snapshot,
+                    outputs.data_level_queue_bytes,
                     lane,
                     self.mux_limits,
-                    ingress,
+                    shape,
+                )
+            } else {
+                server_bulk_output_snapshot_at(
+                    entry,
+                    outputs.data_level_queue_bytes,
+                    lane,
+                    self.mux_limits,
                     now,
-                );
-                if native {
-                    target.native_authority_stamp = shape.map(|shape| shape.stamp());
-                }
-                target
-            })
-            .collect();
+                )
+            };
+            let mut target =
+                server_sender_path_target_at(entry, snapshot, lane, self.mux_limits, ingress, now);
+            if native {
+                target.native_authority_stamp = shape.map(|shape| shape.stamp());
+            }
+            targets.push(target);
+        }
         Some(targets)
     }
 }

@@ -758,3 +758,44 @@ async fn refusal_handover_rechecks_source_lifetime_lane_quantum_ready_and_close(
         }
     }
 }
+
+#[tokio::test]
+async fn steady_state_quiet_recovery_deduplicates_to_single_deferred_watcher() {
+    let mut f = fixture(4, false, 1, TrafficClass::Throughput, false);
+    // Simulate steady-state after an original commit on path 0.
+    let p0 = registration(&f.owner, 0);
+    let p1 = registration(&f.owner, 1);
+    let p2 = registration(&f.owner, 2);
+    f.owner.lock().prepared.last_original_winner = p0.response_instance();
+    let mut rx1 = f.receivers[1].take().unwrap();
+    let mut rx2 = f.receivers[2].take().unwrap();
+
+    // Drain any initial prepared notices, then enqueue one notice on rx1 and park it.
+    let _ = rx1.writer_ready_boundary(p1.response_instance().unwrap().path_instance_id);
+    let _ = rx2.writer_ready_boundary(p2.response_instance().unwrap().path_instance_id);
+    let work1 = loop {
+        match crate::runtime::path::commands::try_recv_reliable_path_command(&mut rx1) {
+            Some(crate::runtime::path::commands::ReliablePathCommand::PreparedOriginal(w)) => {
+                break w;
+            }
+            Some(_) => continue,
+            None => panic!("expected prepared work on rx1"),
+        }
+    };
+    let ready1 = rx1
+        .writer_ready_boundary(p1.response_instance().unwrap().path_instance_id)
+        .unwrap();
+    let PreparedOriginalClaim::Blocked(wait1) = work1.try_claim(ready1) else {
+        panic!("first quiet watcher must park");
+    };
+    rx1.defer_prepared_work(work1, wait1);
+    assert!(p1.is_deferred_waiting());
+
+    // A second quiet writer sees p1 actively deferred-waiting and exits with Empty
+    // instead of duplicating a parked recovery wait across all N paths.
+    let ready2 = rx2
+        .writer_ready_boundary(p2.response_instance().unwrap().path_instance_id)
+        .unwrap();
+    let res2 = claim_prepared_response_data(&f.owner, p2.response_instance().unwrap(), ready2, &p2);
+    assert!(matches!(res2, PreparedOriginalClaim::Empty));
+}

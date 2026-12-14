@@ -20,8 +20,9 @@ pub(in crate::runtime) use feedback::{
 #[cfg(test)]
 pub(in crate::runtime) use handle::{FixedReliablePathOutput, reliable_work_lane_to_carrier_lane};
 pub(in crate::runtime) use handle::{
-    ReliablePathStream, ReliablePathStreamHandle, ReliablePathStreamOutput, RequalificationAttempt,
-    TargetCarrierCapacityWait, arm_carrier_capacity_notifies, wait_for_carrier_capacity_notifies,
+    LazyCarrierCapacityWait, ReliablePathStream, ReliablePathStreamHandle,
+    ReliablePathStreamOutput, RequalificationAttempt, TargetCarrierCapacityWait,
+    arm_carrier_capacity_notifies, wait_for_carrier_capacity_notifies,
 };
 #[cfg(test)]
 pub(in crate::runtime) use registry::ServerReliableStreamOpen;

@@ -161,12 +161,11 @@ fn select_response_data_path_with_service(
     let nonstale_live_paths = targets
         .iter()
         .filter(|target| {
-            target.product_admission_active && !target.observation.stale_for_original_data
+            target.product_admission_active
+                && !target.observation.stale_for_original_data
+                && scheduler::path_is_schedulable(target.observation.snapshot, lane)
         })
-        .filter(|target| {
-            scheduler::score_path(response_completion_snapshot(target), lane, payload_bytes)
-                .is_some()
-        })
+        .take(2)
         .count();
     let has_nonstale_live_path = nonstale_live_paths > 0;
     let single_live_path = if has_nonstale_live_path {
@@ -174,11 +173,11 @@ fn select_response_data_path_with_service(
     } else {
         targets
             .iter()
-            .filter(|target| target.product_admission_active)
             .filter(|target| {
-                scheduler::score_path(response_completion_snapshot(target), lane, payload_bytes)
-                    .is_some()
+                target.product_admission_active
+                    && scheduler::path_is_schedulable(target.observation.snapshot, lane)
             })
+            .take(2)
             .count()
             == 1
     };
@@ -234,7 +233,7 @@ fn select_response_data_path_with_service(
                     target_payload_bytes,
                 ))
             })
-            .collect::<SmallVec<[_; 4]>>();
+            .collect::<SmallVec<[_; 16]>>();
         // Queue readiness decides where the next frame may be published, but
         // it does not change which live path owns the lower Data Sequence
         // range. Keep that owner as the advisory completion reference while
@@ -381,7 +380,7 @@ fn select_response_data_path_with_service(
                     position,
                 ))
             })
-            .collect::<SmallVec<[_; 4]>>();
+            .collect::<SmallVec<[_; 16]>>();
 
         // The startup-flight bound limits acquisition resources; it does not
         // grant placement priority over a lower-completion qualified output.

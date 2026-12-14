@@ -3,7 +3,7 @@ use super::commands::ReliablePathCommand;
 #[cfg(test)]
 use super::commands::{RequestTcpCapacityProbeRequest, TcpCapacityProbeCommand};
 use super::native_commitment::NativeOperationCommitment;
-use super::prepared::{PreparedOriginalWait, PreparedOriginalWork};
+use super::prepared::{PreparedOriginalWait, PreparedOriginalWork, VersionedNotify};
 use super::writer_boundary::{ReliableWriterBoundary, ReliableWriterReadyGuard};
 #[cfg(feature = "lab-diagnostics")]
 use crate::lab_diagnostics::{lab_diagnostic, lab_perf_record};
@@ -27,7 +27,9 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 #[cfg(feature = "lab-diagnostics")]
 use std::time::Instant;
-use tokio::sync::{Notify, mpsc, watch};
+#[cfg(test)]
+use tokio::sync::watch;
+use tokio::sync::{Notify, mpsc};
 
 type TcpPeerServiceValue = Option<(
     CarrierPathInstanceId,
@@ -448,7 +450,7 @@ struct ReliablePathCommandQueueMetrics {
     /// Upper/lower 32 bits hold total and latency-sensitive live flows.
     flow_counts: AtomicU64,
     peer_service: TcpPeerServicePublication,
-    capacity_released: Arc<Notify>,
+    capacity_released: VersionedNotify,
     tcp_capacity_probe: TcpCapacityProbeLeaseState,
     lifecycle: ReliablePathCarrierLifecycle,
     datagram_retirements: Mutex<HashMap<DatagramFlowId, Weak<ReliablePathDatagramRetirementFence>>>,
@@ -1023,7 +1025,9 @@ fn tcp_peer_service_only_sent_advanced(
 #[derive(Debug, Default)]
 struct TcpPeerServicePublication {
     cached: RwLock<TcpPeerServiceValue>,
+    #[cfg(test)]
     changed: watch::Sender<()>,
+    changed_notify: Arc<Notify>,
     version: AtomicU64,
     instance: AtomicU64,
     sent: AtomicU64,
@@ -1073,7 +1077,9 @@ impl TcpPeerServicePublication {
         }
         // A waiter subscribing after this notification sees the new version
         // when it rechecks the value sampled before its scheduling decision.
+        #[cfg(test)]
         self.changed.send_replace(());
+        self.changed_notify.notify_waiters();
     }
 
     fn observe(&self, id: CarrierPathInstanceId) -> TcpPeerServiceValue {
@@ -1487,8 +1493,13 @@ impl ReliablePathCommandSender {
         self.metrics.peer_service.version.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) fn tcp_peer_service_changes(&self) -> watch::Receiver<()> {
         self.metrics.peer_service.changed.subscribe()
+    }
+
+    pub(in crate::runtime) fn tcp_peer_service_notify(&self) -> Arc<Notify> {
+        self.metrics.peer_service.changed_notify.clone()
     }
 
     pub(in crate::runtime) fn tcp_peer_service(
@@ -1559,6 +1570,10 @@ impl ReliablePathCommandSender {
             retired: AtomicBool::new(false),
         }));
         sender
+    }
+
+    pub(in crate::runtime) fn has_native_commitment(&self) -> bool {
+        self.metrics.has_native_commitment.load(Ordering::Acquire)
     }
 
     pub(in crate::runtime) fn native_commitment(&self) -> Option<NativeOperationCommitment> {
@@ -2478,6 +2493,10 @@ impl ReliablePathCommandSender {
     }
 
     pub(in crate::runtime) fn capacity_notify(&self) -> Arc<Notify> {
+        self.metrics.capacity_released.notify_arc()
+    }
+
+    pub(in crate::runtime) fn capacity_versioned_notify(&self) -> VersionedNotify {
         self.metrics.capacity_released.clone()
     }
 
@@ -2823,18 +2842,20 @@ pub(in crate::runtime) async fn recv_reliable_path_command(
         if let Some(command) = recv_ready_priority_command(receivers) {
             return Some(command);
         }
-        std::future::poll_fn(|cx| {
-            let _ = poll_prepared_waits(
-                &mut receivers.prepared_waits,
-                &mut receivers.deferred_prepared,
-                PreparedWaitLimit::StopWhenQueued(&receivers.priority, &receivers.data),
-                cx,
-            );
-            Poll::Ready(())
-        })
-        .await;
-        if let Some(command) = recv_ready_priority_command(receivers) {
-            return Some(command);
+        if !receivers.prepared_waits.is_empty() || !receivers.deferred_prepared.is_empty() {
+            std::future::poll_fn(|cx| {
+                let _ = poll_prepared_waits(
+                    &mut receivers.prepared_waits,
+                    &mut receivers.deferred_prepared,
+                    PreparedWaitLimit::StopWhenQueued(&receivers.priority, &receivers.data),
+                    cx,
+                );
+                Poll::Ready(())
+            })
+            .await;
+            if let Some(command) = recv_ready_priority_command(receivers) {
+                return Some(command);
+            }
         }
         // Metadata can spend the remaining cooperative budget. Still admit
         // one already queued data command before the next turn; otherwise a

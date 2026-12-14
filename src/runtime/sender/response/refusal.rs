@@ -8,7 +8,6 @@ use crate::model::timing::{ReliableDataAckGapTiming, reliable_data_ack_gap_timin
 use crate::mux::stream::ReliableSendStream;
 use crate::protocol::OffsetRange;
 use crate::protocol::UnderlayProtocol;
-use crate::protocol::frame::offset_ranges_not_covered;
 use crate::runtime::sender::ServerReinjectionOutputIdentity;
 use crate::runtime::stream::response::{ResponseRecoveryAssignment, ResponseStreamBinding};
 use crate::scheduler::TrafficClass;
@@ -37,7 +36,11 @@ pub(super) struct ResponseRefusalContext {
 pub(super) struct ResponseRefusalProof {
     context: ResponseRefusalContext,
     covered_head: bool,
-    temporal: Option<(u64, ResponseRecoveryAssignment)>,
+    temporal: Option<(
+        u64,
+        ResponseRecoveryAssignment,
+        Option<crate::model::timing::OrderedCarrierCustodyMark>,
+    )>,
 }
 
 fn scope(stream: &ReliableSendStream) -> [u64; 3] {
@@ -137,7 +140,7 @@ impl ResponseRefusalProof {
 
     pub(super) fn timing_owner(self) -> Option<ServerReinjectionOutputIdentity> {
         self.temporal
-            .map(|(_, assignment)| ServerReinjectionOutputIdentity {
+            .map(|(_, assignment, _)| ServerReinjectionOutputIdentity {
                 key: assignment.key,
                 incarnation: assignment.incarnation,
             })
@@ -158,10 +161,21 @@ impl ResponseRefusalProof {
         {
             return false;
         }
-        if let Some((first, assignment)) = self.temporal
+        if let Some((first, assignment, delivered_mark)) = self.temporal
             && (state.prepared.response_lane != TrafficClass::Throughput
                 || state.last_send_ack.gap_at(first).is_some()
-                || !assignment_timing_unchanged(binding, assignment, self.context.lane))
+                || !assignment_timing_unchanged(binding, assignment, self.context.lane)
+                || delivered_mark.is_some_and(|mark| {
+                    binding
+                        .output_carrier_custody(
+                            ServerReinjectionOutputIdentity {
+                                key: assignment.key,
+                                incarnation: assignment.incarnation,
+                            },
+                            mark,
+                        )
+                        .is_none_or(|custody| custody.delivered_bytes < mark.fifo_end)
+                }))
         {
             return false;
         }
@@ -228,11 +242,11 @@ fn construct_temporal(
     {
         return None;
     }
-    let retained = state.send_stream.retained_ranges_in_scope(OffsetRange {
+    let scope = OffsetRange {
         start: context.scope[0],
         end: context.scope[1],
-    });
-    let head = retained.first()?;
+    };
+    let head = state.send_stream.first_retained_range_in_scope(scope)?;
     let copies = binding.observe_prepared_copy_work(at, false);
     let covered_head = head.start == context.scope[0]
         && copies
@@ -245,20 +259,50 @@ fn construct_temporal(
     {
         return None;
     }
-    let range = offset_ranges_not_covered(&retained, &copies.covered)
-        .first()
-        .copied()?;
+    let range = state
+        .send_stream
+        .first_retained_range_not_covered(scope, &copies.covered)?;
     if state.last_send_ack.gap_at(range.start).is_some() {
         return None;
     }
-    let assignment = binding.retained_recovery_assignment(range)?;
+    // Canonical recovery always narrows to the first uniform live-owner
+    // frontier before touching any clock. Proving that exact uniform frontier
+    // avoids failing when later bytes belong to a different physical path.
+    let frontier = binding.live_owner_uniform_frontier(range)?;
+    if frontier.owners.len() != 1 {
+        return None;
+    }
+    let assignment = binding.retained_recovery_assignment(frontier.range)?;
     if !assignment_timing_unchanged(binding, assignment, context.lane) {
         return None;
     }
+    let owner_id = ServerReinjectionOutputIdentity {
+        key: assignment.key,
+        incarnation: assignment.incarnation,
+    };
+    let delivered_mark = assignment.owner_custody.filter(|mark| {
+        binding
+            .output_carrier_custody(owner_id, *mark)
+            .is_some_and(|custody| custody.delivered_bytes >= mark.fifo_end)
+    });
+    let assignment_deadline = if delivered_mark.is_some() {
+        assignment
+            .timing
+            .fallback_at
+            .checked_add(
+                assignment
+                    .timing
+                    .fallback_at
+                    .saturating_duration_since(assignment.timing.assignment_at),
+            )
+            .unwrap_or(assignment.timing.fallback_at)
+    } else {
+        assignment.timing.fallback_at
+    };
     let wake = copies
         .next_deadline
-        .map_or(assignment.timing.fallback_at, |deadline| {
-            deadline.min(assignment.timing.fallback_at)
+        .map_or(assignment_deadline, |deadline| {
+            deadline.min(assignment_deadline)
         });
     if wake != context.wake
         || wake <= at
@@ -270,7 +314,7 @@ fn construct_temporal(
     Some(ResponseRefusalProof {
         context,
         covered_head,
-        temporal: Some((range.start, assignment)),
+        temporal: Some((range.start, assignment, delivered_mark)),
     })
 }
 

@@ -68,9 +68,10 @@ use crate::runtime::sender::{
 };
 use crate::runtime::stream::StreamFeedbackPublication;
 use crate::runtime::stream::{
-    OpenedRemoteStream, ReliablePathStreamOutput, ReliableRelayOpenedStartup,
-    ReliableRelayRemoteFrame, ReliableRelayRemoteSet, ReliableRelayReturnPlan,
-    RequalificationAttempt, arm_carrier_capacity_notifies, wait_for_carrier_capacity_notifies,
+    LazyCarrierCapacityWait, OpenedRemoteStream, ReliablePathStreamOutput,
+    ReliableRelayOpenedStartup, ReliableRelayRemoteFrame, ReliableRelayRemoteSet,
+    ReliableRelayReturnPlan, RequalificationAttempt, arm_carrier_capacity_notifies,
+    wait_for_carrier_capacity_notifies,
 };
 use crate::runtime::stream::{
     reliable_relay_recv_progress_resend_active, reliable_stream_recv_progress_interval,
@@ -144,7 +145,15 @@ fn apply_client_peer_max_data(product: &mut RequestProductState, max_offset: u64
     product
         .remotes
         .observe_applied_peer_max_offset(product.send_stream.peer_max_offset());
-    previous_credit != product.send_stream.send_credit_bytes()
+    let new_credit = product.send_stream.send_credit_bytes();
+    new_credit != previous_credit
+        && (previous_credit == 0
+            || (product.sender_queue.data_bytes() > 0
+                && previous_credit
+                    < product
+                        .sender_queue
+                        .data_bytes()
+                        .min(product.prepared.data_quantum_bytes)))
 }
 
 async fn finish_request_attachment(
@@ -930,7 +939,20 @@ where
         prepared: RequestPreparedSource::new(initial_lane, chunk_size),
     });
     let _request_product_lifetime = request_product.actor_lifetime();
-    let prepared_work_notify = request_product.lock().prepared.work_changed.clone();
+    let prepared_work_notify = request_product.lock().prepared.actor_changed.clone();
+    type CachedClientRelaySnapshots = (
+        u64,
+        u64,
+        Instant,
+        Option<crate::scheduler::PathSnapshot>,
+        TrafficClass,
+        Option<crate::scheduler::PathSnapshot>,
+        TrafficClass,
+        Option<crate::scheduler::PathSnapshot>,
+    );
+    let mut cached_client_snapshots: Option<CachedClientRelaySnapshots> = None;
+    const CLIENT_RELAY_SNAPSHOT_CACHE_TTL: std::time::Duration =
+        std::time::Duration::from_millis(50);
     let mut observed_claimed_offset = 0u64;
     let mut prepared_work_changed = false;
     let mut deferred_remote_frame = None::<ReliableRelayRemoteFrame>;
@@ -1261,10 +1283,82 @@ where
             // generation-backed arm below then closes the publication/read/arm
             // race without making the relay poll shared path health.
             let path_model_generation_before_recovery_observation = context.path_model_generation();
+            let snapshot_membership_gen = remotes.membership_generation();
+            let snapshot_now = Instant::now();
             let mut response_demand_update = None;
             let mut request_demand_update = None;
-            let (timing_path_snapshot, path_snapshot, response_path_snapshot) = remotes
-                .lowest_eta_path_snapshots_with_latency(
+            let (timing_path_snapshot, path_snapshot, response_path_snapshot) = if let Some((
+                cached_model_gen,
+                cached_member_gen,
+                cached_at,
+                cached_timing,
+                cached_req_lane,
+                cached_req_snap,
+                cached_resp_lane,
+                cached_resp_snap,
+            )) =
+                cached_client_snapshots
+                && cached_model_gen == path_model_generation_before_recovery_observation
+                && cached_member_gen == snapshot_membership_gen
+                && snapshot_now.saturating_duration_since(cached_at)
+                    < CLIENT_RELAY_SNAPSHOT_CACHE_TTL
+            {
+                let resp_upd = response_flow_demand.refresh(
+                    ReliableRelayFlowSignals::new(recv_stream.next_offset())
+                        .with_product_work(0, recv_stream.reorder_bytes()),
+                    ReliableRelayFlowPathEvidence::timing_only(cached_timing),
+                    context.mux_limits,
+                );
+                let request_observed_bytes = send_stream
+                    .next_offset()
+                    .saturating_add(sender_queue.data_bytes() as u64);
+                let req_upd = request_flow_demand.refresh(
+                    ReliableRelayFlowSignals::new(request_observed_bytes).with_product_work(
+                        sender_queue.data_bytes(),
+                        send_stream.reinjection_bytes(),
+                    ),
+                    ReliableRelayFlowPathEvidence::measured(cached_timing),
+                    context.mux_limits,
+                );
+                let req_lane = req_upd.lane;
+                let resp_lane = resp_upd.lane;
+                response_demand_update = Some(resp_upd);
+                request_demand_update = Some(req_upd);
+                if req_lane == cached_req_lane && resp_lane == cached_resp_lane {
+                    (cached_timing, cached_req_snap, cached_resp_snap)
+                } else {
+                    let req_snap = if req_lane == TrafficClass::Latency {
+                        cached_timing
+                    } else if req_lane == cached_req_lane {
+                        cached_req_snap
+                    } else if req_lane == cached_resp_lane {
+                        cached_resp_snap
+                    } else {
+                        remotes.lowest_eta_path_snapshot(context, req_lane, PATH_OPEN_SCORE_BYTES)
+                    };
+                    let resp_snap = if resp_lane == req_lane {
+                        req_snap
+                    } else if resp_lane == TrafficClass::Latency {
+                        cached_timing
+                    } else if resp_lane == cached_resp_lane {
+                        cached_resp_snap
+                    } else {
+                        remotes.lowest_eta_path_snapshot(context, resp_lane, PATH_OPEN_SCORE_BYTES)
+                    };
+                    cached_client_snapshots = Some((
+                        cached_model_gen,
+                        cached_member_gen,
+                        cached_at,
+                        cached_timing,
+                        req_lane,
+                        req_snap,
+                        resp_lane,
+                        resp_snap,
+                    ));
+                    (cached_timing, req_snap, resp_snap)
+                }
+            } else {
+                let (timing, req_snap, resp_snap) = remotes.lowest_eta_path_snapshots_with_latency(
                     context,
                     PATH_OPEN_SCORE_BYTES,
                     |timing_path_snapshot| {
@@ -1292,6 +1386,26 @@ where
                         lanes
                     },
                 );
+                let req_lane = request_demand_update
+                    .as_ref()
+                    .expect("resolved request demand update")
+                    .lane;
+                let resp_lane = response_demand_update
+                    .as_ref()
+                    .expect("resolved response demand update")
+                    .lane;
+                cached_client_snapshots = Some((
+                    path_model_generation_before_recovery_observation,
+                    snapshot_membership_gen,
+                    snapshot_now,
+                    timing,
+                    req_lane,
+                    req_snap,
+                    resp_lane,
+                    resp_snap,
+                ));
+                (timing, req_snap, resp_snap)
+            };
             let _ = timing_path_snapshot;
             let response_demand_update =
                 response_demand_update.expect("resolved response demand update");
@@ -1803,20 +1917,16 @@ where
                 // immutable age below. New source or suffix ACK activity cannot erase
                 // that retained-prefix obligation; neither EOF nor negative ACK
                 // completeness is evidence for this independently timed fallback.
-                // Arm before exact-target selection: Notify edges are not retained if
-                // the native writer releases capacity between Decide and select.
-                let retained_frontier_capacity_wait = retained_request_live_tail
-                    .then(|| {
-                        arm_carrier_capacity_notifies(
-                            remotes
-                                .paths
-                                .iter()
-                                .flat_map(|path| path.stream.capacity_notifies())
-                                .collect::<Vec<_>>(),
-                        )
-                    })
-                    .flatten();
-                let has_retained_frontier_capacity_wait = retained_frontier_capacity_wait.is_some();
+                // Snapshot capacity generations before exact-target selection;
+                // arm OwnedNotified waiters only if capacity is actually exhausted.
+                let mut retained_frontier_capacity_snapshot = LazyCarrierCapacityWait::new();
+                if retained_request_live_tail {
+                    for path in &remotes.paths {
+                        path.stream.push_capacity_versioned_notifies(
+                            &mut retained_frontier_capacity_snapshot,
+                        );
+                    }
+                }
                 let retained_frontier_outcome = if retained_request_live_tail {
                     sender.enqueue_retained_frontier_reinjection(
                         sender_queue,
@@ -1828,6 +1938,13 @@ where
                 } else {
                     Default::default()
                 };
+                let retained_frontier_capacity_wait =
+                    if retained_frontier_outcome.blocked_for_carrier_capacity {
+                        retained_frontier_capacity_snapshot.arm()
+                    } else {
+                        None
+                    };
+                let has_retained_frontier_capacity_wait = retained_frontier_capacity_wait.is_some();
                 let retained_frontier_path_model_publication = retained_frontier_outcome
                     .waiting_for_path_model_publication
                     .then(|| {
@@ -1925,23 +2042,18 @@ where
                 let data_ack_capacity_wait_arm_active =
                     reliable_relay_client_ack_gap_capacity_wait_arm_active(
                         authoritative_data_ack_gap,
-                        remotes.path_keys().len() > 1,
+                        remotes.accepted_path_count() > 1,
                     );
-                // Arm before target selection reads queue credit. A release between a
-                // negative selection and the select poll is then retained by the
-                // enabled waiter instead of being lost by `Notify::notify_waiters`.
-                let data_ack_target_capacity_wait = data_ack_capacity_wait_arm_active
-                    .then(|| {
-                        arm_carrier_capacity_notifies(
-                            remotes
-                                .paths
-                                .iter()
-                                .flat_map(|path| path.stream.capacity_notifies())
-                                .collect::<Vec<_>>(),
-                        )
-                    })
-                    .flatten();
-                let has_data_ack_target_capacity_wait = data_ack_target_capacity_wait.is_some();
+                // Snapshot capacity generations before target selection reads
+                // queue credit; arm OwnedNotified waiters only if blocked.
+                let mut data_ack_target_capacity_snapshot = LazyCarrierCapacityWait::new();
+                if data_ack_capacity_wait_arm_active {
+                    for path in &remotes.paths {
+                        path.stream.push_capacity_versioned_notifies(
+                            &mut data_ack_target_capacity_snapshot,
+                        );
+                    }
+                }
                 // ACK receipt, timer expiry, path/model publication, and carrier
                 // capacity all return through this stream-owner evaluation. A due gap
                 // therefore remains recoverable when no target was eligible at the
@@ -1994,6 +2106,12 @@ where
                     data_ack_path_model_wait_active && !data_ack_reinjection.has_measured_target;
                 let data_ack_target_capacity_wait_active = data_ack_missing_target_wait_active
                     || data_ack_reinjection.target_service_exhausted;
+                let data_ack_target_capacity_wait = if data_ack_target_capacity_wait_active {
+                    data_ack_target_capacity_snapshot.arm()
+                } else {
+                    None
+                };
+                let has_data_ack_target_capacity_wait = data_ack_target_capacity_wait.is_some();
                 let data_ack_path_model_publication = data_ack_path_model_wait_active.then(|| {
                     context.arm_path_model_publication(
                         path_model_generation_before_recovery_observation,
@@ -2450,11 +2568,33 @@ where
                     let product = &mut *product_guard;
                     let (sender, remotes) = (&mut product.sender, &mut product.remotes);
                     remotes.observe_delivered_offset(flushed_offset);
-                    let response_path_snapshot = remotes.lowest_eta_path_snapshot(
-                        context,
-                        response_lane,
-                        PATH_OPEN_SCORE_BYTES,
-                    );
+                    let flush_model_gen = context.path_model_generation();
+                    let flush_member_gen = remotes.membership_generation();
+                    let flush_now = Instant::now();
+                    let response_path_snapshot = if let Some((
+                        cached_model_gen,
+                        cached_member_gen,
+                        cached_at,
+                        _,
+                        _,
+                        _,
+                        cached_resp_lane,
+                        cached_resp_snap,
+                    )) = cached_client_snapshots
+                        && cached_model_gen == flush_model_gen
+                        && cached_member_gen == flush_member_gen
+                        && cached_resp_lane == response_lane
+                        && flush_now.saturating_duration_since(cached_at)
+                            < CLIENT_RELAY_SNAPSHOT_CACHE_TTL
+                    {
+                        cached_resp_snap
+                    } else {
+                        remotes.lowest_eta_path_snapshot(
+                            context,
+                            response_lane,
+                            PATH_OPEN_SCORE_BYTES,
+                        )
+                    };
                     let progress_send = recv_progress_send(
                         &target_delivery,
                         &recv_stream,
@@ -3773,20 +3913,72 @@ where
                                     break Err(RuntimeError::Io(err));
                                 }
 
-                                // Preserve immediate receipt ACKs before local delivery.
-                                // Only the later successful flush publishes new MAX_DATA.
+                                // Opportunistically flush a ready local sink in the same turn so
+                                // StreamAck and StreamMaxData coalesce into one carrier write per
+                                // attachment (RFC 8.4). A backpressured sink returns Pending and
+                                // leaves delivered_offset unchanged so ACK still publishes at once.
+                                let flushed_before = target_delivery.delivered_offset();
+                                if target_delivery.has_work()
+                                    && let std::task::Poll::Ready(Err(err)) = poll_fn(|cx| {
+                                        std::task::Poll::Ready(
+                                            target_delivery.poll_io(cx, &mut local_write),
+                                        )
+                                    })
+                                    .await
+                                {
+                                    break Err(RuntimeError::Io(err));
+                                }
+                                let flushed_offset = target_delivery.delivered_offset();
+                                let flushed_now = flushed_offset > flushed_before;
+
                                 let mut product_guard = request_product.lock();
                                 let product = &mut *product_guard;
                                 let (sender, remotes) = (&mut product.sender, &mut product.remotes);
-                                let response_path_snapshot = remotes.lowest_eta_path_snapshot(
-                                    context,
-                                    response_lane,
-                                    PATH_OPEN_SCORE_BYTES,
-                                );
-                                let progress_send = RelayRecvProgressSend::ack_only(
-                                    response_path_snapshot,
-                                    response_lane,
-                                );
+                                if flushed_now {
+                                    remotes.observe_delivered_offset(flushed_offset);
+                                }
+                                let ack_model_gen = context.path_model_generation();
+                                let ack_member_gen = remotes.membership_generation();
+                                let ack_now = Instant::now();
+                                let response_path_snapshot = if let Some((
+                                    cached_model_gen,
+                                    cached_member_gen,
+                                    cached_at,
+                                    _,
+                                    _,
+                                    _,
+                                    cached_resp_lane,
+                                    cached_resp_snap,
+                                )) = cached_client_snapshots
+                                    && cached_model_gen == ack_model_gen
+                                    && cached_member_gen == ack_member_gen
+                                    && cached_resp_lane == response_lane
+                                    && ack_now.saturating_duration_since(cached_at)
+                                        < CLIENT_RELAY_SNAPSHOT_CACHE_TTL
+                                {
+                                    cached_resp_snap
+                                } else {
+                                    remotes.lowest_eta_path_snapshot(
+                                        context,
+                                        response_lane,
+                                        PATH_OPEN_SCORE_BYTES,
+                                    )
+                                };
+                                let progress_send = if flushed_now {
+                                    recv_progress_send(
+                                        &target_delivery,
+                                        &recv_stream,
+                                        response_path_snapshot,
+                                        response_lane,
+                                        context.mux_limits,
+                                        false,
+                                    )
+                                } else {
+                                    RelayRecvProgressSend::ack_only(
+                                        response_path_snapshot,
+                                        response_lane,
+                                    )
+                                };
                                 match sender.send_recv_progress(
                                     remotes,
                                     context,
@@ -3799,6 +3991,20 @@ where
                                         state.progress.sender_retry_at = None;
                                     }
                                     Err(err) => break Err(err),
+                                }
+                                if flushed_now && remotes.has_pending_feedback_publication() {
+                                    let publication =
+                                        remotes.retry_pending_feedback_with_context(context);
+                                    commit_published_feedback_and_ready_fin(
+                                        &mut target_delivery,
+                                        &mut state,
+                                        &mut recv_stream,
+                                        remotes,
+                                        publication,
+                                    );
+                                }
+                                if target_delivery.is_shutdown() && state.endpoint.remote_open {
+                                    state.record_remote_finished();
                                 }
                                 if let Err(err) = drive_client_response_startup_control(
                                     &mut return_plan,

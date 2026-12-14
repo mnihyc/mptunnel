@@ -75,9 +75,13 @@ pub(in crate::runtime) struct PreparedResponseSource {
     pub(in crate::runtime) published_membership: Option<u64>,
     pub(in crate::runtime) registrations: SmallVec<[Arc<PreparedOriginalRegistration>; 4]>,
     pub(in crate::runtime) work_changed: VersionedNotify,
+    pub(in crate::runtime) actor_changed: VersionedNotify,
+    pub(in crate::runtime) actor_urgent: VersionedNotify,
     pub(in crate::runtime) pending_error: Option<RuntimeError>,
     pub(in crate::runtime) first_claimed_at: Option<Instant>,
     pub(in crate::runtime) last_claimed_at: Option<Instant>,
+    pub(super) last_original_winner: Option<ResponseAcquisitionOutputId>,
+    pub(super) recovery_watcher: Option<ResponseAcquisitionOutputId>,
 }
 
 impl PreparedResponseSource {
@@ -94,9 +98,13 @@ impl PreparedResponseSource {
             published_membership: None,
             registrations: SmallVec::new(),
             work_changed: VersionedNotify::new(),
+            actor_changed: VersionedNotify::new(),
+            actor_urgent: VersionedNotify::new(),
             pending_error: None,
             first_claimed_at: None,
             last_claimed_at: None,
+            last_original_winner: None,
+            recovery_watcher: None,
         }
     }
 }
@@ -122,8 +130,12 @@ pub(in crate::runtime) fn publish_prepared_response_work(
     state.prepared.data_quantum_bytes = quantum;
     if !state.prepared.claims_active {
         state.prepared.published_membership = None;
+        state.prepared.last_original_winner = None;
+        state.prepared.recovery_watcher = None;
         state.prepared.registrations.clear();
         state.prepared.work_changed.notify_waiters();
+        state.prepared.actor_changed.notify_waiters();
+        state.prepared.actor_urgent.notify_waiters();
         return;
     }
     let binding = owner.binding();
@@ -132,6 +144,8 @@ pub(in crate::runtime) fn publish_prepared_response_work(
     let mut membership_changed = false;
     if !stream_open {
         state.prepared.published_membership = None;
+        state.prepared.last_original_winner = None;
+        state.prepared.recovery_watcher = None;
         if !state.prepared.registrations.is_empty() {
             state.prepared.registrations.clear();
             membership_changed = true;
@@ -139,6 +153,8 @@ pub(in crate::runtime) fn publish_prepared_response_work(
     } else if lane_changed || state.prepared.published_membership != Some(membership_gen) {
         let (outputs, synced_generation) = binding.prepared_outputs_with_generation();
         state.prepared.published_membership = synced_generation;
+        state.prepared.last_original_winner = None;
+        state.prepared.recovery_watcher = None;
         let old_len = state.prepared.registrations.len();
         state.prepared.registrations.retain(|registration| {
             registration.lane() == lane
@@ -170,12 +186,48 @@ pub(in crate::runtime) fn publish_prepared_response_work(
         }
     }
     if changed || policy_changed || membership_changed {
-        state.prepared.work_changed.notify_waiters();
-        // A newly attached writer must also discover retained recovery work
-        // when the source has gone quiet. Notifications remain coalesced.
-        if state.sender.data_bytes() > 0 || state.send_stream.reinjection_bytes() > 0 {
-            for registration in &state.prepared.registrations {
-                registration.notify();
+        let data_bytes = state.sender.data_bytes();
+        // For a single-quantum steady-state write with no ACK gap or credit
+        // exhaustion, wake only ONE ready writer (preferring the last winner)
+        // without broadcast-waking all N-1 parked writers via `work_changed`.
+        // `PreparedOriginalWork::after_wait` also listens to `registration.notified`,
+        // and if another output has a better ETA, the woken writer immediately
+        // hands off to `selected_identity` via `selected.notify()`.
+        let targeted = if !policy_changed
+            && !membership_changed
+            && data_bytes > 0
+            && data_bytes <= state.prepared.data_quantum_bytes
+            && state.prepared.registrations.len() > 1
+            && state.last_send_ack.gaps().is_empty()
+            && state.send_stream.next_offset() < state.send_stream.peer_max_offset()
+        {
+            state.prepared.last_original_winner.and_then(|winner| {
+                state
+                    .prepared
+                    .registrations
+                    .iter()
+                    .find(|reg| reg.response_instance() == Some(winner) && reg.is_writer_ready())
+                    .or_else(|| {
+                        state
+                            .prepared
+                            .registrations
+                            .iter()
+                            .find(|reg| reg.is_writer_ready())
+                    })
+            })
+        } else {
+            None
+        };
+        if let Some(registration) = targeted {
+            registration.notify();
+        } else {
+            state.prepared.work_changed.notify_waiters();
+            // A newly attached writer must also discover retained recovery work
+            // when the source has gone quiet. Notifications remain coalesced.
+            if data_bytes > 0 || state.send_stream.reinjection_bytes() > 0 {
+                for registration in &state.prepared.registrations {
+                    registration.notify();
+                }
             }
         }
     }
@@ -228,12 +280,23 @@ struct ResponseWorkChangeSnapshot {
     work_changed: VersionedNotify,
     work_gen0: u64,
     updates_gen0: u64,
-    outputs: SmallVec<[ResponseOutputWakeSnapshot; 8]>,
+    membership0: u64,
+    evidence0: u64,
+    recovery_rev0: Option<std::num::NonZeroU64>,
+    outputs: SmallVec<[ResponseOutputWakeSnapshot; 16]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TcpServiceWakeScope {
+    All,
+    Pair(ResponseAcquisitionOutputId, ResponseAcquisitionOutputId),
+    None,
 }
 
 impl ResponseWorkChangeSnapshot {
     fn capture(
         state: &ResponseProductState,
+        binding: &ResponseStreamBinding,
         identity: ResponseAcquisitionOutputId,
         outputs: &[ResponsePreparedOutput],
         updates_gen0: u64,
@@ -256,28 +319,49 @@ impl ResponseWorkChangeSnapshot {
             work_changed: state.prepared.work_changed.clone(),
             work_gen0: state.prepared.work_changed.generation(),
             updates_gen0,
+            membership0: binding.output_membership_generation(),
+            evidence0: binding.evidence_generation(),
+            recovery_rev0: None,
             outputs: snapped,
         }
     }
 
     fn arm_or_ready(
         self,
-        binding: &ResponseStreamBinding,
+        binding: &Arc<ResponseStreamBinding>,
         outputs: &[ResponsePreparedOutput],
         identity: ResponseAcquisitionOutputId,
         boundary_scope: BoundaryWakeScope<ResponseAcquisitionOutputId>,
+        tcp_service_scope: TcpServiceWakeScope,
     ) -> PreparedOriginalWait {
-        if self.work_changed.generation() != self.work_gen0
-            || binding.update_generation() != self.updates_gen0
-        {
+        if self.work_changed.generation() != self.work_gen0 {
+            return Box::pin(std::future::ready(()));
+        }
+        let structural_only_updates = tcp_service_scope == TcpServiceWakeScope::None;
+        if structural_only_updates {
+            if binding.output_membership_generation() != self.membership0
+                || binding.evidence_generation() != self.evidence0
+                || binding.response_recovery_revision() != self.recovery_rev0
+            {
+                return Box::pin(std::future::ready(()));
+            }
+        } else if binding.update_generation() != self.updates_gen0 {
             return Box::pin(std::future::ready(()));
         }
         let mut updates = binding.subscribe_updates();
         let work_wait = arm_owned_notified(self.work_changed.notified_owned());
         let updates_gen_after = *updates.borrow();
-        if self.work_changed.generation() != self.work_gen0
-            || updates_gen_after != self.updates_gen0
-        {
+        if self.work_changed.generation() != self.work_gen0 {
+            return Box::pin(std::future::ready(()));
+        }
+        if structural_only_updates {
+            if binding.output_membership_generation() != self.membership0
+                || binding.evidence_generation() != self.evidence0
+                || binding.response_recovery_revision() != self.recovery_rev0
+            {
+                return Box::pin(std::future::ready(()));
+            }
+        } else if updates_gen_after != self.updates_gen0 {
             return Box::pin(std::future::ready(()));
         }
         let mut boundary_waits: SmallVec<[Pin<Box<tokio::sync::futures::OwnedNotified>>; 4]> =
@@ -321,16 +405,21 @@ impl ResponseWorkChangeSnapshot {
                 }
             }
         }
-        let mut tcp_watches = SmallVec::new();
         let mut native_watches = SmallVec::new();
         for (output, snapped) in outputs.iter().zip(self.outputs.iter()) {
             debug_assert_eq!(output.identity, snapped.identity);
-            if let Some(ver0) = snapped.tcp_peer_service_ver {
-                let changes = output.commands.tcp_peer_service_changes();
+            let watch_tcp = match tcp_service_scope {
+                TcpServiceWakeScope::All => true,
+                TcpServiceWakeScope::Pair(a, b) => output.identity == a || output.identity == b,
+                TcpServiceWakeScope::None => false,
+            };
+            if watch_tcp && let Some(ver0) = snapped.tcp_peer_service_ver {
+                let wait =
+                    arm_owned_notified(output.commands.tcp_peer_service_notify().notified_owned());
                 if output.commands.tcp_peer_service_version() != ver0 {
                     return Box::pin(std::future::ready(()));
                 }
-                tcp_watches.push(changes);
+                boundary_waits.push(wait);
             }
             if let (Some(authority), Some(stamp0)) = (
                 output.commands.native_rate_authority(),
@@ -344,12 +433,38 @@ impl ResponseWorkChangeSnapshot {
             }
         }
         let _ = identity;
+        if structural_only_updates {
+            let weak_binding = Arc::downgrade(binding);
+            let membership0 = self.membership0;
+            let evidence0 = self.evidence0;
+            let recovery_rev0 = self.recovery_rev0;
+            return Box::pin(async move {
+                let structural = async move {
+                    while updates.changed().await.is_ok() {
+                        let Some(binding) = weak_binding.upgrade() else {
+                            return;
+                        };
+                        if binding.output_membership_generation() != membership0
+                            || binding.evidence_generation() != evidence0
+                            || binding.response_recovery_revision() != recovery_rev0
+                        {
+                            return;
+                        }
+                    }
+                };
+                tokio::select! {
+                    () = work_wait => {}
+                    () = structural => {}
+                    () = await_any_notified(boundary_waits) => {}
+                    () = await_any_watch(native_watches) => {}
+                }
+            });
+        }
         Box::pin(async move {
             tokio::select! {
                 () = work_wait => {}
                 _ = updates.changed() => {}
                 () = await_any_notified(boundary_waits) => {}
-                () = await_any_watch(tcp_watches) => {}
                 () = await_any_watch(native_watches) => {}
             }
         })
@@ -363,24 +478,58 @@ impl ResponseWorkChangeSnapshot {
 enum LazyResponseWake {
     Scoped(PreparedOriginalWait),
     Lazy(ResponseWorkChangeSnapshot),
+    Unarmed { updates_gen0: u64 },
 }
 
 impl LazyResponseWake {
+    fn ensure_captured(
+        &mut self,
+        state: &ResponseProductState,
+        binding: &ResponseStreamBinding,
+        identity: ResponseAcquisitionOutputId,
+        outputs: &[ResponsePreparedOutput],
+    ) {
+        if let Self::Unarmed { updates_gen0 } = *self {
+            *self = Self::Lazy(ResponseWorkChangeSnapshot::capture(
+                state,
+                binding,
+                identity,
+                outputs,
+                updates_gen0,
+            ));
+        }
+    }
+
+    fn refresh_observed_recovery_revision(&mut self, revision: Option<std::num::NonZeroU64>) {
+        if let Self::Lazy(snapshot) = self {
+            snapshot.recovery_rev0 = revision;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn into_wait(
         self,
-        binding: &ResponseStreamBinding,
+        binding: &Arc<ResponseStreamBinding>,
         outputs: &[ResponsePreparedOutput],
         identity: ResponseAcquisitionOutputId,
         commitments: &PreparedNativeCommitmentInputs<ResponseAcquisitionOutputId>,
         mut extra_waits: Vec<PreparedOriginalWait>,
         deadline: Option<Instant>,
         boundary_scope: BoundaryWakeScope<ResponseAcquisitionOutputId>,
+        tcp_service_scope: TcpServiceWakeScope,
     ) -> PreparedOriginalWait {
         let base = match self {
             Self::Scoped(wait) => wait,
-            Self::Lazy(snapshot) => {
-                snapshot.arm_or_ready(binding, outputs, identity, boundary_scope)
+            Self::Lazy(snapshot) => snapshot.arm_or_ready(
+                binding,
+                outputs,
+                identity,
+                boundary_scope,
+                tcp_service_scope,
+            ),
+            Self::Unarmed { .. } => {
+                debug_assert!(false, "unarmed response wake must be captured before drop");
+                Box::pin(std::future::ready(()))
             }
         };
         if let Some(terminal) = commitments.selected_terminal_wait(identity) {
@@ -444,7 +593,9 @@ fn arm_assignment_clock(
     }))
 }
 
-fn ready_outputs(outputs: &[ResponsePreparedOutput]) -> SmallVec<[ResponseAcquisitionOutputId; 8]> {
+fn ready_outputs(
+    outputs: &[ResponsePreparedOutput],
+) -> SmallVec<[ResponseAcquisitionOutputId; 16]> {
     outputs
         .iter()
         .filter(|output| {
@@ -466,10 +617,68 @@ fn source_prefix(state: &ResponseProductState) -> Option<&Bytes> {
     }
 }
 
+fn other_active_recovery_watcher(
+    state: &ResponseProductState,
+    identity: ResponseAcquisitionOutputId,
+) -> bool {
+    let Some(watcher) = state.prepared.recovery_watcher else {
+        return false;
+    };
+    if watcher == identity {
+        return false;
+    }
+    state.prepared.registrations.iter().any(|reg| {
+        reg.response_instance() == Some(watcher)
+            && reg.is_deferred_waiting()
+            && reg.is_writer_ready()
+    })
+}
+
 fn source_error(state: &mut ResponseProductState, error: RuntimeError) {
     state.prepared.pending_error = Some(error);
     state.prepared.claims_active = false;
+    state.prepared.recovery_watcher = None;
     state.prepared.work_changed.notify_waiters();
+    state.prepared.actor_changed.notify_waiters();
+    state.prepared.actor_urgent.notify_waiters();
+}
+
+fn notify_after_original_commit(
+    state: &ResponseProductState,
+    committer: ResponseAcquisitionOutputId,
+    had_no_uncovered_before: bool,
+) {
+    state.prepared.actor_changed.notify_waiters();
+    let data_bytes = state.sender.data_bytes();
+    let credit_exhausted = state.send_stream.next_offset() == state.send_stream.peer_max_offset();
+    if data_bytes > 0 || credit_exhausted {
+        state.prepared.work_changed.notify_waiters();
+    } else if state.prepared.response_lane == TrafficClass::Latency {
+        // Immediate Latency early-completion copy needs at most one distinct
+        // ready peer; if another output is faster, that peer hands off via
+        // `selected.notify()`.
+        let targeted_copy = if state.prepared.registrations.len() > 2 {
+            state
+                .prepared
+                .registrations
+                .iter()
+                .find(|reg| reg.response_instance() != Some(committer) && reg.is_writer_ready())
+        } else {
+            None
+        };
+        if let Some(peer) = targeted_copy {
+            peer.notify();
+        } else {
+            state.prepared.work_changed.notify_waiters();
+            for reg in &state.prepared.registrations {
+                if reg.response_instance() != Some(committer) {
+                    reg.notify();
+                }
+            }
+        }
+    } else if had_no_uncovered_before {
+        state.prepared.work_changed.notify_waiters();
+    }
 }
 
 pub(in crate::runtime) enum ResponsePreparedCommitError {
@@ -550,29 +759,6 @@ fn claim_prepared_response_data_inner(
         };
         Some((proof.recovery_revision(), membership, clock))
     });
-    let wake = match scoped {
-        Some((revision, membership, clock)) => {
-            let updates = owner.binding().subscribe_updates();
-            let structural = if *updates.borrow() != updates_gen0 {
-                Box::pin(std::future::ready(())) as PreparedOriginalWait
-            } else {
-                arm_recovery_change(&state, owner.binding(), revision, membership, updates)
-            };
-            let wait = match clock {
-                None => structural,
-                Some(clock) => Box::pin(async move {
-                    let _ = futures::future::select(structural, clock).await;
-                }),
-            };
-            LazyResponseWake::Scoped(wait)
-        }
-        None => LazyResponseWake::Lazy(ResponseWorkChangeSnapshot::capture(
-            &state,
-            identity,
-            &outputs,
-            updates_gen0,
-        )),
-    };
     let Some(output) = outputs
         .iter()
         .find(|output| output.identity == identity)
@@ -598,27 +784,75 @@ fn claim_prepared_response_data_inner(
             .map(|proposed| source.slice(..proposed))
     });
     let offset = state.send_stream.next_offset();
-    drop(state);
-    let commitments = if refusal.is_some() {
-        PreparedNativeCommitmentInputs::capture([(identity, output.commands.native_commitment())])
+    // For pure-TCP streams with fresh source bytes and no Native commitments
+    // or rate authorities, keep the Product lock continuously and defer
+    // ResponseWorkChangeSnapshot capture until an actual Blocked exit.
+    let all_tcp_no_native = refusal.is_none()
+        && source.is_some()
+        && outputs.iter().all(|o| {
+            o.commands.native_rate_authority().is_none() && !o.commands.has_native_commitment()
+        });
+    let mut wake = if all_tcp_no_native {
+        LazyResponseWake::Unarmed { updates_gen0 }
     } else {
-        PreparedNativeCommitmentInputs::capture(
-            outputs
-                .iter()
-                .map(|output| (output.identity, output.commands.native_commitment())),
-        )
+        match scoped {
+            Some((revision, membership, clock)) => {
+                let updates = owner.binding().subscribe_updates();
+                let structural = if *updates.borrow() != updates_gen0 {
+                    Box::pin(std::future::ready(())) as PreparedOriginalWait
+                } else {
+                    arm_recovery_change(&state, owner.binding(), revision, membership, updates)
+                };
+                let wait = match clock {
+                    None => structural,
+                    Some(clock) => Box::pin(async move {
+                        let _ = futures::future::select(structural, clock).await;
+                    }),
+                };
+                LazyResponseWake::Scoped(wait)
+            }
+            None => LazyResponseWake::Lazy(ResponseWorkChangeSnapshot::capture(
+                &state,
+                owner.binding(),
+                identity,
+                &outputs,
+                updates_gen0,
+            )),
+        }
     };
     let mut commitment_waits = Vec::new();
-    let inputs = refusal
-        .is_none()
-        .then(|| ResponsePreparedNativeInputs::resolve(outputs.clone()));
-    let mut state = match owner.arm_claim().try_lock() {
-        Ok(state) => state,
-        Err(wait) => return PreparedOriginalClaim::Busy(wait),
+    let (commitments, inputs, mut state) = if all_tcp_no_native {
+        (
+            PreparedNativeCommitmentInputs::empty(),
+            Some(ResponsePreparedNativeInputs::empty(outputs.clone())),
+            state,
+        )
+    } else {
+        drop(state);
+        let commitments = if refusal.is_some() {
+            PreparedNativeCommitmentInputs::capture([(
+                identity,
+                output.commands.native_commitment(),
+            )])
+        } else {
+            PreparedNativeCommitmentInputs::capture(
+                outputs
+                    .iter()
+                    .map(|output| (output.identity, output.commands.native_commitment())),
+            )
+        };
+        let inputs = refusal
+            .is_none()
+            .then(|| ResponsePreparedNativeInputs::resolve(outputs.clone()));
+        let state = match owner.arm_claim().try_lock() {
+            Ok(state) => state,
+            Err(wait) => return PreparedOriginalClaim::Busy(wait),
+        };
+        if !current(&state, identity, registration) {
+            return PreparedOriginalClaim::Empty;
+        }
+        (commitments, inputs, state)
     };
-    if !current(&state, identity, registration) {
-        return PreparedOriginalClaim::Empty;
-    }
     if state.prepared.data_quantum_bytes != quantum || !ready.receipt().is_current() {
         // A handover can invalidate Ready during Native capture. Recheck
         // changes between the initial proof and arming even on this exit.
@@ -630,6 +864,8 @@ fn claim_prepared_response_data_inner(
                 now
             }
         });
+        wake.ensure_captured(&state, owner.binding(), identity, &outputs);
+        drop(state);
         return PreparedOriginalClaim::Blocked(wake.into_wait(
             owner.binding(),
             &outputs,
@@ -638,6 +874,7 @@ fn claim_prepared_response_data_inner(
             Vec::new(),
             deadline,
             BoundaryWakeScope::AnyReady,
+            TcpServiceWakeScope::All,
         ));
     }
     if let Err(error) = commitments.check_selected(identity) {
@@ -651,6 +888,16 @@ fn claim_prepared_response_data_inner(
             {
                 state.prepared.refusal_hits += 1;
             }
+            if state.sender.data_bytes() == 0
+                && state.last_send_ack.gaps().is_empty()
+                && state.send_stream.next_offset() < state.send_stream.peer_max_offset()
+                && state.prepared.last_original_winner.is_some()
+            {
+                if other_active_recovery_watcher(&state, identity) {
+                    return PreparedOriginalClaim::Empty;
+                }
+                state.prepared.recovery_watcher = Some(identity);
+            }
             return PreparedOriginalClaim::Blocked(wake.into_wait(
                 owner.binding(),
                 &outputs,
@@ -659,6 +906,7 @@ fn claim_prepared_response_data_inner(
                 Vec::new(),
                 Some(proof.wake()),
                 BoundaryWakeScope::None,
+                TcpServiceWakeScope::None,
             ));
         }
         drop(state);
@@ -670,6 +918,7 @@ fn claim_prepared_response_data_inner(
             Vec::new(),
             None,
             BoundaryWakeScope::AnyReady,
+            TcpServiceWakeScope::All,
         );
         // Genuine late mutation needs full released observation. Preserve the
         // already armed change event, and bypass proof reuse for this fallback.
@@ -689,6 +938,8 @@ fn claim_prepared_response_data_inner(
             .binding()
             .observe_prepared_original(&inputs, lane, offset)
         else {
+            wake.ensure_captured(&state, owner.binding(), identity, &outputs);
+            drop(state);
             return PreparedOriginalClaim::Blocked(wake.into_wait(
                 owner.binding(),
                 &outputs,
@@ -697,6 +948,7 @@ fn claim_prepared_response_data_inner(
                 Vec::new(),
                 None,
                 BoundaryWakeScope::AnyReady,
+                TcpServiceWakeScope::All,
             ));
         };
         Some(observation)
@@ -704,6 +956,38 @@ fn claim_prepared_response_data_inner(
         None
     };
     let recovery_targets = if original_observation.is_none() {
+        if state.sender.data_bytes() == 0 && state.send_stream.reinjection_bytes() == 0 {
+            return PreparedOriginalClaim::Empty;
+        }
+        if owner.binding().matches_prepared_membership(&inputs)
+            && let Some(fast_recovery) = state.sender.fast_unmature_tcp_recovery_check(
+                owner.binding(),
+                &state.send_stream,
+                &state.last_send_ack,
+                lane,
+                Instant::now(),
+            )
+        {
+            state.publish_response_refusal(fast_recovery.refusal);
+            if state.prepared.last_original_winner.is_some() {
+                if other_active_recovery_watcher(&state, identity) {
+                    return PreparedOriginalClaim::Empty;
+                }
+                state.prepared.recovery_watcher = Some(identity);
+            }
+            wake.refresh_observed_recovery_revision(owner.binding().response_recovery_revision());
+            drop(state);
+            return PreparedOriginalClaim::Blocked(wake.into_wait(
+                owner.binding(),
+                &outputs,
+                identity,
+                &commitments,
+                Vec::new(),
+                fast_recovery.next_deadline,
+                BoundaryWakeScope::None,
+                TcpServiceWakeScope::None,
+            ));
+        }
         let Some(targets) = owner.binding().observe_prepared_recovery(&inputs, lane) else {
             return PreparedOriginalClaim::Blocked(wake.into_wait(
                 owner.binding(),
@@ -713,6 +997,7 @@ fn claim_prepared_response_data_inner(
                 Vec::new(),
                 None,
                 BoundaryWakeScope::AnyReady,
+                TcpServiceWakeScope::All,
             ));
         };
         Some(targets)
@@ -731,6 +1016,7 @@ fn claim_prepared_response_data_inner(
                 Vec::new(),
                 None,
                 BoundaryWakeScope::AnyReady,
+                TcpServiceWakeScope::All,
             ));
         }
     };
@@ -762,6 +1048,7 @@ fn claim_prepared_response_data_inner(
                 .iter()
                 .find(|registration| registration.response_instance() == Some(winner_id))
                 .cloned();
+            wake.ensure_captured(&state, owner.binding(), identity, &outputs);
             drop(state);
             if let Some(selected) = selected {
                 selected.notify();
@@ -774,6 +1061,7 @@ fn claim_prepared_response_data_inner(
                 Vec::new(),
                 recovery_deadline,
                 BoundaryWakeScope::Competitor(winner_id),
+                TcpServiceWakeScope::Pair(identity, winner_id),
             ));
         }
         // TCP recovery has no Native rate authority fence: commit under this
@@ -795,10 +1083,17 @@ fn claim_prepared_response_data_inner(
                 None,
             ) {
                 Ok(_) => {
-                    state.prepared.work_changed.notify_waiters();
+                    state.prepared.actor_changed.notify_waiters();
+                    state.prepared.actor_urgent.notify_waiters();
+                    if state.sender.data_bytes() > 0
+                        || state.send_stream.next_offset() == state.send_stream.peer_max_offset()
+                    {
+                        state.prepared.work_changed.notify_waiters();
+                    }
                     PreparedOriginalClaim::RecoveryQueued
                 }
                 Err(RuntimeError::SenderServiceBlocked) => {
+                    wake.ensure_captured(&state, owner.binding(), identity, &outputs);
                     drop(state);
                     PreparedOriginalClaim::Blocked(wake.into_wait(
                         owner.binding(),
@@ -808,6 +1103,7 @@ fn claim_prepared_response_data_inner(
                         Vec::new(),
                         recovery_deadline,
                         BoundaryWakeScope::None,
+                        TcpServiceWakeScope::All,
                     ))
                 }
                 Err(error) => {
@@ -816,6 +1112,7 @@ fn claim_prepared_response_data_inner(
                 }
             };
         }
+        wake.ensure_captured(&state, owner.binding(), identity, &outputs);
         drop(state);
         let attempt = owner.arm_claim();
         let mut other_selected = None;
@@ -890,7 +1187,13 @@ fn claim_prepared_response_data_inner(
                 shape,
             ) {
                 Ok(_) => {
-                    state.prepared.work_changed.notify_waiters();
+                    state.prepared.actor_changed.notify_waiters();
+                    state.prepared.actor_urgent.notify_waiters();
+                    if state.sender.data_bytes() > 0
+                        || state.send_stream.next_offset() == state.send_stream.peer_max_offset()
+                    {
+                        state.prepared.work_changed.notify_waiters();
+                    }
                     Some(PreparedOriginalClaim::RecoveryQueued)
                 }
                 Err(RuntimeError::SenderServiceBlocked) => None,
@@ -925,6 +1228,7 @@ fn claim_prepared_response_data_inner(
                     recovery_deadline,
                     other_selected_id
                         .map_or(BoundaryWakeScope::AnyReady, BoundaryWakeScope::Competitor),
+                    TcpServiceWakeScope::All,
                 ),
             )
         });
@@ -933,6 +1237,26 @@ fn claim_prepared_response_data_inner(
         return if state.sender.data_bytes() == 0 && state.send_stream.reinjection_bytes() == 0 {
             PreparedOriginalClaim::Empty
         } else {
+            let quiet_recovery = state.sender.data_bytes() == 0
+                && state.last_send_ack.gaps().is_empty()
+                && state.send_stream.next_offset() < state.send_stream.peer_max_offset();
+            if quiet_recovery && state.prepared.last_original_winner.is_some() {
+                if other_active_recovery_watcher(&state, identity) {
+                    return PreparedOriginalClaim::Empty;
+                }
+                state.prepared.recovery_watcher = Some(identity);
+            }
+            let tcp_service_scope = if quiet_recovery {
+                // Canonical recovery above may have tightened a flight deadline
+                // (bumping recovery_revision without an external event). Align
+                // the structural filter to the revision just observed under Product.
+                wake.refresh_observed_recovery_revision(
+                    owner.binding().response_recovery_revision(),
+                );
+                TcpServiceWakeScope::None
+            } else {
+                TcpServiceWakeScope::All
+            };
             drop(state);
             PreparedOriginalClaim::Blocked(wake.into_wait(
                 owner.binding(),
@@ -942,10 +1266,12 @@ fn claim_prepared_response_data_inner(
                 Vec::new(),
                 recovery_deadline,
                 BoundaryWakeScope::None,
+                tcp_service_scope,
             ))
         };
     };
     let Some(observation) = original_observation else {
+        wake.ensure_captured(&state, owner.binding(), identity, &outputs);
         drop(state);
         return PreparedOriginalClaim::Blocked(wake.into_wait(
             owner.binding(),
@@ -955,6 +1281,7 @@ fn claim_prepared_response_data_inner(
             Vec::new(),
             recovery_deadline,
             BoundaryWakeScope::AnyReady,
+            TcpServiceWakeScope::All,
         ));
     };
     if state.send_stream.next_offset() != offset
@@ -962,6 +1289,7 @@ fn claim_prepared_response_data_inner(
             current.as_ptr() == source.as_ptr() && current.len() >= source.len()
         })
     {
+        wake.ensure_captured(&state, owner.binding(), identity, &outputs);
         drop(state);
         return PreparedOriginalClaim::Blocked(wake.into_wait(
             owner.binding(),
@@ -971,6 +1299,7 @@ fn claim_prepared_response_data_inner(
             Vec::new(),
             recovery_deadline,
             BoundaryWakeScope::AnyReady,
+            TcpServiceWakeScope::All,
         ));
     }
     let original_ready = commitments.original_ready(&current_ready, &mut commitment_waits);
@@ -983,6 +1312,7 @@ fn claim_prepared_response_data_inner(
         frontier(&state),
         &original_ready,
     ) else {
+        wake.ensure_captured(&state, owner.binding(), identity, &outputs);
         drop(state);
         return PreparedOriginalClaim::Blocked(wake.into_wait(
             owner.binding(),
@@ -992,6 +1322,7 @@ fn claim_prepared_response_data_inner(
             commitment_waits,
             recovery_deadline,
             BoundaryWakeScope::None,
+            TcpServiceWakeScope::All,
         ));
     };
     let selected_identity = ResponseAcquisitionOutputId::from(&selection.target);
@@ -1002,6 +1333,7 @@ fn claim_prepared_response_data_inner(
             .iter()
             .find(|registration| registration.response_instance() == Some(selected_identity))
             .cloned();
+        wake.ensure_captured(&state, owner.binding(), identity, &outputs);
         drop(state);
         if let Some(selected) = selected {
             selected.notify();
@@ -1014,6 +1346,7 @@ fn claim_prepared_response_data_inner(
             commitment_waits,
             recovery_deadline,
             BoundaryWakeScope::Competitor(selected_identity),
+            TcpServiceWakeScope::Pair(identity, selected_identity),
         ));
     }
     let frame = match state
@@ -1026,6 +1359,7 @@ fn claim_prepared_response_data_inner(
             | StreamError::ReinjectionCacheFull { .. }
             | StreamError::TooManyReinjectionCacheChunks { .. },
         ) => {
+            wake.ensure_captured(&state, owner.binding(), identity, &outputs);
             drop(state);
             return PreparedOriginalClaim::Blocked(wake.into_wait(
                 owner.binding(),
@@ -1035,6 +1369,7 @@ fn claim_prepared_response_data_inner(
                 Vec::new(),
                 recovery_deadline,
                 BoundaryWakeScope::None,
+                TcpServiceWakeScope::All,
             ));
         }
         Err(error) => {
@@ -1050,6 +1385,11 @@ fn claim_prepared_response_data_inner(
         && output.commands.native_rate_authority().is_none()
         && target.native_authority_stamp.is_none()
     {
+        let had_no_uncovered_before = state.send_stream.reinjection_bytes() == 0
+            || matches!(
+                state.prepared.refusal,
+                Some(ResponseRefusal::Proven(proof)) if proof.timing_owner().is_none()
+            );
         let ResponseProductState {
             sender,
             send_stream,
@@ -1074,7 +1414,14 @@ fn claim_prepared_response_data_inner(
                 let claimed_at = Instant::now();
                 state.prepared.first_claimed_at.get_or_insert(claimed_at);
                 state.prepared.last_claimed_at = Some(claimed_at);
-                state.prepared.work_changed.notify_waiters();
+                state.prepared.last_original_winner = Some(identity);
+                notify_after_original_commit(&state, identity, had_no_uncovered_before);
+                let data_bytes = state.sender.data_bytes();
+                let requeue_needed = data_bytes > 0
+                    || !state.last_send_ack.gaps().is_empty()
+                    || state.send_stream.next_offset() == state.send_stream.peer_max_offset()
+                    || lane != TrafficClass::Throughput
+                    || !other_active_recovery_watcher(&state, identity);
                 #[cfg(feature = "lab-diagnostics")]
                 if let Frame::StreamData {
                     offset, payload, ..
@@ -1089,10 +1436,12 @@ fn claim_prepared_response_data_inner(
                 }
                 PreparedOriginalClaim::Claimed {
                     frame,
-                    source_backlogged: state.sender.data_bytes() > 0,
+                    source_backlogged: data_bytes > 0,
+                    requeue_needed,
                 }
             }
             Err(ResponsePreparedCommitError::Blocked) => {
+                wake.ensure_captured(&state, owner.binding(), identity, &outputs);
                 drop(state);
                 PreparedOriginalClaim::Blocked(wake.into_wait(
                     owner.binding(),
@@ -1102,6 +1451,7 @@ fn claim_prepared_response_data_inner(
                     commitment_waits,
                     recovery_deadline,
                     BoundaryWakeScope::AnyReady,
+                    TcpServiceWakeScope::All,
                 ))
             }
             Err(ResponsePreparedCommitError::Source(error)) => {
@@ -1110,6 +1460,7 @@ fn claim_prepared_response_data_inner(
             }
         };
     }
+    wake.ensure_captured(&state, owner.binding(), identity, &outputs);
     drop(state);
     let attempt = owner.arm_claim();
     let mut selected_elsewhere = None;
@@ -1191,7 +1542,13 @@ fn claim_prepared_response_data_inner(
                 shape,
             ) {
                 Ok(_) => {
-                    state.prepared.work_changed.notify_waiters();
+                    state.prepared.actor_changed.notify_waiters();
+                    state.prepared.actor_urgent.notify_waiters();
+                    if state.sender.data_bytes() > 0
+                        || state.send_stream.next_offset() == state.send_stream.peer_max_offset()
+                    {
+                        state.prepared.work_changed.notify_waiters();
+                    }
                     Some(PreparedOriginalClaim::RecoveryQueued)
                 }
                 Err(RuntimeError::SenderServiceBlocked) => None,
@@ -1226,6 +1583,11 @@ fn claim_prepared_response_data_inner(
         if current_plan.payload_bytes != selection.payload_bytes {
             return None;
         }
+        let had_no_uncovered_before = state.send_stream.reinjection_bytes() == 0
+            || matches!(
+                state.prepared.refusal,
+                Some(ResponseRefusal::Proven(proof)) if proof.timing_owner().is_none()
+            );
         let ResponseProductState {
             sender,
             send_stream,
@@ -1251,7 +1613,9 @@ fn claim_prepared_response_data_inner(
                 let claimed_at = Instant::now();
                 state.prepared.first_claimed_at.get_or_insert(claimed_at);
                 state.prepared.last_claimed_at = Some(claimed_at);
-                state.prepared.work_changed.notify_waiters();
+                state.prepared.last_original_winner = Some(identity);
+                notify_after_original_commit(&state, identity, had_no_uncovered_before);
+                let data_bytes = state.sender.data_bytes();
                 #[cfg(feature = "lab-diagnostics")]
                 if let Frame::StreamData {
                     offset, payload, ..
@@ -1266,7 +1630,8 @@ fn claim_prepared_response_data_inner(
                 }
                 Some(PreparedOriginalClaim::Claimed {
                     frame: frame.clone(),
-                    source_backlogged: state.sender.data_bytes() > 0,
+                    source_backlogged: data_bytes > 0,
+                    requeue_needed: true,
                 })
             }
             Err(ResponsePreparedCommitError::Blocked) => None,
@@ -1301,6 +1666,7 @@ fn claim_prepared_response_data_inner(
                 recovery_deadline,
                 selected_elsewhere_id
                     .map_or(BoundaryWakeScope::AnyReady, BoundaryWakeScope::Competitor),
+                TcpServiceWakeScope::All,
             ),
         )
     })

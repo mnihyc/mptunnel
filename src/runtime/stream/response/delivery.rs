@@ -8,7 +8,10 @@ mod refusal_revision_tests;
 
 use super::ack_clock::apply_response_ack_clock_release_samples;
 use super::attachment::ResponseDispatchTarget;
-use super::snapshot::{server_native_bulk_output_snapshot_at, server_output_payload_schedulable};
+use super::snapshot::{
+    server_bulk_output_snapshot_at, server_native_bulk_output_snapshot_at,
+    server_output_payload_schedulable,
+};
 use super::{ResponseStreamBinding, ResponseStreamOutputs};
 #[cfg(feature = "lab-diagnostics")]
 use crate::lab_diagnostics::lab_diagnostic;
@@ -95,6 +98,7 @@ pub(in crate::runtime) struct ResponseRecoveryAssignment {
     pub(in crate::runtime) sent_at: Instant,
     pub(in crate::runtime) timing: ReliableDataAckGapTiming,
     pub(in crate::runtime) fallback_at: Instant,
+    pub(in crate::runtime) owner_custody: Option<OrderedCarrierCustodyMark>,
 }
 
 /// One ephemeral per-slot union accumulated during a batched debt observation.
@@ -388,6 +392,11 @@ pub(in crate::runtime::stream) struct ResponseProductFlightLedger {
     /// enabling O(1) short-circuiting of copy-coverage and slot-debt queries on
     /// steady-state streams with no reinjections.
     reinjected_count: usize,
+    /// Offset buckets in `flights` that currently contain at least one
+    /// `CarrierWorkKind::ReinjectedData` entry, allowing copy-coverage and
+    /// slot-debt queries to touch only reinjected buckets instead of scanning
+    /// every in-flight OriginalData bucket.
+    reinjected_starts: std::collections::BTreeSet<u64>,
     /// Greatest start offset ever published for an `OriginalData` entry, used
     /// together with `non_monotonic_original_published` to prove that `flights`
     /// and `ack_ordering.acked_holes` are disjoint on `OriginalData` offsets.
@@ -481,6 +490,7 @@ impl ResponseProductFlightLedger {
         }
         if flight.kind == CarrierWorkKind::ReinjectedData {
             self.reinjected_count += 1;
+            self.reinjected_starts.insert(start);
         }
         let order = bucket.len();
         self.overlap
@@ -493,6 +503,10 @@ impl ResponseProductFlightLedger {
         self.reinjected_count
     }
 
+    pub(in crate::runtime::stream) fn reinjected_starts(&self) -> &std::collections::BTreeSet<u64> {
+        &self.reinjected_starts
+    }
+
     pub(in crate::runtime::stream) fn release(
         &mut self,
         ranges: &[OffsetRange],
@@ -502,6 +516,7 @@ impl ResponseProductFlightLedger {
             &mut self.overlap,
             &mut self.original_debt_by_output,
             &mut self.reinjected_count,
+            &mut self.reinjected_starts,
             ranges,
         );
         if !released.is_empty() {
@@ -599,6 +614,12 @@ impl ResponseProductFlightLedger {
                 let reserve = write.saturating_mul(2);
                 if entries.capacity() > reserve {
                     entries.shrink_to(reserve);
+                }
+                if !entries
+                    .iter()
+                    .any(|flight| flight.kind == CarrierWorkKind::ReinjectedData)
+                {
+                    self.reinjected_starts.remove(&start);
                 }
                 removed += old_len - write;
             }
@@ -1274,6 +1295,7 @@ impl ResponseStreamBinding {
             self.invalidate_path_flight_evidence(identity.key, identity.incarnation);
             self.response_model_generation
                 .fetch_add(1, Ordering::AcqRel);
+            self.evidence_generation.fetch_add(1, Ordering::AcqRel);
         } else {
             drop(outputs);
         }
@@ -1568,7 +1590,9 @@ impl ResponseStreamBinding {
             return None;
         }
         flights
-            .values()
+            .reinjected_starts()
+            .iter()
+            .filter_map(|start| flights.get(start))
             .flat_map(|flights| flights.iter())
             .filter(|flight| {
                 flight.kind == CarrierWorkKind::ReinjectedData
@@ -1697,8 +1721,8 @@ impl ResponseStreamBinding {
             .outputs
             .lock()
             .expect("server reliable stream binding lock");
-        let mut domains = SmallVec::<[ReinjectedSlotDebtObservation; 4]>::new();
-        let mut identity_domains = SmallVec::<[Option<usize>; 4]>::new();
+        let mut domains = SmallVec::<[ReinjectedSlotDebtObservation; 16]>::new();
+        let mut identity_domains = SmallVec::<[Option<usize>; 16]>::new();
         let mut domain_indices: Option<HashMap<(UnderlayProtocol, ConfiguredMemberSlot), usize>> =
             None;
         for identity in identities {
@@ -1721,10 +1745,9 @@ impl ResponseStreamBinding {
             let domain_index = match existing_domain {
                 Some(index) => index,
                 None => {
-                    // Stay allocation-free for the inline four-slot case, then
-                    // promote once so a wider candidate set does not require
-                    // quadratic domain lookups.
-                    if domain_indices.is_none() && domains.len() == 4 {
+                    // Stay allocation-free for up to 16 slots, then promote once
+                    // so a wider candidate set avoids quadratic lookups.
+                    if domain_indices.is_none() && domains.len() == 16 {
                         domain_indices = Some(
                             domains
                                 .iter()
@@ -1858,15 +1881,17 @@ impl ResponseStreamBinding {
             return 0;
         }
         let ranges = flights
+            .reinjected_starts()
             .iter()
+            .filter_map(|&start| flights.get(&start).map(|entries| (start, entries)))
             .flat_map(|(start, flights)| {
-                flights.iter().filter_map(|flight| {
+                flights.iter().filter_map(move |flight| {
                     (flight.kind == CarrierWorkKind::ReinjectedData
                         && flight.key.underlay == underlay
                         && flight.configured_slot == Some(configured_slot)
                         && current_slot_outputs.contains(&(flight.key, flight.output_incarnation)))
                     .then_some(OffsetRange {
-                        start: *start,
+                        start,
                         end: flight.end,
                     })
                 })
@@ -2073,9 +2098,10 @@ impl ResponseStreamBinding {
         }
 
         let mut changed = false;
+        let mut evidence_changed = false;
         let mut data_ack_progress_outputs = SmallVec::<[ServerReinjectionOutputIdentity; 4]>::new();
         let mut path_samples =
-            HashMap::<(CarrierPathKey, u64), (u64, u64, Instant, Instant)>::new();
+            SmallVec::<[((CarrierPathKey, u64), (u64, u64, Instant, Instant)); 4]>::new();
         for (released_start, release) in released {
             let flight = release.flight;
             let released_range = OffsetRange {
@@ -2123,6 +2149,7 @@ impl ResponseStreamBinding {
                         .qualification
                         .observe_unique_original_progress(flight.sent_at);
                 if let Some(receipt) = flight.qualification_receipt {
+                    let authority_before = entry.product_qualification.authority();
                     for ambiguous in &release.qualification_ambiguous_ranges {
                         entry
                             .product_qualification
@@ -2132,6 +2159,9 @@ impl ResponseStreamBinding {
                         for exact in unambiguous_qualification_ranges {
                             entry.product_qualification.release_exact(receipt, exact);
                         }
+                    }
+                    if entry.product_qualification.authority() != authority_before {
+                        evidence_changed = true;
                     }
                 }
                 let product_evidence_eligible = release.path_proving && current_generation_original;
@@ -2146,16 +2176,24 @@ impl ResponseStreamBinding {
                     entry.original_data_acked_bytes = entry
                         .original_data_acked_bytes
                         .saturating_add(flight.bytes as u64);
-                    let sample = path_samples.entry(identity).or_insert((
-                        0_u64,
-                        0_u64,
-                        flight.sent_at,
-                        flight.sent_at,
-                    ));
-                    sample.0 = sample.0.saturating_add(flight.bytes as u64);
-                    sample.1 = sample.1.saturating_add(flight.bytes as u64);
-                    sample.2 = sample.2.min(flight.sent_at);
-                    sample.3 = sample.3.max(flight.sent_at);
+                    if let Some((_, sample)) =
+                        path_samples.iter_mut().find(|(id, _)| *id == identity)
+                    {
+                        sample.0 = sample.0.saturating_add(flight.bytes as u64);
+                        sample.1 = sample.1.saturating_add(flight.bytes as u64);
+                        sample.2 = sample.2.min(flight.sent_at);
+                        sample.3 = sample.3.max(flight.sent_at);
+                    } else {
+                        path_samples.push((
+                            identity,
+                            (
+                                flight.bytes as u64,
+                                flight.bytes as u64,
+                                flight.sent_at,
+                                flight.sent_at,
+                            ),
+                        ));
+                    }
                 }
                 changed = true;
             }
@@ -2181,6 +2219,9 @@ impl ResponseStreamBinding {
                 && !delivery_sample_outputs.contains(&identity)
             {
                 delivery_sample_outputs.push(identity);
+                if entry.delivery_samples == 0 {
+                    evidence_changed = true;
+                }
                 entry.delivery_samples = entry.delivery_samples.saturating_add(1);
                 changed = true;
             }
@@ -2189,6 +2230,9 @@ impl ResponseStreamBinding {
         // snapshots. Publish it only after both ledgers describe the ACK.
         self.response_model_generation
             .fetch_add(1, Ordering::AcqRel);
+        if evidence_changed {
+            self.evidence_generation.fetch_add(1, Ordering::AcqRel);
+        }
         drop(outputs);
         if changed || ordering_update.changed {
             self.notify_update();
@@ -3229,6 +3273,22 @@ impl ResponseStreamBinding {
         observed_at: Instant,
         collect_debt: bool,
     ) -> ResponsePreparedCopyObservation<'_> {
+        if !collect_debt {
+            let flights = self
+                .flights
+                .lock()
+                .expect("server reliable stream flight lock");
+            if flights.reinjected_count() == 0 {
+                return ResponsePreparedCopyObservation {
+                    binding: self,
+                    model_generation: self.response_model_generation.load(Ordering::Acquire),
+                    covered: Vec::new(),
+                    next_deadline: None,
+                    recovery_revision: flights.recovery_revision.receipt(),
+                    debt: None,
+                };
+            }
+        }
         let outputs = self
             .outputs
             .lock()
@@ -3243,7 +3303,10 @@ impl ResponseStreamBinding {
         let mut covered = Vec::new();
         let mut next_deadline = None::<Instant>;
         if flights.reinjected_count() > 0 {
-            for (&start, entries) in flights.iter() {
+            for &start in flights.reinjected_starts() {
+                let Some(entries) = flights.get(&start) else {
+                    continue;
+                };
                 for flight in entries {
                     if flight.kind != CarrierWorkKind::ReinjectedData {
                         continue;
@@ -3403,6 +3466,7 @@ impl ResponseStreamBinding {
         {
             if flight.original_recovery_timing != Some(timing)
                 || flight.owner_fallback_deadline != Some(fallback_at)
+                || flight.owner_custody != assignment.owner_custody
             {
                 return None;
             }
@@ -3413,6 +3477,7 @@ impl ResponseStreamBinding {
             sent_at: assignment.sent_at,
             timing,
             fallback_at,
+            owner_custody: assignment.owner_custody,
         })
     }
 
@@ -3546,48 +3611,60 @@ impl ResponseStreamBinding {
             .outputs
             .lock()
             .expect("server reliable stream binding lock");
-        let owner_intervals = outputs
-            .entries
-            .iter()
-            .map(|entry| {
-                let identity = ServerReinjectionOutputIdentity {
-                    key: entry.key,
-                    incarnation: entry.incarnation,
-                };
-                let snapshot = outputs.snapshot_for_instance(
-                    entry.key,
-                    entry.incarnation,
-                    lane,
-                    self.mux_limits,
-                );
-                (
-                    identity,
-                    reliable_data_retransmission_interval(Some(entry.key.underlay), snapshot),
-                )
-            })
-            .collect::<SmallVec<[_; 4]>>();
         let mut flights = self
             .flights
             .lock()
             .expect("server reliable stream flight lock");
-        let mut spans = Vec::new();
+        if flights.is_empty() {
+            return None;
+        }
+        let mut owner_intervals =
+            SmallVec::<[(ServerReinjectionOutputIdentity, Option<Duration>); 4]>::new();
+        let mut spans = SmallVec::<[ReliableFlightSpan<ServerReinjectionOutputIdentity>; 8]>::new();
         let mut head_deadline = None::<Instant>;
         let mut mature_end = range.end;
-        let mut fallback_deadline_updates = Vec::new();
+        let mut fallback_deadline_updates = SmallVec::<[_; 4]>::new();
         for (&start, path_flights) in flights.iter() {
             for flight in path_flights {
                 let identity = ServerReinjectionOutputIdentity {
                     key: flight.key,
                     incarnation: flight.output_incarnation,
                 };
-                let Some((_, interval)) =
-                    owner_intervals.iter().find(|(owner, _)| *owner == identity)
-                else {
+                let interval = match owner_intervals.iter().find(|(owner, _)| *owner == identity) {
+                    Some((_, interval)) => *interval,
+                    None => {
+                        let computed = outputs
+                            .entries
+                            .iter()
+                            .find(|entry| {
+                                entry.key == identity.key
+                                    && entry.incarnation == identity.incarnation
+                            })
+                            .map(|entry| {
+                                let snapshot = (!entry.commands.is_closed()).then(|| {
+                                    server_bulk_output_snapshot_at(
+                                        entry,
+                                        outputs.data_level_queue_bytes,
+                                        lane,
+                                        self.mux_limits,
+                                        observed_at,
+                                    )
+                                });
+                                reliable_data_retransmission_interval(
+                                    Some(entry.key.underlay),
+                                    snapshot,
+                                )
+                            });
+                        owner_intervals.push((identity, computed));
+                        computed
+                    }
+                };
+                let Some(interval) = interval else {
                     continue;
                 };
                 let overlaps = start < range.end && flight.end > range.start;
                 if flight.kind.is_original_transmission() {
-                    let observed_deadline = flight.sent_at.checked_add(*interval)?;
+                    let observed_deadline = flight.sent_at.checked_add(interval)?;
                     let deadline = flight
                         .owner_fallback_deadline
                         .map_or(observed_deadline, |current| current.min(observed_deadline));
@@ -3943,6 +4020,7 @@ fn release_indexed_carrier_path_flight_ranges(
     overlap: &mut ProductFlightIndex,
     original_debt_by_output: &mut SmallVec<[((CarrierPathKey, u64), u64); 8]>,
     reinjected_count: &mut usize,
+    reinjected_starts: &mut std::collections::BTreeSet<u64>,
     ranges: &[OffsetRange],
 ) -> Vec<(u64, CarrierPathReleasedFlight)> {
     if ranges.is_empty() || flights.is_empty() {
@@ -3963,6 +4041,7 @@ fn release_indexed_carrier_path_flight_ranges(
         overlap.clear();
         original_debt_by_output.clear();
         *reinjected_count = 0;
+        reinjected_starts.clear();
         let mut released = Vec::new();
         for (start, entries) in all_flights {
             for original_flight in entries {
@@ -4075,6 +4154,14 @@ fn release_indexed_carrier_path_flight_ranges(
     for (start, (old_len, slots)) in touched {
         let bucket = slots.into_iter().flatten().collect::<Vec<_>>();
         overlap.rebuild_bucket(start, old_len, bucket.iter().map(|flight| flight.end));
+        if bucket
+            .iter()
+            .any(|flight| flight.kind == CarrierWorkKind::ReinjectedData)
+        {
+            reinjected_starts.insert(start);
+        } else {
+            reinjected_starts.remove(&start);
+        }
         if !bucket.is_empty() {
             if let Some((key, inc, bytes)) = bucket_latest_original(&bucket) {
                 add_original_debt(original_debt_by_output, key, inc, bytes);
@@ -4092,6 +4179,12 @@ fn release_indexed_carrier_path_flight_ranges(
         let old_len = existing.len();
         fragments.extend(existing);
         overlap.rebuild_bucket(start, old_len, fragments.iter().map(|flight| flight.end));
+        if fragments
+            .iter()
+            .any(|flight| flight.kind == CarrierWorkKind::ReinjectedData)
+        {
+            reinjected_starts.insert(start);
+        }
         if let Some((key, inc, bytes)) = bucket_latest_original(&fragments) {
             add_original_debt(original_debt_by_output, key, inc, bytes);
         }

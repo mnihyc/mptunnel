@@ -33,12 +33,26 @@ pub(in crate::runtime) struct VersionedNotify {
     generation: Arc<AtomicU64>,
 }
 
+impl Default for VersionedNotify {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl VersionedNotify {
     pub(in crate::runtime) fn new() -> Self {
         Self {
             notify: Arc::new(Notify::new()),
             generation: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub(in crate::runtime) fn notify_arc(&self) -> Arc<Notify> {
+        self.notify.clone()
+    }
+
+    pub(in crate::runtime) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.notify, &other.notify)
     }
 
     pub(in crate::runtime) fn generation(&self) -> u64 {
@@ -75,46 +89,44 @@ pub(in crate::runtime) enum BoundaryWakeScope<Id> {
 }
 
 pub(in crate::runtime) async fn await_any_notified(
-    waits: SmallVec<[Pin<Box<tokio::sync::futures::OwnedNotified>>; 4]>,
+    mut waits: SmallVec<[Pin<Box<tokio::sync::futures::OwnedNotified>>; 4]>,
 ) {
-    let mut iter = waits.into_iter();
-    match iter.len() {
-        0 => std::future::pending::<()>().await,
-        1 => iter.next().expect("1 notified").await,
-        2 => {
-            let a = iter.next().expect("notified 0");
-            let b = iter.next().expect("notified 1");
-            tokio::select! {
-                () = a => {}
-                () = b => {}
-            }
-        }
-        3 => {
-            let a = iter.next().expect("notified 0");
-            let b = iter.next().expect("notified 1");
-            let c = iter.next().expect("notified 2");
-            tokio::select! {
-                () = a => {}
-                () = b => {}
-                () = c => {}
-            }
-        }
-        4 => {
-            let a = iter.next().expect("notified 0");
-            let b = iter.next().expect("notified 1");
-            let c = iter.next().expect("notified 2");
-            let d = iter.next().expect("notified 3");
-            tokio::select! {
-                () = a => {}
-                () = b => {}
-                () = c => {}
-                () = d => {}
-            }
-        }
-        _ => {
-            let _ = futures::future::select_all(iter).await;
-        }
+    if waits.is_empty() {
+        std::future::pending::<()>().await;
     }
+    std::future::poll_fn(|cx| {
+        for wait in &mut waits {
+            if wait.as_mut().poll(cx).is_ready() {
+                return std::task::Poll::Ready(());
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await;
+}
+
+macro_rules! select_watch_arms {
+    ($iter:ident, $($name:ident),+ $(,)?) => {{
+        $(let mut $name = $iter.next().expect("watch entry");)+
+        tokio::select! {
+            $(_ = $name.changed() => {},)+
+        }
+    }};
+}
+
+#[inline(never)]
+async fn await_many_watches<T: Send + Sync + 'static>(
+    watches: SmallVec<[tokio::sync::watch::Receiver<T>; 4]>,
+) {
+    let boxed: Vec<PreparedOriginalWait> = watches
+        .into_iter()
+        .map(|mut w| {
+            Box::pin(async move {
+                let _ = w.changed().await;
+            }) as PreparedOriginalWait
+        })
+        .collect();
+    let _ = futures::future::select_all(boxed).await;
 }
 
 pub(in crate::runtime) async fn await_any_watch<T: Send + Sync + 'static>(
@@ -123,55 +135,20 @@ pub(in crate::runtime) async fn await_any_watch<T: Send + Sync + 'static>(
     let mut iter = watches.into_iter();
     match iter.len() {
         0 => std::future::pending::<()>().await,
-        1 => {
-            let mut a = iter.next().expect("watch 0");
-            let _ = a.changed().await;
-        }
-        2 => {
-            let mut a = iter.next().expect("watch 0");
-            let mut b = iter.next().expect("watch 1");
-            tokio::select! {
-                _ = a.changed() => {}
-                _ = b.changed() => {}
-            }
-        }
-        3 => {
-            let mut a = iter.next().expect("watch 0");
-            let mut b = iter.next().expect("watch 1");
-            let mut c = iter.next().expect("watch 2");
-            tokio::select! {
-                _ = a.changed() => {}
-                _ = b.changed() => {}
-                _ = c.changed() => {}
-            }
-        }
-        4 => {
-            let mut a = iter.next().expect("watch 0");
-            let mut b = iter.next().expect("watch 1");
-            let mut c = iter.next().expect("watch 2");
-            let mut d = iter.next().expect("watch 3");
-            tokio::select! {
-                _ = a.changed() => {}
-                _ = b.changed() => {}
-                _ = c.changed() => {}
-                _ = d.changed() => {}
-            }
-        }
+        1 => select_watch_arms!(iter, w0),
+        2 => select_watch_arms!(iter, w0, w1),
+        3 => select_watch_arms!(iter, w0, w1, w2),
+        4 => select_watch_arms!(iter, w0, w1, w2, w3),
         _ => {
-            let boxed: Vec<PreparedOriginalWait> = iter
-                .map(|mut w| {
-                    Box::pin(async move {
-                        let _ = w.changed().await;
-                    }) as PreparedOriginalWait
-                })
-                .collect();
-            let _ = futures::future::select_all(boxed).await;
+            let remaining: SmallVec<[tokio::sync::watch::Receiver<T>; 4]> = iter.collect();
+            Box::pin(await_many_watches(remaining)).await;
         }
     }
 }
 
 const OUTSTANDING: u8 = 1;
 const NOTIFIED_AGAIN: u8 = 2;
+const DEFERRED_WAIT: u8 = 4;
 
 pub(in crate::runtime) type PreparedOriginalWait =
     Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -183,6 +160,12 @@ pub(in crate::runtime) struct PreparedNativeCommitmentInputs<K> {
 }
 
 impl<K: Copy + Eq> PreparedNativeCommitmentInputs<K> {
+    pub(in crate::runtime) fn empty() -> Self {
+        Self {
+            entries: SmallVec::new(),
+        }
+    }
+
     pub(in crate::runtime) fn capture(
         handles: impl IntoIterator<Item = (K, Option<NativeOperationCommitment>)>,
     ) -> Self {
@@ -237,7 +220,7 @@ impl<K: Copy + Eq> PreparedNativeCommitmentInputs<K> {
         &self,
         ready: &[K],
         waits: &mut Vec<PreparedOriginalWait>,
-    ) -> SmallVec<[K; 8]> {
+    ) -> SmallVec<[K; 16]> {
         ready
             .iter()
             .copied()
@@ -301,6 +284,7 @@ pub(in crate::runtime) enum PreparedOriginalClaim {
         frame: Frame,
         /// Exact source observation after this prefix was committed; not admission credit.
         source_backlogged: bool,
+        requeue_needed: bool,
     },
     /// Failure belongs to the invoking FIFO, not the shared Product source.
     CarrierFailed(RuntimeError),
@@ -425,6 +409,17 @@ impl PreparedOriginalRegistration {
     }
     pub(in crate::runtime) fn lane(&self) -> TrafficClass {
         self.lane
+    }
+
+    pub(in crate::runtime) fn is_writer_ready(&self) -> bool {
+        self.commands
+            .writer_boundary()
+            .snapshot()
+            .is_some_and(|ready| ready.instance() == self.instance.path_instance_id())
+    }
+
+    pub(in crate::runtime) fn is_deferred_waiting(&self) -> bool {
+        self.state.load(Ordering::Acquire) & DEFERRED_WAIT != 0
     }
 
     pub(in crate::runtime) fn notify(self: &Arc<Self>) {
@@ -558,8 +553,21 @@ impl PreparedOriginalWork {
         self,
         wait: PreparedOriginalWait,
     ) -> PreparedOriginalWait {
+        struct DeferredWaitGuard {
+            registration: Weak<PreparedOriginalRegistration>,
+        }
+        impl Drop for DeferredWaitGuard {
+            fn drop(&mut self) {
+                if let Some(registration) = self.registration.upgrade() {
+                    registration
+                        .state
+                        .fetch_and(!DEFERRED_WAIT, Ordering::AcqRel);
+                }
+            }
+        }
         let cancellation = self.cancellation_wait();
         let notification = self.registration.upgrade().map(|registration| {
+            registration.state.fetch_or(DEFERRED_WAIT, Ordering::AcqRel);
             let mut notified = Box::pin(registration.notified.clone().notified_owned());
             notified.as_mut().enable();
             let already_notified = registration.state.load(Ordering::Acquire) & NOTIFIED_AGAIN != 0;
@@ -570,7 +578,11 @@ impl PreparedOriginalWork {
                 }
             }
         });
+        let deferred_guard = DeferredWaitGuard {
+            registration: self.registration.clone(),
+        };
         Box::pin(async move {
+            let _deferred_guard = deferred_guard;
             let (Some(cancelled), Some(notified)) = (cancellation, notification) else {
                 return;
             };

@@ -95,6 +95,10 @@ pub(in crate::runtime) struct ResponseStreamBinding {
     output_membership_generation: AtomicU64,
     // Publishes coherent path evidence, exact flights, ACK ordering, and queues.
     response_model_generation: AtomicU64,
+    /// Changes on membership, metrics/native-shape, staleness, requalification,
+    /// policy, proof, or qualification authority transitions (not ordinary flight
+    /// commits or ACK releases).
+    evidence_generation: AtomicU64,
     // Close publishes before carrier commands so no later scheduler commit can
     // assign new connection data after stream retirement begins.
     response_stream_open: AtomicBool,
@@ -270,6 +274,7 @@ impl ResponseStreamBinding {
             session_registration,
             output_membership_generation: AtomicU64::new(1),
             response_model_generation: AtomicU64::new(0),
+            evidence_generation: AtomicU64::new(0),
             response_stream_open: AtomicBool::new(true),
             response_startup: Mutex::new(response_startup),
             outputs: Mutex::new(ResponseStreamOutputs {

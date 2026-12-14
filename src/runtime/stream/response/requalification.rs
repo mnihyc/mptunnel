@@ -129,6 +129,30 @@ impl ResponseStreamBinding {
             .is_some()
     }
 
+    pub(in crate::runtime) fn push_pending_request_requalification_ack_capacity_versioned_notifies(
+        &self,
+        wait: &mut crate::runtime::stream::LazyCarrierCapacityWait,
+    ) {
+        let publication = self
+            .request_requalification_ack
+            .lock()
+            .expect("server request requalification ACK lock");
+        if publication.pending.is_none() {
+            return;
+        }
+        for entry in &self
+            .outputs
+            .lock()
+            .expect("server reliable stream binding lock")
+            .entries
+        {
+            if !entry.commands.control_frame_admission_is_closed() {
+                wait.push_unique(entry.commands.capacity_versioned_notify());
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(in crate::runtime) fn pending_request_requalification_ack_capacity_notifies(
         &self,
     ) -> Vec<std::sync::Arc<tokio::sync::Notify>> {
@@ -269,6 +293,7 @@ impl ResponseStreamBinding {
         if changed {
             self.response_model_generation
                 .fetch_add(1, Ordering::AcqRel);
+            self.evidence_generation.fetch_add(1, Ordering::AcqRel);
         }
         drop(outputs);
         if changed {

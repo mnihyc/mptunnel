@@ -579,22 +579,21 @@ impl ResponseStreamBinding {
         })
     }
 
-    pub(in crate::runtime) fn pending_max_data_capacity_notifies(
+    pub(in crate::runtime) fn push_pending_max_data_capacity_versioned_notifies(
         &self,
-    ) -> Vec<std::sync::Arc<tokio::sync::Notify>> {
+        wait: &mut crate::runtime::stream::LazyCarrierCapacityWait,
+    ) {
         let outputs = self
             .outputs
             .lock()
             .expect("server reliable stream binding lock");
-        outputs
-            .entries
-            .iter()
-            .filter(|entry| {
-                !entry.commands.control_frame_admission_is_closed()
-                    && entry.published_max_data_offset < outputs.feedback.max_data_offset
-            })
-            .map(|entry| entry.commands.capacity_notify())
-            .collect()
+        for entry in &outputs.entries {
+            if !entry.commands.control_frame_admission_is_closed()
+                && entry.published_max_data_offset < outputs.feedback.max_data_offset
+            {
+                wait.push_unique(entry.commands.capacity_versioned_notify());
+            }
+        }
     }
 
     #[cfg(test)]
@@ -738,6 +737,7 @@ impl ResponseStreamBinding {
                     if evidence_changed {
                         self.response_model_generation
                             .fetch_add(1, Ordering::AcqRel);
+                        self.evidence_generation.fetch_add(1, Ordering::AcqRel);
                     }
                     drop(outputs);
                     drop(current_lane);
@@ -875,6 +875,7 @@ impl ResponseStreamBinding {
         }
         self.response_model_generation
             .fetch_add(1, Ordering::AcqRel);
+        self.evidence_generation.fetch_add(1, Ordering::AcqRel);
         self.note_output_membership_change(&mut outputs);
         self.note_recovery_membership_change(&outputs);
         drop(outputs);
@@ -905,6 +906,7 @@ impl ResponseStreamBinding {
             }
             self.response_model_generation
                 .fetch_add(1, Ordering::AcqRel);
+            self.evidence_generation.fetch_add(1, Ordering::AcqRel);
         }
         drop(current_lane);
         if changed {
@@ -957,6 +959,7 @@ impl ResponseStreamBinding {
         self.clear_request_feedback_ingress_if(key, path_instance_id);
         self.response_model_generation
             .fetch_add(1, Ordering::AcqRel);
+        self.evidence_generation.fetch_add(1, Ordering::AcqRel);
         self.note_output_membership_change(&mut outputs);
         self.note_recovery_membership_change(&outputs);
         drop(outputs);
@@ -1025,6 +1028,7 @@ impl ResponseStreamBinding {
             }
             self.response_model_generation
                 .fetch_add(1, Ordering::AcqRel);
+            self.evidence_generation.fetch_add(1, Ordering::AcqRel);
             if live_membership_changed {
                 self.note_output_membership_change(&mut outputs);
             }
@@ -1163,6 +1167,7 @@ impl ResponseStreamBinding {
         }
         self.response_model_generation
             .fetch_add(1, Ordering::AcqRel);
+        self.evidence_generation.fetch_add(1, Ordering::AcqRel);
         drop(outputs);
         self.notify_update();
         true
@@ -1203,6 +1208,7 @@ impl ResponseStreamBinding {
                 entry.path_proof = Some(observation);
                 self.response_model_generation
                     .fetch_add(1, Ordering::AcqRel);
+                self.evidence_generation.fetch_add(1, Ordering::AcqRel);
                 true
             }
         };

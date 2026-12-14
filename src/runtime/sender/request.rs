@@ -1062,14 +1062,15 @@ impl RequestSenderService {
             next_deadline,
             covered_only: false,
         };
-        let retained = send_stream.retained_ranges_in_scope(OffsetRange {
+        let scope = OffsetRange {
             start: send_stream.data_ack_frontier(),
             end: send_stream.next_offset(),
-        });
+        };
+        let first_retained = send_stream.first_retained_range_in_scope(scope);
         let exceptional_head = send_stream.next_offset() == send_stream.peer_max_offset()
             || authoritative_ack.reports_frontier(send_stream);
         if exceptional_head
-            && let Some(range) = retained.first().copied().filter(|range| {
+            && let Some(range) = first_retained.filter(|range| {
                 range.start == send_stream.data_ack_frontier()
                     && covered
                         .iter()
@@ -1099,12 +1100,9 @@ impl RequestSenderService {
                 return result;
             }
         }
-        let Some(range) = offset_ranges_not_covered(&retained, &covered)
-            .first()
-            .copied()
-        else {
+        let Some(range) = send_stream.first_retained_range_not_covered(scope, &covered) else {
             result.covered_only = !exceptional_head
-                && !retained.is_empty()
+                && first_retained.is_some()
                 && next_deadline.is_some()
                 && sender_queue.is_empty();
             return result;
@@ -1208,6 +1206,57 @@ impl RequestSenderService {
                 return result;
             }
             let scored = frontier.range;
+            let proven = authoritative_ack
+                .gaps()
+                .iter()
+                .any(|gap| gap.start <= scored.start && gap.end >= scored.end);
+            let owner = frontier.owners[0];
+            // Fast path for steady-state bulk without an ACK gap: check the
+            // owner recovery clock and custody before extracting frames or
+            // scoring all alternate targets.
+            if !proven && !credit_frontier && lane == TrafficClass::Throughput {
+                let owner_timing = self
+                    .multipath
+                    .request_reinjection_target_snapshot_from_observation(&observation, owner);
+                let Some((timing, custody_mark)) = self
+                    .multipath
+                    .observe_original_recovery_clock_for_range(scored, |_| owner_timing)
+                else {
+                    return result;
+                };
+                let owner_custody = custody_mark
+                    .filter(|mark| mark.instance == owner.path_instance_id)
+                    .and_then(|mark| {
+                        remotes
+                            .paths
+                            .iter()
+                            .find(|remote| remote.instance() == owner)?
+                            .stream
+                            .carrier_custody(mark.instance)?
+                            .project(
+                                timing.assignment_at,
+                                mark.fifo_end,
+                                reliable_data_retransmission_interval(
+                                    Some(owner.key.underlay),
+                                    owner_timing,
+                                ),
+                                observed_at,
+                            )
+                    });
+                if owner_custody.is_none() && timing.fallback_at > observed_at {
+                    let deadline = timing.fallback_at;
+                    result.next_deadline = Some(
+                        result
+                            .next_deadline
+                            .map_or(deadline, |old| old.min(deadline)),
+                    );
+                    if boundary < scored.end {
+                        range.end = boundary;
+                        continue;
+                    }
+                    return result;
+                }
+            }
             let Some(frames) = exact_contiguous_retransmission_frames(send_stream, scored) else {
                 return result;
             };
@@ -1240,10 +1289,6 @@ impl RequestSenderService {
             else {
                 return result;
             };
-            let proven = authoritative_ack
-                .gaps()
-                .iter()
-                .any(|gap| gap.start <= scored.start && gap.end >= scored.end);
             // The ordered owner's custody says whether in-transit bytes need
             // repair; a later ACK behind a progressing FIFO is reordering.
             // In the bulk regime a copy displaces this stream's own fresh
@@ -1251,7 +1296,6 @@ impl RequestSenderService {
             // completing transfer keeps the time-threshold race unless the
             // owner has delivered or stalled. Credit-frontier repair keeps
             // its own fallback authority.
-            let owner = frontier.owners[0];
             let owner_custody = custody_mark
                 .filter(|mark| !credit_frontier && mark.instance == owner.path_instance_id)
                 .and_then(|mark| {

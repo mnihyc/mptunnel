@@ -43,6 +43,7 @@ pub(in crate::runtime) struct RequestPreparedSource {
     pub(in crate::runtime) published_membership: Option<u64>,
     pub(in crate::runtime) registrations: SmallVec<[Arc<PreparedOriginalRegistration>; 4]>,
     pub(in crate::runtime) work_changed: VersionedNotify,
+    pub(in crate::runtime) actor_changed: VersionedNotify,
     pub(in crate::runtime) pending_error: Option<RuntimeError>,
     pub(in crate::runtime) last_claimed_at: Option<Instant>,
 }
@@ -56,6 +57,7 @@ impl RequestPreparedSource {
             published_membership: None,
             registrations: SmallVec::new(),
             work_changed: VersionedNotify::new(),
+            actor_changed: VersionedNotify::new(),
             pending_error: None,
             last_claimed_at: None,
         }
@@ -170,7 +172,6 @@ impl RequestWorkChangeSnapshot {
                 || context.path_model_generation() != self.path_model_gen0;
             let mut boundary_waits: SmallVec<[Pin<Box<tokio::sync::futures::OwnedNotified>>; 4]> =
                 SmallVec::new();
-            let mut tcp_watches = SmallVec::new();
             let mut native_watches = SmallVec::new();
             if !already_changed {
                 match boundary_scope {
@@ -217,12 +218,14 @@ impl RequestWorkChangeSnapshot {
             if !already_changed {
                 for snapped in &self.remotes {
                     if let Some(ver0) = snapped.tcp_peer_service_ver {
-                        let changes = snapped.commands.tcp_peer_service_changes();
+                        let wait = arm_owned_notified(
+                            snapped.commands.tcp_peer_service_notify().notified_owned(),
+                        );
                         if snapped.commands.tcp_peer_service_version() != ver0 {
                             already_changed = true;
                             break;
                         }
-                        tcp_watches.push(changes);
+                        boundary_waits.push(wait);
                     }
                     if let (Some(native), Some(stamp0)) = (
                         snapped.commands.native_rate_authority(),
@@ -245,7 +248,6 @@ impl RequestWorkChangeSnapshot {
                         () = work_wait => {}
                         () = path_model_wait => {}
                         () = await_any_notified(boundary_waits) => {}
-                        () = await_any_watch(tcp_watches) => {}
                         () = await_any_watch(native_watches) => {}
                     }
                 }) as RequestPreparedWake
@@ -263,6 +265,7 @@ fn record_source_error(state: &mut RequestProductState, error: RuntimeError) {
     state.prepared.pending_error = Some(error);
     state.prepared.claims_active = false;
     state.prepared.work_changed.notify_waiters();
+    state.prepared.actor_changed.notify_waiters();
 }
 
 fn source_matches(
@@ -493,6 +496,7 @@ fn commit_current_recovery(
     ) {
         Ok(_) => {
             state.prepared.work_changed.notify_waiters();
+            state.prepared.actor_changed.notify_waiters();
             Some(PreparedOriginalClaim::RecoveryQueued)
         }
         Err(RuntimeError::SenderServiceBlocked) => None,
@@ -538,6 +542,7 @@ fn commit_current_original(
     if !ready.try_consume() {
         return None;
     }
+    let had_no_inflight_before = state.send_stream.reinjection_bytes() == 0;
     let RequestProductState {
         sender,
         sender_queue,
@@ -566,10 +571,17 @@ fn commit_current_original(
     match result {
         Ok(_) => {
             state.prepared.last_claimed_at = Some(Instant::now());
-            state.prepared.work_changed.notify_waiters();
+            state.prepared.actor_changed.notify_waiters();
+            if state.sender_queue.data_bytes() > 0
+                || state.send_stream.next_offset() == state.send_stream.peer_max_offset()
+                || had_no_inflight_before
+            {
+                state.prepared.work_changed.notify_waiters();
+            }
             Some(PreparedOriginalClaim::Claimed {
                 frame: frame.clone(),
                 source_backlogged: state.sender_queue.data_bytes() > 0,
+                requeue_needed: true,
             })
         }
         Err(RequestFrameAdmissionError::Source(error)) => {

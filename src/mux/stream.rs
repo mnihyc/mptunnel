@@ -149,6 +149,145 @@ impl ReliableSendStream {
         retained
     }
 
+    /// Returns only the first contiguous retained interval overlapping `scope`,
+    /// stopping at the first hole without allocating a `Vec`.
+    pub(crate) fn first_retained_range_in_scope(&self, scope: OffsetRange) -> Option<OffsetRange> {
+        if scope.start >= scope.end || self.reinjection_cache.is_empty() {
+            return None;
+        }
+        if let (Some((&first_start, _)), Some((&last_start, last_chunk))) = (
+            self.reinjection_cache.first_key_value(),
+            self.reinjection_cache.last_key_value(),
+        ) {
+            let last_end = last_start.saturating_add(last_chunk.payload.len() as u64);
+            if last_end.saturating_sub(first_start) == self.reinjection_bytes as u64 {
+                let start = first_start.max(scope.start);
+                let end = last_end.min(scope.end);
+                return (start < end).then_some(OffsetRange { start, end });
+            }
+        }
+        let first =
+            first_overlapping_reinjection_chunk(&self.reinjection_cache, scope.start, scope.end)?;
+        let mut run: Option<OffsetRange> = None;
+        for (&start, chunk) in self.reinjection_cache.range(first..scope.end) {
+            let end = start
+                .saturating_add(chunk.payload.len() as u64)
+                .min(scope.end);
+            let start = start.max(scope.start);
+            if start >= end {
+                continue;
+            }
+            if let Some(current) = &mut run {
+                if current.end == start {
+                    current.end = end;
+                } else {
+                    return Some(*current);
+                }
+            } else {
+                run = Some(OffsetRange { start, end });
+            }
+        }
+        run
+    }
+
+    /// Returns the first contiguous retained interval in `scope` not covered by
+    /// the sorted, disjoint `covered` ranges, without allocating.
+    pub(crate) fn first_retained_range_not_covered(
+        &self,
+        scope: OffsetRange,
+        covered: &[OffsetRange],
+    ) -> Option<OffsetRange> {
+        if scope.start >= scope.end || self.reinjection_cache.is_empty() {
+            return None;
+        }
+        if covered.is_empty() {
+            return self.first_retained_range_in_scope(scope);
+        }
+        if let (Some((&first_start, _)), Some((&last_start, last_chunk))) = (
+            self.reinjection_cache.first_key_value(),
+            self.reinjection_cache.last_key_value(),
+        ) {
+            let last_end = last_start.saturating_add(last_chunk.payload.len() as u64);
+            if last_end.saturating_sub(first_start) == self.reinjection_bytes as u64 {
+                let mut cursor = first_start.max(scope.start);
+                let limit = last_end.min(scope.end);
+                if cursor >= limit {
+                    return None;
+                }
+                for cov in covered {
+                    if cov.end <= cursor {
+                        continue;
+                    }
+                    if cov.start > cursor {
+                        return Some(OffsetRange {
+                            start: cursor,
+                            end: limit.min(cov.start),
+                        });
+                    }
+                    cursor = cov.end;
+                    if cursor >= limit {
+                        return None;
+                    }
+                }
+                return (cursor < limit).then_some(OffsetRange {
+                    start: cursor,
+                    end: limit,
+                });
+            }
+        }
+        let first =
+            first_overlapping_reinjection_chunk(&self.reinjection_cache, scope.start, scope.end)?;
+        let mut cov_idx = 0usize;
+        let mut run: Option<OffsetRange> = None;
+        for (&raw_start, chunk) in self.reinjection_cache.range(first..scope.end) {
+            let mut s = raw_start.max(scope.start);
+            let e = raw_start
+                .saturating_add(chunk.payload.len() as u64)
+                .min(scope.end);
+            if s >= e {
+                continue;
+            }
+            while covered.get(cov_idx).is_some_and(|cov| cov.end <= s) {
+                cov_idx += 1;
+            }
+            while s < e {
+                match covered.get(cov_idx) {
+                    Some(cov) if cov.start <= s => {
+                        s = cov.end.min(e);
+                        if cov.end <= e {
+                            cov_idx += 1;
+                        }
+                    }
+                    Some(cov) if cov.start < e => {
+                        if let Some(current) = &mut run {
+                            if current.end == s {
+                                current.end = cov.start;
+                            }
+                            return Some(*current);
+                        }
+                        return Some(OffsetRange {
+                            start: s,
+                            end: cov.start,
+                        });
+                    }
+                    _ => {
+                        if let Some(current) = &mut run {
+                            if current.end == s {
+                                current.end = e;
+                            } else {
+                                return Some(*current);
+                            }
+                        } else {
+                            run = Some(OffsetRange { start: s, end: e });
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        run
+    }
+
     pub(crate) fn has_unacknowledged_ranges(&self, ranges: &[OffsetRange]) -> bool {
         ranges.iter().any(|range| {
             first_overlapping_reinjection_chunk(&self.reinjection_cache, range.start, range.end)

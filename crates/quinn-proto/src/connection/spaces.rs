@@ -1,8 +1,10 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     mem,
-    ops::{Bound, Index, IndexMut, Range, RangeBounds},
+    ops::{ControlFlow, Index, IndexMut, Range},
 };
+#[cfg(test)]
+use std::ops::RangeBounds;
 
 use rand::{Rng, RngExt};
 use rustc_hash::FxHashSet;
@@ -42,8 +44,7 @@ pub(super) struct PacketSpace {
     /// Number of packets in `sent_packets` with numbers above `largest_ack_eliciting_sent`
     pub(super) unacked_non_ack_eliciting_tail: u64,
     /// Transmitted but not acked
-    // We use a BTreeMap here so we can efficiently query by range on ACK and for loss detection
-    pub(super) sent_packets: BTreeMap<u64, SentPacket>,
+    pub(super) sent_packets: SentPacketMap,
     /// Most recent `(packet_number, time_sent)` inserted into `sent_packets`, used to verify
     /// monotonic send times so loss detection can terminate in O(lost + 1) instead of O(BDP).
     pub(super) last_sent_packet_time: Option<(u64, Instant)>,
@@ -101,7 +102,7 @@ impl PacketSpace {
             largest_acked_packet: None,
             largest_ack_eliciting_sent: 0,
             unacked_non_ack_eliciting_tail: 0,
-            sent_packets: BTreeMap::new(),
+            sent_packets: SentPacketMap::default(),
             last_sent_packet_time: None,
             sent_times_monotonic: true,
             lost_packets: RetainedLosses::default(),
@@ -153,13 +154,20 @@ impl PacketSpace {
         }
 
         // Retransmit the data of the oldest in-flight packet
-        for packet in self.sent_packets.values_mut() {
+        let mut queued = false;
+        self.sent_packets.for_each_mut(|packet| {
             if !packet.retransmits.is_empty(streams) {
                 // Remove retransmitted data from the old packet so we don't end up retransmitting
                 // it *again* even if the copy we're sending now gets acknowledged.
                 self.pending |= mem::take(&mut packet.retransmits);
-                return;
+                queued = true;
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
             }
+        });
+        if queued {
+            return;
         }
 
         // Nothing new to send and nothing to retransmit, so fall back on a ping. This should only
@@ -230,7 +238,7 @@ impl PacketSpace {
 
     /// Stop tracking sent packet `number`, and return what we knew about it
     pub(super) fn take(&mut self, number: u64) -> Option<SentPacket> {
-        let packet = self.sent_packets.remove(&number)?;
+        let packet = self.sent_packets.remove(number)?;
         if !packet.ack_eliciting && number > self.largest_ack_eliciting_sent {
             self.unacked_non_ack_eliciting_tail =
                 self.unacked_non_ack_eliciting_tail.checked_sub(1).unwrap();
@@ -253,22 +261,13 @@ impl PacketSpace {
             self.unacked_non_ack_eliciting_tail = 0;
             self.largest_ack_eliciting_sent = number;
         } else if self.unacked_non_ack_eliciting_tail > MAX_UNACKED_NON_ACK_ELICTING_TAIL {
-            let oldest_after_ack_eliciting = *self
-                .sent_packets
-                .range((
-                    Bound::Excluded(self.largest_ack_eliciting_sent),
-                    Bound::Unbounded,
-                ))
-                .next()
-                .unwrap()
-                .0;
             // Per https://www.rfc-editor.org/rfc/rfc9000.html#name-frames-and-frame-types,
             // non-ACK-eliciting packets must only contain PADDING, ACK, and CONNECTION_CLOSE
             // frames, which require no special handling on ACK or loss beyond removal from
             // in-flight counters if padded.
             let packet = self
                 .sent_packets
-                .remove(&oldest_after_ack_eliciting)
+                .remove_first_after(self.largest_ack_eliciting_sent)
                 .unwrap();
             debug_assert!(!packet.ack_eliciting);
             forgotten = Some(packet);
@@ -288,10 +287,384 @@ impl PacketSpace {
 
     /// Whether any congestion-controlled packets in this space are not yet acknowledged or lost
     pub(super) fn has_in_flight(&self) -> bool {
-        // The number of non-congestion-controlled (i.e. size == 0) packets in flight at a time
-        // should be small, since otherwise congestion control wouldn't be effective. Therefore,
-        // this shouldn't need to visit many packets before finishing one way or another.
-        self.sent_packets.values().any(|x| x.size != 0)
+        self.sent_packets.has_in_flight()
+    }
+}
+
+/// Sliding contiguous ring buffer for tracking in-flight sent packets indexed by `pn - base_pn`,
+/// with a rare `BTreeMap` overflow fallback for extreme packet-number gaps or out-of-order inserts.
+///
+/// Eliminates `BTreeMap<u64, SentPacket>` tree traversal and 1.28 KiB/packet leaf shifts on
+/// FIFO ACK removal while preserving exact ascending packet-number semantics.
+#[derive(Default)]
+pub(super) struct SentPacketMap {
+    base_pn: u64,
+    slots: VecDeque<Option<SentPacket>>,
+    /// 1-bit-per-packet presence bitmap aligned to 64-PN word boundaries (`pn >> 6`).
+    /// Lets `for_each_key_in_inclusive` scan 64 packets per `u64` word via `trailing_zeros()`
+    /// without touching the 128-byte `SentPacket` slots array.
+    bits_base_word: u64,
+    present_bits: VecDeque<u64>,
+    in_flight: usize,
+    overflow: BTreeMap<u64, SentPacket>,
+}
+
+impl SentPacketMap {
+    /// Maximum span of packet numbers stored in the contiguous slab (65,536 slots = 8 MiB worst case).
+    const MAX_SLAB_SPAN: u64 = 65_536;
+    const SHRINK_FLOOR: usize = 4_096;
+
+    #[inline]
+    fn set_present_bit(&mut self, pn: u64) {
+        let word = pn >> 6;
+        let bit = 1u64 << (pn & 63);
+        if self.present_bits.is_empty() {
+            self.bits_base_word = word;
+            self.present_bits.push_back(bit);
+            return;
+        }
+        debug_assert!(word >= self.bits_base_word);
+        let idx = (word - self.bits_base_word) as usize;
+        if idx >= self.present_bits.len() {
+            self.present_bits.resize(idx + 1, 0);
+        }
+        self.present_bits[idx] |= bit;
+    }
+
+    #[inline]
+    fn clear_present_bit(&mut self, pn: u64) {
+        let word = pn >> 6;
+        if self.present_bits.is_empty() || word < self.bits_base_word {
+            return;
+        }
+        let idx = (word - self.bits_base_word) as usize;
+        if idx < self.present_bits.len() {
+            self.present_bits[idx] &= !(1u64 << (pn & 63));
+            while matches!(self.present_bits.front(), Some(&0)) {
+                self.present_bits.pop_front();
+                self.bits_base_word += 1;
+            }
+            while matches!(self.present_bits.back(), Some(&0)) {
+                self.present_bits.pop_back();
+            }
+        }
+    }
+
+    pub(super) fn insert(&mut self, pn: u64, packet: SentPacket) {
+        let added_in_flight = usize::from(packet.size != 0);
+        if self.slots.is_empty() {
+            if self.overflow.is_empty()
+                || self
+                    .overflow
+                    .keys()
+                    .next()
+                    .is_some_and(|&min_ov| pn < min_ov)
+            {
+                self.base_pn = pn;
+                self.slots.push_back(Some(packet));
+                self.set_present_bit(pn);
+                self.in_flight += added_in_flight;
+                return;
+            }
+        } else if pn >= self.base_pn {
+            let offset = pn - self.base_pn;
+            if offset < Self::MAX_SLAB_SPAN {
+                let idx = offset as usize;
+                if idx < self.slots.len() {
+                    if let Some(old) = self.slots[idx].replace(packet) {
+                        self.in_flight -= usize::from(old.size != 0);
+                    }
+                } else {
+                    self.slots.resize_with(idx, || None);
+                    self.slots.push_back(Some(packet));
+                }
+                self.set_present_bit(pn);
+                self.in_flight += added_in_flight;
+                return;
+            }
+        }
+
+        if let Some(old) = self.overflow.insert(pn, packet) {
+            self.in_flight -= usize::from(old.size != 0);
+        }
+        self.in_flight += added_in_flight;
+    }
+
+    pub(super) fn remove(&mut self, pn: u64) -> Option<SentPacket> {
+        if !self.slots.is_empty() && pn >= self.base_pn {
+            let offset = pn - self.base_pn;
+            if offset < self.slots.len() as u64 {
+                let idx = offset as usize;
+                let packet = self.slots[idx].take()?;
+                self.clear_present_bit(pn);
+                self.in_flight -= usize::from(packet.size != 0);
+                if idx == 0 {
+                    while matches!(self.slots.front(), Some(None)) {
+                        self.slots.pop_front();
+                        self.base_pn += 1;
+                    }
+                }
+                while matches!(self.slots.back(), Some(None)) {
+                    self.slots.pop_back();
+                }
+                if self.slots.is_empty() && !self.overflow.is_empty() {
+                    self.promote_overflow();
+                }
+                if self.slots.capacity() > Self::SHRINK_FLOOR
+                    && self.slots.len() * 8 < self.slots.capacity()
+                {
+                    self.slots.shrink_to(Self::SHRINK_FLOOR);
+                }
+                return Some(packet);
+            }
+        }
+        if !self.overflow.is_empty() {
+            let packet = self.overflow.remove(&pn)?;
+            self.in_flight -= usize::from(packet.size != 0);
+            return Some(packet);
+        }
+        None
+    }
+
+    fn promote_overflow(&mut self) {
+        let Some((&first_pn, _)) = self.overflow.first_key_value() else {
+            return;
+        };
+        self.base_pn = first_pn;
+        self.present_bits.clear();
+        while let Some((&pn, _)) = self.overflow.first_key_value() {
+            if pn - self.base_pn >= Self::MAX_SLAB_SPAN {
+                break;
+            }
+            let (pn, pkt) = self.overflow.pop_first().unwrap();
+            let idx = (pn - self.base_pn) as usize;
+            if idx >= self.slots.len() {
+                self.slots.resize_with(idx, || None);
+                self.slots.push_back(Some(pkt));
+            } else {
+                self.slots[idx] = Some(pkt);
+            }
+            self.set_present_bit(pn);
+        }
+    }
+
+    #[inline]
+    fn for_each_slab_bit_in(&self, start: u64, end: u64, mut f: impl FnMut(u64)) {
+        if self.present_bits.is_empty() || start > end {
+            return;
+        }
+        let min_word = self.bits_base_word;
+        let max_word = min_word + self.present_bits.len() as u64 - 1;
+        let lo_word = (start >> 6).max(min_word);
+        let hi_word = (end >> 6).min(max_word);
+        if lo_word > hi_word {
+            return;
+        }
+        for word_num in lo_word..=hi_word {
+            let mut w = self.present_bits[(word_num - min_word) as usize];
+            if w == 0 {
+                continue;
+            }
+            let word_base = word_num << 6;
+            if word_base < start {
+                w &= !0u64 << (start - word_base);
+            }
+            if word_base + 63 > end {
+                let hi_bit = end - word_base;
+                w &= u64::MAX >> (63 - hi_bit);
+            }
+            while w != 0 {
+                let tz = w.trailing_zeros() as u64;
+                f(word_base + tz);
+                w &= w - 1;
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_in_flight(&self) -> bool {
+        self.in_flight != 0
+    }
+
+    #[inline]
+    pub(super) fn bounds(&self) -> Option<(u64, u64)> {
+        let slab = (!self.slots.is_empty())
+            .then(|| (self.base_pn, self.base_pn + self.slots.len() as u64 - 1));
+        if self.overflow.is_empty() {
+            return slab;
+        }
+        let ov_min = *self.overflow.keys().next().unwrap();
+        let ov_max = *self.overflow.keys().next_back().unwrap();
+        Some(match slab {
+            Some((smin, smax)) => (smin.min(ov_min), smax.max(ov_max)),
+            None => (ov_min, ov_max),
+        })
+    }
+
+    /// Visits present packet numbers in `start..=end` in strictly ascending order.
+    pub(super) fn for_each_key_in_inclusive(
+        &self,
+        start: u64,
+        end: u64,
+        mut f: impl FnMut(u64),
+    ) {
+        if start > end {
+            return;
+        }
+        if self.overflow.is_empty() {
+            self.for_each_slab_bit_in(start, end, f);
+            return;
+        }
+
+        // General ascending merge when rare overflow entries exist.
+        let mut ov_iter = self.overflow.range(start..=end).map(|(&pn, _)| pn).peekable();
+        self.for_each_slab_bit_in(start, end, |pn| {
+            while let Some(&ov_pn) = ov_iter.peek() {
+                if ov_pn < pn {
+                    f(ov_iter.next().unwrap());
+                } else {
+                    break;
+                }
+            }
+            f(pn);
+        });
+        for ov_pn in ov_iter {
+            f(ov_pn);
+        }
+    }
+
+    /// Visits `(pn, &SentPacket)` for `pn < end_exclusive` in strictly ascending order.
+    pub(super) fn for_each_before(
+        &self,
+        end_exclusive: u64,
+        mut f: impl FnMut(u64, &SentPacket) -> ControlFlow<()>,
+    ) {
+        if end_exclusive == 0 {
+            return;
+        }
+        if self.overflow.is_empty() {
+            if self.slots.is_empty() || end_exclusive <= self.base_pn {
+                return;
+            }
+            let limit = ((end_exclusive - self.base_pn) as usize).min(self.slots.len());
+            for idx in 0..limit {
+                if let Some(ref packet) = self.slots[idx] {
+                    if f(self.base_pn + idx as u64, packet).is_break() {
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+
+        let mut ov_iter = self.overflow.range(..end_exclusive).peekable();
+        if !self.slots.is_empty() && end_exclusive > self.base_pn {
+            let limit = ((end_exclusive - self.base_pn) as usize).min(self.slots.len());
+            for idx in 0..limit {
+                if let Some(ref packet) = self.slots[idx] {
+                    let pn = self.base_pn + idx as u64;
+                    while let Some(&(&ov_pn, _)) = ov_iter.peek() {
+                        if ov_pn < pn {
+                            let (&ov_pn, ov_pkt) = ov_iter.next().unwrap();
+                            if f(ov_pn, ov_pkt).is_break() {
+                                return;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if f(pn, packet).is_break() {
+                        return;
+                    }
+                }
+            }
+        }
+        for (&ov_pn, ov_pkt) in ov_iter {
+            if f(ov_pn, ov_pkt).is_break() {
+                break;
+            }
+        }
+    }
+
+    /// Visits `&mut SentPacket` in strictly ascending packet-number order.
+    pub(super) fn for_each_mut(&mut self, mut f: impl FnMut(&mut SentPacket) -> ControlFlow<()>) {
+        if self.overflow.is_empty() {
+            for slot in &mut self.slots {
+                if let Some(packet) = slot.as_mut() {
+                    if f(packet).is_break() {
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+        let mut ov_iter = self.overflow.iter_mut().peekable();
+        let base_pn = self.base_pn;
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(packet) = slot.as_mut() {
+                let pn = base_pn + idx as u64;
+                while let Some(&(&ov_pn, _)) = ov_iter.peek() {
+                    if ov_pn < pn {
+                        let (_, ov_pkt) = ov_iter.next().unwrap();
+                        if f(ov_pkt).is_break() {
+                            return;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if f(packet).is_break() {
+                    return;
+                }
+            }
+        }
+        for (_, ov_pkt) in ov_iter {
+            if f(ov_pkt).is_break() {
+                break;
+            }
+        }
+    }
+
+    /// Removes and returns the lowest packet strictly greater than `after_pn`.
+    pub(super) fn remove_first_after(&mut self, after_pn: u64) -> Option<SentPacket> {
+        let start = after_pn.checked_add(1)?;
+        let mut slab_first = None;
+        if !self.slots.is_empty() {
+            let slab_end = self.base_pn + self.slots.len() as u64 - 1;
+            if start <= slab_end {
+                let lo_idx = start.saturating_sub(self.base_pn) as usize;
+                for idx in lo_idx..self.slots.len() {
+                    if self.slots[idx].is_some() {
+                        slab_first = Some(self.base_pn + idx as u64);
+                        break;
+                    }
+                }
+            }
+        }
+        let ov_first = self.overflow.range(start..).next().map(|(&pn, _)| pn);
+        let target = match (slab_first, ov_first) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return None,
+        };
+        self.remove(target)
+    }
+
+    /// Drains all entries in strictly ascending packet-number order (cold discard/retry path).
+    pub(super) fn into_vec(self) -> Vec<(u64, SentPacket)> {
+        let mut out = Vec::with_capacity(self.slots.len() + self.overflow.len());
+        let base_pn = self.base_pn;
+        for (idx, slot) in self.slots.into_iter().enumerate() {
+            if let Some(pkt) = slot {
+                out.push((base_pn + idx as u64, pkt));
+            }
+        }
+        if !self.overflow.is_empty() {
+            out.extend(self.overflow);
+            out.sort_unstable_by_key(|(pn, _)| *pn);
+        }
+        out
     }
 }
 
@@ -439,25 +812,105 @@ impl LostPacket {
 /// Per-space lost-packet evidence with a conservative lower bound on send time. The map remains
 /// private so every insertion maintains the expiry guard and callers cannot mutate `time_sent`.
 #[cfg_attr(test, derive(Clone))]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct RetainedLosses {
     entries: BTreeMap<u64, LostPacket>,
     oldest_send_time: Option<Instant>,
+    /// 64-PN word-aligned bitmap shadowing `entries` for O(1) ACK-block intersection tests.
+    /// Falls back to `entries.range()` only if a span exceeds `MAX_BITMAP_WORDS` (65,536 PNs).
+    bits_base_word: u64,
+    present_bits: VecDeque<u64>,
+    bits_valid: bool,
+}
+
+impl Default for RetainedLosses {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            oldest_send_time: None,
+            bits_base_word: 0,
+            present_bits: VecDeque::new(),
+            bits_valid: true,
+        }
+    }
 }
 
 impl RetainedLosses {
+    const MAX_BITMAP_WORDS: usize = 1024;
+
+    #[inline]
+    fn clear_bit(&mut self, pn: u64) {
+        if !self.bits_valid || self.present_bits.is_empty() {
+            return;
+        }
+        let word = pn >> 6;
+        if word < self.bits_base_word {
+            return;
+        }
+        let idx = (word - self.bits_base_word) as usize;
+        if idx < self.present_bits.len() {
+            self.present_bits[idx] &= !(1u64 << (pn & 63));
+            while matches!(self.present_bits.front(), Some(&0)) {
+                self.present_bits.pop_front();
+                self.bits_base_word += 1;
+            }
+            while matches!(self.present_bits.back(), Some(&0)) {
+                self.present_bits.pop_back();
+            }
+        }
+    }
+
     pub(super) fn insert(&mut self, packet_number: u64, packet: LostPacket) -> Option<LostPacket> {
         self.oldest_send_time = Some(
             self.oldest_send_time
                 .map_or(packet.time_sent, |floor| floor.min(packet.time_sent)),
         );
+        let word = packet_number >> 6;
+        let bit = 1u64 << (packet_number & 63);
+        if self.entries.is_empty() {
+            self.bits_base_word = word;
+            self.present_bits.clear();
+            self.present_bits.push_back(bit);
+            self.bits_valid = true;
+        } else if self.bits_valid {
+            if word >= self.bits_base_word {
+                let idx = (word - self.bits_base_word) as usize;
+                if idx < Self::MAX_BITMAP_WORDS {
+                    if idx >= self.present_bits.len() {
+                        self.present_bits.resize(idx + 1, 0);
+                    }
+                    self.present_bits[idx] |= bit;
+                } else {
+                    self.bits_valid = false;
+                    self.present_bits.clear();
+                }
+            } else {
+                let shift = (self.bits_base_word - word) as usize;
+                if shift + self.present_bits.len() <= Self::MAX_BITMAP_WORDS {
+                    for _ in 0..shift {
+                        self.present_bits.push_front(0);
+                    }
+                    self.bits_base_word = word;
+                    self.present_bits[0] |= bit;
+                } else {
+                    self.bits_valid = false;
+                    self.present_bits.clear();
+                }
+            }
+        }
         self.entries.insert(packet_number, packet)
     }
 
     pub(super) fn remove(&mut self, packet_number: &u64) -> Option<LostPacket> {
         let packet = self.entries.remove(packet_number);
-        if self.entries.is_empty() {
-            self.oldest_send_time = None;
+        if packet.is_some() {
+            if self.entries.is_empty() {
+                self.oldest_send_time = None;
+                self.present_bits.clear();
+                self.bits_valid = true;
+            } else {
+                self.clear_bit(*packet_number);
+            }
         }
         packet
     }
@@ -476,6 +929,9 @@ impl RetainedLosses {
     {
         let visits = self.entries.len();
         let mut oldest_send_time = None;
+        let bits_valid = self.bits_valid;
+        let bits_base_word = self.bits_base_word;
+        let present_bits = &mut self.present_bits;
         self.entries.retain(|packet_number, packet| {
             let keep = now.saturating_duration_since(packet.time_sent) <= retention;
             if keep {
@@ -485,11 +941,80 @@ impl RetainedLosses {
                     }));
             } else {
                 on_expired(*packet_number, packet);
+                if bits_valid {
+                    let word = *packet_number >> 6;
+                    if word >= bits_base_word {
+                        let idx = (word - bits_base_word) as usize;
+                        if idx < present_bits.len() {
+                            present_bits[idx] &= !(1u64 << (*packet_number & 63));
+                        }
+                    }
+                }
             }
             keep
         });
         self.oldest_send_time = oldest_send_time;
+        if self.entries.is_empty() {
+            self.present_bits.clear();
+            self.bits_valid = true;
+        } else if self.bits_valid {
+            while matches!(self.present_bits.front(), Some(&0)) {
+                self.present_bits.pop_front();
+                self.bits_base_word += 1;
+            }
+            while matches!(self.present_bits.back(), Some(&0)) {
+                self.present_bits.pop_back();
+            }
+        }
         visits
+    }
+
+    /// Visits matching retained lost packet numbers in `start..=end` in ascending order,
+    /// using the 64-PN presence bitmap to skip disjoint ACK blocks without touching `BTreeMap`.
+    pub(super) fn for_each_key_in_inclusive(
+        &self,
+        start: u64,
+        end: u64,
+        mut f: impl FnMut(u64),
+    ) {
+        if start > end || self.entries.is_empty() {
+            return;
+        }
+        if !self.bits_valid {
+            for (&pn, _) in self.entries.range(start..=end) {
+                f(pn);
+            }
+            return;
+        }
+        if self.present_bits.is_empty() {
+            return;
+        }
+        let min_word = self.bits_base_word;
+        let max_word = min_word + self.present_bits.len() as u64 - 1;
+        let lo_word = (start >> 6).max(min_word);
+        let hi_word = (end >> 6).min(max_word);
+        if lo_word > hi_word {
+            return;
+        }
+        for word_num in lo_word..=hi_word {
+            let mut w = self.present_bits[(word_num - min_word) as usize];
+            if w == 0 {
+                continue;
+            }
+            let word_base = word_num << 6;
+            if word_base < start {
+                w &= !0u64 << (start - word_base);
+            }
+            if word_base + 63 > end {
+                let hi_bit = end - word_base;
+                w &= u64::MAX >> (63 - hi_bit);
+            }
+            while w != 0 {
+                let tz = w.trailing_zeros() as u64;
+                f(word_base + tz);
+                w &= w - 1;
+            }
+        }
     }
 
     pub(super) fn values(&self) -> impl Iterator<Item = &LostPacket> {
@@ -529,6 +1054,7 @@ impl RetainedLosses {
         self.entries.keys()
     }
 
+    #[cfg(test)]
     pub(super) fn range<R>(&self, range: R) -> impl Iterator<Item = (&u64, &LostPacket)>
     where
         R: RangeBounds<u64>,
@@ -1351,6 +1877,67 @@ mod test {
         // over time.
         let size = std::mem::size_of::<SentPacket>();
         assert!(size <= 128, "SentPacket grew to {size} bytes");
+        assert_eq!(
+            std::mem::size_of::<Option<SentPacket>>(),
+            size,
+            "Option<SentPacket> should exploit niche optimization"
+        );
+    }
+
+    #[test]
+    fn sent_packet_map_preserves_order_gaps_overflow_and_inflight() {
+        let now = Instant::now();
+        let (delivery_state_payload, has_delivery_state) =
+            SentPacket::store_delivery_state(now, None);
+        let mk = |size: u16| SentPacket {
+            path_generation: 0,
+            controller_epoch: 0,
+            ecn_marked: false,
+            time_sent: now,
+            delivery_state_payload,
+            has_delivery_state,
+            app_limited: false,
+            size,
+            ack_eliciting: size != 0,
+            largest_acked: None,
+            retransmits: ThinRetransmits::default(),
+            stream_frames: frame::StreamMetaVec::default(),
+        };
+
+        let mut map = SentPacketMap::default();
+        assert!(!map.has_in_flight());
+        assert_eq!(map.bounds(), None);
+
+        // Monotonic inserts with skipped PN 2 and huge overflow gap
+        map.insert(1, mk(1200));
+        map.insert(3, mk(0));
+        map.insert(4, mk(1200));
+        map.insert(100_000, mk(1200));
+        map.insert(0, mk(600)); // out-of-order before base_pn -> overflow
+        assert!(map.has_in_flight());
+        assert_eq!(map.bounds(), Some((0, 100_000)));
+
+        let mut keys = Vec::new();
+        map.for_each_key_in_inclusive(0, 100_000, |k| keys.push(k));
+        assert_eq!(keys, vec![0, 1, 3, 4, 100_000]);
+
+        let mut before = Vec::new();
+        map.for_each_before(4, |k, _| {
+            before.push(k);
+            ControlFlow::Continue(())
+        });
+        assert_eq!(before, vec![0, 1, 3]);
+
+        assert_eq!(map.remove_first_after(1).unwrap().size, 0); // removes 3
+        assert_eq!(map.remove(0).unwrap().size, 600);
+        assert_eq!(map.remove(1).unwrap().size, 1200);
+        assert_eq!(map.remove(4).unwrap().size, 1200);
+        // Slab empty -> overflow 100_000 promoted cleanly
+        assert_eq!(map.bounds(), Some((100_000, 100_000)));
+        assert!(map.has_in_flight());
+        assert_eq!(map.remove(100_000).unwrap().size, 1200);
+        assert!(!map.has_in_flight());
+        assert_eq!(map.bounds(), None);
     }
 
     #[test]

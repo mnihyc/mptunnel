@@ -1062,6 +1062,15 @@ impl ReliableRecvStream {
                 ranges,
             }];
         }
+        if ranges.len() <= chunk_size {
+            let last_range = ranges.last().expect("nonempty ACK chunk");
+            let scope_start = (last_range.start > high_water).then_some(high_water);
+            return vec![Frame::StreamAck {
+                stream_id: self.stream_id,
+                scope_start,
+                ranges,
+            }];
+        }
         ranges
             .chunks(chunk_size)
             .map(|chunk| {
@@ -1242,23 +1251,27 @@ impl RangeSet {
     }
 
     fn ranges_limited(&self, limit: usize) -> Vec<OffsetRange> {
-        self.ranges
-            .iter()
-            .take(limit)
-            .filter_map(|(&start, range)| OffsetRange::new(start, range.end))
-            .collect()
+        let count = self.ranges.len().min(limit);
+        let mut out = Vec::with_capacity(count);
+        for (&start, range) in self.ranges.iter().take(limit) {
+            if let Some(item) = OffsetRange::new(start, range.end) {
+                out.push(item);
+            }
+        }
+        out
     }
 
     fn take_changed_ranges(&mut self) -> Vec<OffsetRange> {
-        self.ranges
-            .iter_mut()
-            .filter_map(|(&start, range)| {
-                std::mem::take(&mut range.dirty).then_some(OffsetRange {
+        let mut out = Vec::new();
+        for (&start, range) in &mut self.ranges {
+            if std::mem::take(&mut range.dirty) {
+                out.push(OffsetRange {
                     start,
                     end: range.end,
-                })
-            })
-            .collect()
+                });
+            }
+        }
+        out
     }
 
     fn summary(&self) -> AckRangeSummary {

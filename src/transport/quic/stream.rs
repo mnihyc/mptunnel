@@ -1285,22 +1285,27 @@ fn decode_ready_h3_frame(
 
     let frame_overhead = frame_len.saturating_sub(payload.len());
     let mut total_payload_len = payload.len();
-    let mut coalesced_payload = None::<BytesMut>;
+    let mut coalesced_pieces = smallvec::SmallVec::<[(Bytes, usize); 8]>::new();
+    let mut scan_offset = 0usize;
     loop {
-        if pending.len() < FRAME_LEN_BYTES {
+        let rest = &pending[scan_offset..];
+        if rest.len() < FRAME_LEN_BYTES {
             break;
         }
-        let next_frame_len =
-            u32::from_be_bytes([pending[0], pending[1], pending[2], pending[3]]) as usize;
+        let next_frame_len = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
         if next_frame_len > limits.max_frame_bytes {
             break;
         }
         let next_record_len = FRAME_LEN_BYTES.saturating_add(next_frame_len);
-        if pending.len() < next_record_len {
+        if rest.len() < next_record_len {
             break;
         }
-        let next = match decode_frame_bytes(pending.slice(FRAME_LEN_BYTES..next_record_len), limits)
-        {
+        let next = match decode_frame_bytes(
+            pending.slice(
+                scan_offset + FRAME_LEN_BYTES..scan_offset + next_record_len,
+            ),
+            limits,
+        ) {
             Ok(frame) => frame,
             Err(_) => break,
         };
@@ -1328,20 +1333,27 @@ fn decode_ready_h3_frame(
             break;
         }
 
-        let combined = coalesced_payload.get_or_insert_with(|| {
-            let mut combined = BytesMut::with_capacity(next_total_payload_len);
-            combined.extend_from_slice(&payload);
-            combined
-        });
-        combined.extend_from_slice(&next_payload);
+        coalesced_pieces.push((next_payload, next_record_len));
         total_payload_len = next_total_payload_len;
-        let _ = pending.split_to(next_record_len);
+        scan_offset += next_record_len;
     }
+
+    let final_payload = if coalesced_pieces.is_empty() {
+        payload
+    } else {
+        let mut combined = BytesMut::with_capacity(total_payload_len);
+        combined.extend_from_slice(&payload);
+        for (piece, _) in &coalesced_pieces {
+            combined.extend_from_slice(piece);
+        }
+        let _ = pending.split_to(scan_offset);
+        combined.freeze()
+    };
 
     Ok(Some(Frame::StreamData {
         stream_id,
         offset,
-        payload: coalesced_payload.map_or(payload, BytesMut::freeze),
+        payload: final_payload,
     }))
 }
 
@@ -1464,9 +1476,15 @@ pub async fn read_frame_with_deadline(
                 return Ok(ReceivedFrame::decoded(frame));
             }
             let required = match recv.buffered_frame_len(limits)? {
-                Some(frame_len) => FRAME_LEN_BYTES
-                    .saturating_add(frame_len)
-                    .saturating_sub(recv.read_buffer.len()),
+                Some(frame_len) => {
+                    let needed = FRAME_LEN_BYTES
+                        .saturating_add(frame_len)
+                        .saturating_sub(recv.read_buffer.len());
+                    // Pre-reserve the full remaining record in one step so
+                    // multi-chunk reads never trigger a 2-3x BytesMut doubling cascade.
+                    recv.read_buffer.reserve(needed);
+                    needed
+                }
                 None => FRAME_LEN_BYTES.saturating_sub(recv.read_buffer.len()),
             };
             let copy_len = required.min(recv.pending_h3_data.len());

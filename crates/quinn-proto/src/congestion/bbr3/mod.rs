@@ -1138,14 +1138,67 @@ impl Bbr3 {
     }
 
     fn loss_budget_record_events<'a>(records: impl Iterator<Item = &'a LossBudgetRecord>) -> u64 {
-        let mut packets: Vec<(usize, u64)> = records
-            .map(|record| (record.space as usize, record.packet_number))
-            .collect();
-        packets.sort_unstable();
-        packets.dedup();
+        let mut stack = [(0usize, 0u64); 32];
+        let mut stack_len = 0usize;
+        let mut spill = Vec::new();
+        let mut monotonic = true;
+        let mut prev_seen: Option<(usize, u64)> = None;
+        let mut monotonic_events = 0u64;
+
+        for record in records {
+            let item = (record.space as usize, record.packet_number);
+            if monotonic {
+                if let Some(prev) = prev_seen {
+                    if item < prev {
+                        monotonic = false;
+                    } else if item != prev {
+                        if prev.0 != item.0 || item.1 != prev.1.saturating_add(1) {
+                            monotonic_events = monotonic_events.saturating_add(1);
+                        }
+                        prev_seen = Some(item);
+                    }
+                } else {
+                    monotonic_events = 1;
+                    prev_seen = Some(item);
+                }
+            }
+            if spill.is_empty() && stack_len < stack.len() {
+                stack[stack_len] = item;
+                stack_len += 1;
+            } else if !monotonic {
+                if spill.is_empty() {
+                    spill.extend_from_slice(&stack[..stack_len]);
+                }
+                spill.push(item);
+            } else {
+                // Staying monotonic beyond 32 entries: retain in spill only if we ever lose order.
+                // Actually track in spill lazily? Wait: if monotonic fails after 32, we'd need prior items,
+                // so keep stack only up to 32 when potentially non-monotonic, and spill into Vec if >32.
+                if spill.is_empty() {
+                    spill.reserve(64);
+                    spill.extend_from_slice(&stack[..stack_len]);
+                }
+                spill.push(item);
+            }
+        }
+        if monotonic {
+            return monotonic_events;
+        }
+        let slice: &mut [(usize, u64)] = if !spill.is_empty() {
+            spill.sort_unstable();
+            spill.dedup();
+            &mut spill
+        } else {
+            let s = &mut stack[..stack_len];
+            s.sort_unstable();
+            s
+        };
         let mut events = 0u64;
         let mut previous: Option<(usize, u64)> = None;
-        for packet in packets {
+        for &packet in slice.iter() {
+            if previous == Some(packet) {
+                continue;
+            }
             if previous.is_none_or(|(space, number)| {
                 space != packet.0 || packet.1 != number.saturating_add(1)
             }) {
@@ -1699,59 +1752,104 @@ impl Bbr3 {
     }
 
     fn exempt_open_loss_round(&mut self, authority: LossBudgetExemption) {
-        let record_ids: Vec<u64> = self
-            .loss_budget_records
-            .iter()
-            .filter(|record| record.loss_round_open)
-            .map(|record| record.id)
-            .collect();
-        self.exempt_loss_budget_records(&record_ids, authority);
+        let mut stack = [0u64; 16];
+        let mut stack_len = 0usize;
+        let mut spill = Vec::new();
+        for record in &self.loss_budget_records {
+            if !record.loss_round_open {
+                continue;
+            }
+            if spill.is_empty() && stack_len < stack.len() {
+                stack[stack_len] = record.id;
+                stack_len += 1;
+            } else {
+                if spill.is_empty() {
+                    spill.extend_from_slice(&stack[..stack_len]);
+                }
+                spill.push(record.id);
+            }
+        }
+        if !spill.is_empty() {
+            self.exempt_loss_budget_records(&spill, authority);
+        } else if stack_len > 0 {
+            self.exempt_loss_budget_records(&stack[..stack_len], authority);
+        }
     }
 
     fn recompute_open_loss_round(&mut self) {
         if self.loss_compensation_floor == 0.0 {
             return;
         }
-        let open: Vec<&LossBudgetRecord> = self
-            .loss_budget_records
-            .iter()
-            .filter(|record| record.loss_round_open)
-            .collect();
-        self.loss_in_round = !open.is_empty();
-        self.loss_round_evidence_unknown = open.iter().any(|record| record.send_time.is_none());
-        self.loss_round_evidence_anchor = open
-            .iter()
-            .filter_map(|record| {
-                record.send_time.map(|send_time| LossRoundEvidenceAnchor {
+        let mut has_open = false;
+        let mut evidence_unknown = false;
+        let mut best_anchor: Option<LossRoundEvidenceAnchor> = None;
+        let mut explicit_congestion = self.ecn_congestion_in_round;
+        let mut last_lost_id: Option<(u64, SpaceId, u64)> = None;
+        let mut monotonic = true;
+        let mut prev_seen: Option<(usize, u64)> = None;
+        let mut monotonic_events = 0u64;
+
+        for record in &self.loss_budget_records {
+            if !record.loss_round_open {
+                continue;
+            }
+            has_open = true;
+            if let Some(send_time) = record.send_time {
+                let candidate = LossRoundEvidenceAnchor {
                     send_time,
                     delivered: record.delivered,
                     lost: record.lost,
-                })
-            })
-            .min_by_key(|anchor| (anchor.send_time, anchor.delivered, anchor.lost));
-        self.explicit_congestion_in_round =
-            self.ecn_congestion_in_round || open.iter().any(|record| record.raw_explicit);
-
-        let mut packets: Vec<(usize, u64)> = open
-            .iter()
-            .map(|record| (record.space as usize, record.packet_number))
-            .collect();
-        packets.sort_unstable();
-        packets.dedup();
-        self.loss_events_in_round = 0;
-        let mut previous: Option<(usize, u64)> = None;
-        for packet in packets {
-            if previous.is_none_or(|(space, number)| {
-                space != packet.0 || packet.1 != number.saturating_add(1)
-            }) {
-                self.loss_events_in_round = self.loss_events_in_round.saturating_add(1);
+                };
+                if best_anchor.is_none_or(|cur| {
+                    (candidate.send_time, candidate.delivered, candidate.lost)
+                        < (cur.send_time, cur.delivered, cur.lost)
+                }) {
+                    best_anchor = Some(candidate);
+                }
+            } else {
+                evidence_unknown = true;
             }
-            previous = Some(packet);
+            explicit_congestion |= record.raw_explicit;
+            if last_lost_id.is_none_or(|(id, _, _)| record.id > id) {
+                last_lost_id = Some((record.id, record.space, record.packet_number));
+            }
+            if monotonic {
+                let item = (record.space as usize, record.packet_number);
+                if let Some(prev) = prev_seen {
+                    if item < prev {
+                        monotonic = false;
+                    } else if item != prev {
+                        if prev.0 != item.0 || item.1 != prev.1.saturating_add(1) {
+                            monotonic_events = monotonic_events.saturating_add(1);
+                        }
+                        prev_seen = Some(item);
+                    }
+                } else {
+                    monotonic_events = 1;
+                    prev_seen = Some(item);
+                }
+            }
         }
-        self.last_lost_packet = open
-            .iter()
-            .max_by_key(|record| record.id)
-            .map(|record| (record.space, record.packet_number));
+
+        self.loss_in_round = has_open;
+        self.loss_round_evidence_unknown = evidence_unknown;
+        self.loss_round_evidence_anchor = best_anchor;
+        self.explicit_congestion_in_round = explicit_congestion;
+        self.last_lost_packet = last_lost_id.map(|(_, space, pn)| (space, pn));
+
+        if !has_open {
+            self.loss_events_in_round = 0;
+            return;
+        }
+        if monotonic {
+            self.loss_events_in_round = monotonic_events;
+            return;
+        }
+        self.loss_events_in_round = Self::loss_budget_record_events(
+            self.loss_budget_records
+                .iter()
+                .filter(|record| record.loss_round_open),
+        );
     }
 
     fn close_open_loss_round(&mut self) {
@@ -1762,7 +1860,12 @@ impl Bbr3 {
             record.loss_round_open = false;
         }
         self.ecn_congestion_in_round = false;
-        self.recompute_open_loss_round();
+        self.loss_in_round = false;
+        self.loss_round_evidence_unknown = false;
+        self.loss_round_evidence_anchor = None;
+        self.explicit_congestion_in_round = false;
+        self.loss_events_in_round = 0;
+        self.last_lost_packet = None;
         self.loss_budget_compaction_needed = true;
         self.maybe_compact_loss_budget_journal();
     }
@@ -3749,13 +3852,28 @@ impl Controller for Bbr3 {
         let newer_raw_authority = self.loss_budget_raw_authority_generation
             != self.undo_loss_budget_raw_authority_generation;
         if budget_transaction {
-            let record_ids: Vec<u64> = self
-                .loss_budget_records
-                .iter()
-                .filter(|record| record.transaction == Some(transaction))
-                .map(|record| record.id)
-                .collect();
-            self.exempt_loss_budget_records(&record_ids, LossBudgetExemption::Spurious);
+            let mut stack = [0u64; 16];
+            let mut stack_len = 0usize;
+            let mut spill = Vec::new();
+            for record in &self.loss_budget_records {
+                if record.transaction != Some(transaction) {
+                    continue;
+                }
+                if spill.is_empty() && stack_len < stack.len() {
+                    stack[stack_len] = record.id;
+                    stack_len += 1;
+                } else {
+                    if spill.is_empty() {
+                        spill.extend_from_slice(&stack[..stack_len]);
+                    }
+                    spill.push(record.id);
+                }
+            }
+            if !spill.is_empty() {
+                self.exempt_loss_budget_records(&spill, LossBudgetExemption::Spurious);
+            } else if stack_len > 0 {
+                self.exempt_loss_budget_records(&stack[..stack_len], LossBudgetExemption::Spurious);
+            }
             for record in &mut self.loss_budget_records {
                 if record.transaction == Some(transaction) {
                     record.transaction = None;

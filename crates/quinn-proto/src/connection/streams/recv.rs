@@ -268,7 +268,7 @@ impl<'a> Chunks<'a> {
         let mut recv =
             match get_or_insert_recv(streams.stream_receive_window)(entry.get_mut()).stopped {
                 true => return Err(ReadableError::ClosedStream),
-                false => entry.remove().unwrap().into_inner(), // this can't fail due to the previous get_or_insert_with
+                false => entry.get_mut().take().unwrap().into_inner(), // leave slot occupied in-place to avoid remove+insert churn
             };
 
         recv.assembler.ensure_ordering(ordered)?;
@@ -311,6 +311,7 @@ impl<'a> Chunks<'a> {
                     ChunksState::Readable(recv) => StreamRecv::Open(recv),
                     _ => unreachable!("state must be ChunkState::Readable"),
                 };
+                self.streams.recv.remove(&self.id);
                 self.streams.stream_recv_freed(self.id, recv);
                 Err(ReadError::Reset(error_code))
             }
@@ -322,6 +323,7 @@ impl<'a> Chunks<'a> {
                         ChunksState::Readable(recv) => StreamRecv::Open(recv),
                         _ => unreachable!("state must be ChunkState::Readable"),
                     };
+                    self.streams.recv.remove(&self.id);
                     self.streams.stream_recv_freed(self.id, recv);
                     Ok(None)
                 } else {
@@ -367,10 +369,14 @@ impl<'a> Chunks<'a> {
             if max_stream_data.0 {
                 self.pending.max_stream_data.insert(self.id);
             }
-            // Return the stream to storage for future use
-            self.streams
-                .recv
-                .insert(self.id, Some(StreamRecv::Open(rs)));
+            // Return the stream to its existing storage slot when still present.
+            if let Some(slot) = self.streams.recv.get_mut(&self.id) {
+                *slot = Some(StreamRecv::Open(rs));
+            } else {
+                self.streams
+                    .recv
+                    .insert(self.id, Some(StreamRecv::Open(rs)));
+            }
         }
 
         // Issue connection-level flow control credit for any data we read regardless of state

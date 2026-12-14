@@ -29,7 +29,6 @@ use crate::{
         FixedLengthConnectionIdParser, Header, InitialHeader, InitialPacket, LongType, Packet,
         PacketNumber, PartialDecode, SpaceId,
     },
-    range_set::ArrayRangeSet,
     shared::{
         ConnectionEvent, ConnectionEventInner, ConnectionId, DatagramConnectionEvent, EcnCodepoint,
         EndpointEvent, EndpointEventInner,
@@ -1687,32 +1686,64 @@ impl Connection {
             );
         }
         // Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
-        let sent_bounds = self.spaces[space]
-            .sent_packets
-            .keys()
-            .next()
-            .copied()
-            .map(|min_pn| {
-                let max_pn = self.spaces[space]
-                    .sent_packets
-                    .keys()
-                    .next_back()
-                    .copied()
-                    .unwrap_or(min_pn);
-                (min_pn, max_pn)
-            });
-        let mut newly_acked = ArrayRangeSet::new();
+        let sent_bounds = self.spaces[space].sent_packets.bounds();
+        let mut ack_ranges_stack = [(0u64, 0u64); 8];
+        let mut ack_ranges_stack_len = 0usize;
+        let mut ack_ranges_spill = Vec::new();
         for range in ack.iter() {
             self.packet_number_filter.check_ack(space, range.clone())?;
             if let Some((min_pn, max_pn)) = sent_bounds {
-                if *range.end() < min_pn || *range.start() > max_pn {
+                let start = *range.start();
+                let end = *range.end();
+                if end < min_pn || start > max_pn {
                     continue;
                 }
-                for (&pn, _) in self.spaces[space].sent_packets.range(range) {
-                    newly_acked.insert_one(pn);
+                if ack_ranges_spill.is_empty() && ack_ranges_stack_len < ack_ranges_stack.len() {
+                    ack_ranges_stack[ack_ranges_stack_len] = (start, end);
+                    ack_ranges_stack_len += 1;
+                } else {
+                    if ack_ranges_spill.is_empty() {
+                        ack_ranges_spill.extend_from_slice(&ack_ranges_stack[..ack_ranges_stack_len]);
+                    }
+                    ack_ranges_spill.push((start, end));
                 }
             }
         }
+        let overlapping: &[(u64, u64)] = if !ack_ranges_spill.is_empty() {
+            &ack_ranges_spill
+        } else {
+            &ack_ranges_stack[..ack_ranges_stack_len]
+        };
+        let mut newly_acked_stack = [0u64; 32];
+        let mut newly_acked_stack_len = 0usize;
+        let mut newly_acked_spill = Vec::new();
+        // `ack.iter()` yields strictly disjoint ranges in descending order; iterating in reverse
+        // visits every newly acknowledged packet in strictly ascending PN order without sorting
+        // or index-0 shifts in `ArrayRangeSet`.
+        for &(start, end) in overlapping.iter().rev() {
+            self.spaces[space]
+                .sent_packets
+                .for_each_key_in_inclusive(start, end, |pn| {
+                    if newly_acked_spill.is_empty()
+                        && newly_acked_stack_len < newly_acked_stack.len()
+                    {
+                        newly_acked_stack[newly_acked_stack_len] = pn;
+                        newly_acked_stack_len += 1;
+                    } else {
+                        if newly_acked_spill.is_empty() {
+                            newly_acked_spill.reserve(64);
+                            newly_acked_spill
+                                .extend_from_slice(&newly_acked_stack[..newly_acked_stack_len]);
+                        }
+                        newly_acked_spill.push(pn);
+                    }
+                });
+        }
+        let newly_acked: &[u64] = if !newly_acked_spill.is_empty() {
+            &newly_acked_spill
+        } else {
+            &newly_acked_stack[..newly_acked_stack_len]
+        };
 
         if newly_acked.is_empty() {
             self.publish_reordering_evidence(now, None, retained_ack.oldest_reordered_send);
@@ -1738,7 +1769,7 @@ impl Connection {
         let mut live_ecn_marked_noncurrent_epoch = false;
         let mut largest_current_live_ecn_acked = None;
         let mut mtu_updated = false;
-        for packet in newly_acked.elts() {
+        for &packet in newly_acked {
             if let Some(info) = self.spaces[space].take(packet) {
                 let ecn_marked = info.ecn_marked;
                 if ecn_marked {
@@ -2135,71 +2166,75 @@ impl Connection {
 
         let space = &mut self.spaces[pn_space];
         space.loss_time = None;
+        let first_packet_after_rtt_sample = self.path.first_packet_after_rtt_sample;
+        let sent_times_monotonic = space.sent_times_monotonic;
+        let mut loss_time = None;
 
-        for (&packet, info) in space.sent_packets.range(0..largest_acked_packet) {
-            let current_controller_owned = info.controller_epoch == controller_epoch;
-            if !current_controller_owned || prev_packet != Some(packet.wrapping_sub(1)) {
-                // An intervening packet was acknowledged
-                persistent_congestion_start = None;
-            }
-
-            // Packets sent before now - loss_delay are deemed lost.
-            // However, we avoid this subtraction as it can panic and there's no
-            // saturating equivalent of this substraction operation with a Duration.
-            let packet_too_old = now.saturating_duration_since(info.time_sent) >= loss_delay;
-            if packet_too_old
-                || (packet_threshold_enabled && largest_acked_packet >= packet + packet_threshold)
-            {
-                if Some(packet) == in_flight_mtu_probe {
-                    // Lost MTU probes are not included in `lost_packets`, because they should not
-                    // trigger a congestion control response
-                    lost_mtu_probe = in_flight_mtu_probe;
-                } else {
-                    lost_packets.push(packet);
-                    size_of_lost_packets += info.size as u64;
-                    if current_controller_owned && info.ack_eliciting {
-                        controller_lost_bytes =
-                            controller_lost_bytes.saturating_add(info.size as u64);
-                        controller_largest_lost = Some((packet, info.time_sent));
-                    }
-                    if current_controller_owned && info.ack_eliciting && due_to_ack {
-                        match persistent_congestion_start {
-                            // Two ACK-eliciting packets lost more than congestion_period apart, with no
-                            // ACKed packets in between
-                            Some(start) if info.time_sent - start > congestion_period => {
-                                in_persistent_congestion = true;
-                            }
-                            // Persistent congestion must start after the first RTT sample
-                            None if self
-                                .path
-                                .first_packet_after_rtt_sample
-                                .is_some_and(|x| x < (pn_space, packet)) =>
-                            {
-                                persistent_congestion_start = Some(info.time_sent);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            } else {
-                let next_loss_time = info.time_sent + loss_delay;
-                space.loss_time = Some(
-                    space
-                        .loss_time
-                        .map_or(next_loss_time, |x| cmp::min(x, next_loss_time)),
-                );
-                if current_controller_owned {
+        space
+            .sent_packets
+            .for_each_before(largest_acked_packet, |packet, info| {
+                let current_controller_owned = info.controller_epoch == controller_epoch;
+                if !current_controller_owned || prev_packet != Some(packet.wrapping_sub(1)) {
+                    // An intervening packet was acknowledged
                     persistent_congestion_start = None;
                 }
-                if space.sent_times_monotonic {
-                    // All remaining packets have higher packet numbers and send times >= info.time_sent,
-                    // so none can satisfy packet_too_old or packet_threshold or yield an earlier loss_time.
-                    break;
-                }
-            }
 
-            prev_packet = current_controller_owned.then_some(packet);
-        }
+                // Packets sent before now - loss_delay are deemed lost.
+                // However, we avoid this subtraction as it can panic and there's no
+                // saturating equivalent of this substraction operation with a Duration.
+                let packet_too_old = now.saturating_duration_since(info.time_sent) >= loss_delay;
+                if packet_too_old
+                    || (packet_threshold_enabled
+                        && largest_acked_packet >= packet + packet_threshold)
+                {
+                    if Some(packet) == in_flight_mtu_probe {
+                        // Lost MTU probes are not included in `lost_packets`, because they should not
+                        // trigger a congestion control response
+                        lost_mtu_probe = in_flight_mtu_probe;
+                    } else {
+                        lost_packets.push(packet);
+                        size_of_lost_packets += info.size as u64;
+                        if current_controller_owned && info.ack_eliciting {
+                            controller_lost_bytes =
+                                controller_lost_bytes.saturating_add(info.size as u64);
+                            controller_largest_lost = Some((packet, info.time_sent));
+                        }
+                        if current_controller_owned && info.ack_eliciting && due_to_ack {
+                            match persistent_congestion_start {
+                                // Two ACK-eliciting packets lost more than congestion_period apart, with no
+                                // ACKed packets in between
+                                Some(start) if info.time_sent - start > congestion_period => {
+                                    in_persistent_congestion = true;
+                                }
+                                // Persistent congestion must start after the first RTT sample
+                                None if first_packet_after_rtt_sample
+                                    .is_some_and(|x| x < (pn_space, packet)) =>
+                                {
+                                    persistent_congestion_start = Some(info.time_sent);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                } else {
+                    let next_loss_time = info.time_sent + loss_delay;
+                    loss_time = Some(
+                        loss_time.map_or(next_loss_time, |x| cmp::min(x, next_loss_time)),
+                    );
+                    if current_controller_owned {
+                        persistent_congestion_start = None;
+                    }
+                    if sent_times_monotonic {
+                        // All remaining packets have higher packet numbers and send times >= info.time_sent,
+                        // so none can satisfy packet_too_old or packet_threshold or yield an earlier loss_time.
+                        return std::ops::ControlFlow::Break(());
+                    }
+                }
+
+                prev_packet = current_controller_owned.then_some(packet);
+                std::ops::ControlFlow::Continue(())
+            });
+        space.loss_time = loss_time;
 
         self.drain_lost_packets(now);
 
@@ -2689,7 +2724,7 @@ impl Connection {
         space.crypto = None;
         space.time_of_last_ack_eliciting_packet = None;
         space.loss_time = None;
-        let sent_packets = mem::take(&mut space.sent_packets);
+        let sent_packets = mem::take(&mut space.sent_packets).into_vec();
         for (number, packet) in sent_packets {
             self.remove_in_flight(&packet);
             self.discard_packet_metadata(number, space_id, &packet, false);
@@ -3009,7 +3044,7 @@ impl Connection {
                     });
 
                 // Retransmit all 0-RTT data
-                let zero_rtt = mem::take(&mut self.spaces[SpaceId::Data].sent_packets);
+                let zero_rtt = mem::take(&mut self.spaces[SpaceId::Data].sent_packets).into_vec();
                 for (number, info) in zero_rtt {
                     self.remove_in_flight(&info);
                     self.discard_packet_metadata(number, SpaceId::Data, &info, false);
@@ -3076,7 +3111,7 @@ impl Connection {
 
                             // Discard 0-RTT packets
                             let sent_packets =
-                                mem::take(&mut self.spaces[SpaceId::Data].sent_packets);
+                                mem::take(&mut self.spaces[SpaceId::Data].sent_packets).into_vec();
                             for (number, packet) in sent_packets {
                                 self.remove_in_flight(&packet);
                                 self.discard_packet_metadata(number, SpaceId::Data, &packet, false);
@@ -4687,14 +4722,37 @@ fn settle_lost_packet_owners(
     if packets.is_empty() {
         return;
     }
+    let mut stack = [LostPacketTerminal {
+        space: SpaceId::Initial,
+        packet_number: 0,
+        outcome: LostPacketOutcome::Expired,
+    }; 16];
     for path in std::iter::once(active).chain(previous) {
         let epoch = path.controller_epoch();
-        let owned: Vec<_> = packets
-            .iter()
-            .filter_map(|(owner, terminal)| (*owner == epoch).then_some(*terminal))
-            .collect();
+        let mut stack_len = 0usize;
+        let mut spill = Vec::new();
+        for &(owner, terminal) in packets {
+            if owner != epoch {
+                continue;
+            }
+            if spill.is_empty() && stack_len < stack.len() {
+                stack[stack_len] = terminal;
+                stack_len += 1;
+            } else {
+                if spill.is_empty() {
+                    spill.reserve(packets.len());
+                    spill.extend_from_slice(&stack[..stack_len]);
+                }
+                spill.push(terminal);
+            }
+        }
+        let owned: &[LostPacketTerminal] = if !spill.is_empty() {
+            &spill
+        } else {
+            &stack[..stack_len]
+        };
         if !owned.is_empty() {
-            path.congestion.on_lost_packets_retired(&owned);
+            path.congestion.on_lost_packets_retired(owned);
         }
     }
 }
@@ -4742,18 +4800,33 @@ fn acknowledge_retained_losses(
     let max_lost = lost_packets.max_packet_number().unwrap_or(min_lost);
 
     let mut matched = RetainedAckMatch::default();
-    let mut acknowledged = Vec::new();
+    let mut acknowledged_stack = [0u64; 16];
+    let mut acknowledged_spill = Vec::new();
     for range in ack.iter() {
-        if *range.end() < min_lost || *range.start() > max_lost {
+        let start = *range.start();
+        let end = *range.end();
+        if end < min_lost || start > max_lost {
             continue;
         }
-        acknowledged.clear();
-        acknowledged.extend(
-            lost_packets
-                .range(range)
-                .map(|(&packet_number, _)| packet_number),
-        );
-        for &packet_number in &acknowledged {
+        let mut stack_len = 0usize;
+        acknowledged_spill.clear();
+        lost_packets.for_each_key_in_inclusive(start, end, |pn| {
+            if acknowledged_spill.is_empty() && stack_len < acknowledged_stack.len() {
+                acknowledged_stack[stack_len] = pn;
+                stack_len += 1;
+            } else {
+                if acknowledged_spill.is_empty() {
+                    acknowledged_spill.extend_from_slice(&acknowledged_stack[..stack_len]);
+                }
+                acknowledged_spill.push(pn);
+            }
+        });
+        let matched_pns: &[u64] = if !acknowledged_spill.is_empty() {
+            &acknowledged_spill
+        } else {
+            &acknowledged_stack[..stack_len]
+        };
+        for &packet_number in matched_pns {
             if let Some(info) = lost_packets.remove(&packet_number) {
                 matched.retired_packets.push((
                     info.controller_epoch,
@@ -4808,10 +4881,15 @@ fn detect_spurious_loss_in_spaces(
 
     expired.retired_packets.extend(acknowledged.retired_packets);
 
+    let matched_transactions = if acknowledged.matched_transactions.is_empty() {
+        Vec::new()
+    } else {
+        acknowledged.matched_transactions.into_iter().collect()
+    };
     SpuriousLossDetection {
         retired_packets: expired.retired_packets,
         oldest_reordered_send: acknowledged.oldest_reordered_send,
-        matched_transactions: acknowledged.matched_transactions.into_iter().collect(),
+        matched_transactions,
         abandoned_transactions: expired.abandoned_transactions,
         ecn_marked_packets: acknowledged.ecn_marked_packets,
         ecn_marked_noncurrent_epoch: acknowledged.ecn_marked_noncurrent_epoch,
@@ -4882,7 +4960,9 @@ fn expire_retained_losses_in_spaces(
         let _ = visits;
     }
 
-    if !abandoned.is_empty() {
+    let abandoned_transactions = if abandoned.is_empty() {
+        Vec::new()
+    } else {
         // Store the disqualification on the bounded retained records themselves, avoiding an
         // ever-growing transport-side transaction set.
         for space in SpaceId::iter() {
@@ -4891,11 +4971,12 @@ fn expire_retained_losses_in_spaces(
                 |_, _| {},
             );
         }
-    }
+        abandoned.into_iter().collect()
+    };
 
     RetainedLossExpiry {
         retired_packets,
-        abandoned_transactions: abandoned.into_iter().collect(),
+        abandoned_transactions,
         #[cfg(test)]
         record_visits,
     }

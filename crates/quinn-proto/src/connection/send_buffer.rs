@@ -74,8 +74,10 @@ impl SendBuffer {
                     to_advance -= front.data.len();
                     self.unacked_segments.pop_front();
 
-                    if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
-                        self.unacked_segments.shrink_to_fit();
+                    if self.unacked_segments.capacity() > 256
+                        && self.unacked_segments.len() * 4 < self.unacked_segments.capacity()
+                    {
+                        self.unacked_segments.shrink_to(256);
                     }
                 } else {
                     front.data.advance(to_advance);

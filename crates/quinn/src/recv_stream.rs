@@ -5,7 +5,7 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use proto::{Chunk, Chunks, ClosedStream, ConnectionError, ReadableError, StreamId};
 use thiserror::Error;
 use tokio::io::ReadBuf;
@@ -197,7 +197,41 @@ impl RecvStream {
         ordered: bool,
     ) -> Poll<Result<Option<Chunk>, ReadError>> {
         self.poll_read_generic(cx, ordered, |chunks| match chunks.next(max_length) {
-            Ok(Some(chunk)) => ReadStatus::Readable(chunk),
+            Ok(Some(first)) => {
+                // Coalesce contiguous already-buffered ordered chunks under one lock
+                // (up to 64 KiB) so higher-level framers like h3-quinn don't re-lock
+                // the connection and wake the driver once per ~1.3 KiB QUIC packet.
+                // When only a single chunk is ready, return it zero-copy.
+                const COALESCE_MAX: usize = 64 * 1024;
+                let budget = max_length.min(COALESCE_MAX);
+                if ordered && first.bytes.len() < budget {
+                    let mut total = first.bytes.len();
+                    let mut extra: [Bytes; 47] = std::array::from_fn(|_| Bytes::new());
+                    let mut extra_len = 0usize;
+                    while extra_len < extra.len() && total < budget {
+                        match chunks.next(budget - total) {
+                            Ok(Some(next)) => {
+                                total += next.bytes.len();
+                                extra[extra_len] = next.bytes;
+                                extra_len += 1;
+                            }
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                    if extra_len > 0 {
+                        let mut merged = BytesMut::with_capacity(total);
+                        merged.extend_from_slice(&first.bytes);
+                        for piece in &extra[..extra_len] {
+                            merged.extend_from_slice(piece);
+                        }
+                        return ReadStatus::Readable(Chunk {
+                            offset: first.offset,
+                            bytes: merged.freeze(),
+                        });
+                    }
+                }
+                ReadStatus::Readable(first)
+            }
             res => (None, res.err()).into(),
         })
     }

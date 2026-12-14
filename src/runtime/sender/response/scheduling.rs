@@ -23,6 +23,7 @@ use crate::runtime::stream::response::{
     ResponseAcquisitionOutputId, ResponseDebtProjection, ResponseSenderPathTarget,
 };
 use crate::scheduler::{self, TrafficClass};
+use smallvec::SmallVec;
 
 /// Selects the path for the next unique connection-data range.
 ///
@@ -233,7 +234,7 @@ fn select_response_data_path_with_service(
                     target_payload_bytes,
                 ))
             })
-            .collect::<Vec<_>>();
+            .collect::<SmallVec<[_; 4]>>();
         // Queue readiness decides where the next frame may be published, but
         // it does not change which live path owns the lower Data Sequence
         // range. Keep that owner as the advisory completion reference while
@@ -380,7 +381,7 @@ fn select_response_data_path_with_service(
                     position,
                 ))
             })
-            .collect::<Vec<_>>();
+            .collect::<SmallVec<[_; 4]>>();
 
         // The startup-flight bound limits acquisition resources; it does not
         // grant placement priority over a lower-completion qualified output.

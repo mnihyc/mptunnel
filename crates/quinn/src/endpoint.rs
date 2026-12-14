@@ -742,10 +742,14 @@ struct RecvState {
     incoming: VecDeque<proto::Incoming>,
     connections: ConnectionSet,
     recv_buf: Box<[u8]>,
+    small_packet_slab: BytesMut,
     recv_limiter: WorkLimiter,
 }
 
 impl RecvState {
+    const SMALL_SLAB_CAPACITY: usize = 64 * 1024;
+    const SMALL_SLAB_THRESHOLD: usize = 16 * 1024;
+
     fn new(
         sender: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
         max_receive_segments: usize,
@@ -765,6 +769,7 @@ impl RecvState {
             },
             incoming: VecDeque::new(),
             recv_buf: recv_buf.into(),
+            small_packet_slab: BytesMut::with_capacity(Self::SMALL_SLAB_CAPACITY),
             recv_limiter: WorkLimiter::new(RECV_TIME_BOUND),
         }
     }
@@ -794,8 +799,42 @@ impl RecvState {
             match socket.poll_recv(cx, &mut iovs, &mut metas) {
                 Poll::Ready(Ok(msgs)) => {
                     self.recv_limiter.record_work(msgs);
+                    let mut pending_single: Option<(ConnectionHandle, proto::ConnectionEvent)> =
+                        None;
+                    let mut pending_batch: Option<(ConnectionHandle, Vec<proto::ConnectionEvent>)> =
+                        None;
+                    let flush_pending = |connections: &mut ConnectionSet,
+                                         single: &mut Option<(
+                        ConnectionHandle,
+                        proto::ConnectionEvent,
+                    )>,
+                                         batch: &mut Option<(
+                        ConnectionHandle,
+                        Vec<proto::ConnectionEvent>,
+                    )>| {
+                        if let Some((handle, events)) = batch.take() {
+                            if let Some(sender) = connections.senders.get_mut(&handle) {
+                                let _ = sender.send(ConnectionEvent::ProtoBatch(events));
+                            }
+                        } else if let Some((handle, event)) = single.take() {
+                            if let Some(sender) = connections.senders.get_mut(&handle) {
+                                let _ = sender.send(ConnectionEvent::Proto(event));
+                            }
+                        }
+                    };
                     for (meta, buf) in metas.iter().zip(iovs.iter()).take(msgs) {
-                        let mut data: BytesMut = buf[0..meta.len].into();
+                        let mut data: BytesMut = if meta.len <= Self::SMALL_SLAB_THRESHOLD {
+                            if self.small_packet_slab.capacity() - self.small_packet_slab.len()
+                                < meta.len
+                            {
+                                self.small_packet_slab =
+                                    BytesMut::with_capacity(Self::SMALL_SLAB_CAPACITY);
+                            }
+                            self.small_packet_slab.extend_from_slice(&buf[0..meta.len]);
+                            self.small_packet_slab.split_to(meta.len)
+                        } else {
+                            buf[0..meta.len].into()
+                        };
                         while !data.is_empty() {
                             let buf = data.split_to(meta.stride.min(data.len()));
                             let mut response_buffer = Vec::new();
@@ -819,12 +858,36 @@ impl RecvState {
                                 Some(DatagramEvent::ConnectionEvent(handle, event)) => {
                                     // Ignoring errors from dropped connections that haven't yet been cleaned up
                                     received_connection_packet = true;
-                                    let _ = self
-                                        .connections
-                                        .senders
-                                        .get_mut(&handle)
-                                        .unwrap()
-                                        .send(ConnectionEvent::Proto(event));
+                                    if let Some((batch_handle, ref mut events)) = pending_batch {
+                                        if batch_handle == handle {
+                                            events.push(event);
+                                        } else {
+                                            flush_pending(
+                                                &mut self.connections,
+                                                &mut pending_single,
+                                                &mut pending_batch,
+                                            );
+                                            pending_single = Some((handle, event));
+                                        }
+                                    } else if let Some((single_handle, first)) =
+                                        pending_single.take()
+                                    {
+                                        if single_handle == handle {
+                                            let mut events = Vec::with_capacity(16);
+                                            events.push(first);
+                                            events.push(event);
+                                            pending_batch = Some((handle, events));
+                                        } else {
+                                            if let Some(sender) =
+                                                self.connections.senders.get_mut(&single_handle)
+                                            {
+                                                let _ = sender.send(ConnectionEvent::Proto(first));
+                                            }
+                                            pending_single = Some((handle, event));
+                                        }
+                                    } else {
+                                        pending_single = Some((handle, event));
+                                    }
                                 }
                                 Some(DatagramEvent::Response(transmit)) => {
                                     respond(transmit, &response_buffer, socket);
@@ -833,6 +896,11 @@ impl RecvState {
                             }
                         }
                     }
+                    flush_pending(
+                        &mut self.connections,
+                        &mut pending_single,
+                        &mut pending_batch,
+                    );
                 }
                 Poll::Pending => {
                     return Ok(PollProgress {

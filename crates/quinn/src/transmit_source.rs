@@ -19,7 +19,8 @@ pub(super) type TransmitSource = Pin<Box<dyn Future<Output = ()> + Send + 'stati
 
 struct SourceWake {
     ready: AtomicBool,
-    driver: Mutex<Option<Waker>>,
+    any_ready: Arc<AtomicBool>,
+    driver: Arc<Mutex<Option<Waker>>>,
 }
 
 impl Wake for SourceWake {
@@ -29,6 +30,7 @@ impl Wake for SourceWake {
 
     fn wake_by_ref(self: &Arc<Self>) {
         self.ready.store(true, Ordering::Release);
+        self.any_ready.store(true, Ordering::Release);
         let driver = self.driver.lock("transmit_source_wake").clone();
         if let Some(driver) = driver {
             driver.wake();
@@ -44,6 +46,9 @@ struct Source {
 pub(super) struct TransmitSources {
     receiver: mpsc::UnboundedReceiver<TransmitSource>,
     sources: Vec<Source>,
+    any_ready: Arc<AtomicBool>,
+    driver: Arc<Mutex<Option<Waker>>>,
+    cached_waker: Option<Waker>,
     /// First position of the next pass. All sources share one driver turn and
     /// its cooperative budget; a fixed start would spend that budget on the
     /// oldest registrations first and could starve a late source for as long
@@ -66,16 +71,21 @@ impl TransmitSources {
         Self {
             receiver,
             sources: Vec::new(),
+            any_ready: Arc::new(AtomicBool::new(false)),
+            driver: Arc::new(Mutex::new(None)),
+            cached_waker: None,
             cursor: 0,
         }
     }
 
     fn insert(&mut self, future: TransmitSource) {
+        self.any_ready.store(true, Ordering::Release);
         self.sources.push(Source {
             future,
             wake: Arc::new(SourceWake {
                 ready: AtomicBool::new(true),
-                driver: Mutex::new(None),
+                any_ready: self.any_ready.clone(),
+                driver: self.driver.clone(),
             }),
         });
     }
@@ -102,11 +112,35 @@ impl TransmitSources {
         self.sources.is_empty()
     }
 
+    #[inline]
+    pub(super) fn needs_poll(&self, cx: &Context<'_>) -> bool {
+        if self.sources.is_empty() {
+            return false;
+        }
+        self.any_ready.load(Ordering::Acquire)
+            || self
+                .cached_waker
+                .as_ref()
+                .is_none_or(|old| !old.will_wake(cx.waker()))
+    }
+
     /// Poll each signaled source at most once, with no native mutex held,
     /// starting from a position that advances by one every pass.
     pub(super) fn poll_ready(&mut self, cx: &mut Context<'_>) {
         let len = self.sources.len();
         if len == 0 {
+            return;
+        }
+        if self
+            .cached_waker
+            .as_ref()
+            .is_none_or(|old| !old.will_wake(cx.waker()))
+        {
+            let waker = cx.waker().clone();
+            *self.driver.lock("transmit_source_driver") = Some(waker.clone());
+            self.cached_waker = Some(waker);
+        }
+        if !self.any_ready.swap(false, Ordering::AcqRel) {
             return;
         }
         let start = self.cursor % len;
@@ -115,13 +149,9 @@ impl TransmitSources {
         for step in 0..len {
             let index = (start + step) % len;
             let source = &mut self.sources[index];
+            if source.wake.ready.load(Ordering::Relaxed)
+                && source.wake.ready.swap(false, Ordering::AcqRel)
             {
-                let mut driver = source.wake.driver.lock("transmit_source_driver");
-                if driver.as_ref().is_none_or(|old| !old.will_wake(cx.waker())) {
-                    *driver = Some(cx.waker().clone());
-                }
-            }
-            if source.wake.ready.swap(false, Ordering::AcqRel) {
                 let waker = Waker::from(source.wake.clone());
                 if source
                     .future

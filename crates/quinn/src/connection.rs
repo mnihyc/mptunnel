@@ -283,17 +283,25 @@ impl Future for ConnectionDriver {
             }
             if !this.sources.is_empty() {
                 // ACK/flow-control and packetization wakes must be forwarded
-                // before polling a producer. Its poll and drop may lock native.
+                // before checking whether any producer became ready.
                 conn.forward_app_events(&this.conn.shared);
-                conn.driver = Some(cx.waker().clone());
                 let terminal = conn.error.is_some();
-                drop(conn);
-                if terminal {
-                    this.sources.close();
-                } else {
-                    this.sources.poll_ready(cx);
+                if terminal || this.sources.needs_poll(cx) {
+                    if conn
+                        .driver
+                        .as_ref()
+                        .is_none_or(|old| !old.will_wake(cx.waker()))
+                    {
+                        conn.driver = Some(cx.waker().clone());
+                    }
+                    drop(conn);
+                    if terminal {
+                        this.sources.close();
+                    } else {
+                        this.sources.poll_ready(cx);
+                    }
+                    conn = this.conn.state.lock("poll_after_source");
                 }
-                conn = this.conn.state.lock("poll_after_source");
             }
 
             let (mut keep_going, source_ready) = if transmits >= MAX_TRANSMIT_DATAGRAMS {
@@ -332,7 +340,13 @@ impl Future for ConnectionDriver {
             if conn.error.is_some() {
                 // A source destructor can wake native work. Publish the driver
                 // waker before releasing its mutex, including during draining.
-                conn.driver = Some(cx.waker().clone());
+                if conn
+                    .driver
+                    .as_ref()
+                    .is_none_or(|old| !old.will_wake(cx.waker()))
+                {
+                    conn.driver = Some(cx.waker().clone());
+                }
                 drop(conn);
                 this.sources.close();
                 conn = this.conn.state.lock("poll_after_source_close");
@@ -341,14 +355,24 @@ impl Future for ConnectionDriver {
                 // The actual packetization event has now been forwarded. Do
                 // not call poll_transmit again until its ready source had the
                 // inline opportunity, even at the last datagram of this turn.
-                conn.driver = Some(cx.waker().clone());
+                if conn
+                    .driver
+                    .as_ref()
+                    .is_none_or(|old| !old.will_wake(cx.waker()))
+                {
+                    conn.driver = Some(cx.waker().clone());
+                }
                 drop(conn);
                 continue;
             }
             if !conn.inner.is_drained() {
                 if keep_going {
                     cx.waker().wake_by_ref();
-                } else {
+                } else if conn
+                    .driver
+                    .as_ref()
+                    .is_none_or(|old| !old.will_wake(cx.waker()))
+                {
                     conn.driver = Some(cx.waker().clone());
                 }
                 return Poll::Pending;
@@ -1500,6 +1524,11 @@ impl State {
                 Poll::Ready(Some(ConnectionEvent::Proto(event))) => {
                     self.inner.handle_event(event);
                 }
+                Poll::Ready(Some(ConnectionEvent::ProtoBatch(events))) => {
+                    for event in events {
+                        self.inner.handle_event(event);
+                    }
+                }
                 Poll::Ready(Some(ConnectionEvent::Close { reason, error_code })) => {
                     self.close(error_code, reason, shared);
                 }
@@ -1781,16 +1810,14 @@ pub enum SendDatagramBatchError {
 
 /// The maximum amount of datagrams which will be produced in a single `drive_transmit` call
 ///
-/// This limits the amount of CPU resources consumed by datagram generation,
-/// and allows other tasks (like receiving ACKs) to run in between.
-const MAX_TRANSMIT_DATAGRAMS: usize = 20;
+/// Sized to emit up to two full 64 KiB GSO bursts per driver turn without excessive
+/// `ExecutionDomain` yield churn while still interleaving ACK processing.
+const MAX_TRANSMIT_DATAGRAMS: usize = 96;
 
 /// The maximum amount of datagrams that are sent in a single transmit
 ///
-/// This can be lower than the maximum platform capabilities, to avoid excessive
-/// memory allocations when calling `poll_transmit()`. Benchmarks have shown
-/// that numbers around 10 are a good compromise.
-const MAX_TRANSMIT_SEGMENTS: usize = 10;
+/// Aligned with Linux UDP GSO and BBRv3's 64 KiB `send_quantum` (at ~1.2-1.45 KiB MTU).
+const MAX_TRANSMIT_SEGMENTS: usize = 48;
 
 #[cfg(all(
     test,

@@ -207,7 +207,9 @@ impl ClientPathContext {
                 let srtt_ms = candidate.snapshot.transport_timing().srtt_ms();
                 if srtt_ms.is_finite() && srtt_ms > 0.0 {
                     let busy_margin_ms = if candidate.snapshot.active_flows > 0 {
-                        (srtt_ms * 0.5).max(15.0)
+                        let base_margin = (srtt_ms * 0.5).max(15.0);
+                        let per_extra_flow = (srtt_ms * 0.25).max(2.0);
+                        base_margin + (candidate.snapshot.active_flows - 1) as f64 * per_extra_flow
                     } else {
                         0.0
                     };

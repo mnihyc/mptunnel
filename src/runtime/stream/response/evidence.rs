@@ -530,6 +530,30 @@ pub(super) fn install_path_metrics_entry(
     scheduling_changed
 }
 
+pub(in crate::runtime::stream) fn server_path_metrics_entries_scheduling_equivalent(
+    previous: ServerPathMetricsEntry,
+    replacement: ServerPathMetricsEntry,
+) -> bool {
+    if previous.source != replacement.source
+        || previous.native_drain_observed != replacement.native_drain_observed
+        || previous.carrier_delivery_rate_sample != replacement.carrier_delivery_rate_sample
+        || !server_path_metrics_scheduling_equivalent(previous.metrics, replacement.metrics)
+    {
+        return false;
+    }
+    if replacement.source == ServerPathMetricsSource::LocalSender {
+        let prev_win = server_path_metrics_native_window_sample(previous);
+        let next_win = server_path_metrics_native_window_sample(replacement);
+        if prev_win.map(|s| s.inflight_limit_bytes) != next_win.map(|s| s.inflight_limit_bytes)
+            || (prev_win.is_none_or(|s| !s.fresh_at(replacement.recorded_at))
+                && next_win.is_some_and(|s| s.fresh_at(replacement.recorded_at)))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn server_path_metrics_scheduling_equivalent(
     mut left: PathMetrics,
     mut right: PathMetrics,

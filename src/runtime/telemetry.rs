@@ -250,14 +250,24 @@ struct ProductIoCounters {
 }
 
 impl ProductIoCounters {
+    #[inline]
     fn record_to_peer(&self, bytes: u64, packets: u64) {
-        self.to_peer_bytes.fetch_add(bytes, Ordering::Relaxed);
-        self.to_peer_packets.fetch_add(packets, Ordering::Relaxed);
+        if bytes != 0 {
+            self.to_peer_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+        if packets != 0 {
+            self.to_peer_packets.fetch_add(packets, Ordering::Relaxed);
+        }
     }
 
+    #[inline]
     fn record_from_peer(&self, bytes: u64, packets: u64) {
-        self.from_peer_bytes.fetch_add(bytes, Ordering::Relaxed);
-        self.from_peer_packets.fetch_add(packets, Ordering::Relaxed);
+        if bytes != 0 {
+            self.from_peer_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+        if packets != 0 {
+            self.from_peer_packets.fetch_add(packets, Ordering::Relaxed);
+        }
     }
 
     fn snapshot(&self) -> ProductIoSnapshot {

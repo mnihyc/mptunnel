@@ -208,6 +208,7 @@ impl RecvStream {
                     let mut total = first.bytes.len();
                     let mut extra: [Bytes; 47] = std::array::from_fn(|_| Bytes::new());
                     let mut extra_len = 0usize;
+                    let mut terminal: Option<Option<proto::ReadError>> = None;
                     while extra_len < extra.len() && total < budget {
                         match chunks.next(budget - total) {
                             Ok(Some(next)) => {
@@ -215,20 +216,34 @@ impl RecvStream {
                                 extra[extra_len] = next.bytes;
                                 extra_len += 1;
                             }
-                            Ok(None) | Err(_) => break,
+                            Ok(None) => {
+                                terminal = Some(None);
+                                break;
+                            }
+                            Err(proto::ReadError::Blocked) => break,
+                            Err(err) => {
+                                terminal = Some(Some(err));
+                                break;
+                            }
                         }
                     }
-                    if extra_len > 0 {
+                    let chunk = if extra_len > 0 {
                         let mut merged = BytesMut::with_capacity(total);
                         merged.extend_from_slice(&first.bytes);
                         for piece in &extra[..extra_len] {
                             merged.extend_from_slice(piece);
                         }
-                        return ReadStatus::Readable(Chunk {
+                        Chunk {
                             offset: first.offset,
                             bytes: merged.freeze(),
-                        });
-                    }
+                        }
+                    } else {
+                        first
+                    };
+                    return match terminal {
+                        Some(err) => (Some(chunk), err).into(),
+                        None => ReadStatus::Readable(chunk),
+                    };
                 }
                 ReadStatus::Readable(first)
             }

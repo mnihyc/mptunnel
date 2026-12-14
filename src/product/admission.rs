@@ -6,7 +6,7 @@
 //! work.
 
 use super::{OutboundId, PrincipalId, ProtocolTarget};
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -329,8 +329,8 @@ impl ProductAdmission {
             ));
         }
         state.live_flows += 1;
-        *state.principal_live.entry(principal.clone()).or_default() += 1;
-        *state.target_live.entry(target.clone()).or_default() += 1;
+        increment_key_exact(&mut state.principal_live, &principal);
+        increment_key_exact(&mut state.target_live, &target);
         Ok(PendingProductFlow {
             admission: self.clone(),
             principal,
@@ -510,15 +510,9 @@ impl PendingProductFlow {
             ));
         }
         state.concurrent_work += 1;
-        *state.outbound_live.entry(outbound.clone()).or_default() += 1;
-        *state
-            .outbound_connecting
-            .entry(outbound.clone())
-            .or_default() += 1;
-        *state
-            .target_connecting
-            .entry(self.target.clone())
-            .or_default() += 1;
+        increment_key_exact(&mut state.outbound_live, &outbound);
+        increment_key_exact(&mut state.outbound_connecting, &outbound);
+        increment_key_exact(&mut state.target_connecting, &self.target);
         Ok(ProductConnectWork {
             admission: self.admission.clone(),
             outbound,
@@ -621,6 +615,25 @@ pub struct ProductFlowLease {
     outbound: ProductOutboundFlow,
 }
 
+impl Drop for ProductFlowLease {
+    fn drop(&mut self) {
+        if !self.flow.active && !self.outbound.active {
+            return;
+        }
+        let mut state = self.flow.admission.state();
+        if self.flow.active {
+            decrement_exact(&mut state.live_flows);
+            decrement_key_exact(&mut state.principal_live, &self.flow.principal);
+            decrement_key_exact(&mut state.target_live, &self.flow.target);
+            self.flow.active = false;
+        }
+        if self.outbound.active {
+            decrement_key_exact(&mut state.outbound_live, &self.outbound.outbound);
+            self.outbound.active = false;
+        }
+    }
+}
+
 impl fmt::Debug for ProductFlowLease {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -709,20 +722,29 @@ fn decrement_exact(value: &mut usize) {
     *value = value.saturating_sub(1);
 }
 
-fn decrement_key_exact<K>(counts: &mut HashMap<K, usize>, key: &K)
+fn increment_key_exact<K>(counts: &mut HashMap<K, usize>, key: &K)
 where
     K: Clone + Eq + std::hash::Hash,
 {
-    match counts.entry(key.clone()) {
-        Entry::Occupied(mut entry) if *entry.get() > 1 => {
-            *entry.get_mut() -= 1;
+    if let Some(count) = counts.get_mut(key) {
+        *count += 1;
+    } else {
+        counts.insert(key.clone(), 1);
+    }
+}
+
+fn decrement_key_exact<K>(counts: &mut HashMap<K, usize>, key: &K)
+where
+    K: Eq + std::hash::Hash,
+{
+    if let Some(count) = counts.get_mut(key) {
+        if *count > 1 {
+            *count -= 1;
+            return;
         }
-        Entry::Occupied(entry) => {
-            entry.remove();
-        }
-        Entry::Vacant(_) => {
-            debug_assert!(false, "Product admission keyed counter underflow");
-        }
+        counts.remove(key);
+    } else {
+        debug_assert!(false, "Product admission keyed counter underflow");
     }
 }
 

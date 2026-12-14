@@ -1253,7 +1253,7 @@ async fn connect_http_connect_tcp_one(
     let response = proxy_transaction_before(deadline, async {
         let request = http_connect::connect_request(target, None, proxy.credentials())?;
         stream.write_all(&request).await?;
-        let response = read_http_proxy_response(&mut stream).await?;
+        let response = read_http_proxy_response_tcp(&mut stream).await?;
         http_connect::parse_connect_response(&response).map_err(Into::into)
     })
     .await?;
@@ -1328,6 +1328,40 @@ async fn proxy_transaction_before<T>(
     tokio::time::timeout_at(deadline, handshake)
         .await
         .map_err(|_| OutboundConnectError::ProxyTimeout)?
+}
+
+async fn read_http_proxy_response_tcp(
+    stream: &mut TcpStream,
+) -> Result<Vec<u8>, OutboundConnectError> {
+    let mut response = Vec::with_capacity(256);
+    let mut tmp = [0u8; 1024];
+    loop {
+        let remaining = MAX_HTTP_CONNECT_RESPONSE_BYTES.saturating_sub(response.len());
+        if remaining == 0 {
+            return Err(OutboundConnectError::InvalidProxyResponse);
+        }
+        let max_peek = tmp.len().min(remaining);
+        let peeked = stream.peek(&mut tmp[..max_peek]).await?;
+        if peeked == 0 {
+            return Err(OutboundConnectError::Io(std::io::Error::from(
+                std::io::ErrorKind::UnexpectedEof,
+            )));
+        }
+        let prev_len = response.len();
+        response.extend_from_slice(&tmp[..peeked]);
+        let search_start = prev_len.saturating_sub(3);
+        if let Some(rel_end) = response[search_start..]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            let total_end = search_start + rel_end + 4;
+            let consume = total_end - prev_len;
+            response.truncate(total_end);
+            stream.read_exact(&mut tmp[..consume]).await?;
+            return Ok(response);
+        }
+        stream.read_exact(&mut tmp[..peeked]).await?;
+    }
 }
 
 async fn read_http_proxy_response<S>(stream: &mut S) -> Result<Vec<u8>, OutboundConnectError>

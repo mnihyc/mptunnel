@@ -915,6 +915,7 @@ where
         prepared: RequestPreparedSource::new(initial_lane, chunk_size),
     });
     let _request_product_lifetime = request_product.actor_lifetime();
+    let prepared_work_notify = request_product.lock().prepared.work_changed.clone();
     let mut observed_claimed_offset = 0u64;
     let mut prepared_work_changed = false;
     let mut deferred_remote_frame = None::<ReliableRelayRemoteFrame>;
@@ -2088,6 +2089,7 @@ where
                 sender_dispatch_item_budget,
             )
         };
+        let mut prepared_work_wait = std::pin::pin!(prepared_work_notify.notified());
         let (
             stream_ack_publication_blocked,
             has_stream_ack_capacity_wait,
@@ -2110,7 +2112,6 @@ where
             path_open_suppression_retry_at,
             receive_feedback_output,
             service_active,
-            mut prepared_work_wait,
         ) = {
             let mut product_guard = request_product.lock();
             let product = &mut *product_guard;
@@ -2281,8 +2282,6 @@ where
                 adaptive_chunk,
                 std::mem::take(&mut prepared_work_changed),
             );
-            let mut prepared_work_wait =
-                Box::pin(product_guard.prepared.work_changed.clone().notified_owned());
             prepared_work_wait.as_mut().enable();
             (
                 stream_ack_publication_blocked,
@@ -2306,7 +2305,6 @@ where
                 path_open_suppression_retry_at,
                 receive_feedback_output,
                 service_active,
-                prepared_work_wait,
             )
         };
         if !can_read_local {

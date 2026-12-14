@@ -33,6 +33,7 @@ pub(in crate::runtime::path::tcp) struct ServerTcpEvidenceState {
     delivery_rate_sample: Option<CarrierDeliveryRateSample>,
     native_drain_observed: bool,
     sender_refresh_pending: bool,
+    last_write_at: Option<Instant>,
     path_proofs: PathProofTracker,
     pub(super) peer_service: super::super::peer_service::TcpPeerService,
     request_capacity_receive: CapacityReceiveTracker,
@@ -80,6 +81,7 @@ impl ServerTcpEvidenceState {
             delivery_rate_sample: None,
             native_drain_observed: false,
             sender_refresh_pending: false,
+            last_write_at: None,
             path_proofs: PathProofTracker::from_limits(mux_limits),
             peer_service: super::super::peer_service::TcpPeerService::new(mux_limits),
             request_capacity_receive: CapacityReceiveTracker::new(
@@ -254,8 +256,13 @@ impl ServerTcpEvidenceState {
         path_registration: &ServerCarrierPathRegistration,
         path_id: PathId,
     ) {
+        let now = Instant::now();
+        let force = self
+            .last_write_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_millis(5));
+        self.last_write_at = Some(now);
         self.sender_refresh_pending = self.tcp_metrics.is_some();
-        self.observe_sender(context, path_registration, path_id, true);
+        self.observe_sender(context, path_registration, path_id, force);
     }
 
     fn observe_sender(

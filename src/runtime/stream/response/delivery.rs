@@ -3634,15 +3634,53 @@ impl ResponseStreamBinding {
             .expect("server response ACK ordering lock");
 
         let mut projection = super::ResponseDebtProjection::for_targets(targets);
-        if ack_ordering.acked_holes.is_empty()
-            && flights
-                .last_key_value()
-                .is_none_or(|(&last_offset, _)| last_offset < offset)
-        {
-            for &((key, incarnation), bytes) in &flights.original_debt_by_output {
-                projection.add_range_debt(key, incarnation, bytes);
+        let all_flights_before_offset = flights
+            .last_key_value()
+            .is_none_or(|(&last_offset, _)| last_offset < offset);
+        if all_flights_before_offset {
+            if ack_ordering.acked_holes.is_empty() {
+                for &((key, incarnation), bytes) in &flights.original_debt_by_output {
+                    projection.add_range_debt(key, incarnation, bytes);
+                }
+                return projection;
             }
-            return projection;
+            if ack_ordering.acked_holes.len().saturating_mul(4) < flights.len() {
+                let mut totals: SmallVec<[((CarrierPathKey, u64), i128); 8]> = SmallVec::new();
+                for &((key, incarnation), bytes) in &flights.original_debt_by_output {
+                    totals.push(((key, incarnation), i128::from(bytes)));
+                }
+                let adjust = |totals: &mut SmallVec<[((CarrierPathKey, u64), i128); 8]>,
+                              key: CarrierPathKey,
+                              incarnation: u64,
+                              delta: i128| {
+                    if let Some((_, sum)) = totals.iter_mut().find(|(id, _)| *id == (key, incarnation)) {
+                        *sum += delta;
+                    } else if delta != 0 {
+                        totals.push(((key, incarnation), delta));
+                    }
+                };
+                for (hole_offset, holes) in ack_ordering.acked_holes.range(..offset) {
+                    if let Some(latest) = response_latest_original_hole(holes) {
+                        if let Some(rows) = flights.get(hole_offset)
+                            && let Some((f_key, f_inc, f_bytes)) = bucket_latest_original(rows)
+                        {
+                            adjust(&mut totals, f_key, f_inc, -i128::from(f_bytes));
+                        }
+                        adjust(
+                            &mut totals,
+                            latest.key,
+                            latest.output_incarnation,
+                            i128::from(latest.bytes),
+                        );
+                    }
+                }
+                for ((key, incarnation), sum) in totals {
+                    if sum > 0 {
+                        projection.add_range_debt(key, incarnation, sum as u64);
+                    }
+                }
+                return projection;
+            }
         }
         let mut flight_debts = flights.range(..offset).filter_map(|(flight_offset, rows)| {
             rows.iter()

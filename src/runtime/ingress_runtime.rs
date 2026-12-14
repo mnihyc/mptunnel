@@ -28,6 +28,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, hash_map::Entry};
 use std::future::pending;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -1258,9 +1259,13 @@ async fn handle_http_connect_client_stream_until<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let request = tokio::time::timeout_at(handshake_deadline, read_http_connect(&mut stream))
-        .await
-        .map_err(|_| RuntimeError::Protocol("HTTP CONNECT request header timed out"))??;
+    let (request, trailing) = tokio::time::timeout_at(
+        handshake_deadline,
+        read_http_connect_with_trailing(&mut stream),
+    )
+    .await
+    .map_err(|_| RuntimeError::Protocol("HTTP CONNECT request header timed out"))??;
+    let mut stream = PrefixedStream::new(stream, trailing);
     let principal = if proxy_auth.is_required() {
         match proxy_auth.authenticate_basic_header(request.proxy_authorization.as_deref()) {
             Some(principal) => principal,
@@ -1837,22 +1842,117 @@ where
     Ok(command)
 }
 
-pub(super) async fn read_http_connect<S>(
+struct PrefixedStream<S> {
+    inner: S,
+    prefix: Vec<u8>,
+    offset: usize,
+}
+
+impl<S> PrefixedStream<S> {
+    fn new(inner: S, prefix: Vec<u8>) -> Self {
+        Self {
+            inner,
+            prefix,
+            offset: 0,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.offset < self.prefix.len() {
+            let remaining = &self.prefix[self.offset..];
+            let to_copy = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..to_copy]);
+            self.offset += to_copy;
+            if self.offset == self.prefix.len() {
+                self.prefix = Vec::new();
+                self.offset = 0;
+            }
+            return std::task::Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+}
+
+fn find_header_end(buf: &[u8], start: usize) -> Option<usize> {
+    buf[start..]
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|offset| start + offset + 4)
+}
+
+pub(super) async fn read_http_connect_with_trailing<S>(
     stream: &mut S,
-) -> Result<http_connect::ConnectRequest, RuntimeError>
+) -> Result<(http_connect::ConnectRequest, Vec<u8>), RuntimeError>
 where
     S: AsyncRead + Unpin,
 {
-    let mut buf = Vec::new();
-    let mut byte = [0u8; 1];
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 2048];
     loop {
-        if buf.len() >= MAX_HTTP_CONNECT_HEADER_BYTES {
+        let remaining = MAX_HTTP_CONNECT_HEADER_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
             return Err(RuntimeError::HttpConnect(HttpConnectError::HeaderTooLarge));
         }
-        stream.read_exact(&mut byte).await?;
-        buf.push(byte[0]);
-        if buf.ends_with(b"\r\n\r\n") {
-            return Ok(http_connect::parse_connect_request(&buf)?);
+        let max_read = chunk.len().min(remaining);
+        let read = stream.read(&mut chunk[..max_read]).await?;
+        if read == 0 {
+            return Err(RuntimeError::Io(std::io::Error::from(
+                std::io::ErrorKind::UnexpectedEof,
+            )));
+        }
+        let prev_len = buf.len();
+        buf.extend_from_slice(&chunk[..read]);
+        let search_start = prev_len.saturating_sub(3);
+        if let Some(header_end) = find_header_end(&buf, search_start) {
+            let request = http_connect::parse_connect_request(&buf[..header_end])?;
+            let trailing = if header_end < buf.len() {
+                buf[header_end..].to_vec()
+            } else {
+                Vec::new()
+            };
+            return Ok((request, trailing));
         }
     }
 }

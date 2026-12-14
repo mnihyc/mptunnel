@@ -1,56 +1,79 @@
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
+
+const RETIRED_BIT: u64 = 1 << 63;
+const MAX_ELAPSED_NANOS: u64 = RETIRED_BIT - 1;
 
 /// Payload-only activity for one established Product TCP stream or UDP
 /// association. Carrier control, ACK, retry, and keepalive work never records
 /// activity here.
 #[derive(Debug)]
 pub(in crate::runtime) struct ProductFlowActivity {
-    state: Mutex<ProductFlowActivityState>,
-}
-
-#[derive(Debug)]
-struct ProductFlowActivityState {
-    last_activity: Instant,
-    retired: bool,
+    created_at: Instant,
+    /// Lower 63 bits hold elapsed nanoseconds since `created_at` of the latest
+    /// payload activity; bit 63 (`RETIRED_BIT`) commits terminal retirement.
+    state: AtomicU64,
 }
 
 impl ProductFlowActivity {
     pub(in crate::runtime) fn new() -> Arc<Self> {
-        let now = Instant::now();
         Arc::new(Self {
-            state: Mutex::new(ProductFlowActivityState {
-                last_activity: now,
-                retired: false,
-            }),
+            created_at: Instant::now(),
+            state: AtomicU64::new(0),
         })
+    }
+
+    #[inline]
+    fn now_nanos(&self) -> u64 {
+        Instant::now()
+            .saturating_duration_since(self.created_at)
+            .as_nanos()
+            .min(u128::from(MAX_ELAPSED_NANOS)) as u64
     }
 
     /// Records payload only while this exact Product lifetime remains live.
     ///
-    /// The same lock commits retirement, so a payload already accepted and
-    /// recorded at the deadline deterministically precedes retirement. Once
+    /// The same atomic state commits retirement, so a payload already accepted
+    /// and recorded at the deadline deterministically precedes retirement. Once
     /// retirement commits, a later producer cannot revive the old lifetime.
+    #[inline]
     pub(in crate::runtime) fn record(&self) -> bool {
-        let mut state = self.state.lock().expect("Product activity lock");
-        if state.retired {
-            return false;
+        let now_nanos = self.now_nanos();
+        let mut current = self.state.load(Ordering::Acquire);
+        loop {
+            if current & RETIRED_BIT != 0 {
+                return false;
+            }
+            if now_nanos <= current {
+                return true;
+            }
+            match self.state.compare_exchange_weak(
+                current,
+                now_nanos,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
         }
-        state.last_activity = Instant::now();
-        true
     }
 
     pub(in crate::runtime) fn is_idle(&self, timeout: Option<Duration>) -> bool {
         let Some(timeout) = timeout else {
             return false;
         };
-        let state = self.state.lock().expect("Product activity lock");
-        state.retired || state.last_activity.elapsed() >= timeout
+        let state = self.state.load(Ordering::Acquire);
+        if state & RETIRED_BIT != 0 {
+            return true;
+        }
+        let last_activity = self.created_at + Duration::from_nanos(state);
+        last_activity.elapsed() >= timeout
     }
 
     /// Commits retirement only if no accepted payload refreshed the deadline.
@@ -58,15 +81,25 @@ impl ProductFlowActivity {
         let Some(timeout) = timeout else {
             return false;
         };
-        let mut state = self.state.lock().expect("Product activity lock");
-        if state.retired {
-            return true;
+        let mut current = self.state.load(Ordering::Acquire);
+        loop {
+            if current & RETIRED_BIT != 0 {
+                return true;
+            }
+            let last_activity = self.created_at + Duration::from_nanos(current);
+            if last_activity.elapsed() < timeout {
+                return false;
+            }
+            match self.state.compare_exchange_weak(
+                current,
+                current | RETIRED_BIT,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
         }
-        if state.last_activity.elapsed() < timeout {
-            return false;
-        }
-        state.retired = true;
-        true
     }
 
     /// Waits until the currently observed payload deadline is due without
@@ -78,13 +111,11 @@ impl ProductFlowActivity {
             unreachable!("pending Product idle timer completed");
         };
         loop {
-            let deadline = {
-                let state = self.state.lock().expect("Product activity lock");
-                if state.retired {
-                    return;
-                }
-                state.last_activity + timeout
-            };
+            let state = self.state.load(Ordering::Acquire);
+            if state & RETIRED_BIT != 0 {
+                return;
+            }
+            let deadline = self.created_at + Duration::from_nanos(state) + timeout;
             tokio::time::sleep_until(deadline).await;
             if self.is_idle(Some(timeout)) {
                 return;

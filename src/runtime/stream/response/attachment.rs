@@ -1080,6 +1080,15 @@ impl ResponseStreamBinding {
         key: CarrierPathKey,
         path_instance_id: CarrierPathInstanceId,
     ) -> bool {
+        let packed_key = super::pack_carrier_path_key(key);
+        let instance_raw = path_instance_id.as_u64();
+        let current_gen = self.output_membership_generation.load(Ordering::Acquire);
+        if self.request_feedback_cache_gen.load(Ordering::Acquire) == current_gen
+            && self.request_feedback_cache_key.load(Ordering::Relaxed) == packed_key
+            && self.request_feedback_cache_instance.load(Ordering::Relaxed) == instance_raw
+        {
+            return true;
+        }
         let outputs = self
             .outputs
             .lock()
@@ -1099,10 +1108,26 @@ impl ResponseStreamBinding {
             .request_feedback_ingress
             .lock()
             .expect("server reliable stream request feedback ingress lock");
+        let gen_after = self.output_membership_generation.load(Ordering::Acquire);
         if *ingress == Some(observed) {
+            self.request_feedback_cache_key
+                .store(packed_key, Ordering::Relaxed);
+            self.request_feedback_cache_instance
+                .store(instance_raw, Ordering::Relaxed);
+            self.request_feedback_cache_gen
+                .store(gen_after, Ordering::Release);
             return true;
         }
+        // Invalidate cache before storing new key/instance pair so concurrent
+        // readers cannot observe a torn (key, instance) tuple.
+        self.request_feedback_cache_gen.store(0, Ordering::Release);
         *ingress = Some(observed);
+        self.request_feedback_cache_key
+            .store(packed_key, Ordering::Relaxed);
+        self.request_feedback_cache_instance
+            .store(instance_raw, Ordering::Relaxed);
+        self.request_feedback_cache_gen
+            .store(gen_after, Ordering::Release);
         drop(ingress);
         drop(outputs);
         self.notify_update();
@@ -1288,6 +1313,7 @@ impl ResponseStreamBinding {
         if ingress.is_some_and(|ingress| {
             ingress.key == key && ingress.path_instance_id == path_instance_id
         }) {
+            self.request_feedback_cache_gen.store(0, Ordering::Release);
             *ingress = None;
         }
     }

@@ -38,6 +38,7 @@ pub(in crate::runtime::path::tcp) struct ClientTcpPathConnection {
     pub(in crate::runtime::path::tcp) path_proofs: PathProofTracker,
     pub(super) peer_service: super::super::peer_service::TcpPeerService,
     pub(in crate::runtime::path::tcp) capacity: ClientTcpCapacityState,
+    pub(super) last_write_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -65,6 +66,7 @@ impl ClientTcpPathConnection {
             path_proofs: PathProofTracker::from_limits(mux_limits),
             peer_service: super::super::peer_service::TcpPeerService::new(mux_limits),
             capacity: ClientTcpCapacityState::new(mux_limits),
+            last_write_at: None,
         }
     }
 

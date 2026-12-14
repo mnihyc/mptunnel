@@ -52,6 +52,10 @@ const TCP_NOISE_EPHEMERAL_LEN: usize = 32;
 const TCP_NOISE_MASKED_LENGTH_LEN: usize = 2;
 const TCP_NOISE_WIRE_READ_BUF_BYTES: usize = 256 * 1024;
 const TCP_NOISE_PLAINTEXT_SLAB_BYTES: usize = 65_536 + 512;
+const TCP_TLS_BUFFER_LIMIT_BYTES: usize = 256 * 1024;
+const TCP_TLS_WIRE_READ_BUF_BYTES: usize = 256 * 1024;
+const TCP_TLS_PLAINTEXT_SLAB_BYTES: usize = 256 * 1024;
+const TCP_TLS_DECRYPT_SCRATCH_BYTES: usize = 64 * 1024;
 const TCP_NOISE_CLIENT_HELLO_VERSION: u8 = 1;
 const TCP_NOISE_CLIENT_HELLO_HEADER_LEN: usize = 1 + 8 + 16;
 #[cfg(not(test))]
@@ -577,17 +581,26 @@ struct TlsFramedStream<S> {
 }
 
 struct TlsFramedReader<S> {
-    stream: ReadHalf<TlsStream<CountingIo<S>>>,
+    read_half: NoiseReadHalf<S>,
+    write_half: Arc<tokio::sync::Mutex<NoiseWriteHalf<S>>>,
+    conn: Arc<Mutex<rustls::Connection>>,
+    wire_buf: Vec<u8>,
+    wire_pos: usize,
+    wire_len: usize,
+    decrypt_scratch: Vec<u8>,
+    plaintext_buf: BytesMut,
     limits: CodecLimits,
 }
 
 struct TlsFramedWriter<S> {
-    stream: WriteHalf<TlsStream<CountingIo<S>>>,
+    write_half: Arc<tokio::sync::Mutex<NoiseWriteHalf<S>>>,
+    conn: Arc<Mutex<rustls::Connection>>,
     limits: CodecLimits,
     wire_bytes: WireByteCounter,
     wire_baseline: u64,
     write_poisoned: bool,
     encode_buffer: Vec<u8>,
+    wire_write_buf: Vec<u8>,
 }
 
 impl<S> TlsFramedStream<S>
@@ -601,10 +614,14 @@ where
     ) -> Result<Self, EncryptedFramedTransportError> {
         let wire_bytes = WireByteCounter::default();
         let stream = CountingIo::new(stream, wire_bytes.clone());
-        let stream = tokio_rustls::TlsConnector::from(tls.tcp_config.clone())
+        let mut stream = tokio_rustls::TlsConnector::from(tls.tcp_config.clone())
             .connect(tls.server_name.clone(), stream)
             .await
             .map_err(EncryptedFramedTransportError::TlsHandshake)?;
+        stream
+            .get_mut()
+            .1
+            .set_buffer_limit(Some(TCP_TLS_BUFFER_LIMIT_BYTES));
         let stream = TlsStream::Client(stream);
         ensure_no_tcp_alpn(&stream)?;
         Ok(Self {
@@ -622,10 +639,14 @@ where
     ) -> Result<Self, EncryptedFramedTransportError> {
         let wire_bytes = WireByteCounter::default();
         let stream = CountingIo::new(stream, wire_bytes.clone());
-        let stream = tokio_rustls::TlsAcceptor::from(tls.tcp_config.clone())
+        let mut stream = tokio_rustls::TlsAcceptor::from(tls.tcp_config.clone())
             .accept(stream)
             .await
             .map_err(EncryptedFramedTransportError::TlsHandshake)?;
+        stream
+            .get_mut()
+            .1
+            .set_buffer_limit(Some(TCP_TLS_BUFFER_LIMIT_BYTES));
         let stream = TlsStream::Server(stream);
         ensure_no_tcp_alpn(&stream)?;
         Ok(Self {
@@ -699,20 +720,90 @@ where
     }
 
     fn split(self) -> (TlsFramedReader<S>, TlsFramedWriter<S>) {
+        let (counting, conn) = match self.stream {
+            TlsStream::Client(stream) => {
+                let (io, conn) = stream.into_inner();
+                (io, rustls::Connection::Client(conn))
+            }
+            TlsStream::Server(stream) => {
+                let (io, conn) = stream.into_inner();
+                (io, rustls::Connection::Server(conn))
+            }
+        };
+        let (reader, writer) = tokio::io::split(counting);
         let baseline = self.wire_bytes.load();
-        let (reader, writer) = tokio::io::split(self.stream);
+        let conn = Arc::new(Mutex::new(conn));
+        let write_half = Arc::new(tokio::sync::Mutex::new(NoiseWriteHalf::Split(writer)));
         (
             TlsFramedReader {
-                stream: reader,
+                read_half: NoiseReadHalf::Split(reader),
+                write_half: write_half.clone(),
+                conn: conn.clone(),
+                wire_buf: Vec::new(),
+                wire_pos: 0,
+                wire_len: 0,
+                decrypt_scratch: Vec::new(),
+                plaintext_buf: BytesMut::new(),
                 limits: self.limits,
             },
             TlsFramedWriter {
-                stream: writer,
+                write_half,
+                conn,
                 limits: self.limits,
                 wire_bytes: self.wire_bytes,
                 wire_baseline: baseline,
                 write_poisoned: false,
-                encode_buffer: Vec::new(),
+                encode_buffer: self.encode_buffer,
+                wire_write_buf: Vec::new(),
+            },
+        )
+    }
+}
+
+impl TlsFramedStream<tokio::net::TcpStream> {
+    fn split_tcp(
+        self,
+    ) -> (
+        TlsFramedReader<tokio::net::TcpStream>,
+        TlsFramedWriter<tokio::net::TcpStream>,
+    ) {
+        let (counting, conn) = match self.stream {
+            TlsStream::Client(stream) => {
+                let (io, conn) = stream.into_inner();
+                (io, rustls::Connection::Client(conn))
+            }
+            TlsStream::Server(stream) => {
+                let (io, conn) = stream.into_inner();
+                (io, rustls::Connection::Server(conn))
+            }
+        };
+        let (read_half, write_half) = counting.inner.into_split();
+        let write_half = NoiseWriteHalf::OwnedTcp(CountingIo::new(write_half, counting.written));
+        let read_half = NoiseReadHalf::OwnedTcp(read_half);
+        let baseline = self.wire_bytes.load();
+        let conn = Arc::new(Mutex::new(conn));
+        let write_half = Arc::new(tokio::sync::Mutex::new(write_half));
+        (
+            TlsFramedReader {
+                read_half,
+                write_half: write_half.clone(),
+                conn: conn.clone(),
+                wire_buf: Vec::new(),
+                wire_pos: 0,
+                wire_len: 0,
+                decrypt_scratch: Vec::new(),
+                plaintext_buf: BytesMut::new(),
+                limits: self.limits,
+            },
+            TlsFramedWriter {
+                write_half,
+                conn,
+                limits: self.limits,
+                wire_bytes: self.wire_bytes,
+                wire_baseline: baseline,
+                write_poisoned: false,
+                encode_buffer: self.encode_buffer,
+                wire_write_buf: Vec::new(),
             },
         )
     }
@@ -722,8 +813,177 @@ impl<S> TlsFramedReader<S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    async fn flush_tls_writes(&self) -> Result<(), EncryptedFramedTransportError> {
+        let mut pending = Vec::new();
+        {
+            let mut conn = self.conn.lock().map_err(|_| {
+                EncryptedFramedTransportError::Io(io::Error::other("tls connection lock poisoned"))
+            })?;
+            while conn.wants_write() {
+                let _ = conn.write_tls(&mut pending)?;
+            }
+        }
+        if !pending.is_empty() {
+            let mut writer = self.write_half.lock().await;
+            writer.write_all(&pending).await?;
+        }
+        Ok(())
+    }
+
+    async fn ensure_plaintext(&mut self, needed: usize) -> Result<(), EncryptedFramedTransportError> {
+        use std::io::Read as _;
+        if self.plaintext_buf.len() >= needed {
+            return Ok(());
+        }
+        if self.decrypt_scratch.is_empty() {
+            self.decrypt_scratch.resize(TCP_TLS_DECRYPT_SCRATCH_BYTES, 0);
+        }
+        while self.plaintext_buf.len() < needed {
+            let mut got_eof = false;
+            let mut needs_write;
+            {
+                let mut conn = self.conn.lock().map_err(|_| {
+                    EncryptedFramedTransportError::Io(io::Error::other(
+                        "tls connection lock poisoned",
+                    ))
+                })?;
+                loop {
+                    match conn.reader().read(&mut self.decrypt_scratch) {
+                        Ok(0) => {
+                            got_eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            let rem = needed.saturating_sub(self.plaintext_buf.len());
+                            if self.plaintext_buf.capacity() - self.plaintext_buf.len() < n {
+                                self.plaintext_buf
+                                    .reserve(rem.max(n).max(TCP_TLS_PLAINTEXT_SLAB_BYTES));
+                            }
+                            self.plaintext_buf
+                                .extend_from_slice(&self.decrypt_scratch[..n]);
+                            if self.plaintext_buf.len() >= needed {
+                                break;
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            break;
+                        }
+                        Err(err) => return Err(EncryptedFramedTransportError::Io(err)),
+                    }
+                }
+                needs_write = conn.wants_write();
+            }
+            if needs_write {
+                self.flush_tls_writes().await?;
+            }
+            if self.plaintext_buf.len() >= needed {
+                return Ok(());
+            }
+            if got_eof {
+                return Err(EncryptedFramedTransportError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "early eof",
+                )));
+            }
+            if self.wire_pos >= self.wire_len {
+                if self.wire_buf.len() < TCP_TLS_WIRE_READ_BUF_BYTES {
+                    self.wire_buf.resize(TCP_TLS_WIRE_READ_BUF_BYTES, 0);
+                }
+                let n = self.read_half.read(&mut self.wire_buf).await?;
+                if n == 0 {
+                    return Err(EncryptedFramedTransportError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "tls stream truncated",
+                    )));
+                }
+                self.wire_pos = 0;
+                self.wire_len = n;
+            }
+            let process_err = {
+                let mut conn = self.conn.lock().map_err(|_| {
+                    EncryptedFramedTransportError::Io(io::Error::other(
+                        "tls connection lock poisoned",
+                    ))
+                })?;
+                let mut err_out = None;
+                while self.wire_pos < self.wire_len {
+                    let mut slice = &self.wire_buf[self.wire_pos..self.wire_len];
+                    let before = slice.len();
+                    match conn.read_tls(&mut slice) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            self.wire_pos += before - slice.len();
+                            if let Err(tls_err) = conn.process_new_packets() {
+                                err_out = Some(io::Error::new(io::ErrorKind::InvalidData, tls_err));
+                                break;
+                            }
+                            if conn.wants_read() && self.wire_pos < self.wire_len {
+                                // Drain any buffered plaintext before looping if rustls buffer filled.
+                                match conn.reader().read(&mut self.decrypt_scratch) {
+                                    Ok(n) if n > 0 => {
+                                        if self.plaintext_buf.capacity() - self.plaintext_buf.len()
+                                            < n
+                                        {
+                                            self.plaintext_buf.reserve(
+                                                needed
+                                                    .saturating_sub(self.plaintext_buf.len())
+                                                    .max(n)
+                                                    .max(TCP_TLS_PLAINTEXT_SLAB_BYTES),
+                                            );
+                                        }
+                                        self.plaintext_buf
+                                            .extend_from_slice(&self.decrypt_scratch[..n]);
+                                    }
+                                    Ok(_) => break,
+                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                                    Err(e) => {
+                                        err_out = Some(e);
+                                        break;
+                                    }
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            err_out = Some(e);
+                            break;
+                        }
+                    }
+                }
+                needs_write = conn.wants_write();
+                err_out
+            };
+            if needs_write {
+                let _ = self.flush_tls_writes().await;
+            }
+            if let Some(err) = process_err {
+                return Err(EncryptedFramedTransportError::Io(err));
+            }
+        }
+        Ok(())
+    }
+
     async fn read_frame(&mut self) -> Result<Frame, EncryptedFramedTransportError> {
-        read_tls_frame_from(&mut self.stream, self.limits).await
+        #[cfg(feature = "lab-diagnostics")]
+        let total_started = std::time::Instant::now();
+        self.ensure_plaintext(FRAME_HEADER_LEN).await?;
+        let mut header = [0u8; FRAME_HEADER_LEN];
+        header.copy_from_slice(&self.plaintext_buf[..FRAME_HEADER_LEN]);
+        let payload_len = decode_payload_len_from_header(&header, self.limits)?;
+        let frame_len = FRAME_HEADER_LEN
+            .checked_add(payload_len)
+            .ok_or(EncryptedFramedTransportError::LengthOverflow)?;
+        self.ensure_plaintext(frame_len).await?;
+        let encoded = self.plaintext_buf.split_to(frame_len).freeze();
+        let frame = decode_frame_bytes(encoded, self.limits)?;
+        #[cfg(feature = "lab-diagnostics")]
+        lab_perf_record(
+            "transport.tcp.tls_read_frame_total",
+            total_started.elapsed(),
+            frame_len,
+        );
+        Ok(frame)
     }
 }
 
@@ -739,21 +999,78 @@ where
         &mut self,
         frames: &[Frame],
     ) -> Result<(), EncryptedFramedTransportError> {
+        use std::io::Write as _;
         if self.write_poisoned {
             return Err(EncryptedFramedTransportError::WriteStatePoisoned);
         }
-        write_tls_frames_to(
-            &mut self.stream,
-            self.limits,
-            frames,
-            &mut self.encode_buffer,
-            Some(&mut self.write_poisoned),
-        )
-        .await
+        if frames.is_empty() {
+            return Ok(());
+        }
+        #[cfg(feature = "lab-diagnostics")]
+        let total_started = std::time::Instant::now();
+        self.encode_buffer.clear();
+        for frame in frames {
+            encode_frame_into(frame, self.limits, &mut self.encode_buffer)?;
+        }
+        self.write_poisoned = true;
+        let mut offset = 0usize;
+        while offset < self.encode_buffer.len() {
+            self.wire_write_buf.clear();
+            {
+                let mut conn = self.conn.lock().map_err(|_| {
+                    EncryptedFramedTransportError::Io(io::Error::other(
+                        "tls connection lock poisoned",
+                    ))
+                })?;
+                let written = conn.writer().write(&self.encode_buffer[offset..])?;
+                if written == 0 && !conn.wants_write() {
+                    return Err(EncryptedFramedTransportError::Io(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "tls writer returned zero bytes",
+                    )));
+                }
+                offset += written;
+                while conn.wants_write() {
+                    let n = conn.write_tls(&mut self.wire_write_buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                }
+            }
+            if !self.wire_write_buf.is_empty() {
+                let mut writer = self.write_half.lock().await;
+                writer.write_all(&self.wire_write_buf).await?;
+            }
+        }
+        self.write_poisoned = false;
+        #[cfg(feature = "lab-diagnostics")]
+        lab_perf_record(
+            "transport.tcp.tls_write_frames_total",
+            total_started.elapsed(),
+            self.encode_buffer.len(),
+        );
+        Ok(())
     }
 
     async fn flush(&mut self) -> Result<(), EncryptedFramedTransportError> {
-        flush_stream(&mut self.stream).await
+        self.wire_write_buf.clear();
+        {
+            let mut conn = self.conn.lock().map_err(|_| {
+                EncryptedFramedTransportError::Io(io::Error::other("tls connection lock poisoned"))
+            })?;
+            while conn.wants_write() {
+                let n = conn.write_tls(&mut self.wire_write_buf)?;
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+        let mut writer = self.write_half.lock().await;
+        if !self.wire_write_buf.is_empty() {
+            writer.write_all(&self.wire_write_buf).await?;
+        }
+        writer.flush().await?;
+        Ok(())
     }
 }
 
@@ -1521,14 +1838,14 @@ where
 }
 
 impl EncryptedFramedStream<tokio::net::TcpStream> {
-    /// Splits a TCP carrier using lock-free owned TCP halves for Noise
+    /// Splits a TCP carrier using lock-free owned TCP halves for both TLS and Noise
     /// (avoiding `tokio::io::split` BiLock contention between reader and writer).
     pub fn split_tcp(
         self,
     ) -> Result<EncryptedFramedSplit<tokio::net::TcpStream>, EncryptedFramedTransportError> {
         let (reader, writer) = match self.inner {
             EncryptedFramedStreamInner::Tls(stream) => {
-                let (reader, writer) = stream.split();
+                let (reader, writer) = stream.split_tcp();
                 (
                     EncryptedFramedReaderInner::Tls(reader),
                     EncryptedFramedWriterInner::Tls(writer),

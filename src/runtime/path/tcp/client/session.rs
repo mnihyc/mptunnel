@@ -741,6 +741,7 @@ async fn run_client_tcp_path_session_active(
                                 runtime.stream_frame_queue,
                                 runtime.mux_limits,
                                 pending_frames,
+                                false,
                             )
                             .await;
                             if let Err(err) = result {
@@ -858,6 +859,7 @@ async fn run_client_tcp_path_session_active(
                                 runtime.stream_frame_queue,
                                 runtime.mux_limits,
                                 pending_frames,
+                                native_handoff_allowed && connection.peer_service.allows_handoff(),
                             )
                             .await
                         };
@@ -1163,6 +1165,7 @@ async fn handle_draining_client_tcp_command(
                 runtime.stream_frame_queue,
                 runtime.mux_limits,
                 pending_frames,
+                false,
             )
             .await
         }

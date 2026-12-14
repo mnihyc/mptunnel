@@ -280,6 +280,7 @@ impl ServerTcpPathSession {
             // event receive. Cooperate between completed writer runs, before
             // taking deferred input or synchronously queued priority work.
             tokio::task::coop::consume_budget().await;
+            let mut handoff_verified = false;
             let event = if let Some(frame) = self.deferred_input.take() {
                 self.commands_rx.withdraw_writer_ready();
                 Some(ServerTcpPathEvent::Frame(frame))
@@ -291,6 +292,7 @@ impl ServerTcpPathSession {
                 );
                 let peer_handoff = self.evidence.peer_service.allows_handoff();
                 let may_handoff = peer_handoff && self.writer.allows_original_handoff()?;
+                handoff_verified = may_handoff;
                 if may_handoff {
                     let _ = self
                         .commands_rx
@@ -343,7 +345,8 @@ impl ServerTcpPathSession {
             match event {
                 ServerTcpPathEvent::Command(command) => {
                     if matches!(
-                        self.drain_commands(command).await?,
+                        self.write_command_run::<true>(command, handoff_verified)
+                            .await?,
                         ServerTcpSessionDisposition::Stop
                     ) {
                         return Ok(());
@@ -1016,7 +1019,7 @@ impl ServerTcpPathSession {
         &mut self,
         first_command: ReliablePathCommand,
     ) -> Result<ServerTcpSessionDisposition, RuntimeError> {
-        self.write_command_run::<true>(first_command).await
+        self.write_command_run::<true>(first_command, false).await
     }
 
     async fn drain_path_command(
@@ -1039,13 +1042,14 @@ impl ServerTcpPathSession {
                     .release_pending_command_bytes(pending_bytes);
                 Ok(ServerTcpSessionDisposition::Continue)
             }
-            command => self.write_command_run::<false>(command).await,
+            command => self.write_command_run::<false>(command, false).await,
         }
     }
 
     async fn write_command_run<const POLL_READY: bool>(
         &mut self,
         first_command: ReliablePathCommand,
+        mut handoff_verified: bool,
     ) -> Result<ServerTcpSessionDisposition, RuntimeError> {
         #[cfg(feature = "lab-diagnostics")]
         let drain_started = Instant::now();
@@ -1100,8 +1104,10 @@ impl ServerTcpPathSession {
                     {
                         break;
                     }
-                    if !self.evidence.peer_service.allows_handoff()
-                        || !self.writer.allows_original_handoff()?
+                    let already_verified = std::mem::replace(&mut handoff_verified, false);
+                    if !already_verified
+                        && (!self.evidence.peer_service.allows_handoff()
+                            || !self.writer.allows_original_handoff()?)
                     {
                         // Withdraw before arming so our own invalidation does
                         // not immediately wake this otherwise blocked notice.

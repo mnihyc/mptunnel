@@ -697,7 +697,12 @@ where
                 OutboundTcpStream::Plain(mut remote) => {
                     relay_with_product_idle_timeout(local, idle_timeout, |local| async move {
                         let mut local = ObservedProductIo::new(local, counter);
-                        tokio::io::copy_bidirectional(&mut local, &mut remote)
+                        tokio::io::copy_bidirectional_with_sizes(
+                            &mut local,
+                            &mut remote,
+                            64 * 1024,
+                            64 * 1024,
+                        )
                             .await
                             .map(|_| ())
                             .map_err(RuntimeError::from)
@@ -707,7 +712,12 @@ where
                 OutboundTcpStream::Tls(mut remote) => {
                     relay_with_product_idle_timeout(local, idle_timeout, |local| async move {
                         let mut local = ObservedProductIo::new(local, counter);
-                        tokio::io::copy_bidirectional(&mut local, remote.as_mut())
+                        tokio::io::copy_bidirectional_with_sizes(
+                            &mut local,
+                            remote.as_mut(),
+                            64 * 1024,
+                            64 * 1024,
+                        )
                             .await
                             .map(|_| ())
                             .map_err(RuntimeError::from)

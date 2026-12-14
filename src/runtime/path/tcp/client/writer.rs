@@ -63,6 +63,7 @@ pub(in crate::runtime::path::tcp) async fn handle_connected_client_tcp_command_r
     stream_frame_queue: usize,
     mux_limits: MuxLimits,
     pending_frames: &mut Vec<Frame>,
+    mut handoff_verified: bool,
 ) -> Result<(), RuntimeError> {
     #[cfg(feature = "lab-diagnostics")]
     let drain_started = Instant::now();
@@ -118,8 +119,10 @@ pub(in crate::runtime::path::tcp) async fn handle_connected_client_tcp_command_r
                 {
                     break;
                 }
-                if !connection.peer_service.allows_handoff()
-                    || !connection.carrier.allows_original_handoff()?
+                let already_verified = std::mem::replace(&mut handoff_verified, false);
+                if !already_verified
+                    && (!connection.peer_service.allows_handoff()
+                        || !connection.carrier.allows_original_handoff()?)
                 {
                     // Withdraw before arming: our own boundary change must not
                     // immediately wake this unchanged weak source notice.
@@ -547,7 +550,12 @@ async fn commit_client_tcp_command_frame_transaction(
     .await?;
     // Publish the exact post-commit native state before releasing private
     // writer debt; that release can wake admission and scheduling waiters.
-    runtime.observe_sender_transport_state(connection, true);
+    let now = std::time::Instant::now();
+    let force_observe = connection
+        .last_write_at
+        .is_none_or(|prev| now.saturating_duration_since(prev) >= std::time::Duration::from_millis(5));
+    connection.last_write_at = Some(now);
+    runtime.observe_sender_transport_state(connection, force_observe);
     release_client_tcp_writer_transaction_charge(commands, writer_pending_bytes);
     if let Some(frame) = deferred_frame.take() {
         handle_client_tcp_path_frame(

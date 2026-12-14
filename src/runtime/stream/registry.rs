@@ -2259,6 +2259,13 @@ impl ServerReliableStreamRegistry {
         // One registry slot cannot represent both directions. Preserve local
         // sender authority for future attachments; peer hints still update each
         // live binding's independent peer slot below.
+        let skip_binding_broadcast = previous.is_some_and(|prev| {
+            super::response::server_path_metrics_entries_scheduling_equivalent(prev, entry)
+                && entry
+                    .recorded_at
+                    .saturating_duration_since(prev.recorded_at)
+                    < Duration::from_millis(500)
+        });
         if source == ServerPathMetricsSource::LocalSender
             || previous.is_none_or(|entry| entry.source != ServerPathMetricsSource::LocalSender)
         {
@@ -2286,6 +2293,9 @@ impl ServerReliableStreamRegistry {
                 metrics.data_sample_bytes,
             ),
         );
+        if skip_binding_broadcast {
+            return;
+        }
         let bindings = self.session_bindings(session_id);
         let key = CarrierPathKey { underlay, path_id };
         for binding in bindings {

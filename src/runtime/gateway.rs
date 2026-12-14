@@ -692,6 +692,9 @@ impl Drop for GatewayProbeLease {
 
 impl Drop for GatewayFlowLease {
     fn drop(&mut self) {
+        if self.phase == GatewayFlowPhase::Complete {
+            return;
+        }
         let now = self.runtime.now();
         let Ok(mut state) = self.runtime.inner.state.lock() else {
             return;

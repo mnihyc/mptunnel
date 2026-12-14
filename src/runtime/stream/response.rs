@@ -10,6 +10,7 @@ mod delivery;
 mod diagnostics;
 mod evidence;
 mod prepared;
+pub(super) use evidence::server_path_metrics_entries_scheduling_equivalent;
 mod requalification;
 mod session;
 mod snapshot;
@@ -71,6 +72,14 @@ struct RequestFeedbackIngress {
 // not implement TCP framing, QUIC packet recovery, or target socket I/O; those
 // belong to carrier and outbound modules.
 
+pub(super) fn pack_carrier_path_key(key: CarrierPathKey) -> u64 {
+    let underlay_tag = match key.underlay {
+        UnderlayProtocol::Tcp => 1u64,
+        UnderlayProtocol::Udp => 2u64,
+    };
+    (underlay_tag << 32) | u64::from(key.path_id.0)
+}
+
 /// Server-side response owner for one product reliable stream.
 ///
 /// This binding owns the stream's attached carrier outputs, product byte flight
@@ -97,6 +106,12 @@ pub(in crate::runtime) struct ResponseStreamBinding {
     // Return-path affinity is observed ingress, not request or response
     // ownership. Exact carrier identity prevents reuse across reconnects.
     request_feedback_ingress: Mutex<Option<RequestFeedbackIngress>>,
+    /// Lock-free cache of the last recorded request feedback ingress, validated
+    /// against `output_membership_generation` so steady-state incoming StreamData
+    /// skips locking both `outputs` and `request_feedback_ingress`.
+    request_feedback_cache_gen: AtomicU64,
+    request_feedback_cache_key: AtomicU64,
+    request_feedback_cache_instance: AtomicU64,
     // A request-direction requalification receipt belongs to the logical
     // response stream, not to the carrier that delivered the probe. Keeping
     // one exact receipt here lets the stream actor retry every authenticated
@@ -304,6 +319,9 @@ impl ResponseStreamBinding {
                 key,
                 path_instance_id,
             })),
+            request_feedback_cache_gen: AtomicU64::new(1),
+            request_feedback_cache_key: AtomicU64::new(pack_carrier_path_key(key)),
+            request_feedback_cache_instance: AtomicU64::new(path_instance_id.as_u64()),
             request_requalification_ack: Mutex::new(Default::default()),
             flights: Mutex::new(ResponseProductFlightLedger::default()),
             ack_ordering: Mutex::new(ResponseAckOrderingState::default()),

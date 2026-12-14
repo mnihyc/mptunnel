@@ -2313,8 +2313,8 @@ fn merge_address_record_results(
     maximum: usize,
     results: Vec<Result<ResolvedRecord, DnsRuntimeError>>,
 ) -> Result<Arc<[IpAddr]>, DnsRuntimeError> {
-    let mut addresses = Vec::new();
-    let mut seen = HashSet::with_capacity(maximum.saturating_add(1));
+    let mut addresses: Vec<IpAddr> = Vec::new();
+    let mut seen: Option<HashSet<IpAddr>> = None;
     let mut failure = None;
     let mut saw_nx_domain = false;
     for result in results {
@@ -2328,18 +2328,31 @@ fn merge_address_record_results(
                         RData::AAAA(address) => Some(IpAddr::V6(address.0)),
                         _ => None,
                     };
-                    if let Some(address) = address
-                        && seen.insert(address)
-                    {
-                        if seen.len() > maximum {
-                            return Err(DnsRuntimeError::TooManyAnswers {
-                                plan: plan.clone(),
-                                domain: domain.clone(),
-                                count: seen.len(),
-                                maximum,
-                            });
+                    if let Some(address) = address {
+                        let is_new = if let Some(set) = seen.as_mut() {
+                            set.insert(address)
+                        } else if addresses.contains(&address) {
+                            false
+                        } else {
+                            if addresses.len() >= 16 {
+                                let mut set = HashSet::with_capacity(maximum.saturating_add(1));
+                                set.extend(addresses.iter().copied());
+                                set.insert(address);
+                                seen = Some(set);
+                            }
+                            true
+                        };
+                        if is_new {
+                            if addresses.len() >= maximum {
+                                return Err(DnsRuntimeError::TooManyAnswers {
+                                    plan: plan.clone(),
+                                    domain: domain.clone(),
+                                    count: addresses.len() + 1,
+                                    maximum,
+                                });
+                            }
+                            addresses.push(address);
                         }
-                        addresses.push(address);
                     }
                 }
             }

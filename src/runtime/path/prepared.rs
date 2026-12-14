@@ -50,6 +50,10 @@ impl VersionedNotify {
         self.notify.notify_waiters();
     }
 
+    pub(in crate::runtime) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+
     pub(in crate::runtime) fn notified_owned(&self) -> tokio::sync::futures::OwnedNotified {
         self.notify.clone().notified_owned()
     }

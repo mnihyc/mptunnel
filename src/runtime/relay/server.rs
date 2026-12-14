@@ -2433,6 +2433,7 @@ where
         binding,
     );
     let _response_actor_lifetime = response_product.actor_lifetime();
+    let prepared_work_notify = response_product.lock().prepared.work_changed.clone();
     let mut observed_response_claimed_offset = 0;
     let mut deferred_path_frame = None::<Result<Frame, RuntimeError>>;
     let mut ready_path_data = super::io::ReadyStreamDataBatch::new();
@@ -2859,8 +2860,11 @@ where
                 request_ack_capacity_wait = None;
             }
         }
-        let request_feedback_path_snapshot =
-            path_stream.request_feedback_path_snapshot(request_lane);
+        let request_feedback_path_snapshot = if request_lane == previous_request_lane {
+            request_classifier_path
+        } else {
+            path_stream.request_feedback_path_snapshot(request_lane)
+        };
         let feedback_reply_capacity_wait =
             arm_carrier_capacity_notifies(path_stream.feedback_reply_capacity_notifies());
         let has_feedback_reply_capacity_wait = feedback_reply_capacity_wait.is_some();
@@ -2882,6 +2886,7 @@ where
                 + reliable_stream_recv_progress_interval(request_feedback_path_snapshot),
         );
         let recv_progress_ack_update_pending = remote_open && recv_progress.ack_update_pending();
+        let mut prepared_work_wait = std::pin::pin!(prepared_work_notify.notified());
         let (
             response_state_capacity_blocked,
             has_request_ack_capacity_wait,
@@ -2908,7 +2913,6 @@ where
             can_read_local,
             read_budget,
             can_send_pending_fin,
-            prepared_work_wait,
         ) = {
             let mut product = response_product.lock();
             if let Some(error) = product.prepared.pending_error.take() {
@@ -3285,8 +3289,6 @@ where
                     || response_lane != previous_response_lane
                     || recovery_work_changed,
             );
-            let mut prepared_work_wait =
-                Box::pin(product.prepared.work_changed.clone().notified_owned());
             prepared_work_wait.as_mut().enable();
             (
                 response_state_capacity_blocked,
@@ -3314,7 +3316,6 @@ where
                 can_read_local,
                 read_budget,
                 can_send_pending_fin,
-                prepared_work_wait,
             )
         };
         if !can_read_local {
@@ -4261,7 +4262,8 @@ where
     };
     if result.is_ok() && pending_local_fin && !close.sent {
         while result.is_ok() {
-            let (queue_empty, nondata_ready, bound_deadline, prepared_work_wait) = {
+            let mut prepared_work_wait = std::pin::pin!(prepared_work_notify.notified());
+            let (queue_empty, nondata_ready, bound_deadline) = {
                 let mut product = response_product.lock();
                 product.sender.discard_stale_bound_reinjections(path_stream);
                 let quantum = product.prepared.data_quantum_bytes;
@@ -4272,13 +4274,11 @@ where
                     quantum,
                     false,
                 );
-                let mut wait = Box::pin(product.prepared.work_changed.clone().notified_owned());
-                wait.as_mut().enable();
+                prepared_work_wait.as_mut().enable();
                 (
                     product.sender.is_empty(),
                     product.sender.queued_nondata_ready(),
                     product.sender.bound_reinjection_deadline(),
-                    wait,
                 )
             };
             if queue_empty {

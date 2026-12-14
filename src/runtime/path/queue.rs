@@ -20,7 +20,7 @@ use crate::scheduler::TrafficClass;
 use futures::{StreamExt, stream::FuturesUnordered};
 use std::collections::HashMap;
 use std::sync::{
-    Arc, Mutex, Weak,
+    Arc, Mutex, RwLock, Weak,
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 use std::task::{Context, Poll};
@@ -444,10 +444,12 @@ struct ReliablePathCommandQueueMetrics {
     writer_boundary: Arc<ReliableWriterBoundary>,
     /// Exact capability for this exclusive FIFO, when supplied by its adapter.
     /// Absence means unavailable, never an empty native queue observation.
+    has_native_commitment: AtomicBool,
     native_commitment: Mutex<Option<NativeOperationCommitment>>,
     /// Upper/lower 32 bits hold total and latency-sensitive live flows.
     flow_counts: AtomicU64,
     tcp_peer_service_version: AtomicU64,
+    tcp_peer_service_cache: RwLock<TcpPeerServiceValue>,
     capacity_released: Arc<Notify>,
     tcp_capacity_probe: TcpCapacityProbeLeaseState,
     lifecycle: ReliablePathCarrierLifecycle,
@@ -983,6 +985,20 @@ impl ReliablePathCommandReceivers {
         custody: super::custody::CarrierCustody,
     ) {
         let next = Some((instance, snapshot, custody));
+        if *self
+            .metrics
+            .tcp_peer_service_cache
+            .read()
+            .expect("tcp peer service cache")
+            == next
+        {
+            return;
+        }
+        *self
+            .metrics
+            .tcp_peer_service_cache
+            .write()
+            .expect("tcp peer service cache") = next;
         self.tcp_peer_service.send_if_modified(|current| {
             if *current == next {
                 return false;
@@ -1005,6 +1021,9 @@ impl ReliablePathCommandReceivers {
             return Err(RuntimeError::Protocol("native FIFO commitment bound twice"));
         }
         *current = Some(commitment);
+        self.metrics
+            .has_native_commitment
+            .store(true, Ordering::Release);
         Ok(())
     }
 
@@ -1305,6 +1324,9 @@ impl Drop for ReliablePathCommandReceivers {
         // Retired sender handles must not retain the old native stream through
         // this capability. Readiness is invalidated before removing the binding.
         self.metrics
+            .has_native_commitment
+            .store(false, Ordering::Release);
+        self.metrics
             .native_commitment
             .lock()
             .expect("native commitment binding")
@@ -1325,6 +1347,20 @@ impl ReliablePathCommandSender {
         custody: super::custody::CarrierCustody,
     ) {
         let next = Some((instance, snapshot, custody));
+        if *self
+            .metrics
+            .tcp_peer_service_cache
+            .read()
+            .expect("tcp peer service cache")
+            == next
+        {
+            return;
+        }
+        *self
+            .metrics
+            .tcp_peer_service_cache
+            .write()
+            .expect("tcp peer service cache") = next;
         let modified = self.tcp_peer_service.send_if_modified(|current| {
             if *current == next {
                 return false;
@@ -1353,10 +1389,13 @@ impl ReliablePathCommandSender {
         &self,
         instance: CarrierPathInstanceId,
     ) -> Option<super::tcp::peer_service::TcpPeerServiceSnapshot> {
-        self.tcp_peer_service
-            .borrow()
-            .filter(|(id, _, _)| *id == instance)
-            .and_then(|(_, snapshot, _)| snapshot)
+        (*self
+            .metrics
+            .tcp_peer_service_cache
+            .read()
+            .expect("tcp peer service cache"))
+        .filter(|(id, _, _)| *id == instance)
+        .and_then(|(_, snapshot, _)| snapshot)
     }
 
     /// Payload position after every StreamData byte this exact carrier FIFO
@@ -1366,14 +1405,17 @@ impl ReliablePathCommandSender {
         &self,
         instance: CarrierPathInstanceId,
     ) -> Option<u64> {
-        self.tcp_peer_service
-            .borrow()
-            .filter(|(id, _, _)| *id == instance)
-            .map(|(_, _, custody)| custody.sent_bytes)
-            .or_else(|| {
-                self.native_commitment()
-                    .map(|commitment| commitment.fifo_position())
-            })
+        (*self
+            .metrics
+            .tcp_peer_service_cache
+            .read()
+            .expect("tcp peer service cache"))
+        .filter(|(id, _, _)| *id == instance)
+        .map(|(_, _, custody)| custody.sent_bytes)
+        .or_else(|| {
+            self.native_commitment()
+                .map(|commitment| commitment.fifo_position())
+        })
     }
 
     /// Current custody of this exact carrier FIFO: published by a TCP
@@ -1382,14 +1424,17 @@ impl ReliablePathCommandSender {
         &self,
         instance: CarrierPathInstanceId,
     ) -> Option<super::custody::CarrierCustody> {
-        self.tcp_peer_service
-            .borrow()
-            .filter(|(id, _, _)| *id == instance)
-            .map(|(_, _, custody)| custody)
-            .or_else(|| {
-                self.native_commitment()
-                    .and_then(|commitment| commitment.carrier_custody())
-            })
+        (*self
+            .metrics
+            .tcp_peer_service_cache
+            .read()
+            .expect("tcp peer service cache"))
+        .filter(|(id, _, _)| *id == instance)
+        .map(|(_, _, custody)| custody)
+        .or_else(|| {
+            self.native_commitment()
+                .and_then(|commitment| commitment.carrier_custody())
+        })
     }
 
     pub(in crate::runtime) fn with_peer_timing(
@@ -1427,6 +1472,9 @@ impl ReliablePathCommandSender {
     }
 
     pub(in crate::runtime) fn native_commitment(&self) -> Option<NativeOperationCommitment> {
+        if !self.metrics.has_native_commitment.load(Ordering::Acquire) {
+            return None;
+        }
         self.metrics
             .native_commitment
             .lock()

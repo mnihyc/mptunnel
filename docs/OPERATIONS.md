@@ -253,12 +253,10 @@ rather than to a global path role.
 
 ### MPP wire-version upgrade
 
-MPTUNNEL 0.6.10 speaks MPP wire version 16 and remains wire-compatible with
-0.6.0 through 0.6.9. You can upgrade either endpoint first. For busy QUIC links,
-updating the client first lets queued HTTP/3 headers for new UDP associations
-use their assigned priority immediately. Updating the server lets it process
-independent requests while earlier headers are incomplete. Use matching
-versions to receive all fixes.
+MPTUNNEL 0.6.11 speaks MPP wire version 16 and remains wire-compatible with
+0.6.0 through 0.6.10. You can upgrade either endpoint first. Updating the client
+first improves new connections when some paths are still starting.
+Update both endpoints to benefit from the scheduling and transport changes.
 When upgrading from 0.5.x or an earlier wire version, upgrade
 each client and server in a session as one coordinated pair before enabling
 traffic. A v15 endpoint rejects the first v16 MPP frame; there is no negotiated

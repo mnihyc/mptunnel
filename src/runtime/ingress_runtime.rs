@@ -1476,8 +1476,6 @@ where
 
     let packet_buf_len = local_udp_buffer_len(mux_limits);
     let mut packet = vec![0u8; packet_buf_len];
-    let ingress_slab_cap = (256 * 1024).max(packet_buf_len);
-    let mut ingress_slab = bytes::BytesMut::with_capacity(ingress_slab_cap);
     let mut response_encode_buf = Vec::with_capacity(2048);
     let mut control_probe = [0u8; 1];
     let (completion_tx, mut completion_rx) =
@@ -1529,12 +1527,6 @@ where
                         }
                         activity.record();
                         let target = parts.target;
-                        let payload_slice = &packet[parts.payload_offset..len];
-                        if ingress_slab.capacity() - ingress_slab.len() < payload_slice.len() {
-                            ingress_slab = bytes::BytesMut::with_capacity(ingress_slab_cap);
-                        }
-                        ingress_slab.extend_from_slice(payload_slice);
-                        let payload = ingress_slab.split_to(payload_slice.len()).freeze();
                         let route_position = match resolve_socks_udp_target_route(
                             &mut routes,
                             route_limit,
@@ -1572,7 +1564,9 @@ where
                                 &completion_tx,
                                 UdpEdgeRequest::new(
                                     target,
-                                    payload,
+                                    // Each queued datagram has its own lifetime. Retaining
+                                    // it must not pin the rest of the receive batch.
+                                    bytes::Bytes::copy_from_slice(&packet[parts.payload_offset..len]),
                                     DEFAULT_SOCKS5_UDP_TTL_MS,
                                     lane_key,
                                 ),

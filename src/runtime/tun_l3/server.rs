@@ -4,7 +4,6 @@
 use super::ServerIpTunnelDevice;
 use crate::platform::PacketDevice;
 use crate::runtime::error::RuntimeError;
-use bytes::BytesMut;
 use std::sync::Arc;
 
 pub(in crate::runtime) async fn run_server_tun_l3(
@@ -40,8 +39,6 @@ pub(in crate::runtime) async fn run_server_tun_l3(
         format_args!("{inbound}: TUN-L3 packet service ready on {interface}"),
     );
     let mut recv_scratch = vec![0u8; recv_buf_len];
-    let slab_cap = (64 * 1024).max(recv_buf_len);
-    let mut recv_slab = BytesMut::with_capacity(slab_cap);
     loop {
         tokio::select! {
             packet = device.recv(&mut recv_scratch) => {
@@ -49,11 +46,7 @@ pub(in crate::runtime) async fn run_server_tun_l3(
                 if len == 0 {
                     return Err(RuntimeError::Protocol("TUN-L3 device packet source closed"));
                 }
-                if recv_slab.capacity() - recv_slab.len() < len {
-                    recv_slab = BytesMut::with_capacity(slab_cap);
-                }
-                recv_slab.extend_from_slice(&recv_scratch[..len]);
-                let packet = recv_slab.split_to(len).freeze();
+                let packet = bytes::Bytes::copy_from_slice(&recv_scratch[..len]);
                 let _ = service.try_send_to_peer(packet)?;
             }
             result = tun_writer.join_next() => {

@@ -1,6 +1,7 @@
 use super::super::Endpoint;
 use super::*;
 use crate::mux::MuxLimits;
+use crate::protocol::codec::decode_frame_bytes;
 use crate::protocol::{
     CloseReason, DatagramFlowId, DatagramId, IpPacketId, IpTunnelId, StreamId, TargetAddr,
 };
@@ -790,7 +791,37 @@ fn ready_h3_stream_data_decode_is_zero_copy_for_one_record() {
     assert_eq!(offset, 11);
     assert_eq!(decoded_payload, payload);
     assert_eq!(decoded_payload.as_ptr(), encoded_payload_ptr);
+    assert!(decoded_payload.is_unique());
     assert!(pending.is_empty());
+}
+
+#[test]
+fn ready_h3_multi_stream_chunk_does_not_pin_unrelated_frames() {
+    let limits = CodecLimits::default();
+    let frames: Vec<_> = (0..8)
+        .map(|i| Frame::StreamData {
+            stream_id: StreamId(i),
+            offset: 0,
+            payload: Bytes::from(vec![i as u8; 8192]),
+        })
+        .collect();
+    let mut pending = encoded_h3_records(&frames, limits);
+    let mut held = Vec::new();
+    for expected in &frames {
+        let decoded = decode_ready_h3_frame(&mut pending, limits)
+            .expect("decode multi-stream H3 record")
+            .expect("complete record");
+        assert_eq!(decoded, *expected);
+        let Frame::StreamData { payload, .. } = decoded else {
+            unreachable!()
+        };
+        held.push(payload);
+    }
+    assert!(pending.is_empty());
+    assert!(
+        held.iter().all(Bytes::is_unique),
+        "retained H3 frames must own independent backing allocations"
+    );
 }
 
 #[test]

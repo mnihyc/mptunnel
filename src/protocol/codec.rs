@@ -247,10 +247,163 @@ pub fn decode_frames_bytes(bytes: Bytes, limits: CodecLimits) -> Result<Vec<Fram
     Ok(frames)
 }
 
-pub fn decode_payload_len_from_header(
+pub(crate) const MAX_DATA_PAYLOAD_PREFIX_LEN: usize = 8 + 8 + 8 + 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DecodedFrameHeader {
+    kind: FrameKind,
+    payload_len: usize,
+}
+
+impl DecodedFrameHeader {
+    pub(crate) fn payload_len(self) -> usize {
+        self.payload_len
+    }
+
+    pub(crate) fn frame_len(self) -> Result<usize, CodecError> {
+        FRAME_HEADER_LEN
+            .checked_add(self.payload_len)
+            .ok_or(CodecError::LengthOverflow)
+    }
+
+    /// Fixed header-body prefix length preceding the trailing `Bytes` payload
+    /// for data-carrying frame kinds. Control frames return `None`.
+    pub(crate) fn data_payload_prefix_len(self) -> Option<usize> {
+        match self.kind {
+            FrameKind::StreamData => Some(STREAM_DATA_FIXED_PAYLOAD_LEN),
+            FrameKind::StreamRequalifyData => Some(8 + 8 + 8 + 4),
+            FrameKind::DatagramData => Some(8 + 8 + 4 + 4),
+            FrameKind::IpPacket => Some(8 + 8 + 4),
+            FrameKind::PathProofData | FrameKind::PathCapacityData => Some(2 + 8 + 4),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecodedPayloadPrefix {
+    StreamData {
+        stream_id: StreamId,
+        offset: u64,
+        data_len: usize,
+    },
+    StreamRequalifyData {
+        stream_id: StreamId,
+        probe_id: u64,
+        offset: u64,
+        data_len: usize,
+    },
+    DatagramData {
+        flow_id: DatagramFlowId,
+        datagram_id: DatagramId,
+        ttl_ms: u32,
+        data_len: usize,
+    },
+    IpPacket {
+        tunnel_id: IpTunnelId,
+        packet_id: IpPacketId,
+        data_len: usize,
+    },
+    PathProofData {
+        path_id: PathId,
+        proof_id: u64,
+        data_len: usize,
+    },
+    PathCapacityData {
+        path_id: PathId,
+        measurement_id: u64,
+        data_len: usize,
+    },
+}
+
+impl DecodedPayloadPrefix {
+    pub(crate) fn data_len(self) -> usize {
+        match self {
+            Self::StreamData { data_len, .. }
+            | Self::StreamRequalifyData { data_len, .. }
+            | Self::DatagramData { data_len, .. }
+            | Self::IpPacket { data_len, .. }
+            | Self::PathProofData { data_len, .. }
+            | Self::PathCapacityData { data_len, .. } => data_len,
+        }
+    }
+
+    pub(crate) fn frame_len(self) -> usize {
+        let prefix_len = match self {
+            Self::StreamData { .. } => STREAM_DATA_FIXED_PAYLOAD_LEN,
+            Self::StreamRequalifyData { .. } => 8 + 8 + 8 + 4,
+            Self::DatagramData { .. } => 8 + 8 + 4 + 4,
+            Self::IpPacket { .. } => 8 + 8 + 4,
+            Self::PathProofData { .. } | Self::PathCapacityData { .. } => 2 + 8 + 4,
+        };
+        FRAME_HEADER_LEN + prefix_len + self.data_len()
+    }
+
+    pub(crate) fn into_frame(self, payload: Bytes) -> Frame {
+        debug_assert_eq!(payload.len(), self.data_len());
+        match self {
+            Self::StreamData {
+                stream_id, offset, ..
+            } => Frame::StreamData {
+                stream_id,
+                offset,
+                payload,
+            },
+            Self::StreamRequalifyData {
+                stream_id,
+                probe_id,
+                offset,
+                ..
+            } => Frame::StreamRequalifyData {
+                stream_id,
+                probe_id,
+                offset,
+                payload,
+            },
+            Self::DatagramData {
+                flow_id,
+                datagram_id,
+                ttl_ms,
+                ..
+            } => Frame::DatagramData {
+                flow_id,
+                datagram_id,
+                ttl_ms,
+                payload,
+            },
+            Self::IpPacket {
+                tunnel_id,
+                packet_id,
+                ..
+            } => Frame::IpPacket {
+                tunnel_id,
+                packet_id,
+                payload,
+            },
+            Self::PathProofData {
+                path_id, proof_id, ..
+            } => Frame::PathProofData {
+                path_id,
+                proof_id,
+                payload,
+            },
+            Self::PathCapacityData {
+                path_id,
+                measurement_id,
+                ..
+            } => Frame::PathCapacityData {
+                path_id,
+                measurement_id,
+                payload,
+            },
+        }
+    }
+}
+
+pub(crate) fn decode_frame_header(
     header: &[u8],
     limits: CodecLimits,
-) -> Result<usize, CodecError> {
+) -> Result<DecodedFrameHeader, CodecError> {
     if header.len() != FRAME_HEADER_LEN {
         return Err(CodecError::UnexpectedEof);
     }
@@ -260,7 +413,7 @@ pub fn decode_payload_len_from_header(
     if header[4] != VERSION {
         return Err(CodecError::UnsupportedVersion(header[4]));
     }
-    let _ = FrameKind::from_u8(header[5])?;
+    let kind = FrameKind::from_u8(header[5])?;
     let payload_len = u32::from_be_bytes(header[6..10].try_into().expect("slice length")) as usize;
     let frame_len = FRAME_HEADER_LEN
         .checked_add(payload_len)
@@ -271,7 +424,162 @@ pub fn decode_payload_len_from_header(
             limit: limits.max_frame_bytes,
         });
     }
-    Ok(payload_len)
+    Ok(DecodedFrameHeader { kind, payload_len })
+}
+
+pub(crate) fn decode_frame_body_slice(
+    header: DecodedFrameHeader,
+    body: &[u8],
+    limits: CodecLimits,
+) -> Result<Frame, CodecError> {
+    match body.len().cmp(&header.payload_len) {
+        std::cmp::Ordering::Less => return Err(CodecError::UnexpectedEof),
+        std::cmp::Ordering::Greater => return Err(CodecError::TrailingBytes),
+        std::cmp::Ordering::Equal => {}
+    }
+    let mut reader = Reader::from_slice(body);
+    let frame = decode_payload(header.kind, limits, &mut reader)?;
+    reader.finish()?;
+    Ok(frame)
+}
+
+pub(crate) fn decode_payload_frame_prefix(
+    header: DecodedFrameHeader,
+    prefix: &[u8],
+    limits: CodecLimits,
+) -> Result<DecodedPayloadPrefix, CodecError> {
+    let Some(expected_prefix_len) = header.data_payload_prefix_len() else {
+        return Err(CodecError::InvalidEnum);
+    };
+    if prefix.len() != expected_prefix_len || header.payload_len < expected_prefix_len {
+        return Err(CodecError::UnexpectedEof);
+    }
+    let mut reader = Reader::from_slice(prefix);
+    let validate_len = |data_len: usize| -> Result<std::cmp::Ordering, CodecError> {
+        if data_len > limits.max_payload_bytes {
+            return Err(CodecError::PayloadTooLarge {
+                actual: data_len,
+                limit: limits.max_payload_bytes,
+            });
+        }
+        let body_len = expected_prefix_len
+            .checked_add(data_len)
+            .ok_or(CodecError::LengthOverflow)?;
+        if body_len > header.payload_len {
+            return Err(CodecError::UnexpectedEof);
+        }
+        Ok(body_len.cmp(&header.payload_len))
+    };
+    let (decoded, ordering) = match header.kind {
+        FrameKind::StreamData => {
+            let stream_id = StreamId(reader.get_u64()?);
+            let offset = reader.get_u64()?;
+            let data_len = reader.get_u32()? as usize;
+            let ordering = validate_len(data_len)?;
+            validate_stream_data_extent(offset, data_len)?;
+            (
+                DecodedPayloadPrefix::StreamData {
+                    stream_id,
+                    offset,
+                    data_len,
+                },
+                ordering,
+            )
+        }
+        FrameKind::StreamRequalifyData => {
+            let stream_id = StreamId(reader.get_u64()?);
+            let probe_id = reader.get_u64()?;
+            let offset = reader.get_u64()?;
+            let data_len = reader.get_u32()? as usize;
+            let ordering = validate_len(data_len)?;
+            if probe_id == 0 || data_len == 0 {
+                return Err(CodecError::InvalidRange);
+            }
+            validate_stream_data_extent(offset, data_len)?;
+            (
+                DecodedPayloadPrefix::StreamRequalifyData {
+                    stream_id,
+                    probe_id,
+                    offset,
+                    data_len,
+                },
+                ordering,
+            )
+        }
+        FrameKind::DatagramData => {
+            let flow_id = DatagramFlowId(reader.get_u64()?);
+            let datagram_id = DatagramId(reader.get_u64()?);
+            let ttl_ms = reader.get_u32()?;
+            let data_len = reader.get_u32()? as usize;
+            let ordering = validate_len(data_len)?;
+            (
+                DecodedPayloadPrefix::DatagramData {
+                    flow_id,
+                    datagram_id,
+                    ttl_ms,
+                    data_len,
+                },
+                ordering,
+            )
+        }
+        FrameKind::IpPacket => {
+            let tunnel_id = IpTunnelId(reader.get_u64()?);
+            let packet_id = IpPacketId(reader.get_u64()?);
+            let data_len = reader.get_u32()? as usize;
+            let ordering = validate_len(data_len)?;
+            if data_len == 0 {
+                return Err(CodecError::InvalidIpPacket);
+            }
+            (
+                DecodedPayloadPrefix::IpPacket {
+                    tunnel_id,
+                    packet_id,
+                    data_len,
+                },
+                ordering,
+            )
+        }
+        FrameKind::PathProofData => {
+            let path_id = PathId(reader.get_u16()?);
+            let proof_id = reader.get_u64()?;
+            let data_len = reader.get_u32()? as usize;
+            let ordering = validate_len(data_len)?;
+            (
+                DecodedPayloadPrefix::PathProofData {
+                    path_id,
+                    proof_id,
+                    data_len,
+                },
+                ordering,
+            )
+        }
+        FrameKind::PathCapacityData => {
+            let path_id = PathId(reader.get_u16()?);
+            let measurement_id = reader.get_u64()?;
+            let data_len = reader.get_u32()? as usize;
+            let ordering = validate_len(data_len)?;
+            (
+                DecodedPayloadPrefix::PathCapacityData {
+                    path_id,
+                    measurement_id,
+                    data_len,
+                },
+                ordering,
+            )
+        }
+        _ => unreachable!("matched data payload frame kind"),
+    };
+    if ordering == std::cmp::Ordering::Less {
+        return Err(CodecError::TrailingBytes);
+    }
+    Ok(decoded)
+}
+
+pub fn decode_payload_len_from_header(
+    header: &[u8],
+    limits: CodecLimits,
+) -> Result<usize, CodecError> {
+    decode_frame_header(header, limits).map(DecodedFrameHeader::payload_len)
 }
 
 fn encode_payload(
@@ -1444,7 +1752,7 @@ fn put_ack_varint(out: &mut Vec<u8>, mut value: u64) {
 struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
-    source: &'a Bytes,
+    source: Option<&'a Bytes>,
     absolute_start: usize,
 }
 
@@ -1453,8 +1761,17 @@ impl<'a> Reader<'a> {
         Self {
             bytes: &source[start..end],
             pos: 0,
-            source,
+            source: Some(source),
             absolute_start: start,
+        }
+    }
+
+    fn from_slice(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            source: None,
+            absolute_start: 0,
         }
     }
 
@@ -1529,15 +1846,19 @@ impl<'a> Reader<'a> {
             return Err(CodecError::PayloadTooLarge { actual: len, limit });
         }
         let start = self.pos;
-        let _ = self.get_exact(len)?;
-        let absolute_start = self
-            .absolute_start
-            .checked_add(start)
-            .ok_or(CodecError::LengthOverflow)?;
-        let absolute_end = absolute_start
-            .checked_add(len)
-            .ok_or(CodecError::LengthOverflow)?;
-        Ok(self.source.slice(absolute_start..absolute_end))
+        let slice = self.get_exact(len)?;
+        if let Some(source) = self.source {
+            let absolute_start = self
+                .absolute_start
+                .checked_add(start)
+                .ok_or(CodecError::LengthOverflow)?;
+            let absolute_end = absolute_start
+                .checked_add(len)
+                .ok_or(CodecError::LengthOverflow)?;
+            Ok(source.slice(absolute_start..absolute_end))
+        } else {
+            Ok(Bytes::copy_from_slice(slice))
+        }
     }
 
     fn get_exact(&mut self, len: usize) -> Result<&'a [u8], CodecError> {

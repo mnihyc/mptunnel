@@ -1648,3 +1648,114 @@ async fn split_tls_cancelled_control_flush_resumes_after_partial_write() {
     };
     tokio::join!(send, receive);
 }
+
+#[tokio::test]
+async fn retained_frames_do_not_share_unrelated_transport_records() {
+    // All these frames fit in a single large write but their consumers may
+    // drain at independent times. Keep all the decoded payloads alive.
+    let frames: Vec<_> = (0..8)
+        .map(|i| Frame::StreamData {
+            stream_id: StreamId(i),
+            offset: 0,
+            payload: Bytes::from(vec![i as u8; 8192]),
+        })
+        .collect();
+    let mut shared = Vec::new();
+    for (profile, (client, server)) in [
+        ("TLS", connected_pair(128 * 1024).await),
+        ("Noise", transport_secret_pair(128 * 1024).await),
+    ] {
+        let (_rx, mut writer) = client.split().unwrap();
+        let (mut reader, _tx) = server.split().unwrap();
+        writer.write_frames(&frames).await.unwrap();
+        writer.flush().await.unwrap();
+        let mut held = Vec::new();
+        for expected in &frames {
+            let item = reader.read_frame().await.unwrap();
+            assert_eq!(item, *expected);
+            let Frame::StreamData { payload, .. } = item else {
+                unreachable!()
+            };
+            held.push(payload);
+        }
+        let aliases = held.iter().filter(|data| !data.is_unique()).count();
+        if aliases > 0 {
+            shared.push((profile, aliases));
+        }
+    }
+    assert!(
+        shared.is_empty(),
+        "retained records share a backing allocation: {shared:?}"
+    );
+}
+
+#[tokio::test]
+async fn split_tls_partial_body_preserves_its_cursor_after_cancelled_read() {
+    let (client, server) = connected_pair(64 * 1024).await;
+    let EncryptedFramedStreamInner::Tls(mut out) = client.inner else {
+        unreachable!()
+    };
+    let (mut reader, _tx) = server.split().unwrap();
+    let data = Frame::StreamData {
+        stream_id: StreamId(4),
+        offset: 1,
+        payload: Bytes::from(vec![0x1c; 8192]),
+    };
+    let tail = Frame::Ping { nonce: 1123 };
+    let mut wire = Vec::new();
+    encode_frame_into(&data, CodecLimits::default(), &mut wire).unwrap();
+    let cut = wire.len() - 1;
+    encode_frame_into(&tail, CodecLimits::default(), &mut wire).unwrap();
+    out.stream.write_all(&wire[..cut]).await.unwrap();
+    out.stream.flush().await.unwrap();
+    {
+        let read = reader.read_frame();
+        tokio::pin!(read);
+        assert!(futures::poll!(&mut read).is_pending());
+    }
+    out.stream.write_all(&wire[cut..]).await.unwrap();
+    out.stream.flush().await.unwrap();
+    assert_eq!(reader.read_frame().await.unwrap(), data);
+    assert_eq!(reader.read_frame().await.unwrap(), tail);
+}
+
+#[tokio::test]
+async fn split_tls_cancelled_header_and_prefix_preserve_cursors() {
+    let (client, server) = connected_pair(64 * 1024).await;
+    let EncryptedFramedStreamInner::Tls(mut out) = client.inner else {
+        unreachable!()
+    };
+    let (mut reader, _tx) = server.split().unwrap();
+    let data = Frame::StreamData {
+        stream_id: StreamId(12),
+        offset: 42,
+        payload: Bytes::from(vec![0xab; 1024]),
+    };
+    let control = Frame::SessionReady;
+    let tail = Frame::Ping { nonce: 99 };
+    let mut wire = Vec::new();
+    encode_frame_into(&data, CodecLimits::default(), &mut wire).unwrap();
+    encode_frame_into(&control, CodecLimits::default(), &mut wire).unwrap();
+    encode_frame_into(&tail, CodecLimits::default(), &mut wire).unwrap();
+
+    // Cancel mid-header (5 bytes), then mid-prefix (18 bytes), then complete.
+    out.stream.write_all(&wire[..5]).await.unwrap();
+    out.stream.flush().await.unwrap();
+    {
+        let read = reader.read_frame();
+        tokio::pin!(read);
+        assert!(futures::poll!(&mut read).is_pending());
+    }
+    out.stream.write_all(&wire[5..18]).await.unwrap();
+    out.stream.flush().await.unwrap();
+    {
+        let read = reader.read_frame();
+        tokio::pin!(read);
+        assert!(futures::poll!(&mut read).is_pending());
+    }
+    out.stream.write_all(&wire[18..]).await.unwrap();
+    out.stream.flush().await.unwrap();
+    assert_eq!(reader.read_frame().await.unwrap(), data);
+    assert_eq!(reader.read_frame().await.unwrap(), control);
+    assert_eq!(reader.read_frame().await.unwrap(), tail);
+}

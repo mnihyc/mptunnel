@@ -22,7 +22,7 @@ use crate::runtime::path::quic::ip_tunnel::{
 use crate::runtime::path::tcp::client::ClientTcpIpTunnelAttachment;
 use crate::runtime::path::{ClientPathContext, PacketPathAttachment, PacketPathSelectionInput};
 use crate::runtime::readiness::RequiredServiceReadiness;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
@@ -827,8 +827,6 @@ pub(in crate::runtime) async fn run_client_tun_l3(
     }
 
     let mut recv_scratch = vec![0u8; recv_buf_len];
-    let slab_cap = (64 * 1024).max(recv_buf_len);
-    let mut recv_slab = BytesMut::with_capacity(slab_cap);
 
     loop {
         let io_event = {
@@ -882,11 +880,7 @@ pub(in crate::runtime) async fn run_client_tun_l3(
                 if len == 0 {
                     return Err(RuntimeError::Protocol("TUN-L3 device packet source closed"));
                 }
-                if recv_slab.capacity() - recv_slab.len() < len {
-                    recv_slab = BytesMut::with_capacity(slab_cap);
-                }
-                recv_slab.extend_from_slice(&recv_scratch[..len]);
-                let packet = recv_slab.split_to(len).freeze();
+                let packet = Bytes::copy_from_slice(&recv_scratch[..len]);
                 let _ = state.send_packet(&context, packet)?;
             }
             ClientTunIoEvent::Writer(result) => {

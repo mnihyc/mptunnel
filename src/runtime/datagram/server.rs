@@ -1046,8 +1046,6 @@ async fn run_server_datagram_flow_worker(
         .max_payload_bytes
         .min(OUTBOUND_UDP_RECV_BUFFER_BYTES);
     let mut recv_scratch = vec![0u8; response_buffer_len];
-    let response_slab_cap = (256 * 1024).max(response_buffer_len);
-    let mut response_slab = bytes::BytesMut::with_capacity(response_slab_cap);
     let mut state = ServerDatagramFlowState::new(mux_limits, target_owner.flow_authority.clone());
     let (target_send, mut target_recv, target_control) = target_owner.socket.split_io();
     let mut deferred_requests = DeferredServerDatagramRequests::default();
@@ -1544,11 +1542,8 @@ async fn run_server_datagram_flow_worker(
                         key.1.0, datagram_id.0, len,
                     ),
                 );
-                if response_slab.capacity() - response_slab.len() < len {
-                    response_slab = bytes::BytesMut::with_capacity(response_slab_cap);
-                }
-                response_slab.extend_from_slice(&recv_scratch[..len]);
-                let payload = response_slab.split_to(len).freeze();
+                // Queue and retry custody belong to one response.
+                let payload = bytes::Bytes::copy_from_slice(&recv_scratch[..len]);
                 let deadline = Instant::now() + session_retention_timeout;
                 if let Err(error) = state.responses.insert(datagram_id, payload, deadline) {
                     failure = Some(error.to_string());

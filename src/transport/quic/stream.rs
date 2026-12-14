@@ -6,11 +6,12 @@ use super::{QuicCarrierError, QuicCarrierTelemetry};
 #[cfg(feature = "lab-diagnostics")]
 use crate::lab_diagnostics::lab_perf_record;
 use crate::protocol::codec::{
-    CodecLimits, STREAM_DATA_PREFIX_LEN, decode_frame_bytes, encode_frame_into,
+    CodecError, CodecLimits, DecodedPayloadPrefix, FRAME_HEADER_LEN, STREAM_DATA_PREFIX_LEN,
+    decode_frame_body_slice, decode_frame_header, decode_payload_frame_prefix, encode_frame_into,
     encoded_frame_capacity_hint,
 };
 use crate::protocol::{DatagramFlowId, Frame, IpTunnelId};
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -1165,9 +1166,44 @@ impl RecvStream {
         if self.read_buffer.len() < frame_end {
             return Ok(None);
         }
-        let _ = self.read_buffer.split_to(FRAME_LEN_BYTES);
-        let encoded = self.read_buffer.split_to(len).freeze();
-        let frame = decode_frame_bytes(encoded, limits)?;
+        let frame_slice = &self.read_buffer[FRAME_LEN_BYTES..frame_end];
+        let header = decode_exact_frame_header(frame_slice, limits)?;
+        let frame = if let Some(prefix_len) = header.data_payload_prefix_len()
+            && header.payload_len() >= prefix_len
+        {
+            let prefix = decode_payload_frame_prefix(
+                header,
+                &frame_slice[FRAME_HEADER_LEN..FRAME_HEADER_LEN + prefix_len],
+                limits,
+            )?;
+            let payload_start = FRAME_LEN_BYTES + FRAME_HEADER_LEN + prefix_len;
+            let payload = if self.read_buffer.len() == frame_end
+                && self.read_buffer.capacity() <= frame_end + 64
+            {
+                let mut owned = std::mem::take(&mut self.read_buffer).freeze();
+                owned.advance(payload_start);
+                if owned.is_unique() {
+                    owned
+                } else {
+                    Bytes::copy_from_slice(&owned)
+                }
+            } else {
+                let payload = Bytes::copy_from_slice(&self.read_buffer[payload_start..frame_end]);
+                self.read_buffer.advance(frame_end);
+                if self.read_buffer.is_empty() && self.read_buffer.capacity() > 16 * 1024 {
+                    self.read_buffer = BytesMut::new();
+                }
+                payload
+            };
+            prefix.into_frame(payload)
+        } else {
+            let frame = decode_frame_body_slice(header, &frame_slice[FRAME_HEADER_LEN..], limits)?;
+            self.read_buffer.advance(frame_end);
+            if self.read_buffer.is_empty() && self.read_buffer.capacity() > 16 * 1024 {
+                self.read_buffer = BytesMut::new();
+            }
+            frame
+        };
         self.accept_reliable_frame(frame)
     }
 
@@ -1356,6 +1392,28 @@ fn native_frame_payload_bytes(frame: &Frame) -> usize {
     }
 }
 
+fn decode_exact_frame_header(
+    frame_slice: &[u8],
+    limits: CodecLimits,
+) -> Result<crate::protocol::codec::DecodedFrameHeader, CodecError> {
+    if frame_slice.len() < FRAME_HEADER_LEN {
+        return Err(CodecError::UnexpectedEof);
+    }
+    if frame_slice.len() > limits.max_frame_bytes {
+        return Err(CodecError::FrameTooLarge {
+            actual: frame_slice.len(),
+            limit: limits.max_frame_bytes,
+        });
+    }
+    let header = decode_frame_header(&frame_slice[..FRAME_HEADER_LEN], limits)?;
+    let expected_len = header.frame_len()?;
+    match frame_slice.len().cmp(&expected_len) {
+        std::cmp::Ordering::Less => Err(CodecError::UnexpectedEof),
+        std::cmp::Ordering::Greater => Err(CodecError::TrailingBytes),
+        std::cmp::Ordering::Equal => Ok(header),
+    }
+}
+
 fn decode_ready_h3_frame(
     pending: &mut Bytes,
     limits: CodecLimits,
@@ -1372,21 +1430,59 @@ fn decode_ready_h3_frame(
         return Ok(None);
     }
 
-    let record = pending.split_to(record_len);
-    let frame = decode_frame_bytes(record.slice(FRAME_LEN_BYTES..), limits)?;
-    let Frame::StreamData {
-        stream_id,
-        offset,
-        payload,
-    } = frame
-    else {
+    let frame_slice = &pending[FRAME_LEN_BYTES..record_len];
+    let header = decode_exact_frame_header(frame_slice, limits)?;
+    let Some(prefix_len) = header.data_payload_prefix_len() else {
+        let frame = decode_frame_body_slice(header, &frame_slice[FRAME_HEADER_LEN..], limits)?;
+        if pending.len() == record_len {
+            *pending = Bytes::new();
+        } else {
+            pending.advance(record_len);
+        }
         return Ok(Some(frame));
     };
+    if header.payload_len() < prefix_len {
+        let frame = decode_frame_body_slice(header, &frame_slice[FRAME_HEADER_LEN..], limits)?;
+        if pending.len() == record_len {
+            *pending = Bytes::new();
+        } else {
+            pending.advance(record_len);
+        }
+        return Ok(Some(frame));
+    }
 
-    let frame_overhead = frame_len.saturating_sub(payload.len());
-    let mut total_payload_len = payload.len();
-    let mut coalesced_pieces = smallvec::SmallVec::<[(Bytes, usize); 8]>::new();
-    let mut scan_offset = 0usize;
+    let prefix = decode_payload_frame_prefix(
+        header,
+        &frame_slice[FRAME_HEADER_LEN..FRAME_HEADER_LEN + prefix_len],
+        limits,
+    )?;
+    let payload_start = FRAME_LEN_BYTES + FRAME_HEADER_LEN + prefix_len;
+    let DecodedPayloadPrefix::StreamData {
+        stream_id,
+        offset,
+        data_len,
+    } = prefix
+    else {
+        let payload = if pending.len() == record_len {
+            let mut owned = std::mem::take(pending);
+            owned.advance(payload_start);
+            if owned.is_unique() {
+                owned
+            } else {
+                Bytes::copy_from_slice(&owned)
+            }
+        } else {
+            let payload = Bytes::copy_from_slice(&pending[payload_start..record_len]);
+            pending.advance(record_len);
+            payload
+        };
+        return Ok(Some(prefix.into_frame(payload)));
+    };
+
+    let frame_overhead = frame_len.saturating_sub(data_len);
+    let mut total_payload_len = data_len;
+    let mut coalesced_ranges = smallvec::SmallVec::<[(usize, usize); 8]>::new();
+    let mut scan_offset = record_len;
     loop {
         let rest = &pending[scan_offset..];
         if rest.len() < FRAME_LEN_BYTES {
@@ -1400,18 +1496,25 @@ fn decode_ready_h3_frame(
         if rest.len() < next_record_len {
             break;
         }
-        let next = match decode_frame_bytes(
-            pending.slice(scan_offset + FRAME_LEN_BYTES..scan_offset + next_record_len),
-            limits,
-        ) {
-            Ok(frame) => frame,
-            Err(_) => break,
+        let next_slice = &rest[FRAME_LEN_BYTES..next_record_len];
+        let Ok(next_header) = decode_exact_frame_header(next_slice, limits) else {
+            break;
         };
-        let Frame::StreamData {
+        let Some(next_prefix_len) = next_header.data_payload_prefix_len() else {
+            break;
+        };
+        if next_header.payload_len() < next_prefix_len {
+            break;
+        }
+        let Ok(DecodedPayloadPrefix::StreamData {
             stream_id: next_stream_id,
             offset: next_offset,
-            payload: next_payload,
-        } = next
+            data_len: next_data_len,
+        }) = decode_payload_frame_prefix(
+            next_header,
+            &next_slice[FRAME_HEADER_LEN..FRAME_HEADER_LEN + next_prefix_len],
+            limits,
+        )
         else {
             break;
         };
@@ -1421,7 +1524,7 @@ fn decode_ready_h3_frame(
         if next_stream_id != stream_id || next_offset != expected_offset {
             break;
         }
-        let Some(next_total_payload_len) = total_payload_len.checked_add(next_payload.len()) else {
+        let Some(next_total_payload_len) = total_payload_len.checked_add(next_data_len) else {
             break;
         };
         let within_frame_limit = frame_overhead
@@ -1431,21 +1534,39 @@ fn decode_ready_h3_frame(
             break;
         }
 
-        coalesced_pieces.push((next_payload, next_record_len));
+        let piece_start = scan_offset + FRAME_LEN_BYTES + FRAME_HEADER_LEN + next_prefix_len;
+        let piece_end = scan_offset + next_record_len;
+        coalesced_ranges.push((piece_start, piece_end));
         total_payload_len = next_total_payload_len;
-        scan_offset += next_record_len;
+        scan_offset = piece_end;
     }
 
-    let final_payload = if coalesced_pieces.is_empty() {
-        payload
-    } else {
-        let mut combined = BytesMut::with_capacity(total_payload_len);
-        combined.extend_from_slice(&payload);
-        for (piece, _) in &coalesced_pieces {
-            combined.extend_from_slice(piece);
+    let final_payload = if coalesced_ranges.is_empty() {
+        if pending.len() == record_len {
+            let mut owned = std::mem::take(pending);
+            owned.advance(payload_start);
+            if owned.is_unique() {
+                owned
+            } else {
+                Bytes::copy_from_slice(&owned)
+            }
+        } else {
+            let payload = Bytes::copy_from_slice(&pending[payload_start..record_len]);
+            pending.advance(record_len);
+            payload
         }
-        let _ = pending.split_to(scan_offset);
-        combined.freeze()
+    } else {
+        let mut combined = Vec::with_capacity(total_payload_len);
+        combined.extend_from_slice(&pending[payload_start..record_len]);
+        for (start, end) in coalesced_ranges {
+            combined.extend_from_slice(&pending[start..end]);
+        }
+        if pending.len() == scan_offset {
+            *pending = Bytes::new();
+        } else {
+            pending.advance(scan_offset);
+        }
+        Bytes::from(combined)
     };
 
     Ok(Some(Frame::StreamData {
@@ -1606,7 +1727,12 @@ pub async fn read_frame_with_deadline(
             };
             let copy_len = required.min(recv.pending_h3_data.len());
             recv.read_buffer
-                .extend_from_slice(&recv.pending_h3_data.split_to(copy_len));
+                .extend_from_slice(&recv.pending_h3_data[..copy_len]);
+            if copy_len == recv.pending_h3_data.len() {
+                recv.pending_h3_data = Bytes::new();
+            } else {
+                recv.pending_h3_data.advance(copy_len);
+            }
             continue;
         }
 

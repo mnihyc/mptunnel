@@ -8,11 +8,12 @@
 #[cfg(feature = "lab-diagnostics")]
 use crate::lab_diagnostics::lab_perf_record;
 use crate::protocol::codec::{
-    CodecError, CodecLimits, FRAME_HEADER_LEN, decode_frame_bytes, decode_payload_len_from_header,
-    encode_frame_into,
+    CodecError, CodecLimits, DecodedFrameHeader, DecodedPayloadPrefix, FRAME_HEADER_LEN,
+    MAX_DATA_PAYLOAD_PREFIX_LEN, decode_frame_body_slice, decode_frame_header,
+    decode_payload_frame_prefix, encode_frame_into,
 };
 use crate::protocol::{Frame, UnderlayProtocol};
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::Bytes;
 use hmac::{Hmac, KeyInit, Mac};
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -51,11 +52,9 @@ const TCP_NOISE_MAX_PADDING: usize = 63;
 const TCP_NOISE_EPHEMERAL_LEN: usize = 32;
 const TCP_NOISE_MASKED_LENGTH_LEN: usize = 2;
 const TCP_NOISE_WIRE_READ_BUF_BYTES: usize = 256 * 1024;
-const TCP_NOISE_PLAINTEXT_SLAB_BYTES: usize = 65_536 + 512;
 const TCP_TLS_BUFFER_LIMIT_BYTES: usize = 256 * 1024;
 const TCP_TLS_WIRE_READ_BUF_BYTES: usize = 256 * 1024;
-const TCP_TLS_PLAINTEXT_SLAB_BYTES: usize = 256 * 1024;
-const TCP_TLS_DECRYPT_SCRATCH_BYTES: usize = 64 * 1024;
+const TCP_CONTROL_BUF_RETAIN_LIMIT_BYTES: usize = 16 * 1024;
 const TCP_NOISE_CLIENT_HELLO_VERSION: u8 = 1;
 const TCP_NOISE_CLIENT_HELLO_HEADER_LEN: usize = 1 + 8 + 16;
 #[cfg(not(test))]
@@ -643,6 +642,41 @@ impl<S: AsyncWrite + Unpin> TlsWireWriter<S> {
     }
 }
 
+enum TlsReadStage {
+    Header {
+        buf: [u8; FRAME_HEADER_LEN],
+        filled: usize,
+    },
+    ControlBody {
+        header: DecodedFrameHeader,
+    },
+    PayloadPrefix {
+        header: DecodedFrameHeader,
+        prefix_len: usize,
+        buf: [u8; MAX_DATA_PAYLOAD_PREFIX_LEN],
+        filled: usize,
+    },
+    PayloadData {
+        prefix: DecodedPayloadPrefix,
+        buf: Vec<u8>,
+    },
+}
+
+enum TlsAdvanceOutcome {
+    FrameReady,
+    NeedMoreBytes,
+    Eof,
+}
+
+impl TlsReadStage {
+    fn header() -> Self {
+        Self::Header {
+            buf: [0u8; FRAME_HEADER_LEN],
+            filled: 0,
+        }
+    }
+}
+
 struct TlsFramedReader<S> {
     read_half: CarrierReadHalf<S>,
     write_half: Arc<tokio::sync::Mutex<TlsWireWriter<S>>>,
@@ -651,8 +685,8 @@ struct TlsFramedReader<S> {
     wire_buf: Vec<u8>,
     wire_pos: usize,
     wire_len: usize,
-    decrypt_scratch: Vec<u8>,
-    plaintext_buf: BytesMut,
+    stage: TlsReadStage,
+    control_buf: Vec<u8>,
     limits: CodecLimits,
 }
 
@@ -820,8 +854,8 @@ where
                 wire_buf: Vec::new(),
                 wire_pos: 0,
                 wire_len: 0,
-                decrypt_scratch: Vec::new(),
-                plaintext_buf: BytesMut::new(),
+                stage: TlsReadStage::header(),
+                control_buf: Vec::new(),
                 limits: self.limits,
             },
             TlsFramedWriter {
@@ -868,61 +902,231 @@ where
         Ok(())
     }
 
-    async fn ensure_plaintext(
-        &mut self,
-        needed: usize,
-    ) -> Result<(), EncryptedFramedTransportError> {
-        use std::io::Read as _;
+    fn advance_stage_from_conn(
+        stage: &mut TlsReadStage,
+        control_buf: &mut Vec<u8>,
+        limits: CodecLimits,
+        conn: &mut rustls::Connection,
+    ) -> Result<TlsAdvanceOutcome, EncryptedFramedTransportError> {
+        use std::io::BufRead as _;
+
+        loop {
+            match stage {
+                TlsReadStage::ControlBody { header }
+                    if control_buf.len() == header.payload_len() =>
+                {
+                    return Ok(TlsAdvanceOutcome::FrameReady);
+                }
+                TlsReadStage::PayloadData { prefix, buf } if buf.len() == prefix.data_len() => {
+                    return Ok(TlsAdvanceOutcome::FrameReady);
+                }
+                _ => {}
+            }
+
+            let mut reader = conn.reader();
+            let chunk = match reader.fill_buf() {
+                Ok(&[]) => return Ok(TlsAdvanceOutcome::Eof),
+                Ok(chunk) => chunk,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    return Ok(TlsAdvanceOutcome::NeedMoreBytes);
+                }
+                Err(err) => return Err(EncryptedFramedTransportError::Io(err)),
+            };
+
+            match stage {
+                TlsReadStage::Header { buf, filled } => {
+                    let take = chunk.len().min(FRAME_HEADER_LEN - *filled);
+                    buf[*filled..*filled + take].copy_from_slice(&chunk[..take]);
+                    reader.consume(take);
+                    *filled += take;
+                    if *filled == FRAME_HEADER_LEN {
+                        let header = match decode_frame_header(buf, limits) {
+                            Ok(header) => header,
+                            Err(err) => {
+                                *stage = TlsReadStage::header();
+                                return Err(err.into());
+                            }
+                        };
+                        if let Some(prefix_len) = header.data_payload_prefix_len()
+                            && header.payload_len() >= prefix_len
+                        {
+                            *stage = TlsReadStage::PayloadPrefix {
+                                header,
+                                prefix_len,
+                                buf: [0u8; MAX_DATA_PAYLOAD_PREFIX_LEN],
+                                filled: 0,
+                            };
+                        } else {
+                            control_buf.clear();
+                            control_buf.reserve(header.payload_len());
+                            *stage = TlsReadStage::ControlBody { header };
+                        }
+                    }
+                }
+                TlsReadStage::ControlBody { header } => {
+                    let need = header.payload_len() - control_buf.len();
+                    let take = chunk.len().min(need);
+                    control_buf.extend_from_slice(&chunk[..take]);
+                    reader.consume(take);
+                }
+                TlsReadStage::PayloadPrefix {
+                    header,
+                    prefix_len,
+                    buf,
+                    filled,
+                } => {
+                    let take = chunk.len().min(*prefix_len - *filled);
+                    buf[*filled..*filled + take].copy_from_slice(&chunk[..take]);
+                    reader.consume(take);
+                    *filled += take;
+                    if *filled == *prefix_len {
+                        let prefix =
+                            match decode_payload_frame_prefix(*header, &buf[..*prefix_len], limits)
+                            {
+                                Ok(prefix) => prefix,
+                                Err(err) => {
+                                    *stage = TlsReadStage::header();
+                                    return Err(err.into());
+                                }
+                            };
+                        let data_len = prefix.data_len();
+                        *stage = TlsReadStage::PayloadData {
+                            prefix,
+                            buf: Vec::with_capacity(data_len),
+                        };
+                    }
+                }
+                TlsReadStage::PayloadData { prefix, buf } => {
+                    let need = prefix.data_len() - buf.len();
+                    let take = chunk.len().min(need);
+                    buf.extend_from_slice(&chunk[..take]);
+                    reader.consume(take);
+                }
+            }
+        }
+    }
+
+    fn finish_ready_stage(&mut self) -> Result<(Frame, usize), EncryptedFramedTransportError> {
+        let stage = std::mem::replace(&mut self.stage, TlsReadStage::header());
+        match stage {
+            TlsReadStage::ControlBody { header } => {
+                let frame_len = header.frame_len()?;
+                let frame = decode_frame_body_slice(header, &self.control_buf, self.limits);
+                self.control_buf.clear();
+                if self.control_buf.capacity() > TCP_CONTROL_BUF_RETAIN_LIMIT_BYTES {
+                    self.control_buf = Vec::new();
+                }
+                Ok((frame?, frame_len))
+            }
+            TlsReadStage::PayloadData { prefix, buf } => {
+                let frame_len = prefix.frame_len();
+                Ok((prefix.into_frame(Bytes::from(buf)), frame_len))
+            }
+            TlsReadStage::Header { .. } | TlsReadStage::PayloadPrefix { .. } => {
+                unreachable!("finish_ready_stage called before frame completed")
+            }
+        }
+    }
+
+    async fn read_frame(&mut self) -> Result<Frame, EncryptedFramedTransportError> {
+        #[cfg(feature = "lab-diagnostics")]
+        let total_started = std::time::Instant::now();
         if self.control_pending {
             self.flush_tls_writes().await?;
         }
-        if self.plaintext_buf.len() >= needed {
-            return Ok(());
-        }
-        if self.decrypt_scratch.is_empty() {
-            self.decrypt_scratch
-                .resize(TCP_TLS_DECRYPT_SCRATCH_BYTES, 0);
-        }
-        while self.plaintext_buf.len() < needed {
+        // Keep the per-frame stage across cancelled reads while rustls owns
+        // subsequent plaintext until the next frame consumes it. Control frames
+        // reuse control_buf; payload frames own an exact-sized Bytes backing.
+        loop {
             let mut got_eof = false;
-            let mut needs_write;
+            let mut frame_ready = false;
+            let needs_write;
+            let mut process_err: Option<EncryptedFramedTransportError> = None;
+            let wire_pos_before = self.wire_pos;
             {
                 let mut conn = self.conn.lock().map_err(|_| {
                     EncryptedFramedTransportError::Io(io::Error::other(
                         "tls connection lock poisoned",
                     ))
                 })?;
-                loop {
-                    match conn.reader().read(&mut self.decrypt_scratch) {
-                        Ok(0) => {
-                            got_eof = true;
-                            break;
-                        }
-                        Ok(n) => {
-                            let rem = needed.saturating_sub(self.plaintext_buf.len());
-                            if self.plaintext_buf.capacity() - self.plaintext_buf.len() < n {
-                                self.plaintext_buf
-                                    .reserve(rem.max(n).max(TCP_TLS_PLAINTEXT_SLAB_BYTES));
+                match Self::advance_stage_from_conn(
+                    &mut self.stage,
+                    &mut self.control_buf,
+                    self.limits,
+                    &mut conn,
+                ) {
+                    Ok(TlsAdvanceOutcome::FrameReady) => frame_ready = true,
+                    Ok(TlsAdvanceOutcome::Eof) => got_eof = true,
+                    Ok(TlsAdvanceOutcome::NeedMoreBytes) => {
+                        while self.wire_pos < self.wire_len {
+                            let mut slice = &self.wire_buf[self.wire_pos..self.wire_len];
+                            let before = slice.len();
+                            match conn.read_tls(&mut slice) {
+                                Ok(0) => break,
+                                Ok(_) => {
+                                    self.wire_pos += before - slice.len();
+                                    if let Err(tls_err) = conn.process_new_packets() {
+                                        process_err = Some(EncryptedFramedTransportError::Io(
+                                            io::Error::new(io::ErrorKind::InvalidData, tls_err),
+                                        ));
+                                        break;
+                                    }
+                                    match Self::advance_stage_from_conn(
+                                        &mut self.stage,
+                                        &mut self.control_buf,
+                                        self.limits,
+                                        &mut conn,
+                                    ) {
+                                        Ok(TlsAdvanceOutcome::FrameReady) => {
+                                            frame_ready = true;
+                                            break;
+                                        }
+                                        Ok(TlsAdvanceOutcome::Eof) => {
+                                            got_eof = true;
+                                            break;
+                                        }
+                                        Ok(TlsAdvanceOutcome::NeedMoreBytes) => {
+                                            if !conn.wants_read() {
+                                                break;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            process_err = Some(err);
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    process_err = Some(EncryptedFramedTransportError::Io(err));
+                                    break;
+                                }
                             }
-                            self.plaintext_buf
-                                .extend_from_slice(&self.decrypt_scratch[..n]);
-                            if self.plaintext_buf.len() >= needed {
-                                break;
-                            }
                         }
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                            break;
-                        }
-                        Err(err) => return Err(EncryptedFramedTransportError::Io(err)),
                     }
+                    Err(err) => process_err = Some(err),
                 }
                 needs_write = conn.wants_write();
             }
             if needs_write {
-                self.flush_tls_writes().await?;
+                let result = self.flush_tls_writes().await;
+                if process_err.is_none() {
+                    result?;
+                }
             }
-            if self.plaintext_buf.len() >= needed {
-                return Ok(());
+            if let Some(err) = process_err {
+                return Err(err);
+            }
+            if frame_ready {
+                let (frame, frame_len) = self.finish_ready_stage()?;
+                #[cfg(feature = "lab-diagnostics")]
+                lab_perf_record(
+                    "transport.tcp.tls_read_frame_total",
+                    total_started.elapsed(),
+                    frame_len,
+                );
+                #[cfg(not(feature = "lab-diagnostics"))]
+                let _ = frame_len;
+                return Ok(frame);
             }
             if got_eof {
                 return Err(EncryptedFramedTransportError::Io(io::Error::new(
@@ -943,95 +1147,13 @@ where
                 }
                 self.wire_pos = 0;
                 self.wire_len = n;
-            }
-            let process_err = {
-                let mut conn = self.conn.lock().map_err(|_| {
-                    EncryptedFramedTransportError::Io(io::Error::other(
-                        "tls connection lock poisoned",
-                    ))
-                })?;
-                let mut err_out = None;
-                while self.wire_pos < self.wire_len {
-                    let mut slice = &self.wire_buf[self.wire_pos..self.wire_len];
-                    let before = slice.len();
-                    match conn.read_tls(&mut slice) {
-                        Ok(0) => break,
-                        Ok(_) => {
-                            self.wire_pos += before - slice.len();
-                            if let Err(tls_err) = conn.process_new_packets() {
-                                err_out = Some(io::Error::new(io::ErrorKind::InvalidData, tls_err));
-                                break;
-                            }
-                            if conn.wants_read() && self.wire_pos < self.wire_len {
-                                // Drain any buffered plaintext before looping if rustls buffer filled.
-                                match conn.reader().read(&mut self.decrypt_scratch) {
-                                    Ok(n) if n > 0 => {
-                                        if self.plaintext_buf.capacity() - self.plaintext_buf.len()
-                                            < n
-                                        {
-                                            self.plaintext_buf.reserve(
-                                                needed
-                                                    .saturating_sub(self.plaintext_buf.len())
-                                                    .max(n)
-                                                    .max(TCP_TLS_PLAINTEXT_SLAB_BYTES),
-                                            );
-                                        }
-                                        self.plaintext_buf
-                                            .extend_from_slice(&self.decrypt_scratch[..n]);
-                                    }
-                                    Ok(_) => break,
-                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                                    Err(e) => {
-                                        err_out = Some(e);
-                                        break;
-                                    }
-                                }
-                            } else {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            err_out = Some(e);
-                            break;
-                        }
-                    }
-                }
-                needs_write = conn.wants_write();
-                err_out
-            };
-            if needs_write {
-                let result = self.flush_tls_writes().await;
-                if process_err.is_none() {
-                    result?;
-                }
-            }
-            if let Some(err) = process_err {
-                return Err(EncryptedFramedTransportError::Io(err));
+            } else if !needs_write && self.wire_pos == wire_pos_before {
+                return Err(EncryptedFramedTransportError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "tls connection stopped accepting input",
+                )));
             }
         }
-        Ok(())
-    }
-
-    async fn read_frame(&mut self) -> Result<Frame, EncryptedFramedTransportError> {
-        #[cfg(feature = "lab-diagnostics")]
-        let total_started = std::time::Instant::now();
-        self.ensure_plaintext(FRAME_HEADER_LEN).await?;
-        let mut header = [0u8; FRAME_HEADER_LEN];
-        header.copy_from_slice(&self.plaintext_buf[..FRAME_HEADER_LEN]);
-        let payload_len = decode_payload_len_from_header(&header, self.limits)?;
-        let frame_len = FRAME_HEADER_LEN
-            .checked_add(payload_len)
-            .ok_or(EncryptedFramedTransportError::LengthOverflow)?;
-        self.ensure_plaintext(frame_len).await?;
-        let encoded = self.plaintext_buf.split_to(frame_len).freeze();
-        let frame = decode_frame_bytes(encoded, self.limits)?;
-        #[cfg(feature = "lab-diagnostics")]
-        lab_perf_record(
-            "transport.tcp.tls_read_frame_total",
-            total_started.elapsed(),
-            frame_len,
-        );
-        Ok(frame)
     }
 }
 
@@ -1122,23 +1244,32 @@ where
 {
     #[cfg(feature = "lab-diagnostics")]
     let total_started = std::time::Instant::now();
-    let mut header = [0u8; FRAME_HEADER_LEN];
-    stream.read_exact(&mut header).await?;
-    let payload_len = decode_payload_len_from_header(&header, limits)?;
-    let frame_len = FRAME_HEADER_LEN
-        .checked_add(payload_len)
-        .ok_or(EncryptedFramedTransportError::LengthOverflow)?;
-    let mut encoded = BytesMut::with_capacity(frame_len);
-    encoded.extend_from_slice(&header);
-    encoded.resize(frame_len, 0);
-    stream.read_exact(&mut encoded[FRAME_HEADER_LEN..]).await?;
-    let frame = decode_frame_bytes(encoded.freeze(), limits)?;
+    let mut header_bytes = [0u8; FRAME_HEADER_LEN];
+    stream.read_exact(&mut header_bytes).await?;
+    let header = decode_frame_header(&header_bytes, limits)?;
+    let frame_len = header.frame_len()?;
+    let frame = if let Some(prefix_len) = header.data_payload_prefix_len()
+        && header.payload_len() >= prefix_len
+    {
+        let mut prefix_bytes = [0u8; MAX_DATA_PAYLOAD_PREFIX_LEN];
+        stream.read_exact(&mut prefix_bytes[..prefix_len]).await?;
+        let prefix = decode_payload_frame_prefix(header, &prefix_bytes[..prefix_len], limits)?;
+        let mut payload = vec![0u8; prefix.data_len()];
+        stream.read_exact(&mut payload).await?;
+        prefix.into_frame(Bytes::from(payload))
+    } else {
+        let mut body = vec![0u8; header.payload_len()];
+        stream.read_exact(&mut body).await?;
+        decode_frame_body_slice(header, &body, limits)?
+    };
     #[cfg(feature = "lab-diagnostics")]
     lab_perf_record(
         "transport.tcp.tls_read_frame_total",
         total_started.elapsed(),
         frame_len,
     );
+    #[cfg(not(feature = "lab-diagnostics"))]
+    let _ = frame_len;
     Ok(frame)
 }
 
@@ -1202,10 +1333,9 @@ struct NoiseReadState {
     wire_buf: Vec<u8>,
     wire_pos: usize,
     wire_len: usize,
-    ciphertext: Vec<u8>,
     plaintext: Vec<u8>,
     plaintext_offset: usize,
-    plaintext_buf: BytesMut,
+    control_buf: Vec<u8>,
     poisoned: bool,
     #[cfg(test)]
     direct_record_count: usize,
@@ -1236,10 +1366,9 @@ impl NoiseReadState {
             wire_buf: Vec::new(),
             wire_pos: 0,
             wire_len: 0,
-            ciphertext: Vec::new(),
             plaintext: Vec::new(),
             plaintext_offset: 0,
-            plaintext_buf: BytesMut::new(),
+            control_buf: Vec::new(),
             poisoned: false,
             #[cfg(test)]
             direct_record_count: 0,
@@ -2018,75 +2147,6 @@ where
     Ok(())
 }
 
-async fn read_one_noise_record_into_bytes_mut<R>(
-    stream: &mut R,
-    transport: &RwLock<StatelessTransportState>,
-    state: &mut NoiseReadState,
-    target_frame_len: Option<usize>,
-) -> Result<(), EncryptedFramedTransportError>
-where
-    R: AsyncRead + Unpin,
-{
-    if state.poisoned {
-        return Err(EncryptedFramedTransportError::ReadStatePoisoned);
-    }
-    state.poisoned = true;
-    let nonce = state.nonce;
-    let next_nonce = nonce
-        .checked_add(1)
-        .ok_or(EncryptedFramedTransportError::NoiseNonceExhausted)?;
-    ensure_noise_wire_bytes(stream, state, TCP_NOISE_MASKED_LENGTH_LEN).await?;
-    let encoded_len = u16::from_be_bytes([
-        state.wire_buf[state.wire_pos],
-        state.wire_buf[state.wire_pos + 1],
-    ]);
-    state.wire_pos += TCP_NOISE_MASKED_LENGTH_LEN;
-    let ciphertext_len = usize::from(masked_length_with_mac(
-        &state.header_mac,
-        nonce,
-        encoded_len,
-    ));
-    if !((TCP_NOISE_TAG_LEN + 1)..=TCP_NOISE_MAX_CIPHERTEXT).contains(&ciphertext_len) {
-        return Err(EncryptedFramedTransportError::InvalidNoiseRecordLength(
-            ciphertext_len,
-        ));
-    }
-    ensure_noise_wire_bytes(stream, state, ciphertext_len).await?;
-    let ct_start = state.wire_pos;
-    let ct_end = ct_start + ciphertext_len;
-    state.wire_pos = ct_end;
-
-    let old_len = state.plaintext_buf.len();
-    let min_reserve = match target_frame_len {
-        Some(frame_len) => frame_len
-            .saturating_sub(old_len)
-            .saturating_add(TCP_NOISE_TAG_LEN)
-            .max(ciphertext_len),
-        None if old_len == 0 && ciphertext_len >= 60 * 1024 => {
-            TCP_NOISE_PLAINTEXT_SLAB_BYTES.max(ciphertext_len)
-        }
-        None => ciphertext_len,
-    };
-    state.plaintext_buf.reserve(min_reserve);
-    state.plaintext_buf.resize(old_len + ciphertext_len, 0);
-    let plaintext_len = match read_noise_message(
-        transport,
-        nonce,
-        &state.wire_buf[ct_start..ct_end],
-        &mut state.plaintext_buf[old_len..old_len + ciphertext_len],
-    ) {
-        Ok(len) => len,
-        Err(err) => {
-            state.plaintext_buf.truncate(old_len);
-            return Err(err);
-        }
-    };
-    state.plaintext_buf.truncate(old_len + plaintext_len);
-    state.nonce = next_nonce;
-    state.poisoned = false;
-    Ok(())
-}
-
 fn random_handshake_padding() -> Result<Vec<u8>, EncryptedFramedTransportError> {
     let span = TCP_NOISE_MAX_PADDING - TCP_NOISE_MIN_PADDING + 1;
     let unbiased_limit = u8::MAX - (usize::from(u8::MAX) + 1).rem_euclid(span) as u8;
@@ -2428,6 +2488,71 @@ fn write_noise_message(
     }
 }
 
+async fn read_next_noise_record_ciphertext<const TRACK_METRICS: bool, R>(
+    stream: &mut R,
+    state: &mut NoiseReadState,
+) -> Result<(u64, u64, usize, usize), EncryptedFramedTransportError>
+where
+    R: AsyncRead + Unpin,
+{
+    state.poisoned = true;
+    let nonce = state.nonce;
+    let next_nonce = nonce
+        .checked_add(1)
+        .ok_or(EncryptedFramedTransportError::NoiseNonceExhausted)?;
+    ensure_noise_wire_bytes(stream, state, TCP_NOISE_MASKED_LENGTH_LEN).await?;
+    let encoded_len = u16::from_be_bytes([
+        state.wire_buf[state.wire_pos],
+        state.wire_buf[state.wire_pos + 1],
+    ]);
+    state.wire_pos += TCP_NOISE_MASKED_LENGTH_LEN;
+    let ciphertext_len = usize::from(masked_length_with_mac(
+        &state.header_mac,
+        nonce,
+        encoded_len,
+    ));
+    if !((TCP_NOISE_TAG_LEN + 1)..=TCP_NOISE_MAX_CIPHERTEXT).contains(&ciphertext_len) {
+        return Err(EncryptedFramedTransportError::InvalidNoiseRecordLength(
+            ciphertext_len,
+        ));
+    }
+    ensure_noise_wire_bytes(stream, state, ciphertext_len).await?;
+    let ct_start = state.wire_pos;
+    state.wire_pos += ciphertext_len;
+    #[cfg(test)]
+    if TRACK_METRICS {
+        state.peak_ciphertext_capacity = state
+            .peak_ciphertext_capacity
+            .max(state.wire_buf.capacity());
+    }
+    Ok((nonce, next_nonce, ct_start, ciphertext_len))
+}
+
+fn decrypt_noise_record_into_plaintext<const TRACK_METRICS: bool>(
+    transport: &RwLock<StatelessTransportState>,
+    state: &mut NoiseReadState,
+    nonce: u64,
+    ct_start: usize,
+    ciphertext_len: usize,
+) -> Result<(), EncryptedFramedTransportError> {
+    state.plaintext.resize(ciphertext_len, 0);
+    #[cfg(test)]
+    if TRACK_METRICS {
+        state.peak_plaintext_capacity = state
+            .peak_plaintext_capacity
+            .max(state.plaintext.capacity());
+    }
+    let plaintext_len = read_noise_message(
+        transport,
+        nonce,
+        &state.wire_buf[ct_start..ct_start + ciphertext_len],
+        &mut state.plaintext,
+    )?;
+    state.plaintext.truncate(plaintext_len);
+    state.plaintext_offset = 0;
+    Ok(())
+}
+
 async fn read_noise_exact<R>(
     stream: &mut R,
     transport: &RwLock<StatelessTransportState>,
@@ -2437,10 +2562,10 @@ async fn read_noise_exact<R>(
 where
     R: AsyncRead + Unpin,
 {
-    read_noise_exact_mode::<false, false, R>(stream, transport, state, output).await
+    read_noise_exact_slice::<false, R>(stream, transport, state, output).await
 }
 
-async fn read_noise_exact_mode<const DIRECT_RECORDS: bool, const TRACK_METRICS: bool, R>(
+async fn read_noise_exact_slice<const TRACK_METRICS: bool, R>(
     stream: &mut R,
     transport: &RwLock<StatelessTransportState>,
     state: &mut NoiseReadState,
@@ -2454,15 +2579,6 @@ where
     }
     let mut output_offset = 0;
     while output_offset < output.len() {
-        if state.plaintext_buf.has_remaining() {
-            let available = state.plaintext_buf.len();
-            let copied = available.min(output.len() - output_offset);
-            output[output_offset..output_offset + copied]
-                .copy_from_slice(&state.plaintext_buf[..copied]);
-            state.plaintext_buf.advance(copied);
-            output_offset += copied;
-            continue;
-        }
         if state.plaintext_offset < state.plaintext.len() {
             let available = state.plaintext.len() - state.plaintext_offset;
             let copied = available.min(output.len() - output_offset);
@@ -2477,71 +2593,61 @@ where
             }
             continue;
         }
-
-        state.poisoned = true;
-        let nonce = state.nonce;
-        let next_nonce = nonce
-            .checked_add(1)
-            .ok_or(EncryptedFramedTransportError::NoiseNonceExhausted)?;
-        let encoded_len = if TRACK_METRICS {
-            let mut raw = [0u8; TCP_NOISE_MASKED_LENGTH_LEN];
-            stream.read_exact(&mut raw).await?;
-            u16::from_be_bytes(raw)
-        } else {
-            ensure_noise_wire_bytes(stream, state, TCP_NOISE_MASKED_LENGTH_LEN).await?;
-            let raw = u16::from_be_bytes([
-                state.wire_buf[state.wire_pos],
-                state.wire_buf[state.wire_pos + 1],
-            ]);
-            state.wire_pos += TCP_NOISE_MASKED_LENGTH_LEN;
-            raw
-        };
-        let ciphertext_len = usize::from(masked_length_with_mac(
-            &state.header_mac,
+        let (nonce, next_nonce, ct_start, ciphertext_len) =
+            read_next_noise_record_ciphertext::<TRACK_METRICS, R>(stream, state).await?;
+        decrypt_noise_record_into_plaintext::<TRACK_METRICS>(
+            transport,
+            state,
             nonce,
-            encoded_len,
-        ));
-        if !((TCP_NOISE_TAG_LEN + 1)..=TCP_NOISE_MAX_CIPHERTEXT).contains(&ciphertext_len) {
-            return Err(EncryptedFramedTransportError::InvalidNoiseRecordLength(
-                ciphertext_len,
-            ));
-        }
-        let ct_from_wire = !TRACK_METRICS;
-        let ct_start = if ct_from_wire {
-            ensure_noise_wire_bytes(stream, state, ciphertext_len).await?;
-            let start = state.wire_pos;
-            state.wire_pos += ciphertext_len;
-            start
-        } else {
-            if state.ciphertext.len() < ciphertext_len {
-                state.ciphertext.resize(ciphertext_len, 0);
-            }
+            ct_start,
+            ciphertext_len,
+        )?;
+        state.nonce = next_nonce;
+        state.poisoned = false;
+    }
+    Ok(())
+}
+
+async fn read_noise_exact_vec<const DIRECT_RECORDS: bool, const TRACK_METRICS: bool, R>(
+    stream: &mut R,
+    transport: &RwLock<StatelessTransportState>,
+    state: &mut NoiseReadState,
+    output: &mut Vec<u8>,
+    target_len: usize,
+) -> Result<(), EncryptedFramedTransportError>
+where
+    R: AsyncRead + Unpin,
+{
+    if state.poisoned {
+        return Err(EncryptedFramedTransportError::ReadStatePoisoned);
+    }
+    while output.len() < target_len {
+        if state.plaintext_offset < state.plaintext.len() {
+            let available = state.plaintext.len() - state.plaintext_offset;
+            let copied = available.min(target_len - output.len());
+            output.extend_from_slice(
+                &state.plaintext[state.plaintext_offset..state.plaintext_offset + copied],
+            );
+            state.plaintext_offset += copied;
             #[cfg(test)]
             if TRACK_METRICS {
-                state.peak_ciphertext_capacity = state
-                    .peak_ciphertext_capacity
-                    .max(state.ciphertext.capacity());
+                state.copied_plaintext_bytes = state.copied_plaintext_bytes.saturating_add(copied);
             }
-            stream
-                .read_exact(&mut state.ciphertext[..ciphertext_len])
-                .await?;
-            0
-        };
-        let ciphertext_slice = if ct_from_wire {
-            &state.wire_buf[ct_start..ct_start + ciphertext_len]
-        } else {
-            &state.ciphertext[..ciphertext_len]
-        };
-        let output_remaining = output.len() - output_offset;
+            continue;
+        }
+        let (nonce, next_nonce, ct_start, ciphertext_len) =
+            read_next_noise_record_ciphertext::<TRACK_METRICS, R>(stream, state).await?;
+        let output_remaining = target_len - output.len();
         if DIRECT_RECORDS && ciphertext_len <= output_remaining {
-            let direct_end = output_offset + ciphertext_len;
+            let cur = output.len();
+            output.resize(cur + ciphertext_len, 0);
             let plaintext_len = read_noise_message(
                 transport,
                 nonce,
-                ciphertext_slice,
-                &mut output[output_offset..direct_end],
+                &state.wire_buf[ct_start..ct_start + ciphertext_len],
+                &mut output[cur..cur + ciphertext_len],
             )?;
-            output_offset += plaintext_len;
+            output.truncate(cur + plaintext_len);
             state.plaintext_offset = state.plaintext.len();
             #[cfg(test)]
             if TRACK_METRICS {
@@ -2550,17 +2656,13 @@ where
                     state.direct_plaintext_bytes.saturating_add(plaintext_len);
             }
         } else {
-            state.plaintext.resize(ciphertext_len, 0);
-            #[cfg(test)]
-            if TRACK_METRICS {
-                state.peak_plaintext_capacity = state
-                    .peak_plaintext_capacity
-                    .max(state.plaintext.capacity());
-            }
-            let plaintext_len =
-                read_noise_message(transport, nonce, ciphertext_slice, &mut state.plaintext)?;
-            state.plaintext.truncate(plaintext_len);
-            state.plaintext_offset = 0;
+            decrypt_noise_record_into_plaintext::<TRACK_METRICS>(
+                transport,
+                state,
+                nonce,
+                ct_start,
+                ciphertext_len,
+            )?;
         }
         state.nonce = next_nonce;
         state.poisoned = false;
@@ -2640,68 +2742,79 @@ where
 {
     #[cfg(feature = "lab-diagnostics")]
     let total_started = std::time::Instant::now();
-    if DIRECT_BODY_RECORDS && !TRACK_METRICS && read.plaintext_offset == read.plaintext.len() {
-        while read.plaintext_buf.len() < FRAME_HEADER_LEN {
-            read_one_noise_record_into_bytes_mut(stream, transport, read, None).await?;
+    // A record may span several frames, and a frame may end in the middle of
+    // the next record. Keep boundary records on the carrier, reuse control_buf
+    // for control frames, and transfer exact-sized Bytes for payload frames.
+    let mut header_bytes = [0u8; FRAME_HEADER_LEN];
+    read_noise_exact_slice::<TRACK_METRICS, R>(stream, transport, read, &mut header_bytes).await?;
+    let header = decode_frame_header(&header_bytes, limits)?;
+    let frame_len = header.frame_len()?;
+    let frame = if let Some(prefix_len) = header.data_payload_prefix_len()
+        && header.payload_len() >= prefix_len
+    {
+        let mut prefix_bytes = [0u8; MAX_DATA_PAYLOAD_PREFIX_LEN];
+        read_noise_exact_slice::<TRACK_METRICS, R>(
+            stream,
+            transport,
+            read,
+            &mut prefix_bytes[..prefix_len],
+        )
+        .await?;
+        let prefix = decode_payload_frame_prefix(header, &prefix_bytes[..prefix_len], limits)?;
+        let data_len = prefix.data_len();
+        let mut payload = Vec::with_capacity(data_len);
+        read_noise_exact_vec::<DIRECT_BODY_RECORDS, TRACK_METRICS, R>(
+            stream,
+            transport,
+            read,
+            &mut payload,
+            data_len,
+        )
+        .await?;
+        #[cfg(test)]
+        if TRACK_METRICS {
+            read.frame_count = read.frame_count.saturating_add(1);
+            read.frame_backing_capacity_bytes = read
+                .frame_backing_capacity_bytes
+                .saturating_add(payload.capacity());
         }
-        let header: [u8; FRAME_HEADER_LEN] = read.plaintext_buf[..FRAME_HEADER_LEN]
-            .try_into()
-            .expect("header slice length");
-        let payload_len = decode_payload_len_from_header(&header, limits)?;
-        let frame_len = FRAME_HEADER_LEN
-            .checked_add(payload_len)
-            .ok_or(EncryptedFramedTransportError::LengthOverflow)?;
-        while read.plaintext_buf.len() < frame_len {
-            read_one_noise_record_into_bytes_mut(stream, transport, read, Some(frame_len)).await?;
+        prefix.into_frame(Bytes::from(payload))
+    } else {
+        let payload_len = header.payload_len();
+        read.control_buf.clear();
+        read.control_buf.reserve(payload_len);
+        let mut control_buf = std::mem::take(&mut read.control_buf);
+        let read_result = read_noise_exact_vec::<false, TRACK_METRICS, R>(
+            stream,
+            transport,
+            read,
+            &mut control_buf,
+            payload_len,
+        )
+        .await;
+        let decode_result = read_result.and_then(|()| {
+            decode_frame_body_slice(header, &control_buf, limits)
+                .map_err(EncryptedFramedTransportError::from)
+        });
+        control_buf.clear();
+        if control_buf.capacity() <= TCP_CONTROL_BUF_RETAIN_LIMIT_BYTES {
+            read.control_buf = control_buf;
         }
-        let frame_bytes = if frame_len <= 2048
-            && (read.plaintext_buf.len() > frame_len || read.plaintext_buf.capacity() > 8192)
-        {
-            let bytes = Bytes::copy_from_slice(&read.plaintext_buf[..frame_len]);
-            read.plaintext_buf.advance(frame_len);
-            bytes
-        } else {
-            read.plaintext_buf.split_to(frame_len).freeze()
-        };
-        let frame = decode_frame_bytes(frame_bytes, limits)?;
-        #[cfg(feature = "lab-diagnostics")]
-        lab_perf_record(
-            "transport.tcp.noise_read_frame_total",
-            total_started.elapsed(),
-            frame_len,
-        );
-        return Ok(frame);
-    }
-    let mut header = [0u8; FRAME_HEADER_LEN];
-    read_noise_exact_mode::<false, TRACK_METRICS, R>(stream, transport, read, &mut header).await?;
-    let payload_len = decode_payload_len_from_header(&header, limits)?;
-    let frame_len = FRAME_HEADER_LEN
-        .checked_add(payload_len)
-        .ok_or(EncryptedFramedTransportError::LengthOverflow)?;
-    let mut encoded = BytesMut::with_capacity(frame_len);
-    encoded.extend_from_slice(&header);
-    encoded.resize(frame_len, 0);
-    read_noise_exact_mode::<DIRECT_BODY_RECORDS, TRACK_METRICS, R>(
-        stream,
-        transport,
-        read,
-        &mut encoded[FRAME_HEADER_LEN..],
-    )
-    .await?;
-    #[cfg(test)]
-    if TRACK_METRICS {
-        read.frame_count = read.frame_count.saturating_add(1);
-        read.frame_backing_capacity_bytes = read
-            .frame_backing_capacity_bytes
-            .saturating_add(encoded.capacity());
-    }
-    let frame = decode_frame_bytes(encoded.freeze(), limits)?;
+        let frame = decode_result?;
+        #[cfg(test)]
+        if TRACK_METRICS {
+            read.frame_count = read.frame_count.saturating_add(1);
+        }
+        frame
+    };
     #[cfg(feature = "lab-diagnostics")]
     lab_perf_record(
         "transport.tcp.noise_read_frame_total",
         total_started.elapsed(),
         frame_len,
     );
+    #[cfg(not(feature = "lab-diagnostics"))]
+    let _ = frame_len;
     Ok(frame)
 }
 

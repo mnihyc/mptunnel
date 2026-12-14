@@ -890,8 +890,6 @@ async fn run_native_udp_edge_lane<M, S>(
         .max_payload_bytes
         .clamp(1, NATIVE_UDP_RECV_BUFFER_BYTES);
     let mut buffer = vec![0; buffer_len];
-    let recv_slab_cap = (256 * 1024).max(buffer_len);
-    let mut recv_slab = bytes::BytesMut::with_capacity(recv_slab_cap);
     loop {
         if activity.is_idle(idle_timeout) {
             match fence_udp_edge_idle(idle_timeout, &mut requests, &retirement) {
@@ -940,11 +938,8 @@ async fn run_native_udp_edge_lane<M, S>(
                 match received {
                     Ok(len) => {
                         activity.record();
-                        if recv_slab.capacity() - recv_slab.len() < len {
-                            recv_slab = bytes::BytesMut::with_capacity(recv_slab_cap);
-                        }
-                        recv_slab.extend_from_slice(&buffer[..len]);
-                        let payload = recv_slab.split_to(len).freeze();
+                        // Each received datagram has independent delivery custody.
+                        let payload = bytes::Bytes::copy_from_slice(&buffer[..len]);
                         if !send_udp_edge_completion(
                             &completions,
                             &mut cancelled,

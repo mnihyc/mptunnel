@@ -204,7 +204,7 @@ impl ClientPathContext {
                 // paths by measured transport SRTT plus a bulk-sharing isolation margin so
                 // interactive flows avoid active bulk queues on equal-RTT paths while still
                 // preferring a genuinely lower-RTT busy path over a much slower idle path.
-                let srtt_ms = candidate.snapshot.transport_timing().srtt_ms();
+                let srtt_ms = candidate.snapshot.peer_timing().srtt_ms();
                 if srtt_ms.is_finite() && srtt_ms > 0.0 {
                     let busy_margin_ms = if candidate.snapshot.active_flows > 0 {
                         let base_margin = (srtt_ms * 0.5).max(15.0);

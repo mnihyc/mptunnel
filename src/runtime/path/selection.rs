@@ -232,9 +232,9 @@ impl ClientPathContext {
         candidates.sort_by(|left, right| {
             let common = scheduler::path_is_backup(left.snapshot)
                 .cmp(&scheduler::path_is_backup(right.snapshot));
+            let left_authenticated = left.snapshot.peer_usage.is_some();
+            let right_authenticated = right.snapshot.peer_usage.is_some();
             if evidence_free_startup && lane.is_latency_sensitive() {
-                let left_authenticated = left.snapshot.peer_usage.is_some();
-                let right_authenticated = right.snapshot.peer_usage.is_some();
                 common
                     // A latency-sensitive application flow is not a carrier probe:
                     // prefer authenticated service over an establishing path.
@@ -255,6 +255,10 @@ impl ClientPathContext {
                     .then_with(|| self.relay_path_key_order(left.key, right.key))
             } else if evidence_free_startup {
                 common
+                    // Prefer already-authenticated carriers over unjoined or
+                    // blackholed paths even on explicit throughput opens; when
+                    // authentication status matches, keep load and configured order.
+                    .then_with(|| right_authenticated.cmp(&left_authenticated))
                     .then_with(|| {
                         left.snapshot
                             .active_latency_sensitive_flows
@@ -262,17 +266,11 @@ impl ClientPathContext {
                     })
                     .then_with(|| left.snapshot.active_flows.cmp(&right.snapshot.active_flows))
                     .then_with(|| self.relay_path_key_order(left.key, right.key))
-            } else if lane.is_latency_sensitive() {
-                let left_authenticated = left.snapshot.peer_usage.is_some();
-                let right_authenticated = right.snapshot.peer_usage.is_some();
+            } else {
                 common
                     // Even after another path completes proof/delivery, prefer
                     // authenticated carriers over an establishing/blackholed path.
                     .then_with(|| right_authenticated.cmp(&left_authenticated))
-                    .then_with(|| left.eta_ms.total_cmp(&right.eta_ms))
-                    .then_with(|| self.relay_path_key_order(left.key, right.key))
-            } else {
-                common
                     .then_with(|| left.eta_ms.total_cmp(&right.eta_ms))
                     .then_with(|| self.relay_path_key_order(left.key, right.key))
             }

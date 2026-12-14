@@ -480,3 +480,19 @@ fn request_rate_prior_does_not_restore_missing_or_unavailable_native_authority()
         assert_eq!(evidence.native_authority_unavailable, unavailable);
     }
 }
+
+#[test]
+fn throughput_startup_prefers_authenticated_carrier_over_unjoined_path() {
+    let context = packet_path_context(&["tcp://127.0.0.1:12740", "quic://127.0.0.1:12741"]);
+    let quic_key = RelayPathKey {
+        underlay: UnderlayProtocol::Udp,
+        index: 0,
+    };
+    let _ = install_packet_attachment(&context, quic_key, PathUsage::Available);
+    let ordered = context.ordered_reliable_path_keys(TrafficClass::Throughput, 64 * 1024);
+    assert_eq!(
+        ordered.first().copied(),
+        Some(quic_key),
+        "authenticated carrier must precede unjoined/establishing paths on throughput opens"
+    );
+}

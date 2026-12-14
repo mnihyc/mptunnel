@@ -431,17 +431,6 @@ fn select_current_original(
 ) -> Option<RequestMultipathPlan> {
     #[cfg(test)]
     ORIGINAL_SELECTIONS.with(|count| count.set(count.get() + 1));
-    let include_bulk = lane.is_bulk()
-        && (state.remotes.paths.len() > 1
-            || frontier(state) == ReliableDataAckFrontierState::AuthoritativeGap);
-    let observation = state.sender.multipath.observe_original_claim_from_inputs(
-        context,
-        &state.remotes,
-        frame,
-        lane,
-        include_bulk,
-        inputs,
-    )?;
     if reconcile {
         state
             .sender
@@ -453,25 +442,23 @@ fn select_current_original(
     if ready.is_empty() {
         return None;
     }
-    let full_authority = if lane.is_bulk() && !include_bulk {
-        Some(state.sender.multipath.observe_original_claim_from_inputs(
-            context,
-            &state.remotes,
-            frame,
-            lane,
-            true,
-            inputs,
-        )?)
-    } else {
-        None
-    };
+    // Single-path bulk admission still requires full authority evidence; capture
+    // it in one pass instead of locking and observing client path health twice.
+    let observation = state.sender.multipath.observe_original_claim_from_inputs(
+        context,
+        &state.remotes,
+        frame,
+        lane,
+        lane.is_bulk(),
+        inputs,
+    )?;
     state
         .sender
         .multipath
         .plan_original_claim_from_observation(
             context,
             observation,
-            full_authority.as_ref(),
+            None,
             &state.remotes,
             frame,
             lane,

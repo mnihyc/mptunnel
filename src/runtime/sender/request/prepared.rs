@@ -16,9 +16,9 @@ use crate::runtime::path::ClientPathContext;
 use crate::runtime::path::authority::NativeCarrierSchedulingShapeSnapshot;
 use crate::runtime::path::commands::ReliablePathCommandSender;
 use crate::runtime::path::prepared::{
-    PreparedNativeCommitmentInputs, PreparedOriginalClaim, PreparedOriginalRegistration,
-    PreparedOriginalWait, VersionedNotify, prepared_wait_with_native_commitment,
-    prepared_wait_with_recovery_deadline,
+    BoundaryWakeScope, PreparedNativeCommitmentInputs, PreparedOriginalClaim,
+    PreparedOriginalRegistration, PreparedOriginalWait, VersionedNotify, await_any_notified,
+    await_any_watch, prepared_wait_with_native_commitment, prepared_wait_with_recovery_deadline,
 };
 use crate::runtime::path::writer_boundary::ReliableWriterReadyGuard;
 use crate::runtime::sender::queue::ReliableRelayQueuedWorkKind;
@@ -30,7 +30,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::Notify;
 
 pub(in crate::runtime) type RequestPreparedWake =
     Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -92,19 +91,20 @@ fn frontier(state: &RequestProductState) -> ReliableDataAckFrontierState {
     )
 }
 
-fn arm_notify(notify: Arc<Notify>) -> RequestPreparedWake {
-    let mut wait = Box::pin(notify.notified_owned());
+fn arm_owned_notified(
+    notify: tokio::sync::futures::OwnedNotified,
+) -> Pin<Box<tokio::sync::futures::OwnedNotified>> {
+    let mut wait = Box::pin(notify);
     wait.as_mut().enable();
     wait
 }
 
 fn arm_versioned_notify(notify: &VersionedNotify) -> RequestPreparedWake {
-    let mut wait = Box::pin(notify.notified_owned());
-    wait.as_mut().enable();
-    wait
+    arm_owned_notified(notify.notified_owned())
 }
 
 struct RequestRemoteWakeSnapshot {
+    instance: RelayPathInstance,
     commands: ReliablePathCommandSender,
     boundary_gen: Option<u64>,
     tcp_peer_service_ver: Option<u64>,
@@ -131,6 +131,7 @@ impl RequestWorkChangeSnapshot {
             };
             let commands = output.commands();
             remotes.push(RequestRemoteWakeSnapshot {
+                instance: remote.instance(),
                 commands: commands.clone(),
                 boundary_gen: (remote.instance() != instance)
                     .then(|| commands.writer_boundary().generation()),
@@ -156,50 +157,83 @@ impl RequestWorkChangeSnapshot {
         commitments: Option<&PreparedNativeCommitmentInputs<RelayPathInstance>>,
         mut extra_waits: Vec<PreparedOriginalWait>,
         deadline: Option<Instant>,
+        boundary_scope: BoundaryWakeScope<RelayPathInstance>,
     ) -> RequestPreparedWake {
         let base = if self.work_changed.generation() != self.work_gen0
             || context.path_model_generation() != self.path_model_gen0
         {
             Box::pin(std::future::ready(())) as RequestPreparedWake
         } else {
-            let mut waits = Vec::with_capacity(2 + self.remotes.len() * 2);
-            waits.push(arm_versioned_notify(&self.work_changed));
-            waits.push(context.arm_path_model_publication(self.path_model_gen0));
+            let work_wait = arm_owned_notified(self.work_changed.notified_owned());
+            let path_model_wait = context.arm_path_model_publication(self.path_model_gen0);
             let mut already_changed = self.work_changed.generation() != self.work_gen0
                 || context.path_model_generation() != self.path_model_gen0;
+            let mut boundary_waits: SmallVec<[Pin<Box<tokio::sync::futures::OwnedNotified>>; 4]> =
+                SmallVec::new();
+            let mut tcp_watches = SmallVec::new();
+            let mut native_watches = SmallVec::new();
             if !already_changed {
-                for snapped in &self.remotes {
-                    if let Some(gen0) = snapped.boundary_gen {
-                        waits.push(arm_notify(
-                            snapped.commands.writer_boundary().change_notify(),
-                        ));
-                        if snapped.commands.writer_boundary().generation() != gen0 {
-                            already_changed = true;
-                            break;
+                match boundary_scope {
+                    BoundaryWakeScope::None => {}
+                    BoundaryWakeScope::Competitor(winner) => {
+                        if let Some(snapped) =
+                            self.remotes.iter().find(|r| r.instance == winner)
+                            && let Some(gen0) = snapped.boundary_gen
+                        {
+                            let boundary = snapped.commands.writer_boundary();
+                            let current_gen = boundary.generation();
+                            if current_gen & 1 == 0 {
+                                already_changed = true;
+                            } else {
+                                let wait =
+                                    arm_owned_notified(boundary.occupied_notify().notified_owned());
+                                if boundary.generation() != current_gen
+                                    || (gen0 & 1 != 0 && current_gen != gen0)
+                                {
+                                    already_changed = true;
+                                } else {
+                                    boundary_waits.push(wait);
+                                }
+                            }
                         }
                     }
+                    BoundaryWakeScope::AnyReady => {
+                        for snapped in &self.remotes {
+                            if let Some(gen0) = snapped.boundary_gen
+                                && gen0 & 1 != 0
+                            {
+                                let boundary = snapped.commands.writer_boundary();
+                                let wait =
+                                    arm_owned_notified(boundary.occupied_notify().notified_owned());
+                                if boundary.generation() != gen0 {
+                                    already_changed = true;
+                                    break;
+                                }
+                                boundary_waits.push(wait);
+                            }
+                        }
+                    }
+                }
+            }
+            if !already_changed {
+                for snapped in &self.remotes {
                     if let Some(ver0) = snapped.tcp_peer_service_ver {
-                        let mut changes = snapped.commands.tcp_peer_service_changes();
-                        waits.push(Box::pin(async move {
-                            let _ = changes.changed().await;
-                        }));
+                        let changes = snapped.commands.tcp_peer_service_changes();
                         if snapped.commands.tcp_peer_service_version() != ver0 {
                             already_changed = true;
                             break;
                         }
+                        tcp_watches.push(changes);
                     }
                     if let (Some(native), Some(stamp0)) =
                         (snapped.commands.native_rate_authority(), snapped.native_stamp)
                     {
-                        let mut changes = native.accepted_change_cursor();
-                        let current_stamp = *changes.borrow();
-                        waits.push(Box::pin(async move {
-                            let _ = changes.changed().await;
-                        }));
-                        if current_stamp != stamp0 {
+                        let changes = native.accepted_change_cursor();
+                        if *changes.borrow() != stamp0 {
                             already_changed = true;
                             break;
                         }
+                        native_watches.push(changes);
                     }
                 }
             }
@@ -207,7 +241,13 @@ impl RequestWorkChangeSnapshot {
                 Box::pin(std::future::ready(())) as RequestPreparedWake
             } else {
                 Box::pin(async move {
-                    let _ = futures::future::select_all(waits).await;
+                    tokio::select! {
+                        () = work_wait => {}
+                        () = path_model_wait => {}
+                        () = await_any_notified(boundary_waits) => {}
+                        () = await_any_watch(tcp_watches) => {}
+                        () = await_any_watch(native_watches) => {}
+                    }
                 }) as RequestPreparedWake
             }
         };
@@ -622,6 +662,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             None,
             Vec::new(),
             None,
+            BoundaryWakeScope::AnyReady,
         ));
     }
     let capture =
@@ -660,6 +701,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             Some(&commitments),
             Vec::new(),
             None,
+            BoundaryWakeScope::AnyReady,
         ));
     }
     if let Err(error) = commitments.check_selected(instance) {
@@ -682,11 +724,12 @@ pub(in crate::runtime) fn claim_prepared_request_data(
     let recovery_deadline = recovery.next_deadline;
     if let Some(candidate) = recovery.candidate {
         if candidate.target != instance {
+            let winner = candidate.target;
             let selected = state
                 .prepared
                 .registrations
                 .iter()
-                .find(|registration| registration.request_instance() == Some(candidate.target))
+                .find(|registration| registration.request_instance() == Some(winner))
                 .cloned();
             drop(state);
             if let Some(selected) = selected {
@@ -698,6 +741,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
                 Some(&commitments),
                 Vec::new(),
                 recovery_deadline,
+                BoundaryWakeScope::Competitor(winner),
             ));
         }
         let Some(commands) = selected_commands(&state, instance) else {
@@ -708,6 +752,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
                 Some(&commitments),
                 Vec::new(),
                 recovery_deadline,
+                BoundaryWakeScope::AnyReady,
             ));
         };
         if candidate.plan.product_only_commit(&commands) {
@@ -720,12 +765,14 @@ pub(in crate::runtime) fn claim_prepared_request_data(
                         Some(&commitments),
                         Vec::new(),
                         recovery_deadline,
+                        BoundaryWakeScope::None,
                     ))
                 });
         }
         drop(state);
         let attempt = owner.arm_claim();
         let mut other_selected = None;
+        let mut other_selected_id = None;
         let result = candidate
             .commit_with_current_native_shape(&commands, |shape| {
                 let mut state = match attempt.try_lock() {
@@ -750,6 +797,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
                 let current =
                     current_recovery(&mut state, context, lane, &current_inputs).candidate?;
                 if current.target != candidate.target {
+                    other_selected_id = Some(current.target);
                     other_selected = state
                         .prepared
                         .registrations
@@ -783,6 +831,8 @@ pub(in crate::runtime) fn claim_prepared_request_data(
                 Some(&commitments),
                 Vec::new(),
                 recovery_deadline,
+                other_selected_id
+                    .map_or(BoundaryWakeScope::AnyReady, BoundaryWakeScope::Competitor),
             ))
         });
     }
@@ -798,6 +848,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
                 Some(&commitments),
                 Vec::new(),
                 recovery_deadline,
+                BoundaryWakeScope::None,
             ))
         };
     };
@@ -809,6 +860,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             Some(&commitments),
             Vec::new(),
             recovery_deadline,
+            BoundaryWakeScope::AnyReady,
         ));
     }
     let Some(plan) = select_current_original(
@@ -828,14 +880,16 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             Some(&commitments),
             commitment_waits,
             recovery_deadline,
+            BoundaryWakeScope::None,
         ));
     };
     if plan.target().1 != instance {
+        let winner = plan.target().1;
         let selected = state
             .prepared
             .registrations
             .iter()
-            .find(|current| current.request_instance() == Some(plan.target().1))
+            .find(|current| current.request_instance() == Some(winner))
             .cloned();
         drop(state);
         if let Some(selected) = selected {
@@ -847,6 +901,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             Some(&commitments),
             commitment_waits,
             recovery_deadline,
+            BoundaryWakeScope::Competitor(winner),
         ));
     }
     let Some(commands) = selected_commands(&state, instance) else {
@@ -857,6 +912,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             Some(&commitments),
             Vec::new(),
             recovery_deadline,
+            BoundaryWakeScope::AnyReady,
         ));
     };
     if plan.product_only_commit(&commands) {
@@ -869,6 +925,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
                     Some(&commitments),
                     commitment_waits,
                     recovery_deadline,
+                    BoundaryWakeScope::AnyReady,
                 ))
             });
     }
@@ -876,6 +933,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
 
     let attempt = owner.arm_claim();
     let mut other_selected = None;
+    let mut other_selected_id = None;
     let result = plan.commit_with_current_native_shape(&commands, |shape| {
         let mut state = match attempt.try_lock() {
             Ok(state) => state,
@@ -899,6 +957,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
         let recovery = current_recovery(&mut state, context, lane, &current_inputs);
         if let Some(candidate) = recovery.candidate {
             if candidate.target != instance {
+                other_selected_id = Some(candidate.target);
                 other_selected = state
                     .prepared
                     .registrations
@@ -920,6 +979,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             false,
         )?;
         if current_plan.target().1 != instance {
+            other_selected_id = Some(current_plan.target().1);
             other_selected = state
                 .prepared
                 .registrations
@@ -948,6 +1008,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             Some(&commitments),
             commitment_waits,
             recovery_deadline,
+            other_selected_id.map_or(BoundaryWakeScope::AnyReady, BoundaryWakeScope::Competitor),
         ))
     })
 }

@@ -17,7 +17,7 @@ use std::sync::Once;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 
-const TCP_METRIC_MIN_INTERVAL: Duration = Duration::from_millis(5);
+const TCP_METRIC_MIN_INTERVAL: Duration = Duration::from_millis(25);
 const TCP_METRIC_MAX_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Exact same-socket sender queue used to establish a receipt-rate baseline.

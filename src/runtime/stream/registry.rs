@@ -2259,12 +2259,23 @@ impl ServerReliableStreamRegistry {
         // One registry slot cannot represent both directions. Preserve local
         // sender authority for future attachments; peer hints still update each
         // live binding's independent peer slot below.
+        // For NativeMode QUIC paths, live bindings already treat path metrics
+        // as diagnostics-only (never altering scheduling or waking outputs);
+        // keep the registry slot updated without fanning out across all active
+        // streams on every QUIC metrics tick once an initial entry is present.
+        let native_quic_diagnostics_only = underlay == UnderlayProtocol::Udp
+            && registered_path
+                .apply_authority
+                .snapshot()
+                .native_scheduling_shape
+                .is_some();
         let skip_binding_broadcast = previous.is_some_and(|prev| {
-            super::response::server_path_metrics_entries_scheduling_equivalent(prev, entry)
-                && entry
-                    .recorded_at
-                    .saturating_duration_since(prev.recorded_at)
-                    < Duration::from_millis(500)
+            (native_quic_diagnostics_only && prev.source == source)
+                || (super::response::server_path_metrics_entries_scheduling_equivalent(prev, entry)
+                    && entry
+                        .recorded_at
+                        .saturating_duration_since(prev.recorded_at)
+                        < Duration::from_millis(500))
         });
         if source == ServerPathMetricsSource::LocalSender
             || previous.is_none_or(|entry| entry.source != ServerPathMetricsSource::LocalSender)
@@ -2306,7 +2317,7 @@ impl ServerReliableStreamRegistry {
     fn session_bindings(
         &self,
         session_id: SessionId,
-    ) -> smallvec::SmallVec<[Arc<ResponseStreamBinding>; 8]> {
+    ) -> smallvec::SmallVec<[Arc<ResponseStreamBinding>; 16]> {
         let streams = self
             .streams
             .lock()

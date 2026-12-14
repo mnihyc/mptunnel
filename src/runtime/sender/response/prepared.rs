@@ -10,9 +10,9 @@ use crate::mux::stream::{ReliableSendStream, StreamError};
 use crate::protocol::{Frame, UnderlayProtocol};
 use crate::runtime::RuntimeError;
 use crate::runtime::path::prepared::{
-    PreparedNativeCommitmentInputs, PreparedOriginalClaim, PreparedOriginalRegistration,
-    PreparedOriginalWait, VersionedNotify, prepared_wait_with_native_commitment,
-    prepared_wait_with_recovery_deadline,
+    BoundaryWakeScope, PreparedNativeCommitmentInputs, PreparedOriginalClaim,
+    PreparedOriginalRegistration, PreparedOriginalWait, VersionedNotify, await_any_notified,
+    await_any_watch, prepared_wait_with_native_commitment, prepared_wait_with_recovery_deadline,
 };
 use crate::runtime::path::writer_boundary::ReliableWriterReadyGuard;
 use crate::runtime::relay::io::AuthoritativeStreamAckSnapshot;
@@ -24,9 +24,9 @@ use crate::runtime::stream::response::{
 use crate::scheduler::TrafficClass;
 use bytes::Bytes;
 use smallvec::SmallVec;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::Notify;
 
 /// Compare a recovery frame revalidated from the retained mux cache without
 /// scanning bytes when both immutable StreamData views name the same slice.
@@ -189,16 +189,16 @@ fn frontier(state: &ResponseProductState) -> ReliableDataAckFrontierState {
     )
 }
 
-fn arm_notify(notify: Arc<Notify>) -> PreparedOriginalWait {
-    let mut wait = Box::pin(notify.notified_owned());
+fn arm_owned_notified(
+    notify: tokio::sync::futures::OwnedNotified,
+) -> Pin<Box<tokio::sync::futures::OwnedNotified>> {
+    let mut wait = Box::pin(notify);
     wait.as_mut().enable();
     wait
 }
 
 fn arm_versioned_notify(notify: &VersionedNotify) -> PreparedOriginalWait {
-    let mut wait = Box::pin(notify.notified_owned());
-    wait.as_mut().enable();
-    wait
+    arm_owned_notified(notify.notified_owned())
 }
 
 struct ResponseOutputWakeSnapshot {
@@ -249,6 +249,7 @@ impl ResponseWorkChangeSnapshot {
         binding: &ResponseStreamBinding,
         outputs: &[ResponsePreparedOutput],
         identity: ResponseAcquisitionOutputId,
+        boundary_scope: BoundaryWakeScope<ResponseAcquisitionOutputId>,
     ) -> PreparedOriginalWait {
         if self.work_changed.generation() != self.work_gen0
             || binding.update_generation() != self.updates_gen0
@@ -256,51 +257,83 @@ impl ResponseWorkChangeSnapshot {
             return Box::pin(std::future::ready(()));
         }
         let mut updates = binding.subscribe_updates();
-        let mut waits = Vec::with_capacity(2 + outputs.len() * 2);
-        waits.push(arm_versioned_notify(&self.work_changed));
+        let work_wait = arm_owned_notified(self.work_changed.notified_owned());
         let updates_gen_after = *updates.borrow();
-        waits.push(Box::pin(async move {
-            let _ = updates.changed().await;
-        }) as PreparedOriginalWait);
         if self.work_changed.generation() != self.work_gen0 || updates_gen_after != self.updates_gen0
         {
             return Box::pin(std::future::ready(()));
         }
-        for (output, snapped) in outputs.iter().zip(self.outputs.iter()) {
-            debug_assert_eq!(output.identity, snapped.identity);
-            if let Some(gen0) = snapped.boundary_gen {
-                waits.push(arm_notify(
-                    output.commands.writer_boundary().change_notify(),
-                ));
-                if output.commands.writer_boundary().generation() != gen0 {
-                    return Box::pin(std::future::ready(()));
+        let mut boundary_waits: SmallVec<[Pin<Box<tokio::sync::futures::OwnedNotified>>; 4]> =
+            SmallVec::new();
+        match boundary_scope {
+            BoundaryWakeScope::None => {}
+            BoundaryWakeScope::Competitor(winner) => {
+                if let Some((output, snapped)) = outputs
+                    .iter()
+                    .zip(self.outputs.iter())
+                    .find(|(output, _)| output.identity == winner)
+                    && let Some(gen0) = snapped.boundary_gen
+                {
+                    let boundary = output.commands.writer_boundary();
+                    let current_gen = boundary.generation();
+                    if current_gen & 1 == 0 {
+                        return Box::pin(std::future::ready(()));
+                    }
+                    let wait = arm_owned_notified(boundary.occupied_notify().notified_owned());
+                    if boundary.generation() != current_gen
+                        || (gen0 & 1 != 0 && current_gen != gen0)
+                    {
+                        return Box::pin(std::future::ready(()));
+                    }
+                    boundary_waits.push(wait);
                 }
             }
+            BoundaryWakeScope::AnyReady => {
+                for (output, snapped) in outputs.iter().zip(self.outputs.iter()) {
+                    debug_assert_eq!(output.identity, snapped.identity);
+                    if let Some(gen0) = snapped.boundary_gen
+                        && gen0 & 1 != 0
+                    {
+                        let boundary = output.commands.writer_boundary();
+                        let wait = arm_owned_notified(boundary.occupied_notify().notified_owned());
+                        if boundary.generation() != gen0 {
+                            return Box::pin(std::future::ready(()));
+                        }
+                        boundary_waits.push(wait);
+                    }
+                }
+            }
+        }
+        let mut tcp_watches = SmallVec::new();
+        let mut native_watches = SmallVec::new();
+        for (output, snapped) in outputs.iter().zip(self.outputs.iter()) {
+            debug_assert_eq!(output.identity, snapped.identity);
             if let Some(ver0) = snapped.tcp_peer_service_ver {
-                let mut changes = output.commands.tcp_peer_service_changes();
-                waits.push(Box::pin(async move {
-                    let _ = changes.changed().await;
-                }));
+                let changes = output.commands.tcp_peer_service_changes();
                 if output.commands.tcp_peer_service_version() != ver0 {
                     return Box::pin(std::future::ready(()));
                 }
+                tcp_watches.push(changes);
             }
             if let (Some(authority), Some(stamp0)) =
                 (output.commands.native_rate_authority(), snapped.native_stamp)
             {
-                let mut cursor = authority.accepted_change_cursor();
-                let current_stamp = *cursor.borrow();
-                waits.push(Box::pin(async move {
-                    let _ = cursor.changed().await;
-                }));
-                if current_stamp != stamp0 {
+                let cursor = authority.accepted_change_cursor();
+                if *cursor.borrow() != stamp0 {
                     return Box::pin(std::future::ready(()));
                 }
+                native_watches.push(cursor);
             }
         }
         let _ = identity;
         Box::pin(async move {
-            let _ = futures::future::select_all(waits).await;
+            tokio::select! {
+                () = work_wait => {}
+                _ = updates.changed() => {}
+                () = await_any_notified(boundary_waits) => {}
+                () = await_any_watch(tcp_watches) => {}
+                () = await_any_watch(native_watches) => {}
+            }
         })
     }
 }
@@ -311,6 +344,7 @@ enum LazyResponseWake {
 }
 
 impl LazyResponseWake {
+    #[allow(clippy::too_many_arguments)]
     fn into_wait(
         self,
         binding: &ResponseStreamBinding,
@@ -319,10 +353,13 @@ impl LazyResponseWake {
         commitments: &PreparedNativeCommitmentInputs<ResponseAcquisitionOutputId>,
         mut extra_waits: Vec<PreparedOriginalWait>,
         deadline: Option<Instant>,
+        boundary_scope: BoundaryWakeScope<ResponseAcquisitionOutputId>,
     ) -> PreparedOriginalWait {
         let base = match self {
             Self::Scoped(wait) => wait,
-            Self::Lazy(snapshot) => snapshot.arm_or_ready(binding, outputs, identity),
+            Self::Lazy(snapshot) => {
+                snapshot.arm_or_ready(binding, outputs, identity, boundary_scope)
+            }
         };
         if let Some(terminal) = commitments.selected_terminal_wait(identity) {
             extra_waits.push(terminal);
@@ -580,6 +617,7 @@ fn claim_prepared_response_data_inner(
             &commitments,
             Vec::new(),
             deadline,
+            BoundaryWakeScope::AnyReady,
         ));
     }
     if let Err(error) = commitments.check_selected(identity) {
@@ -600,6 +638,7 @@ fn claim_prepared_response_data_inner(
                 &commitments,
                 Vec::new(),
                 Some(proof.wake()),
+                BoundaryWakeScope::None,
             ));
         }
         drop(state);
@@ -610,6 +649,7 @@ fn claim_prepared_response_data_inner(
             &commitments,
             Vec::new(),
             None,
+            BoundaryWakeScope::AnyReady,
         );
         // Genuine late mutation needs full released observation. Preserve the
         // already armed change event, and bypass proof reuse for this fallback.
@@ -636,6 +676,7 @@ fn claim_prepared_response_data_inner(
                 &commitments,
                 Vec::new(),
                 None,
+                BoundaryWakeScope::AnyReady,
             ));
         };
         Some(observation)
@@ -651,6 +692,7 @@ fn claim_prepared_response_data_inner(
                 &commitments,
                 Vec::new(),
                 None,
+                BoundaryWakeScope::AnyReady,
             ));
         };
         Some(targets)
@@ -668,6 +710,7 @@ fn claim_prepared_response_data_inner(
                 &commitments,
                 Vec::new(),
                 None,
+                BoundaryWakeScope::AnyReady,
             ));
         }
     };
@@ -692,11 +735,12 @@ fn claim_prepared_response_data_inner(
             incarnation: candidate.target.incarnation,
         };
         if selected != identity {
+            let winner_id = selected;
             let selected = state
                 .prepared
                 .registrations
                 .iter()
-                .find(|registration| registration.response_instance() == Some(selected))
+                .find(|registration| registration.response_instance() == Some(winner_id))
                 .cloned();
             drop(state);
             if let Some(selected) = selected {
@@ -709,6 +753,7 @@ fn claim_prepared_response_data_inner(
                 &commitments,
                 Vec::new(),
                 recovery_deadline,
+                BoundaryWakeScope::Competitor(winner_id),
             ));
         }
         // TCP recovery has no Native rate authority fence: commit under this
@@ -742,6 +787,7 @@ fn claim_prepared_response_data_inner(
                         &commitments,
                         Vec::new(),
                         recovery_deadline,
+                        BoundaryWakeScope::None,
                     ))
                 }
                 Err(error) => {
@@ -753,6 +799,7 @@ fn claim_prepared_response_data_inner(
         drop(state);
         let attempt = owner.arm_claim();
         let mut other_selected = None;
+        let mut other_selected_id = None;
         let commit = |shape| {
             let mut state = match attempt.try_lock() {
                 Ok(state) => state,
@@ -791,6 +838,7 @@ fn claim_prepared_response_data_inner(
                     path_instance_id: current.target.path_instance_id,
                     incarnation: current.target.incarnation,
                 };
+                other_selected_id = Some(selected);
                 other_selected = state
                     .prepared
                     .registrations
@@ -854,6 +902,7 @@ fn claim_prepared_response_data_inner(
                 &commitments,
                 Vec::new(),
                 recovery_deadline,
+                other_selected_id.map_or(BoundaryWakeScope::AnyReady, BoundaryWakeScope::Competitor),
             ))
         });
     }
@@ -869,6 +918,7 @@ fn claim_prepared_response_data_inner(
                 &commitments,
                 Vec::new(),
                 recovery_deadline,
+                BoundaryWakeScope::None,
             ))
         };
     };
@@ -881,6 +931,7 @@ fn claim_prepared_response_data_inner(
             &commitments,
             Vec::new(),
             recovery_deadline,
+            BoundaryWakeScope::AnyReady,
         ));
     };
     if state.send_stream.next_offset() != offset
@@ -896,6 +947,7 @@ fn claim_prepared_response_data_inner(
             &commitments,
             Vec::new(),
             recovery_deadline,
+            BoundaryWakeScope::AnyReady,
         ));
     }
     let original_ready = commitments.original_ready(&current_ready, &mut commitment_waits);
@@ -916,6 +968,7 @@ fn claim_prepared_response_data_inner(
             &commitments,
             commitment_waits,
             recovery_deadline,
+            BoundaryWakeScope::None,
         ));
     };
     let selected_identity = ResponseAcquisitionOutputId::from(&selection.target);
@@ -937,6 +990,7 @@ fn claim_prepared_response_data_inner(
             &commitments,
             commitment_waits,
             recovery_deadline,
+            BoundaryWakeScope::Competitor(selected_identity),
         ));
     }
     let frame = match state
@@ -957,6 +1011,7 @@ fn claim_prepared_response_data_inner(
                 &commitments,
                 Vec::new(),
                 recovery_deadline,
+                BoundaryWakeScope::None,
             ));
         }
         Err(error) => {
@@ -1023,6 +1078,7 @@ fn claim_prepared_response_data_inner(
                     &commitments,
                     commitment_waits,
                     recovery_deadline,
+                    BoundaryWakeScope::AnyReady,
                 ))
             }
             Err(ResponsePreparedCommitError::Source(error)) => {
@@ -1034,6 +1090,7 @@ fn claim_prepared_response_data_inner(
     drop(state);
     let attempt = owner.arm_claim();
     let mut selected_elsewhere = None;
+    let mut selected_elsewhere_id = None;
     let commit = |shape| {
         let mut state = match attempt.try_lock() {
             Ok(state) => state,
@@ -1089,6 +1146,7 @@ fn claim_prepared_response_data_inner(
                 incarnation: candidate.target.incarnation,
             };
             if selected != identity {
+                selected_elsewhere_id = Some(selected);
                 selected_elsewhere = state
                     .prepared
                     .registrations
@@ -1133,6 +1191,7 @@ fn claim_prepared_response_data_inner(
         )?;
         let selected = ResponseAcquisitionOutputId::from(&current_plan.target);
         if selected != identity {
+            selected_elsewhere_id = Some(selected);
             selected_elsewhere = state
                 .prepared
                 .registrations
@@ -1216,6 +1275,7 @@ fn claim_prepared_response_data_inner(
             &commitments,
             commitment_waits,
             recovery_deadline,
+            selected_elsewhere_id.map_or(BoundaryWakeScope::AnyReady, BoundaryWakeScope::Competitor),
         ))
     })
 }

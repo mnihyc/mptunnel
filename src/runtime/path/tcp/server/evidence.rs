@@ -259,7 +259,7 @@ impl ServerTcpEvidenceState {
         let now = Instant::now();
         let force = self
             .last_write_at
-            .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_millis(5));
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_millis(25));
         self.last_write_at = Some(now);
         self.sender_refresh_pending = self.tcp_metrics.is_some();
         self.observe_sender(context, path_registration, path_id, force);

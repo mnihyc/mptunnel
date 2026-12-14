@@ -10,6 +10,7 @@ use crate::protocol::{PathMetricDirection, UnderlayProtocol};
 use crate::runtime::path::authority::NativeCarrierSchedulingShapeSnapshot;
 use crate::runtime::path::commands::ReliablePathCommandSender;
 use crate::scheduler::TrafficClass;
+use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -23,7 +24,7 @@ pub(in crate::runtime) struct ResponsePreparedOutput {
 pub(in crate::runtime) struct ResponsePreparedNativeInputs {
     membership: Arc<[ResponsePreparedOutput]>,
     // Kept in membership order. A TCP-only observation owns no Native shapes.
-    shapes: Vec<(usize, NativeCarrierSchedulingShapeSnapshot)>,
+    shapes: SmallVec<[(usize, NativeCarrierSchedulingShapeSnapshot); 4]>,
 }
 
 impl ResponsePreparedNativeInputs {

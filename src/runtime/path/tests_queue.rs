@@ -162,6 +162,7 @@ async fn prepared_pending_polls_spend_budget_and_rearm_after_noop_poll() {
                 let _ = super::poll_prepared_waits(
                     &mut receivers.prepared_waits,
                     &mut receivers.deferred_prepared,
+                    super::PreparedWaitLimit::Unlimited,
                     cx,
                 );
                 if polls.load(std::sync::atomic::Ordering::Relaxed) == WAITS {

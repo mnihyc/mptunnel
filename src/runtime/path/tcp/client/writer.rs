@@ -553,7 +553,7 @@ async fn commit_client_tcp_command_frame_transaction(
     let now = std::time::Instant::now();
     let force_observe = connection
         .last_write_at
-        .is_none_or(|prev| now.saturating_duration_since(prev) >= std::time::Duration::from_millis(5));
+        .is_none_or(|prev| now.saturating_duration_since(prev) >= std::time::Duration::from_millis(25));
     connection.last_write_at = Some(now);
     runtime.observe_sender_transport_state(connection, force_observe);
     release_client_tcp_writer_transaction_charge(commands, writer_pending_bytes);

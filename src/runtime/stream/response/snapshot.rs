@@ -573,13 +573,10 @@ pub(super) fn server_bulk_output_snapshot_at(
             snapshot.carrier_inflight_limit_bytes = metrics.metrics.inflight_limit_bytes;
         }
     }
-    snapshot.queue_bytes = snapshot
-        .queue_bytes
-        .saturating_add(entry.commands.pending_bytes());
+    let pending_bytes = entry.commands.pending_bytes();
+    snapshot.queue_bytes = snapshot.queue_bytes.saturating_add(pending_bytes);
     snapshot.tcp_peer_unconfirmed_bytes = peer_service.map(|service| {
-        service
-            .outstanding_bytes
-            .saturating_add(entry.commands.pending_bytes())
+        service.outstanding_bytes.saturating_add(pending_bytes)
     });
     snapshot.data_level_queue_bytes = data_level_queue_bytes;
     snapshot.data_level_bytes_in_flight = entry.original_data_in_flight_bytes;

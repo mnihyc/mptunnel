@@ -59,6 +59,117 @@ impl VersionedNotify {
     }
 }
 
+/// Narrowed writer-boundary wake scope for a blocked prepared-original claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum BoundaryWakeScope<Id> {
+    /// Another ready output beat the invoking writer; only wake on that winner
+    /// leaving its ready epoch (`occupied_notify`).
+    Competitor(Id),
+    /// Blocked on stream-level or non-competitor state (no source, flow control,
+    /// reinjection budget, or no selectable path); no other writer's boundary
+    /// transition can unblock this output.
+    None,
+    /// Conservative fallback for early or revalidation exits: watch any other
+    /// output that was ready when captured.
+    AnyReady,
+}
+
+pub(in crate::runtime) async fn await_any_notified(
+    waits: SmallVec<[Pin<Box<tokio::sync::futures::OwnedNotified>>; 4]>,
+) {
+    let mut iter = waits.into_iter();
+    match iter.len() {
+        0 => std::future::pending::<()>().await,
+        1 => iter.next().expect("1 notified").await,
+        2 => {
+            let a = iter.next().expect("notified 0");
+            let b = iter.next().expect("notified 1");
+            tokio::select! {
+                () = a => {}
+                () = b => {}
+            }
+        }
+        3 => {
+            let a = iter.next().expect("notified 0");
+            let b = iter.next().expect("notified 1");
+            let c = iter.next().expect("notified 2");
+            tokio::select! {
+                () = a => {}
+                () = b => {}
+                () = c => {}
+            }
+        }
+        4 => {
+            let a = iter.next().expect("notified 0");
+            let b = iter.next().expect("notified 1");
+            let c = iter.next().expect("notified 2");
+            let d = iter.next().expect("notified 3");
+            tokio::select! {
+                () = a => {}
+                () = b => {}
+                () = c => {}
+                () = d => {}
+            }
+        }
+        _ => {
+            let _ = futures::future::select_all(iter).await;
+        }
+    }
+}
+
+pub(in crate::runtime) async fn await_any_watch<T: Send + Sync + 'static>(
+    watches: SmallVec<[tokio::sync::watch::Receiver<T>; 4]>,
+) {
+    let mut iter = watches.into_iter();
+    match iter.len() {
+        0 => std::future::pending::<()>().await,
+        1 => {
+            let mut a = iter.next().expect("watch 0");
+            let _ = a.changed().await;
+        }
+        2 => {
+            let mut a = iter.next().expect("watch 0");
+            let mut b = iter.next().expect("watch 1");
+            tokio::select! {
+                _ = a.changed() => {}
+                _ = b.changed() => {}
+            }
+        }
+        3 => {
+            let mut a = iter.next().expect("watch 0");
+            let mut b = iter.next().expect("watch 1");
+            let mut c = iter.next().expect("watch 2");
+            tokio::select! {
+                _ = a.changed() => {}
+                _ = b.changed() => {}
+                _ = c.changed() => {}
+            }
+        }
+        4 => {
+            let mut a = iter.next().expect("watch 0");
+            let mut b = iter.next().expect("watch 1");
+            let mut c = iter.next().expect("watch 2");
+            let mut d = iter.next().expect("watch 3");
+            tokio::select! {
+                _ = a.changed() => {}
+                _ = b.changed() => {}
+                _ = c.changed() => {}
+                _ = d.changed() => {}
+            }
+        }
+        _ => {
+            let boxed: Vec<PreparedOriginalWait> = iter
+                .map(|mut w| {
+                    Box::pin(async move {
+                        let _ = w.changed().await;
+                    }) as PreparedOriginalWait
+                })
+                .collect();
+            let _ = futures::future::select_all(boxed).await;
+        }
+    }
+}
+
 const OUTSTANDING: u8 = 1;
 const NOTIFIED_AGAIN: u8 = 2;
 

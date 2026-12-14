@@ -388,6 +388,11 @@ pub(in crate::runtime::stream) struct ResponseProductFlightLedger {
     /// enabling O(1) short-circuiting of copy-coverage and slot-debt queries on
     /// steady-state streams with no reinjections.
     reinjected_count: usize,
+    /// Greatest start offset ever published for an `OriginalData` entry, used
+    /// together with `non_monotonic_original_published` to prove that `flights`
+    /// and `ack_ordering.acked_holes` are disjoint on `OriginalData` offsets.
+    max_published_original_start: Option<u64>,
+    non_monotonic_original_published: bool,
 }
 
 fn bucket_latest_original(entries: &[CarrierPathFlight]) -> Option<(CarrierPathKey, u64, u64)> {
@@ -445,6 +450,14 @@ impl ResponseProductFlightLedger {
     pub(in crate::runtime::stream) fn publish(&mut self, start: u64, flight: CarrierPathFlight) {
         let bucket = self.flights.entry(start).or_default();
         if flight.kind.is_original_transmission() {
+            if self
+                .max_published_original_start
+                .is_some_and(|prev_max| start <= prev_max)
+            {
+                self.non_monotonic_original_published = true;
+            } else {
+                self.max_published_original_start = Some(start);
+            }
             if let Some((old_key, old_inc, old_bytes)) = bucket_latest_original(bucket) {
                 sub_original_debt(
                     &mut self.original_debt_by_output,
@@ -792,6 +805,12 @@ pub(in crate::runtime) struct CarrierPathAckedHole {
 pub(in crate::runtime) struct ResponseAckOrderingState {
     pub(super) contiguous_frontier: u64,
     pub(super) acked_holes: BTreeMap<u64, Vec<CarrierPathAckedHole>>,
+    /// Incremental per-output sum of the latest OriginalData entry per bucket
+    /// in `acked_holes`, enabling O(paths) `project_lower_debt_before_offset`
+    /// even while out-of-order multipath ACKs hold many acked holes.
+    original_hole_debt_by_output: SmallVec<[((CarrierPathKey, u64), u64); 8]>,
+    tracked_hole_bucket_count: usize,
+    hole_debt_untracked: bool,
 }
 
 pub(in crate::runtime) struct ResponseAckOrderingUpdate {
@@ -814,6 +833,9 @@ impl ResponseAckOrderingState {
     ) -> ResponseAckOrderingUpdate {
         let previous_frontier = self.contiguous_frontier;
         if self.acked_holes.is_empty() {
+            self.original_hole_debt_by_output.clear();
+            self.tracked_hole_bucket_count = 0;
+            self.hole_debt_untracked = false;
             let mut covered = previous_frontier;
             for range in ranges {
                 if range.start > covered {
@@ -857,6 +879,9 @@ impl ResponseAckOrderingState {
                 };
             }
         }
+        if self.tracked_hole_bucket_count != self.acked_holes.len() {
+            self.hole_debt_untracked = true;
+        }
         // Compare only the change to latest-Original hole volume. This is
         // transaction-local, not a second maintained ledger or a query cache.
         // Original extents partition the u64 stream-offset domain, so both
@@ -880,13 +905,29 @@ impl ResponseAckOrderingState {
             if hole.end <= self.contiguous_frontier {
                 newly_contiguous.push(hole);
             } else {
+                let is_new_bucket = !self.acked_holes.contains_key(offset);
                 let holes = self.acked_holes.entry(*offset).or_default();
+                if is_new_bucket && !self.hole_debt_untracked {
+                    self.tracked_hole_bucket_count += 1;
+                }
                 if hole.kind.is_original_transmission() {
-                    let previous =
-                        response_latest_original_hole(holes).map_or(0, |previous| previous.bytes);
+                    let prev_orig = response_latest_original_hole(holes)
+                        .map(|previous| (previous.key, previous.output_incarnation, previous.bytes));
+                    let previous = prev_orig.map_or(0, |(_, _, bytes)| bytes);
                     hole_bytes_delta = hole_bytes_delta
                         .wrapping_sub(previous)
                         .wrapping_add(hole.bytes);
+                    if !self.hole_debt_untracked {
+                        if let Some((k, inc, b)) = prev_orig {
+                            sub_original_debt(&mut self.original_hole_debt_by_output, k, inc, b);
+                        }
+                        add_original_debt(
+                            &mut self.original_hole_debt_by_output,
+                            hole.key,
+                            hole.output_incarnation,
+                            hole.bytes,
+                        );
+                    }
                 }
                 // Flight release has already produced its accounting records;
                 // this step does not modify them. A non-proving copy contributes
@@ -917,17 +958,52 @@ impl ResponseAckOrderingState {
             .first_key_value()
             .is_some_and(|(start, _)| *start <= frontier)
         {
-            self.acked_holes.retain(|_, holes| {
+            let mut drained_keys: SmallVec<[u64; 16]> = SmallVec::new();
+            for (&start, holes) in self.acked_holes.range_mut(..=frontier) {
+                let prev_orig = (!self.hole_debt_untracked)
+                    .then(|| {
+                        response_latest_original_hole(holes)
+                            .map(|h| (h.key, h.output_incarnation, h.bytes))
+                    })
+                    .flatten();
+                let mut removed_any = false;
                 holes.retain(|hole| {
                     if hole.end <= frontier {
                         newly_contiguous.push(*hole);
+                        removed_any = true;
                         false
                     } else {
                         true
                     }
                 });
-                !holes.is_empty()
-            });
+                if removed_any && !self.hole_debt_untracked {
+                    let next_orig = response_latest_original_hole(holes)
+                        .map(|h| (h.key, h.output_incarnation, h.bytes));
+                    if prev_orig != next_orig {
+                        if let Some((k, inc, b)) = prev_orig {
+                            sub_original_debt(&mut self.original_hole_debt_by_output, k, inc, b);
+                        }
+                        if let Some((k, inc, b)) = next_orig {
+                            add_original_debt(&mut self.original_hole_debt_by_output, k, inc, b);
+                        }
+                    }
+                }
+                if holes.is_empty() {
+                    drained_keys.push(start);
+                }
+            }
+            for start in drained_keys {
+                self.acked_holes.remove(&start);
+                if !self.hole_debt_untracked {
+                    self.tracked_hole_bucket_count =
+                        self.tracked_hole_bucket_count.saturating_sub(1);
+                }
+            }
+            if self.acked_holes.is_empty() {
+                self.original_hole_debt_by_output.clear();
+                self.tracked_hole_bucket_count = 0;
+                self.hole_debt_untracked = false;
+            }
         }
         #[cfg(feature = "lab-diagnostics")]
         let acked_hole_bytes = self.acked_hole_bytes();
@@ -3640,6 +3716,23 @@ impl ResponseStreamBinding {
         if all_flights_before_offset {
             if ack_ordering.acked_holes.is_empty() {
                 for &((key, incarnation), bytes) in &flights.original_debt_by_output {
+                    projection.add_range_debt(key, incarnation, bytes);
+                }
+                return projection;
+            }
+            let all_holes_before_offset = ack_ordering
+                .acked_holes
+                .last_key_value()
+                .is_none_or(|(&last_offset, _)| last_offset < offset);
+            if all_holes_before_offset
+                && !flights.non_monotonic_original_published
+                && !ack_ordering.hole_debt_untracked
+                && ack_ordering.tracked_hole_bucket_count == ack_ordering.acked_holes.len()
+            {
+                for &((key, incarnation), bytes) in &flights.original_debt_by_output {
+                    projection.add_range_debt(key, incarnation, bytes);
+                }
+                for &((key, incarnation), bytes) in &ack_ordering.original_hole_debt_by_output {
                     projection.add_range_debt(key, incarnation, bytes);
                 }
                 return projection;

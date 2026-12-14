@@ -14,7 +14,10 @@ pub(in crate::runtime) struct ReliableWriterBoundary {
     // Even generations are occupied; odd generations name one ready epoch.
     generation: AtomicU64,
     instance: AtomicU64,
+    // Notified when a ready epoch is published (or invalidated on retirement).
     changed: Arc<Notify>,
+    // Notified when a ready epoch becomes occupied (consumed or invalidated).
+    occupied: Arc<Notify>,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +85,10 @@ impl ReliableWriterBoundary {
         self.changed.clone()
     }
 
+    pub(in crate::runtime) fn occupied_notify(&self) -> Arc<Notify> {
+        self.occupied.clone()
+    }
+
     pub(in crate::runtime::path) fn invalidate(&self) {
         if self
             .generation
@@ -91,6 +98,7 @@ impl ReliableWriterBoundary {
             .is_ok()
         {
             self.changed.notify_waiters();
+            self.occupied.notify_waiters();
         }
     }
 }
@@ -136,7 +144,7 @@ impl ReliableWriterReadyGuard {
             )
             .is_ok();
         if consumed {
-            self.receipt.boundary.changed.notify_waiters();
+            self.receipt.boundary.occupied.notify_waiters();
         }
         consumed
     }
@@ -191,5 +199,37 @@ mod tests {
             .publish(CarrierPathInstanceId::from_raw(1))
             .unwrap();
         assert!(futures::poll!(&mut changed).is_ready());
+    }
+
+    #[tokio::test]
+    async fn publish_and_consume_wake_only_their_directional_waiters() {
+        let boundary = Arc::new(ReliableWriterBoundary::default());
+        let mut on_ready = Box::pin(boundary.change_notify().notified_owned());
+        on_ready.as_mut().enable();
+        let mut on_occupied = Box::pin(boundary.occupied_notify().notified_owned());
+        on_occupied.as_mut().enable();
+
+        let guard = boundary
+            .publish(CarrierPathInstanceId::from_raw(1))
+            .unwrap();
+        assert!(futures::poll!(&mut on_ready).is_ready());
+        assert!(futures::poll!(&mut on_occupied).is_pending());
+
+        let mut on_ready2 = Box::pin(boundary.change_notify().notified_owned());
+        on_ready2.as_mut().enable();
+        assert!(guard.try_consume());
+        assert!(futures::poll!(&mut on_occupied).is_ready());
+        assert!(futures::poll!(&mut on_ready2).is_pending());
+
+        let _guard2 = boundary
+            .publish(CarrierPathInstanceId::from_raw(2))
+            .unwrap();
+        let mut on_ready3 = Box::pin(boundary.change_notify().notified_owned());
+        on_ready3.as_mut().enable();
+        let mut on_occupied2 = Box::pin(boundary.occupied_notify().notified_owned());
+        on_occupied2.as_mut().enable();
+        boundary.invalidate();
+        assert!(futures::poll!(&mut on_ready3).is_ready());
+        assert!(futures::poll!(&mut on_occupied2).is_ready());
     }
 }

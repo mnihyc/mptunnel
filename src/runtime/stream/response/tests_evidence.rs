@@ -516,3 +516,64 @@ fn scheduling_equivalent_metric_refresh_does_not_advance_generation_or_notify() 
     );
     assert!(updates.has_changed().expect("response update channel"));
 }
+
+#[test]
+fn identical_metrics_cannot_mask_new_window_or_rate_lifetimes() {
+    // At every 50 ms refresh the previous 100 ms sample is still fresh.
+    // A binding that only saw the initial publication will expire at 100 ms
+    // even if the registry observes an uninterrupted stream of renewals.
+    let key = CarrierPathKey {
+        underlay: UnderlayProtocol::Tcp,
+        path_id: PathId(16),
+    };
+    let origin = Instant::now();
+    let tick = Duration::from_millis(50);
+    let at = |i: u32| origin + i * tick;
+    let entry = |i, window, rate| {
+        let metrics = PathMetrics {
+            metric_epoch: u64::from(i),
+            rate_observed: rate,
+            rate_valid_for_us: if rate { 100_000 } else { 0 },
+            ..response_metrics(key)
+        };
+        ServerPathMetricsEntry {
+            metrics,
+            source: ServerPathMetricsSource::LocalSender,
+            native_drain_observed: false,
+            carrier_native_window_sample: if window {
+                CarrierNativeWindowSample::new(metrics.inflight_limit_bytes, at(i), tick * 2)
+            } else {
+                None
+            },
+            carrier_delivery_rate_sample: None,
+            recorded_at: at(i),
+        }
+    };
+    for (window, rate) in [(true, false), (false, true)] {
+        let first = entry(0, window, rate);
+        let mut published = first;
+        let mut last = first;
+        for i in 1..=4 {
+            let current = entry(i, window, rate);
+            if !super::server_path_metrics_entries_scheduling_equivalent(last, current) {
+                published = current;
+            }
+            last = current;
+        }
+        let fresh = |e: ServerPathMetricsEntry| {
+            e.carrier_native_window_sample
+                .is_some_and(|s| s.fresh_at(at(5)))
+                || server_path_metrics_snapshot_is_fresh_at(e, at(5))
+        };
+        assert!(!fresh(first));
+        assert!(fresh(last));
+        assert!(
+            fresh(published),
+            "lost a refresh for window={window}, rate={rate}"
+        );
+    }
+    assert!(super::server_path_metrics_entries_scheduling_equivalent(
+        entry(0, false, false),
+        entry(1, false, false),
+    ));
+}

@@ -2271,11 +2271,7 @@ impl ServerReliableStreamRegistry {
                 .is_some();
         let skip_binding_broadcast = previous.is_some_and(|prev| {
             (native_quic_diagnostics_only && prev.source == source)
-                || (super::response::server_path_metrics_entries_scheduling_equivalent(prev, entry)
-                    && entry
-                        .recorded_at
-                        .saturating_duration_since(prev.recorded_at)
-                        < Duration::from_millis(500))
+                || super::response::server_path_metrics_entries_scheduling_equivalent(prev, entry)
         });
         if source == ServerPathMetricsSource::LocalSender
             || previous.is_none_or(|entry| entry.source != ServerPathMetricsSource::LocalSender)

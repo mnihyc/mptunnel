@@ -1366,6 +1366,19 @@ delivery batch. It does not wait for a byte threshold. Blocked attachments
 retain one latest grant and retry on capacity; partial sink writes retain the
 same batch and write cursor until completion, without granting its storage twice.
 
+### Process memory allocator
+
+The static Linux release binaries (`*-unknown-linux-musl`) use mimalloc instead
+of the musl allocator, which maps and unmaps pages around every relay read and
+roughly doubles CPU per transferred byte on bulk paths. They also opt the
+process out of transparent huge pages at start: with the host policy set to
+`always`, sparse allocator reservations otherwise fault in 2 MiB pages and stall
+the first second of a transfer. Expect a peak resident set some tens of MiB
+above the musl allocator's at multi-gigabit rates. A memory-constrained host
+can trade CPU back for memory with the allocator's own environment setting
+`MIMALLOC_PURGE_DELAY=0` (return freed pages immediately; the default is one
+second). Other targets keep their platform allocator.
+
 ## Traffic and failover expectations
 
 MPP may reinject an exact missing data-level range after causal stall/failure

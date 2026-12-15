@@ -134,6 +134,14 @@ impl TcpDatagramClientAssociation {
                 self.context
                     .pause_tcp_datagram_settlement_for_test(path_index)
                     .await;
+                // The pause above is an await inside this open: an
+                // authenticated SESSION_CLOSE can land after the caller's
+                // terminal check and before the acceptance below. The
+                // retained production route (`owned_routes::open_native_route`)
+                // rechecks session liveness at this same point; without the
+                // same recheck this fixture publishes an attachment for a
+                // session that is already closed.
+                self.context.ensure_session_active()?;
                 self.context
                     .mark_tcp_path_reserved_open_success_for_instance(
                         path_index,

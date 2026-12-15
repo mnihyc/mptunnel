@@ -107,6 +107,9 @@ pub struct ClientPathContext {
 enum ClientOutwardSettlementCheckpoint {
     ReliableTcpAccepted { path_index: usize },
     TcpDatagramAttachmentAccepted { path_index: usize },
+    // The retained production route accepted its TCP attachment and has not
+    // yet rechecked session liveness or published the acceptance.
+    OwnedTcpDatagramRouteSettling { path_index: usize },
 }
 
 #[cfg(test)]
@@ -337,6 +340,50 @@ impl ClientPathContext {
         self.arm_outward_settlement_test(
             ClientOutwardSettlementCheckpoint::TcpDatagramAttachmentAccepted { path_index },
         )
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn arm_owned_tcp_datagram_route_settlement_test(
+        &self,
+        path_index: usize,
+    ) -> ClientOutwardSettlementTestControl {
+        self.arm_outward_settlement_test(
+            ClientOutwardSettlementCheckpoint::OwnedTcpDatagramRouteSettling { path_index },
+        )
+    }
+
+    /// Holds the retained route's open INSIDE its current poll until the test
+    /// releases it. The owner polls session retirement before it polls its
+    /// native jobs, so an awaited pause would hand the race to that outer
+    /// check on the next poll. Blocking the poll instead places a terminal
+    /// published by another runtime worker after the owner's terminal check
+    /// and before this open's acceptance, which is the interleaving under
+    /// test. Requires the multi-thread runtime; inert unless armed.
+    #[cfg(test)]
+    pub(in crate::runtime) fn hold_owned_tcp_datagram_route_settlement_for_test(
+        &self,
+        path_index: usize,
+    ) {
+        let armed = self
+            .outward_settlement_test
+            .lock()
+            .expect("outward-settlement test state")
+            .hook
+            .as_ref()
+            .is_some_and(|hook| {
+                hook.checkpoint
+                    == ClientOutwardSettlementCheckpoint::OwnedTcpDatagramRouteSettling {
+                        path_index,
+                    }
+            });
+        if !armed {
+            return;
+        }
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(self.pause_outward_settlement_test(
+                ClientOutwardSettlementCheckpoint::OwnedTcpDatagramRouteSettling { path_index },
+            ));
+        });
     }
 
     #[cfg(test)]

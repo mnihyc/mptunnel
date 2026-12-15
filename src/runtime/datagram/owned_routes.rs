@@ -1351,6 +1351,10 @@ async fn open_native_route(
             if !lease.bind_to_instance(instance) {
                 return Err(RuntimeError::ReliablePathRetired);
             }
+            #[cfg(test)]
+            context.hold_owned_tcp_datagram_route_settlement_for_test(key.index);
+            // The owner checked session retirement before polling this job; a
+            // SESSION_CLOSE published since then must not gain an attachment.
             context.ensure_session_active()?;
             let evidence = Arc::new(RouteEvidence::tcp(
                 context.tcp_sessions[key.index].datagram_codec_limits(),

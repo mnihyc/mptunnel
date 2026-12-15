@@ -1108,6 +1108,185 @@ async fn pre_model_red_outward_tcp_datagram_does_not_retry_after_sticky_terminal
         .expect("controlled server");
 }
 
+/// How the retained production datagram owner ended its one request.
+enum OwnedDatagramSettlement {
+    /// The request alone finished; the association stays usable.
+    Request(Result<OwnedDatagramSendOutcome, RuntimeError>),
+    /// The owner reported a terminal for the whole association.
+    Association(RuntimeError),
+}
+
+/// Drives the retained production datagram owner until its one request
+/// settles or the owner reports a terminal, as the UDP edge loop does.
+async fn settle_owned_datagram_request(
+    mut owner: OwnedDatagramAssociation,
+) -> (OwnedDatagramAssociation, OwnedDatagramSettlement) {
+    loop {
+        match owner.next_event().await {
+            OwnerEvent::Progress => {}
+            OwnerEvent::RequestFinished(result) => {
+                return (owner, OwnedDatagramSettlement::Request(result));
+            }
+            OwnerEvent::Terminal(error) => {
+                return (owner, OwnedDatagramSettlement::Association(error));
+            }
+        }
+    }
+}
+
+/// The two tests above pause the legacy direct sender, which only tests use.
+/// This is the same chronology against the retained owner that production
+/// uses: an authenticated SESSION_CLOSE is published by another worker after
+/// the owner's terminal check of the current poll and after the TCP attachment
+/// was accepted, but before the route publishes that acceptance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outward_owned_tcp_datagram_route_prefers_sticky_session_terminal() {
+    let (mut first_path, server_control, server) = spawn_tcp_session_close_controlled(false).await;
+    let mut unused_path = reserve_tcp_path().await;
+    set_tcp_test_path_latency(&mut first_path, 20);
+    set_tcp_test_path_latency(&mut unused_path, 400);
+    let client = ClientPathContext::new(
+        vec![first_path, unused_path],
+        security(),
+        ResourceLimits::default(),
+    )
+    .expect("context");
+    prepare_tcp_test_carrier(&client, 0).await;
+    let mut settlement = client.arm_owned_tcp_datagram_route_settlement_test(0);
+    let mut owner = OwnedDatagramAssociation::new(
+        DatagramClientAssociation::new(client.clone())
+            .await
+            .expect("datagram association"),
+        TargetAddr::Ip("127.0.0.1:9".parse().expect("target")),
+    );
+    assert!(matches!(
+        owner.start(
+            Bytes::from_static(b"ping"),
+            tokio::time::Instant::now() + Duration::from_secs(3),
+            TrafficClass::RealtimeDatagram,
+        ),
+        Ok(None)
+    ));
+    let request = tokio::spawn(settle_owned_datagram_request(owner));
+
+    tokio::time::timeout(Duration::from_secs(2), settlement.wait_reached())
+        .await
+        .expect("accepted owned route reaches outward settlement");
+    // The owner task is held inside its poll here, so only another worker can
+    // read the close; `publish_controlled_tcp_session_close` returns once the
+    // sticky terminal is visible.
+    publish_controlled_tcp_session_close(&client, &server_control).await;
+    settlement.release();
+    let (mut owner, settlement) = tokio::time::timeout(Duration::from_secs(2), request)
+        .await
+        .expect("owned outward datagram request settles")
+        .expect("owned outward datagram task");
+    // A request-level failure would leave the association free to try the
+    // second path; only the association terminal ends it.
+    match settlement {
+        OwnedDatagramSettlement::Association(RuntimeError::RemoteClosed(
+            CloseReason::PolicyRejected,
+        )) => {}
+        OwnedDatagramSettlement::Association(error) => {
+            panic!("the sticky session terminal must win, got terminal {error:?}")
+        }
+        OwnedDatagramSettlement::Request(result) => panic!(
+            "the sticky session terminal must win, got a request result (error: {:?})",
+            result.as_ref().err()
+        ),
+    }
+    assert!(
+        !client.tcp_sessions[1].is_connection_ready(),
+        "sticky session retirement must prevent a second route candidate"
+    );
+    // The UDP edge answers the terminal with exactly this retirement.
+    owner.begin_close();
+    assert_eq!(
+        owner.pending_requests_for_test(),
+        0,
+        "the request is settled, not left for a retry"
+    );
+    drop(owner);
+    wait_for_tcp_test_carrier_retirement(&client, 0).await;
+    assert!(
+        client
+            .health()
+            .lock()
+            .expect("path health")
+            .tcp
+            .iter()
+            .all(|path| path.active_flows == 0),
+        "no attachment may survive the closed session"
+    );
+    assert_eq!(client.authenticated_carriers.snapshot().live_count, 0);
+
+    server_control.release_server.notify_one();
+    server
+        .await
+        .expect("controlled server task")
+        .expect("controlled server");
+}
+
+/// Positive control for the hold above: with no terminal the same held route
+/// opens, is accepted and carries the Product datagram.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn control_outward_owned_tcp_datagram_route_without_terminal_preserves_success() {
+    let (target_addr, target) = spawn_udp_echo_target().await;
+    let (path, server) = spawn_server_path(OutboundConfig::Direct).await;
+    let client =
+        ClientPathContext::new(vec![path], security(), ResourceLimits::default()).expect("context");
+    prepare_tcp_test_carrier(&client, 0).await;
+    let mut settlement = client.arm_owned_tcp_datagram_route_settlement_test(0);
+    let mut owner = OwnedDatagramAssociation::new(
+        DatagramClientAssociation::new(client.clone())
+            .await
+            .expect("datagram association"),
+        TargetAddr::Ip(target_addr),
+    );
+    assert!(matches!(
+        owner.start(
+            Bytes::from_static(b"ping"),
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            TrafficClass::RealtimeDatagram,
+        ),
+        Ok(None)
+    ));
+    let request = tokio::spawn(settle_owned_datagram_request(owner));
+
+    tokio::time::timeout(Duration::from_secs(2), settlement.wait_reached())
+        .await
+        .expect("accepted owned route reaches outward settlement");
+    client
+        .ensure_session_active()
+        .expect("control session remains active");
+    settlement.release();
+    let (mut owner, settlement) = tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .expect("owned outward datagram request settles")
+        .expect("owned outward datagram task");
+    match settlement {
+        OwnedDatagramSettlement::Request(Ok(OwnedDatagramSendOutcome::Submitted)) => {}
+        OwnedDatagramSettlement::Request(result) => panic!(
+            "no-terminal owned datagram send succeeds (error: {:?})",
+            result.as_ref().err()
+        ),
+        OwnedDatagramSettlement::Association(error) => {
+            panic!("no-terminal owned datagram send succeeds, got terminal {error:?}")
+        }
+    }
+    target
+        .await
+        .expect("UDP target receives real Product datagram");
+    client
+        .ensure_session_active()
+        .expect("successful send keeps SessionId active");
+    owner.retire();
+    drop(owner);
+
+    server.abort();
+    let _ = server.await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn control_outward_tcp_datagram_without_terminal_preserves_success() {
     let (target_addr, target) = spawn_udp_echo_target().await;

@@ -9,8 +9,8 @@ use rustc_hash::FxHashMap;
 use tracing::{debug, trace};
 
 use super::{
-    PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit, StreamEvent,
-    StreamHalf, ThinRetransmits,
+    BlockedStreams, PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit,
+    StreamEvent, StreamHalf, ThinRetransmits,
 };
 use crate::{
     Dir, Instant, MAX_STREAM_COUNT, Side, StreamId, TransportError, VarInt,
@@ -110,8 +110,9 @@ pub struct StreamsState {
     events: VecDeque<StreamEvent>,
     /// Streams blocked on connection-level flow control or stream window space
     ///
-    /// Streams are only added to this list when a write fails.
-    pub(super) connection_blocked: Vec<StreamId>,
+    /// Streams are only added to this queue when a write fails. It is kept in the order the
+    /// streams are reported writable once credit returns; see [`BlockedStreams`].
+    pub(super) connection_blocked: BlockedStreams,
     /// Connection-level flow control budget dictated by the peer
     pub(super) max_data: u64,
     /// The initial receive window
@@ -177,7 +178,7 @@ impl StreamsState {
             send_streams: 0,
             pending: PendingStreamsQueue::new(),
             events: VecDeque::new(),
-            connection_blocked: Vec::new(),
+            connection_blocked: BlockedStreams::new(),
             max_data: 0,
             receive_window: receive_window.into(),
             local_max_data: receive_window.into(),
@@ -244,7 +245,9 @@ impl StreamsState {
                 // We don't bother calling `stream_freed` here because we explicitly reset affected
                 // counters below.
                 let id = StreamId::new(self.side, dir, i);
-                self.send.remove(&id).unwrap();
+                if let Some(stream) = self.send.remove(&id).unwrap() {
+                    self.connection_blocked.discard(id, &stream);
+                }
                 if let Dir::Bi = dir {
                     self.recv.remove(&id).unwrap();
                 }
@@ -261,7 +264,6 @@ impl StreamsState {
         self.pending.clear();
         self.send_streams = 0;
         self.data_sent = 0;
-        self.connection_blocked.clear();
     }
 
     /// Process incoming stream frame
@@ -402,7 +404,9 @@ impl StreamsState {
             hash_map::Entry::Vacant(_) => {}
             hash_map::Entry::Occupied(e) => {
                 if let Some(SendState::ResetSent) = e.get().as_ref().map(|s| s.state) {
-                    e.remove_entry();
+                    if let (_, Some(stream)) = e.remove_entry() {
+                        self.connection_blocked.discard(id, &stream);
+                    }
                     self.stream_freed(id, StreamHalf::Send);
                 }
             }
@@ -706,7 +710,9 @@ impl StreamsState {
             return;
         }
 
-        entry.remove_entry();
+        if let (_, Some(stream)) = entry.remove_entry() {
+            self.connection_blocked.discard(id, &stream);
+        }
         self.stream_freed(id, StreamHalf::Send);
         self.events.push_back(StreamEvent::Finished { id });
     }
@@ -804,12 +810,11 @@ impl StreamsState {
             if ss.increase_max_data(offset) {
                 if write_limit > 0 {
                     self.events.push_back(StreamEvent::Writable { id });
-                } else if !ss.connection_blocked {
+                } else {
                     // The stream is still blocked on the connection flow control
                     // window. In order to get unblocked when the window relaxes
                     // it needs to be in the connection blocked list.
-                    ss.connection_blocked = true;
-                    self.connection_blocked.push(id);
+                    self.connection_blocked.block(id, ss);
                 }
             }
         } else if id.initiator() == self.side && self.is_local_unopened(id) {
@@ -837,35 +842,20 @@ impl StreamsState {
             return Some(StreamEvent::Opened { dir });
         }
 
-        if self.write_limit() > 0 && !self.connection_blocked.is_empty() {
-            loop {
-                // Wake the highest-priority blocked stream first so priority > 0
-                // (Control/Latency/Repair) streams are never starved behind bulk
-                // writers when connection credit or `send_window` opens up.
-                let mut best: Option<(usize, i32)> = None;
-                let mut idx = 0;
-                while idx < self.connection_blocked.len() {
-                    let id = self.connection_blocked[idx];
-                    let Some(stream) = self.send.get(&id).and_then(|s| s.as_ref()) else {
-                        self.connection_blocked.swap_remove(idx);
-                        continue;
-                    };
-                    let prio = stream.priority;
-                    if best.is_none_or(|(_, best_prio)| prio > best_prio) {
-                        best = Some((idx, prio));
-                    }
-                    idx += 1;
-                }
-                let Some((wake_idx, _)) = best else {
-                    break;
-                };
-                let id = self.connection_blocked.swap_remove(wake_idx);
-                let Some(stream) = self.send.get_mut(&id).and_then(|s| s.as_mut()) else {
-                    continue;
+        if self.write_limit() > 0 {
+            // Credit goes to the highest priority first so that priority > 0
+            // (Control/Latency/Repair) streams are not starved behind bulk writers when
+            // connection credit or `send_window` opens up, and within one priority to the
+            // stream that has waited longest. The queue is already in that order, so each
+            // stream costs one pop however many others are waiting.
+            while let Some(id) = self.connection_blocked.pop() {
+                let stream = match self.send.get_mut(&id).and_then(|s| s.as_mut()) {
+                    None => continue,
+                    Some(s) => s,
                 };
 
-                debug_assert!(stream.connection_blocked);
-                stream.connection_blocked = false;
+                debug_assert!(stream.connection_blocked.is_some());
+                stream.connection_blocked = None;
 
                 // If it's no longer sensible to write to a stream (even to detect an error) then don't
                 // report it.

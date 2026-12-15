@@ -162,11 +162,15 @@ deviations from upstream 0.11.17 are:
 - ACK encoding supports up to 512 ACK blocks (`MAX_ACK_BLOCKS`) with
   MTU-bounded `Ack::encode_bounded` serialization, adaptive `ACK_FREQUENCY`
   scales with `cwnd / 32` (capped at max 7 packets, reorder threshold 3), and
-  pacing uses `send_quantum` GSO bursts; and
+  pacing uses `send_quantum` GSO bursts;
 - BBR3 indexes loss epochs and skips compaction when the journal has no
   pending changes. During elevated RTT it can reduce the service correction
   for packet loss to the fraction observed at low delay. This local policy
-  leaves the configured congestion-loss budget unchanged.
+  leaves the configured congestion-loss budget unchanged; and
+- streams blocked on connection-level send credit are reported writable
+  highest priority first and, within one priority, in the order they blocked,
+  from an ordered index (`streams/blocked.rs`) that costs O(log n) per stream.
+  Upstream reports them in reverse blocking order regardless of priority.
 
 The private-Initial extension keeps QUIC packet framing and TLS unchanged while
 allowing both endpoints to supply the same 32-byte input to Initial key

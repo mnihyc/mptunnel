@@ -19,7 +19,7 @@ use smallvec::SmallVec;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{
-    Arc, Weak,
+    Arc, Mutex, Weak,
     atomic::{AtomicU8, AtomicU64, Ordering},
 };
 use tokio::sync::Notify;
@@ -149,6 +149,37 @@ pub(in crate::runtime) async fn await_any_watch<T: Send + Sync + 'static>(
 const OUTSTANDING: u8 = 1;
 const NOTIFIED_AGAIN: u8 = 2;
 const DEFERRED_WAIT: u8 = 4;
+/// Sole-notice responsibility of a targeted single-writer wake.
+///
+/// A publisher may wake ONE registration for queued source instead of every
+/// registration of its Product. It then marks that notice `SOLE`. While the
+/// bit is set exactly one party answers for the queued source: the single
+/// outstanding notice of this registration. The bit is only ever set together
+/// with `OUTSTANDING`, so that notice exists: queued in its writer's lane,
+/// waiting for lane capacity, deferred behind a busy Product, or held by the
+/// writer for a claim. Responsibility leaves the notice only by
+///   * discharge: an Original commit drained the queued source, under the
+///     Product lock (`discharge_sole_notice`);
+///   * forward: its claim found another registration selected and moved the
+///     bit to that registration's notice, once (`notify_selected`);
+///   * re-offer (`release_sole_notice`): every other end of the notice. The
+///     writer cannot take it now (`writer_change_wait`), its claim was
+///     refused, empty or failed (`try_claim`), or the notice was dropped
+///     unclaimed (closed or draining queue, retired path, replaced
+///     incarnation). Re-offer notifies every sibling registration through
+///     `PreparedOriginalPeers`, which needs no Product lock, so a contended
+///     Product owner cannot lose it.
+///
+/// The bit stays while the same notice is certain to attempt again: `Busy`
+/// (the Product was not observed; the notice retries on its unlock) and a
+/// commit that left source queued (the writer requeues the notice). Only the
+/// Product owner removes a registration, and that membership publication
+/// notifies all remaining registrations.
+const SOLE: u8 = 8;
+/// Qualifies `SOLE`: this notice already used the single forward, so a second
+/// selection mismatch re-offers to every sibling. Bounds one publication to
+/// 1 (nominee) + 1 (forward) + N-1 (re-offer) notices.
+const FORWARDED: u8 = 16;
 
 pub(in crate::runtime) type PreparedOriginalWait =
     Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -326,6 +357,38 @@ impl PreparedOriginalInstance {
     }
 }
 
+/// Every live registration one Product source has issued. A writer reaches its
+/// siblings here without the Product lock; see `SOLE`.
+#[derive(Default)]
+pub(in crate::runtime) struct PreparedOriginalPeers {
+    // Leaf lock: held only to copy or edit this handle list, never across a
+    // notice, a claim or another lock acquisition.
+    members: Mutex<SmallVec<[Weak<PreparedOriginalRegistration>; 4]>>,
+}
+
+impl PreparedOriginalPeers {
+    fn enroll(&self, registration: &Arc<PreparedOriginalRegistration>) {
+        let mut members = self.members.lock().expect("prepared peer set");
+        // Replaced registrations leave dead handles; prune them here so the
+        // list stays bounded by the live registrations of this source.
+        members.retain(|member| member.strong_count() > 0);
+        members.push(Arc::downgrade(registration));
+    }
+
+    fn others(
+        &self,
+        registration: &PreparedOriginalRegistration,
+    ) -> SmallVec<[Arc<PreparedOriginalRegistration>; 8]> {
+        self.members
+            .lock()
+            .expect("prepared peer set")
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|member| !std::ptr::eq(member.as_ref(), registration))
+            .collect()
+    }
+}
+
 /// Product alone retains this registration. A queued or waiting notice holds
 /// only Weak, so carrier work cannot keep cancelled logical source alive.
 pub(in crate::runtime) struct PreparedOriginalRegistration {
@@ -337,6 +400,7 @@ pub(in crate::runtime) struct PreparedOriginalRegistration {
     state: AtomicU8,
     notified: Arc<Notify>,
     dropped: Arc<Notify>,
+    peers: Arc<PreparedOriginalPeers>,
 }
 
 impl std::fmt::Debug for PreparedOriginalRegistration {
@@ -358,8 +422,9 @@ impl PreparedOriginalRegistration {
         instance: RelayPathInstance,
         commands: ReliablePathCommandSender,
         lane: TrafficClass,
+        peers: &Arc<PreparedOriginalPeers>,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        let registration = Arc::new(Self {
             source: PreparedOriginalSource::Request {
                 product,
                 context,
@@ -372,7 +437,10 @@ impl PreparedOriginalRegistration {
             state: AtomicU8::new(0),
             notified: Arc::new(Notify::new()),
             dropped: Arc::new(Notify::new()),
-        })
+            peers: peers.clone(),
+        });
+        peers.enroll(&registration);
+        registration
     }
 
     pub(in crate::runtime) fn new_response(
@@ -381,8 +449,9 @@ impl PreparedOriginalRegistration {
         instance: ResponseAcquisitionOutputId,
         commands: ReliablePathCommandSender,
         lane: TrafficClass,
+        peers: &Arc<PreparedOriginalPeers>,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        let registration = Arc::new(Self {
             source: PreparedOriginalSource::Response { product, instance },
             stream_id,
             instance: PreparedOriginalInstance::Response(instance),
@@ -391,7 +460,10 @@ impl PreparedOriginalRegistration {
             state: AtomicU8::new(0),
             notified: Arc::new(Notify::new()),
             dropped: Arc::new(Notify::new()),
-        })
+            peers: peers.clone(),
+        });
+        peers.enroll(&registration);
+        registration
     }
 
     pub(in crate::runtime) fn request_instance(&self) -> Option<RelayPathInstance> {
@@ -447,13 +519,32 @@ impl PreparedOriginalRegistration {
     }
 
     pub(in crate::runtime) fn notify(self: &Arc<Self>) {
+        self.publish_notice(0);
+    }
+
+    /// Publisher only, under the Product lock: this registration alone is told
+    /// about the queued source. Its notice answers for that source; see `SOLE`.
+    pub(in crate::runtime) fn notify_sole(self: &Arc<Self>) {
+        self.publish_notice(SOLE);
+    }
+
+    /// `mark` is 0, `SOLE` (fresh nomination) or `SOLE | FORWARDED`. The mark
+    /// and the notice are one atomic update, so `SOLE` never exists without an
+    /// outstanding notice to carry it.
+    fn publish_notice(self: &Arc<Self>, mark: u8) {
         let previous = self
             .state
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                Some(if state & OUTSTANDING == 0 {
-                    OUTSTANDING
+                // A fresh nomination restores the single forward.
+                let state = if mark == SOLE {
+                    state & !FORWARDED
                 } else {
-                    state | NOTIFIED_AGAIN
+                    state
+                };
+                Some(if state & OUTSTANDING == 0 {
+                    (state & (SOLE | FORWARDED)) | OUTSTANDING | mark
+                } else {
+                    state | NOTIFIED_AGAIN | mark
                 })
             })
             .expect("prepared notice state update always succeeds");
@@ -468,6 +559,73 @@ impl PreparedOriginalRegistration {
             lane: self.lane,
         });
     }
+
+    /// Claimant, after releasing the Product: the scheduler selected another
+    /// registration for the source this notice was woken for. A sole
+    /// responsibility moves with the notice once; a second mismatch tells
+    /// every sibling. Without a registration for the selected output the bit
+    /// stays here and `try_claim` re-offers it.
+    pub(in crate::runtime) fn notify_selected(&self, selected: Option<&Arc<Self>>) {
+        let Some(selected) = selected else {
+            return;
+        };
+        let previous = if self.state.load(Ordering::Acquire) & SOLE != 0 {
+            self.state.fetch_and(!(SOLE | FORWARDED), Ordering::AcqRel)
+        } else {
+            0
+        };
+        if previous & SOLE == 0 {
+            selected.publish_notice(0);
+        } else if previous & FORWARDED == 0 {
+            selected.publish_notice(SOLE | FORWARDED);
+        } else {
+            // Every sibling, the selected one included.
+            self.reoffer_to_peers();
+        }
+    }
+
+    /// Under the Product lock, after an Original commit left no queued source:
+    /// nothing remains for a sole notice to answer for. A silent clear is only
+    /// legal here, ordered by the Product lock before any later nomination.
+    pub(in crate::runtime) fn discharge_sole_notice(&self) {
+        if self.state.load(Ordering::Acquire) & SOLE != 0 {
+            self.state.fetch_and(!(SOLE | FORWARDED), Ordering::AcqRel);
+        }
+    }
+
+    /// This notice can no longer answer alone for the queued source. Exactly
+    /// one caller observes the bit and tells every sibling; no Product lock.
+    fn release_sole_notice(&self) {
+        if self.state.load(Ordering::Acquire) & SOLE != 0
+            && self.state.fetch_and(!(SOLE | FORWARDED), Ordering::AcqRel) & SOLE != 0
+        {
+            self.reoffer_to_peers();
+        }
+    }
+
+    fn reoffer_to_peers(&self) {
+        #[cfg(test)]
+        SOLE_REOFFERS.with(|count| count.set(count.get() + 1));
+        for peer in self.peers.others(self) {
+            peer.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn sole_notice_pending(&self) -> bool {
+        self.state.load(Ordering::Acquire) & SOLE != 0
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SOLE_REOFFERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Sole-notice re-offers performed so far on the calling test thread.
+#[cfg(test)]
+pub(in crate::runtime) fn sole_reoffers_on_this_thread() -> usize {
+    SOLE_REOFFERS.with(std::cell::Cell::get)
 }
 
 impl Drop for PreparedOriginalRegistration {
@@ -520,24 +678,39 @@ impl PreparedOriginalWork {
         registration
             .state
             .fetch_and(!NOTIFIED_AGAIN, Ordering::AcqRel);
-        match &registration.source {
+        let claim = match &registration.source {
             PreparedOriginalSource::Request {
                 product,
                 context,
                 instance,
-            } => {
-                let Some(product) = product.upgrade() else {
-                    return PreparedOriginalClaim::Empty;
-                };
-                claim_prepared_request_data(&product, context, *instance, ready, &registration)
-            }
-            PreparedOriginalSource::Response { product, instance } => {
-                let Some(product) = product.upgrade() else {
-                    return PreparedOriginalClaim::Empty;
-                };
-                claim_prepared_response_data(&product, *instance, ready, &registration)
-            }
+            } => match product.upgrade() {
+                Some(product) => {
+                    claim_prepared_request_data(&product, context, *instance, ready, &registration)
+                }
+                None => PreparedOriginalClaim::Empty,
+            },
+            PreparedOriginalSource::Response { product, instance } => match product.upgrade() {
+                Some(product) => {
+                    claim_prepared_response_data(&product, *instance, ready, &registration)
+                }
+                None => PreparedOriginalClaim::Empty,
+            },
+        };
+        match &claim {
+            // The Product was not observed; this same notice retries on unlock
+            // and keeps answering for the queued source.
+            PreparedOriginalClaim::Busy(_) => {}
+            // A drained source was discharged by the commit under the Product
+            // lock. Otherwise every writer requeues this same notice behind
+            // its one-frame transaction, so it keeps answering for the rest.
+            PreparedOriginalClaim::Claimed { .. } | PreparedOriginalClaim::RecoveryQueued => {}
+            // Refused, empty or failed: the notice parks on a wait that need
+            // not cover its siblings, or ends. They must learn of the source.
+            PreparedOriginalClaim::Blocked(_)
+            | PreparedOriginalClaim::Empty
+            | PreparedOriginalClaim::CarrierFailed(_) => registration.release_sole_notice(),
         }
+        claim
     }
 
     pub(in crate::runtime) fn requeue(self) {
@@ -546,35 +719,16 @@ impl PreparedOriginalWork {
         }
     }
 
-    /// If a single-target wake deferred before `try_claim`, wake sibling
-    /// outputs so work cannot strand behind a newly occupied writer.
-    pub(in crate::runtime::path) fn notify_peers_on_writer_defer(&self) {
-        let Some(registration) = self.registration.upgrade() else {
-            return;
-        };
-        match &registration.source {
-            PreparedOriginalSource::Response { product, instance } => {
-                if let Some(product) = product.upgrade() {
-                    crate::runtime::sender::notify_response_peers_if_targeted(&product, *instance);
-                }
-            }
-            PreparedOriginalSource::Request {
-                product, instance, ..
-            } => {
-                if let Some(product) = product.upgrade() {
-                    crate::runtime::sender::notify_request_peers_if_targeted(&product, *instance);
-                }
-            }
-        }
-    }
-
     /// An occupied writer has observed this notice without claiming source.
     /// Wait for its next physical boundary; retain no source or registration.
+    /// Only this writer can move that boundary, so a sole notice first returns
+    /// its source to every sibling: this is the one way to obtain the wait.
     pub(in crate::runtime::path) fn writer_change_wait(&self) -> Option<PreparedOriginalWait> {
         let registration = self.registration.upgrade()?;
         registration
             .state
             .fetch_and(!NOTIFIED_AGAIN, Ordering::AcqRel);
+        registration.release_sole_notice();
         let mut wait = Box::pin(
             registration
                 .commands
@@ -647,7 +801,16 @@ impl Drop for PreparedOriginalWork {
         if let Some(registration) = self.registration.upgrade() {
             let previous = registration.state.swap(0, Ordering::AcqRel);
             if previous & NOTIFIED_AGAIN != 0 {
-                registration.notify();
+                // The successor notice inherits a sole responsibility that
+                // arrived while this one was held.
+                registration.publish_notice(if previous & SOLE != 0 {
+                    previous & (SOLE | FORWARDED)
+                } else {
+                    0
+                });
+            } else if previous & SOLE != 0 {
+                // Dropped unclaimed with nothing to succeed it.
+                registration.reoffer_to_peers();
             }
         }
     }

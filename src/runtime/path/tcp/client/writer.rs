@@ -120,25 +120,25 @@ pub(in crate::runtime::path::tcp) async fn handle_connected_client_tcp_command_r
                     break;
                 }
                 let already_verified = std::mem::replace(&mut handoff_verified, false);
-                if !already_verified
+                let work = if !already_verified
                     && (!connection.peer_service.allows_handoff()
                         || !connection.carrier.allows_original_handoff()?)
                 {
-                    // Withdraw before arming: our own boundary change must not
-                    // immediately wake this unchanged weak source notice.
-                    commands.withdraw_writer_ready();
-                    let wait = work.writer_change_wait();
-                    // Arm before the fresh native check so recovery cannot be
-                    // lost between deciding to defer and parking the notice.
-                    if !connection.peer_service.allows_handoff()
-                        || !connection.carrier.allows_original_handoff()?
-                    {
-                        if let Some(wait) = wait {
-                            commands.defer_prepared_work(work, wait);
-                        }
+                    // Parking returns a sole notice's source to the sibling
+                    // writers; the fresh check runs after the wait is armed.
+                    let Some(work) = commands.park_refused_prepared_work(work, || {
+                        Ok::<_, RuntimeError>(
+                            !connection.peer_service.allows_handoff()
+                                || !connection.carrier.allows_original_handoff()?,
+                        )
+                    })?
+                    else {
                         break;
-                    }
-                }
+                    };
+                    work
+                } else {
+                    work
+                };
                 let Some(ready) = commands.writer_ready_boundary(connection.path_instance_id)
                 else {
                     break;

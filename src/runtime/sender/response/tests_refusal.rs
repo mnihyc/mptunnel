@@ -800,3 +800,123 @@ async fn steady_state_quiet_recovery_deduplicates_to_single_deferred_watcher() {
     let res2 = claim_prepared_response_data(&f.owner, p2.response_instance().unwrap(), ready2, &p2);
     assert!(matches!(res2, PreparedOriginalClaim::Empty));
 }
+
+/// A sole notice whose claim finds another output selected. With `second_mismatch`
+/// the forwarded notice meets a second selection mismatch instead of claiming.
+/// Returns false when the nominated output was itself the scheduler's choice.
+fn sole_notice_follows_selection(nominee: usize, second_mismatch: bool) -> bool {
+    use crate::runtime::path::commands::{ReliablePathCommand, try_recv_reliable_path_command};
+    use crate::runtime::path::prepared::sole_reoffers_on_this_thread;
+    let mut f = fixture(3, false, 0, TrafficClass::Throughput, false);
+    let regs: Vec<_> = (0..3).map(|index| registration(&f.owner, index)).collect();
+    let ids: Vec<_> = regs
+        .iter()
+        .map(|reg| reg.response_instance().unwrap())
+        .collect();
+    let mut rx: Vec<_> = f
+        .receivers
+        .iter_mut()
+        .map(|receiver| receiver.take().unwrap())
+        .collect();
+    for (id, rx) in ids.iter().zip(&mut rx) {
+        rx.writer_ready_boundary(id.path_instance_id).unwrap();
+    }
+    {
+        let mut state = f.owner.lock();
+        state.prepared.last_original_winner = Some(ids[nominee]);
+        state
+            .sender
+            .enqueue_data_for_lane(Bytes::from(vec![0x66; 1024]), TrafficClass::Throughput);
+        publish_prepared_response_work(&mut state, &f.owner, TrafficClass::Throughput, 4096, true);
+    }
+    assert!(regs[nominee].sole_notice_pending());
+    let reoffers = sole_reoffers_on_this_thread();
+    let Some(ReliablePathCommand::PreparedOriginal(work)) =
+        try_recv_reliable_path_command(&mut rx[nominee])
+    else {
+        panic!("the last winner alone is told");
+    };
+    for index in (0..3).filter(|index| *index != nominee) {
+        assert!(try_recv_reliable_path_command(&mut rx[index]).is_none());
+    }
+    let ready = rx[nominee]
+        .writer_ready_boundary(ids[nominee].path_instance_id)
+        .unwrap();
+    let wait = match work.try_claim(ready) {
+        PreparedOriginalClaim::Claimed { .. } => return false,
+        PreparedOriginalClaim::Blocked(wait) => wait,
+        _ => panic!("a ready nominee claims or defers to the selected output"),
+    };
+    rx[nominee].defer_prepared_work(work, wait);
+
+    // One further notice: the selected output inherits the responsibility.
+    let selected = (0..3)
+        .find(|index| regs[*index].sole_notice_pending())
+        .expect("the selected output answers for the source now");
+    assert_ne!(selected, nominee);
+    let other = 3 - nominee - selected;
+    assert_eq!(sole_reoffers_on_this_thread(), reoffers);
+    assert!(
+        try_recv_reliable_path_command(&mut rx[other]).is_none(),
+        "forwarding wakes the selected writer, not every sibling"
+    );
+    let Some(ReliablePathCommand::PreparedOriginal(forwarded)) =
+        try_recv_reliable_path_command(&mut rx[selected])
+    else {
+        panic!("the selected output holds the forwarded notice");
+    };
+    assert!(try_recv_reliable_path_command(&mut rx[selected]).is_none());
+
+    if second_mismatch {
+        // The forward is spent: a second mismatch tells every sibling.
+        regs[selected].notify_selected(Some(&regs[other]));
+        assert_eq!(sole_reoffers_on_this_thread(), reoffers + 1);
+        assert!(regs.iter().all(|reg| !reg.sole_notice_pending()));
+        // Held like a writer holds them: a dropped notice would be succeeded.
+        let mut held = vec![forwarded];
+        for index in [nominee, other] {
+            let Some(ReliablePathCommand::PreparedOriginal(notice)) =
+                try_recv_reliable_path_command(&mut rx[index])
+            else {
+                panic!("every sibling is told after the second mismatch");
+            };
+            held.push(notice);
+            assert!(
+                try_recv_reliable_path_command(&mut rx[index]).is_none(),
+                "one publication costs each writer at most one further wake"
+            );
+        }
+        assert!(try_recv_reliable_path_command(&mut rx[selected]).is_none());
+        assert_eq!(f.owner.lock().sender.data_bytes(), 1024);
+        return true;
+    }
+
+    let ready = rx[selected]
+        .writer_ready_boundary(ids[selected].path_instance_id)
+        .unwrap();
+    assert!(matches!(
+        forwarded.try_claim(ready),
+        PreparedOriginalClaim::Claimed {
+            source_backlogged: false,
+            ..
+        }
+    ));
+    assert_eq!(f.owner.lock().sender.data_bytes(), 0);
+    assert!(regs.iter().all(|reg| !reg.sole_notice_pending()));
+    assert_eq!(sole_reoffers_on_this_thread(), reoffers);
+    assert!(try_recv_reliable_path_command(&mut rx[other]).is_none());
+    true
+}
+
+#[tokio::test]
+async fn sole_notice_is_forwarded_once_to_the_selected_output_then_reoffered() {
+    for second_mismatch in [false, true] {
+        // The scheduler prefers one output; nominating either of two others
+        // exercises a nominee that is not selected whatever that preference is.
+        let exercised = [0, 1]
+            .into_iter()
+            .filter(|nominee| sole_notice_follows_selection(*nominee, second_mismatch))
+            .count();
+        assert!(exercised >= 1);
+    }
+}

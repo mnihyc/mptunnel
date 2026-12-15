@@ -1365,6 +1365,31 @@ impl ReliablePathCommandReceivers {
             .release_accounted_bytes(previous_pending.min(requested_pending));
     }
 
+    /// The physical writer refused this notice before any claim: its peer
+    /// service or native admission does not allow a hand-off now. Both TCP
+    /// writers park the notice through this one transition, which hands a
+    /// sole responsibility back to the notice's siblings (`writer_change_wait`).
+    /// Returns the notice when the fresh check passes after arming.
+    pub(in crate::runtime) fn park_refused_prepared_work<E>(
+        &mut self,
+        work: PreparedOriginalWork,
+        still_refused: impl FnOnce() -> Result<bool, E>,
+    ) -> Result<Option<PreparedOriginalWork>, E> {
+        // Withdraw before arming: our own boundary change must not
+        // immediately wake this unchanged weak source notice.
+        self.withdraw_writer_ready();
+        let wait = work.writer_change_wait();
+        // Arm before the fresh check so a recovered writer cannot be stranded
+        // waiting for an already-passed wake.
+        if !still_refused()? {
+            return Ok(Some(work));
+        }
+        if let Some(wait) = wait {
+            self.defer_prepared_work(work, wait);
+        }
+        Ok(None)
+    }
+
     /// The actual writer yields this weak notice while its already armed
     /// owner wait is pending. Completion republishes in the original lane.
     pub(in crate::runtime) fn defer_prepared_work(

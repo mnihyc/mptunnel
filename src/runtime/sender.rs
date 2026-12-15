@@ -25,14 +25,13 @@ pub(in crate::runtime) use queue::{
 pub(in crate::runtime) use request::{
     ClientQueuedDispatch, RelayRecvProgressSend, RequestPreparedSource, RequestProductState,
     RequestSenderService, SharedRequestProduct, WeakSharedRequestProduct,
-    claim_prepared_request_data, notify_request_peers_if_targeted,
+    claim_prepared_request_data,
 };
 #[cfg(not(test))]
 pub(in crate::runtime) use response::{
     PreparedResponseSource, ResponsePreparedCommitError, ResponsePreparedSourceCommit,
     ResponseProductState, ServerResponseSenderService, SharedResponseProduct,
-    WeakSharedResponseProduct, claim_prepared_response_data, notify_response_peers_if_targeted,
-    publish_prepared_response_work,
+    WeakSharedResponseProduct, claim_prepared_response_data, publish_prepared_response_work,
 };
 #[cfg(not(test))]
 pub(in crate::runtime) use work::{

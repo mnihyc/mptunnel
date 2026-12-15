@@ -4902,6 +4902,7 @@ async fn prepared_request_capacity_wait_keeps_retired_attachment_identity() {
         instance,
         commands.clone(),
         TrafficClass::Throughput,
+        &product.lock().prepared.peers,
     );
     commands
         .try_enqueue_admitted_frame(
@@ -6217,3 +6218,6 @@ async fn request_steady_state_quiet_recovery_deduplicates_to_single_deferred_wat
     let claim2 = claim_prepared_request_data(&shared, &context, instances[2], ready2, &reg2);
     assert!(matches!(claim2, PreparedOriginalClaim::Empty));
 }
+
+#[path = "request/tests_sole_notice.rs"]
+mod sole_notice;

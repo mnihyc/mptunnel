@@ -17,8 +17,9 @@ use crate::runtime::path::authority::NativeCarrierSchedulingShapeSnapshot;
 use crate::runtime::path::commands::ReliablePathCommandSender;
 use crate::runtime::path::prepared::{
     BoundaryWakeScope, PreparedNativeCommitmentInputs, PreparedOriginalClaim,
-    PreparedOriginalRegistration, PreparedOriginalWait, VersionedNotify, await_any_notified,
-    await_any_watch, prepared_wait_with_native_commitment, prepared_wait_with_recovery_deadline,
+    PreparedOriginalPeers, PreparedOriginalRegistration, PreparedOriginalWait, VersionedNotify,
+    await_any_notified, await_any_watch, prepared_wait_with_native_commitment,
+    prepared_wait_with_recovery_deadline,
 };
 use crate::runtime::path::writer_boundary::ReliableWriterReadyGuard;
 use crate::runtime::sender::queue::ReliableRelayQueuedWorkKind;
@@ -48,7 +49,9 @@ pub(in crate::runtime) struct RequestPreparedSource {
     pub(in crate::runtime) last_claimed_at: Option<Instant>,
     pub(in crate::runtime) last_original_winner: Option<RelayPathInstance>,
     pub(in crate::runtime) recovery_watcher: Option<RelayPathInstance>,
-    pub(in crate::runtime) targeted_wake_pending: bool,
+    /// Every registration this source issues enrolls here, so a writer can
+    /// re-offer a sole notice to its siblings without this Product's lock.
+    pub(in crate::runtime) peers: Arc<PreparedOriginalPeers>,
 }
 
 impl RequestPreparedSource {
@@ -65,7 +68,7 @@ impl RequestPreparedSource {
             last_claimed_at: None,
             last_original_winner: None,
             recovery_watcher: None,
-            targeted_wake_pending: false,
+            peers: Arc::default(),
         }
     }
 }
@@ -438,37 +441,10 @@ fn other_active_request_recovery_watcher(
     })
 }
 
-fn flush_targeted_request_wake_to_peers(
-    state: &mut RequestProductState,
-    skip: Option<RelayPathInstance>,
-) {
-    if !state.prepared.targeted_wake_pending {
-        return;
-    }
-    state.prepared.targeted_wake_pending = false;
-    state.prepared.work_changed.notify_waiters();
-    for reg in &state.prepared.registrations {
-        if skip.is_none_or(|id| reg.request_instance() != Some(id)) {
-            reg.notify();
-        }
-    }
-}
-
-pub(in crate::runtime) fn notify_request_peers_if_targeted(
-    owner: &SharedRequestProduct,
-    deferred_writer: RelayPathInstance,
-) {
-    let Ok(mut state) = owner.arm_claim().try_lock() else {
-        return;
-    };
-    flush_targeted_request_wake_to_peers(&mut state, Some(deferred_writer));
-}
-
 fn record_source_error(state: &mut RequestProductState, error: RuntimeError) {
     state.prepared.pending_error = Some(error);
     state.prepared.claims_active = false;
     state.prepared.recovery_watcher = None;
-    state.prepared.targeted_wake_pending = false;
     state.prepared.work_changed.notify_waiters();
     state.prepared.actor_changed.notify_waiters();
 }
@@ -777,9 +753,14 @@ fn commit_current_original(
         Ok(_) => {
             state.prepared.last_claimed_at = Some(Instant::now());
             state.prepared.last_original_winner = Some(instance);
-            state.prepared.targeted_wake_pending = false;
             state.prepared.actor_changed.notify_waiters();
             let data_bytes = state.sender_queue.data_bytes();
+            if data_bytes == 0 {
+                // Nothing is queued any more for a sole notice to answer for.
+                for registration in &state.prepared.registrations {
+                    registration.discharge_sole_notice();
+                }
+            }
             let credit_exhausted =
                 state.send_stream.next_offset() == state.send_stream.peer_max_offset();
             if data_bytes > 0 || credit_exhausted || had_no_inflight_before {
@@ -885,7 +866,6 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             .is_ok()
     });
     if !ready.receipt().is_current() {
-        flush_targeted_request_wake_to_peers(&mut state, Some(instance));
         let wake = RequestWorkChangeSnapshot::capture(&state, context, instance);
         drop(state);
         return PreparedOriginalClaim::Blocked(wake.arm_or_ready(
@@ -961,7 +941,6 @@ pub(in crate::runtime) fn claim_prepared_request_data(
     };
     let mut commitment_waits = Vec::new();
     if state.prepared.request_lane != lane || !ready.receipt().is_current() {
-        flush_targeted_request_wake_to_peers(&mut state, Some(instance));
         wake.ensure_captured(&state, context, instance);
         drop(state);
         return PreparedOriginalClaim::Blocked(wake.arm_or_ready(
@@ -1173,7 +1152,6 @@ pub(in crate::runtime) fn claim_prepared_request_data(
         };
     };
     if !original_prepared || !source_matches(&mut state, &frame, lane, quantum) {
-        flush_targeted_request_wake_to_peers(&mut state, Some(instance));
         wake.ensure_captured(&state, context, instance);
         drop(state);
         return PreparedOriginalClaim::Blocked(wake.arm_or_ready(
@@ -1196,7 +1174,6 @@ pub(in crate::runtime) fn claim_prepared_request_data(
         &mut commitment_waits,
         true,
     ) else {
-        flush_targeted_request_wake_to_peers(&mut state, Some(instance));
         wake.ensure_captured(&state, context, instance);
         drop(state);
         return PreparedOriginalClaim::Blocked(wake.arm_or_ready(
@@ -1210,7 +1187,6 @@ pub(in crate::runtime) fn claim_prepared_request_data(
         ));
     };
     if plan.target().1 != instance {
-        state.prepared.targeted_wake_pending = false;
         let winner = plan.target().1;
         let selected = state
             .prepared
@@ -1226,9 +1202,8 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             RequestTcpServiceWakeScope::Pair(instance, winner),
         );
         drop(state);
-        if let Some(selected) = selected {
-            selected.notify();
-        }
+        // The selected writer inherits a sole notice's responsibility.
+        registration.notify_selected(selected.as_ref());
         return PreparedOriginalClaim::Blocked(wake.arm_or_ready(
             context,
             instance,
@@ -1240,7 +1215,6 @@ pub(in crate::runtime) fn claim_prepared_request_data(
         ));
     }
     let Some(commands) = selected_commands(&state, instance) else {
-        flush_targeted_request_wake_to_peers(&mut state, Some(instance));
         wake.ensure_captured(&state, context, instance);
         drop(state);
         return PreparedOriginalClaim::Blocked(wake.arm_or_ready(
@@ -1256,7 +1230,6 @@ pub(in crate::runtime) fn claim_prepared_request_data(
     if plan.product_only_commit(&commands) {
         return commit_current_original(&mut state, context, instance, lane, &plan, &frame, ready)
             .unwrap_or_else(|| {
-                flush_targeted_request_wake_to_peers(&mut state, Some(instance));
                 wake.ensure_captured(&state, context, instance);
                 drop(state);
                 PreparedOriginalClaim::Blocked(wake.arm_or_ready(

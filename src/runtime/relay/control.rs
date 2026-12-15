@@ -205,7 +205,6 @@ pub(in crate::runtime) fn publish_prepared_request_work(
     if !prepared.claims_active {
         prepared.last_original_winner = None;
         prepared.recovery_watcher = None;
-        prepared.targeted_wake_pending = false;
         if !prepared.registrations.is_empty() {
             prepared.registrations.clear();
             prepared.published_membership = None;
@@ -252,6 +251,7 @@ pub(in crate::runtime) fn publish_prepared_request_work(
                     path.instance(),
                     output.commands().clone(),
                     request_lane,
+                    &prepared.peers,
                 ));
             registrations_changed = true;
         }
@@ -297,9 +297,9 @@ pub(in crate::runtime) fn publish_prepared_request_work(
             None
         };
         if let Some(registration) = targeted {
-            let registration = registration.clone();
-            prepared.targeted_wake_pending = true;
-            registration.notify();
+            // Only this writer is told. Its notice answers for the queued
+            // source until it claims or re-offers to every sibling.
+            registration.notify_sole();
         } else if prepared.claims_active
             && request_lane == TrafficClass::Throughput
             && !policy_changed
@@ -314,7 +314,6 @@ pub(in crate::runtime) fn publish_prepared_request_work(
             // Quiet steady-state ACK/MAX_DATA update with no fresh data and no
             // ACK gap: wake only the active recovery watcher (or a single ready
             // candidate) instead of waking all N idle client writers.
-            prepared.targeted_wake_pending = false;
             prepared.work_changed.notify_waiters();
             let single = prepared
                 .recovery_watcher
@@ -345,7 +344,6 @@ pub(in crate::runtime) fn publish_prepared_request_work(
                 }
             }
         } else {
-            prepared.targeted_wake_pending = false;
             prepared.work_changed.notify_waiters();
             // Recovery also needs a notice on a newly attached writer after the
             // source becomes quiet; the existing registration coalesces notices.

@@ -603,6 +603,207 @@ async fn prepared_response_cancelled_source_notice_does_not_own_the_carrier() {
     drop((path_stream, _accepted, registry));
 }
 
+fn carrier(fixture: &mut PreparedResponseFixture, a: bool) -> &mut ProtectedCarrier {
+    if a { &mut fixture.a } else { &mut fixture.b }
+}
+
+fn publish_ready(carrier: &mut ProtectedCarrier) {
+    let instance = carrier.0.path_registration.path_instance_id();
+    carrier
+        .0
+        .commands_rx
+        .writer_ready_boundary(instance)
+        .expect("active carrier publishes its idle writer");
+}
+
+/// Runs every notice already queued on this carrier through its real writer.
+async fn run_queued_notices(carrier: &mut ProtectedCarrier) -> usize {
+    let mut handled = 0;
+    while let Some(command) = try_recv_reliable_path_command(&mut carrier.0.commands_rx) {
+        assert!(matches!(&command, ReliablePathCommand::PreparedOriginal(_)));
+        assert!(matches!(
+            carrier
+                .0
+                .drain_commands(command)
+                .await
+                .expect("run actual protected writer"),
+            ServerTcpSessionDisposition::Continue
+        ));
+        handled += 1;
+        assert!(
+            handled <= 8,
+            "a source notice must not keep re-queueing itself"
+        );
+    }
+    handled
+}
+
+/// The publication wakes one writer. Unrelated work takes that writer's
+/// physical turn, and when it reaches the notice its native admission refuses
+/// a hand-off while the publisher still owns Product. The real writer must
+/// hand the source to its ready sibling without the Product lock and without
+/// a later event.
+#[tokio::test]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "the held Product guard is the contended producer under test"
+)]
+async fn prepared_response_sole_notice_refused_under_product_contention_reaches_ready_sibling() {
+    use crate::runtime::path::prepared::sole_reoffers_on_this_thread;
+    let mut fixture = PreparedResponseFixture::new().await;
+    // Two Regular carriers: either may carry an Original while the other is
+    // occupied, so the scheduler's preference cannot hide a stranded source.
+    fixture.registry.path_port().record_peer_path_usage(
+        &fixture.a.0.path_registration,
+        2,
+        PathUsage::Available,
+    );
+    fixture.attach_b();
+    let quantum = fixture.quantum;
+    let stream_id = fixture.path_stream.stream_id;
+    publish_ready(&mut fixture.a);
+    publish_ready(&mut fixture.b);
+
+    // Steady state: one carrier won a quantum through its real writer, the
+    // peer acknowledged it, and every older notice has drained.
+    let first = Bytes::from(vec![0x51; quantum]);
+    fixture.publish(first.clone());
+    for _ in 0..2 {
+        run_queued_notices(&mut fixture.a).await;
+        run_queued_notices(&mut fixture.b).await;
+    }
+    fixture.assert_source(quantum, quantum, 0);
+    let a_won = fixture.original_bytes(PathId(0)) > 0;
+    assert_eq!(
+        receive_product_frame(carrier(&mut fixture, a_won)).await,
+        Frame::StreamData {
+            stream_id,
+            offset: 0,
+            payload: first,
+        }
+    );
+    fixture.acknowledge(quantum as u64).await;
+    for _ in 0..2 {
+        run_queued_notices(&mut fixture.a).await;
+        run_queued_notices(&mut fixture.b).await;
+    }
+    fixture.assert_source(quantum, quantum, quantum);
+    publish_ready(&mut fixture.a);
+    publish_ready(&mut fixture.b);
+
+    // The next small quantum wakes exactly one writer.
+    let second = Bytes::from(vec![0x62; quantum]);
+    fixture.publish(second.clone());
+    let nominated: Vec<_> = fixture
+        .owner
+        .lock()
+        .prepared
+        .registrations
+        .iter()
+        .filter(|registration| registration.sole_notice_pending())
+        .cloned()
+        .collect();
+    assert_eq!(nominated.len(), 1, "a small quantum is a targeted wake");
+    let nominee = nominated.into_iter().next().unwrap();
+    let nominee_is_a = nominee.response_instance().unwrap().path_instance_id
+        == fixture.a.0.path_registration.path_instance_id();
+    assert!(
+        try_recv_reliable_path_command(&mut carrier(&mut fixture, !nominee_is_a).0.commands_rx)
+            .is_none(),
+        "the sibling is not woken by the publication"
+    );
+
+    // Unrelated control work takes the nominated writer's physical turn: its
+    // real writer serves that ahead of the queued source notice.
+    let ping = Frame::Ping { nonce: 324 };
+    carrier(&mut fixture, nominee_is_a)
+        .2
+        .try_enqueue_admitted_frame(ping.clone(), TrafficClass::Control)
+        .unwrap();
+    let unrelated =
+        try_recv_reliable_path_command(&mut carrier(&mut fixture, nominee_is_a).0.commands_rx)
+            .expect("control work precedes the source notice");
+    assert!(matches!(&unrelated, ReliablePathCommand::SendFrame(frame) if frame == &ping));
+    carrier(&mut fixture, nominee_is_a)
+        .0
+        .drain_commands(unrelated)
+        .await
+        .expect("run actual protected writer");
+    assert_eq!(
+        receive_product_frame(carrier(&mut fixture, nominee_is_a)).await,
+        ping
+    );
+    assert!(
+        nominee.sole_notice_pending(),
+        "the queued notice still answers for the source"
+    );
+
+    // By the time the writer reaches the notice, native admission refuses.
+    carrier(&mut fixture, nominee_is_a)
+        .0
+        .writer
+        .set_original_handoff_permission_for_test(false);
+    let command =
+        try_recv_reliable_path_command(&mut carrier(&mut fixture, nominee_is_a).0.commands_rx)
+            .expect("the nominated writer holds the only notice");
+    assert!(matches!(&command, ReliablePathCommand::PreparedOriginal(_)));
+    // Observations are taken under the producer's lock and asserted after it.
+    let owner = fixture.owner.clone();
+    let producer = owner.lock();
+    let reoffers = sole_reoffers_on_this_thread();
+    let refused = carrier(&mut fixture, nominee_is_a)
+        .0
+        .drain_commands(command)
+        .await;
+    let reoffered = sole_reoffers_on_this_thread() - reoffers;
+    let queued_bytes = producer.sender.data_bytes();
+    let offered =
+        try_recv_reliable_path_command(&mut carrier(&mut fixture, !nominee_is_a).0.commands_rx);
+    let duplicate =
+        try_recv_reliable_path_command(&mut carrier(&mut fixture, !nominee_is_a).0.commands_rx);
+    drop(producer);
+    assert!(matches!(
+        refused.expect("run actual protected writer"),
+        ServerTcpSessionDisposition::Continue
+    ));
+    assert_eq!(reoffered, 1);
+    assert!(!nominee.sole_notice_pending());
+    assert_eq!(queued_bytes, quantum);
+    // The sibling was told while Product was still held: nothing is owed at
+    // unlock, so no unlock can lose it.
+    let offered = offered.expect("the ready sibling is told of the queued source");
+    assert!(matches!(&offered, ReliablePathCommand::PreparedOriginal(_)));
+    assert!(duplicate.is_none(), "exactly one notice per sibling");
+
+    // Quiet source: no further publication. The sibling's real writer claims
+    // and writes the whole quantum.
+    assert!(matches!(
+        carrier(&mut fixture, !nominee_is_a)
+            .0
+            .drain_commands(offered)
+            .await
+            .expect("run actual protected writer"),
+        ServerTcpSessionDisposition::Continue
+    ));
+    assert_eq!(
+        receive_product_frame(carrier(&mut fixture, !nominee_is_a)).await,
+        Frame::StreamData {
+            stream_id,
+            offset: quantum as u64,
+            payload: second,
+        }
+    );
+    fixture.assert_source(2 * quantum, 2 * quantum, quantum);
+
+    // Bounded: the refused notice stays parked on its own writer's boundary,
+    // the sibling's successor notice settles, and nothing polls.
+    run_queued_notices(&mut fixture.a).await;
+    run_queued_notices(&mut fixture.b).await;
+    assert!(try_recv_reliable_path_command(&mut fixture.a.0.commands_rx).is_none());
+    assert!(try_recv_reliable_path_command(&mut fixture.b.0.commands_rx).is_none());
+    assert_eq!(sole_reoffers_on_this_thread(), reoffers + 1);
+}
+
 async fn receive_product_frame(carrier: &mut ProtectedCarrier) -> Frame {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {

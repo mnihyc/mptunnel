@@ -11,8 +11,9 @@ use crate::protocol::{Frame, UnderlayProtocol};
 use crate::runtime::RuntimeError;
 use crate::runtime::path::prepared::{
     BoundaryWakeScope, PreparedNativeCommitmentInputs, PreparedOriginalClaim,
-    PreparedOriginalRegistration, PreparedOriginalWait, VersionedNotify, await_any_notified,
-    await_any_watch, prepared_wait_with_native_commitment, prepared_wait_with_recovery_deadline,
+    PreparedOriginalPeers, PreparedOriginalRegistration, PreparedOriginalWait, VersionedNotify,
+    await_any_notified, await_any_watch, prepared_wait_with_native_commitment,
+    prepared_wait_with_recovery_deadline,
 };
 use crate::runtime::path::writer_boundary::ReliableWriterReadyGuard;
 use crate::runtime::relay::io::AuthoritativeStreamAckSnapshot;
@@ -82,7 +83,9 @@ pub(in crate::runtime) struct PreparedResponseSource {
     pub(in crate::runtime) last_claimed_at: Option<Instant>,
     pub(super) last_original_winner: Option<ResponseAcquisitionOutputId>,
     pub(super) recovery_watcher: Option<ResponseAcquisitionOutputId>,
-    pub(super) targeted_wake_pending: bool,
+    /// Every registration this source issues enrolls here, so a writer can
+    /// re-offer a sole notice to its siblings without this Product's lock.
+    pub(in crate::runtime) peers: Arc<PreparedOriginalPeers>,
 }
 
 impl PreparedResponseSource {
@@ -106,7 +109,7 @@ impl PreparedResponseSource {
             last_claimed_at: None,
             last_original_winner: None,
             recovery_watcher: None,
-            targeted_wake_pending: false,
+            peers: Arc::default(),
         }
     }
 }
@@ -183,6 +186,7 @@ pub(in crate::runtime) fn publish_prepared_response_work(
                     output.identity,
                     output.commands.clone(),
                     lane,
+                    &state.prepared.peers,
                 ));
             membership_changed = true;
         }
@@ -194,8 +198,8 @@ pub(in crate::runtime) fn publish_prepared_response_work(
         // (preferring the last winner) without broadcast-waking all N-1 parked
         // writers via `work_changed`. Latency-sensitive streams always wake
         // all ready outputs immediately so they can never strand behind a busy
-        // carrier. If the targeted writer defers or cannot commit,
-        // `targeted_wake_pending` immediately broadcasts to all siblings.
+        // carrier. The targeted writer's notice answers for the source: it
+        // claims, or re-offers to every sibling without this Product's lock.
         let targeted = if lane == TrafficClass::Throughput
             && !policy_changed
             && !membership_changed
@@ -228,9 +232,7 @@ pub(in crate::runtime) fn publish_prepared_response_work(
             None
         };
         if let Some(registration) = targeted {
-            let registration = registration.clone();
-            state.prepared.targeted_wake_pending = true;
-            registration.notify();
+            registration.notify_sole();
         } else if lane == TrafficClass::Throughput
             && !policy_changed
             && !membership_changed
@@ -245,7 +247,6 @@ pub(in crate::runtime) fn publish_prepared_response_work(
             // candidate) instead of waking all N idle writers. If a real
             // recovery candidate targets a different path, its discovery path
             // immediately notifies that winner directly.
-            state.prepared.targeted_wake_pending = false;
             state.prepared.work_changed.notify_waiters();
             let single = state
                 .prepared
@@ -278,7 +279,6 @@ pub(in crate::runtime) fn publish_prepared_response_work(
                 }
             }
         } else {
-            state.prepared.targeted_wake_pending = false;
             state.prepared.work_changed.notify_waiters();
             // A newly attached writer must also discover retained recovery work
             // when the source has gone quiet. Notifications remain coalesced.
@@ -696,36 +696,9 @@ fn source_error(state: &mut ResponseProductState, error: RuntimeError) {
     state.prepared.pending_error = Some(error);
     state.prepared.claims_active = false;
     state.prepared.recovery_watcher = None;
-    state.prepared.targeted_wake_pending = false;
     state.prepared.work_changed.notify_waiters();
     state.prepared.actor_changed.notify_waiters();
     state.prepared.actor_urgent.notify_waiters();
-}
-
-fn flush_targeted_wake_to_peers(
-    state: &mut ResponseProductState,
-    skip: Option<ResponseAcquisitionOutputId>,
-) {
-    if !state.prepared.targeted_wake_pending {
-        return;
-    }
-    state.prepared.targeted_wake_pending = false;
-    state.prepared.work_changed.notify_waiters();
-    for reg in &state.prepared.registrations {
-        if skip.is_none_or(|id| reg.response_instance() != Some(id)) {
-            reg.notify();
-        }
-    }
-}
-
-pub(in crate::runtime) fn notify_response_peers_if_targeted(
-    owner: &SharedResponseProduct,
-    deferred_writer: ResponseAcquisitionOutputId,
-) {
-    let Ok(mut state) = owner.arm_claim().try_lock() else {
-        return;
-    };
-    flush_targeted_wake_to_peers(&mut state, Some(deferred_writer));
 }
 
 fn notify_after_original_commit(
@@ -733,9 +706,14 @@ fn notify_after_original_commit(
     committer: ResponseAcquisitionOutputId,
     had_no_uncovered_before: bool,
 ) {
-    state.prepared.targeted_wake_pending = false;
     state.prepared.actor_changed.notify_waiters();
     let data_bytes = state.sender.data_bytes();
+    if data_bytes == 0 {
+        // Nothing is queued any more for a sole notice to answer for.
+        for registration in &state.prepared.registrations {
+            registration.discharge_sole_notice();
+        }
+    }
     let credit_exhausted = state.send_stream.next_offset() == state.send_stream.peer_max_offset();
     if data_bytes > 0 || credit_exhausted {
         state.prepared.work_changed.notify_waiters();
@@ -947,7 +925,6 @@ fn claim_prepared_response_data_inner(
         (commitments, inputs, state)
     };
     if state.prepared.data_quantum_bytes != quantum || !ready.receipt().is_current() {
-        flush_targeted_wake_to_peers(&mut state, Some(identity));
         // A handover can invalidate Ready during Native capture. Recheck
         // changes between the initial proof and arming even on this exit.
         let deadline = refusal.map(|proof| {
@@ -1032,7 +1009,6 @@ fn claim_prepared_response_data_inner(
             .binding()
             .observe_prepared_original(&inputs, lane, offset)
         else {
-            flush_targeted_wake_to_peers(&mut state, Some(identity));
             wake.ensure_captured(&state, owner.binding(), identity, &outputs);
             drop(state);
             return PreparedOriginalClaim::Blocked(wake.into_wait(
@@ -1413,7 +1389,6 @@ fn claim_prepared_response_data_inner(
         frontier(&state),
         &original_ready,
     ) else {
-        flush_targeted_wake_to_peers(&mut state, Some(identity));
         wake.ensure_captured(&state, owner.binding(), identity, &outputs);
         drop(state);
         return PreparedOriginalClaim::Blocked(wake.into_wait(
@@ -1429,7 +1404,6 @@ fn claim_prepared_response_data_inner(
     };
     let selected_identity = ResponseAcquisitionOutputId::from(&selection.target);
     if selected_identity != identity {
-        state.prepared.targeted_wake_pending = false;
         let selected = state
             .prepared
             .registrations
@@ -1438,9 +1412,8 @@ fn claim_prepared_response_data_inner(
             .cloned();
         wake.ensure_captured(&state, owner.binding(), identity, &outputs);
         drop(state);
-        if let Some(selected) = selected {
-            selected.notify();
-        }
+        // The selected writer inherits a sole notice's responsibility.
+        registration.notify_selected(selected.as_ref());
         return PreparedOriginalClaim::Blocked(wake.into_wait(
             owner.binding(),
             &outputs,
@@ -1544,7 +1517,6 @@ fn claim_prepared_response_data_inner(
                 }
             }
             Err(ResponsePreparedCommitError::Blocked) => {
-                flush_targeted_wake_to_peers(&mut state, Some(identity));
                 wake.ensure_captured(&state, owner.binding(), identity, &outputs);
                 drop(state);
                 PreparedOriginalClaim::Blocked(wake.into_wait(

@@ -1119,26 +1119,28 @@ impl ServerTcpPathSession {
                         break;
                     }
                     let already_verified = std::mem::replace(&mut handoff_verified, false);
-                    if !already_verified
+                    let work = if !already_verified
                         && (!self.evidence.peer_service.allows_handoff()
                             || !self.writer.allows_original_handoff()?)
                     {
-                        // Withdraw before arming so our own invalidation does
-                        // not immediately wake this otherwise blocked notice.
-                        self.commands_rx.withdraw_writer_ready();
-                        let Some(wait) = work.writer_change_wait() else {
+                        // Parking returns a sole notice's source to the sibling
+                        // writers; the fresh check runs after the wait is armed.
+                        let peer_service = &self.evidence.peer_service;
+                        let writer = &self.writer;
+                        let Some(work) =
+                            self.commands_rx.park_refused_prepared_work(work, || {
+                                Ok::<_, RuntimeError>(
+                                    !peer_service.allows_handoff()
+                                        || !writer.allows_original_handoff()?,
+                                )
+                            })?
+                        else {
                             break;
                         };
-                        // Arm before the fresh check: a recovered socket must
-                        // not be stranded waiting for an already-passed wake.
-                        if !self.evidence.peer_service.allows_handoff()
-                            || !self.writer.allows_original_handoff()?
-                        {
-                            work.notify_peers_on_writer_defer();
-                            self.commands_rx.defer_prepared_work(work, wait);
-                            break;
-                        }
-                    }
+                        work
+                    } else {
+                        work
+                    };
                     let Some(ready) = self.commands_rx.writer_ready_boundary(instance) else {
                         break;
                     };

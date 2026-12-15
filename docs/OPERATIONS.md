@@ -1369,15 +1369,47 @@ same batch and write cursor until completion, without granting its storage twice
 ### Process memory allocator
 
 The static Linux release binaries (`*-unknown-linux-musl`) use mimalloc instead
-of the musl allocator, which maps and unmaps pages around every relay read and
-roughly doubles CPU per transferred byte on bulk paths. They also opt the
-process out of transparent huge pages at start: with the host policy set to
-`always`, sparse allocator reservations otherwise fault in 2 MiB pages and stall
-the first second of a transfer. Expect a peak resident set some tens of MiB
-above the musl allocator's at multi-gigabit rates. A memory-constrained host
-can trade CPU back for memory with the allocator's own environment setting
-`MIMALLOC_PURGE_DELAY=0` (return freed pages immediately; the default is one
-second). Other targets keep their platform allocator.
+of the musl allocator and opt the process out of transparent huge pages at
+start. Both changes are confined to that target: glibc, Android, macOS and
+Windows builds keep their platform allocator and huge-page behaviour, and none
+of the figures below transfer to them.
+
+The musl allocator maps and unmaps pages around relay buffers (in a traced
+bulk transfer the server made about 7,100 `mmap`/`munmap` calls against about
+2,400 socket reads), which costs CPU only when an endpoint is CPU-bound. The
+huge-page opt-out exists because, with the host policy set to `always`,
+mimalloc's sparse reservations fault in 2 MiB pages and stalled the start of a
+transfer (a longest delivery gap of 382 ms in the first second, against 104 ms
+with the musl allocator).
+
+Measured on loopback with one logical CPU per endpoint, against the same
+source built with the musl allocator:
+
+| Workload | Throughput | CPU per GiB | Peak resident memory per process |
+|---|---|---|---|
+| CPU-bound bulk over TCP (Noise or TLS) | +50% to +60% | about one third lower | server +20 to +40 MiB, client unchanged |
+| CPU-bound bulk over QUIC | +110% to +125% | more than half lower | +50 to +95 MiB |
+| Link-limited transfer (300 to 500 Mbit/s) | unchanged | 6% to 9% lower | server +20 to +35 MiB |
+| 64 flows sharing a 120 Mbit/s offer | unchanged | 4% lower | not separated |
+
+The benefit is therefore a CPU and peak-rate benefit for endpoints that
+saturate a core. Do not expect a latency improvement: in the 64-flow
+comparison the interactive echo p95 was 97 ms before and 132 ms after.
+
+Memory sizing. Plan for up to about 100 MiB more resident memory per process
+than the musl allocator needed at the same load (the largest observed
+difference was a single-flow QUIC client peaking at 118 to 131 MiB instead of
+35 MiB), and about 30 MiB more after the traffic stops (a server measured 35 seconds after its
+last transfer held 52 MiB instead of 24 MiB). The memory is retained free
+pages, returned to the kernel after the allocator's purge delay (one second by
+default), not growth with uptime.
+
+Where that memory is not available, set the allocator's own environment
+variable `MIMALLOC_PURGE_DELAY=0` (return freed pages immediately). In the same
+measured session this kept the server's high-water mark within 10 MiB of the
+musl allocator (112 MiB against 104 MiB, default 159 MiB) and its idle
+footprint at 37 MiB, and kept about half of the CPU saving (7.8 CPU-seconds
+per GiB, against 5.3 with the default and 10.4 with the musl allocator).
 
 ## Traffic and failover expectations
 

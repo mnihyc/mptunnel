@@ -302,8 +302,14 @@ impl ResponseStreamBinding {
         acknowledged
     }
 
+    /// Publication deadline of the pending probe, if one exists.
+    ///
+    /// The value is returned without comparing it with a clock, so a deadline
+    /// that passed after the relay's last probe visit still arms a timer that
+    /// fires at once. A stale output contributes no deadline: every
+    /// transition that writes `Stale` dates it no later than its own clock
+    /// reading, so the output is already probe-eligible.
     pub(in crate::runtime) fn response_requalification_deadline(&self) -> Option<Instant> {
-        let now = Instant::now();
         self.outputs
             .lock()
             .expect("server reliable stream binding lock")
@@ -311,7 +317,6 @@ impl ResponseStreamBinding {
             .iter()
             .filter_map(|entry| match entry.qualification {
                 StreamPathQualification::Requalifying { retry_at, .. } => Some(retry_at),
-                StreamPathQualification::Stale { retry_at } if retry_at > now => Some(retry_at),
                 _ => None,
             })
             .min()
@@ -1519,121 +1524,447 @@ mod tests {
         );
     }
 
-    #[test]
-    fn failed_bulk_trial_transitions_to_stale_with_backoff_only_with_qualified_regular_peer() {
-        let stream_id = StreamId(799);
-        let limits = MuxLimits::default();
-        let floor = crate::model::capacity::reliable_path_startup_sample_limit_bytes(limits);
-        let chunk = crate::model::capacity::reliable_relay_buffer_len(limits);
-        let healthy = key(UnderlayProtocol::Tcp, 0);
-        let impaired = key(UnderlayProtocol::Udp, 1);
-        let (healthy_commands, _healthy_rx) = reliable_path_command_channels(16);
-        let (impaired_commands, _impaired_rx) = reliable_path_command_channels(16);
-        let binding = ResponseStreamBinding::new(
-            SessionId(799),
-            healthy.underlay,
-            healthy.path_id,
-            healthy_commands,
-            TrafficClass::Throughput,
-        );
-        assert!(matches!(
-            binding.attach(
-                impaired.underlay,
-                impaired.path_id,
-                impaired_commands,
-                TrafficClass::Throughput,
-            ),
-            crate::runtime::stream::response::ResponseStreamAttachOutcome::Attached
-        ));
+    /// Lifecycle and qualification state of one attached response output.
+    struct OutputFacts {
+        identity: ServerReinjectionOutputIdentity,
+        path_instance_id: crate::model::path::CarrierPathInstanceId,
+        lifecycle: StreamPathQualification,
+        stale: bool,
+        qualified: bool,
+        ledger: crate::model::product_qualification::ProductQualificationInvariant,
+        original_data_in_flight_bytes: u64,
+    }
 
-        // 1. Before any regular peer is qualified, competing copies on impaired
-        //    must NOT mark it stale (sole-survivor / startup safety).
-        let mut offset = 0_u64;
-        while offset < floor {
-            let len = (floor - offset).min(chunk as u64) as usize;
-            let frame = Frame::StreamData {
+    fn output_facts(
+        binding: &ResponseStreamBinding,
+        key: crate::model::path::CarrierPathKey,
+    ) -> OutputFacts {
+        let outputs = binding.outputs.lock().expect("response outputs");
+        let entry = outputs
+            .entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .expect("attached response output");
+        OutputFacts {
+            identity: ServerReinjectionOutputIdentity {
+                key,
+                incarnation: entry.incarnation,
+            },
+            path_instance_id: entry.path_instance_id,
+            lifecycle: entry.qualification,
+            stale: entry.qualification.stale_for_original_data(),
+            qualified: entry.product_qualification.qualified(),
+            ledger: entry.product_qualification.invariant(),
+            original_data_in_flight_bytes: entry.original_data_in_flight_bytes,
+        }
+    }
+
+    /// Stream data covering `start..end` in quanta of at most 64 KiB.
+    fn data_quanta(stream_id: StreamId, start: u64, end: u64) -> impl Iterator<Item = Frame> {
+        const QUANTUM_BYTES: u64 = 65_536;
+        (start..end)
+            .step_by(QUANTUM_BYTES as usize)
+            .map(move |offset| Frame::StreamData {
                 stream_id,
                 offset,
-                payload: Bytes::from(vec![0x11; len]),
-            };
-            binding.record_original_flight(impaired, &frame);
-            binding.record_reinjected_flight(healthy, &frame);
-            offset += len as u64;
-        }
-        assert!(
-            !binding
-                .outputs
-                .lock()
-                .expect("outputs")
-                .entries
-                .iter()
-                .find(|e| e.key == impaired)
-                .unwrap()
-                .qualification
-                .stale_for_original_data(),
-            "without a qualified regular peer, failed trials must remain eligible"
-        );
+                payload: Bytes::from(vec![0x39; (end - offset).min(QUANTUM_BYTES) as usize]),
+            })
+    }
 
-        // 2. Now qualify `healthy` through exact Data ACKs.
-        let mut healthy_offset = floor;
-        let healthy_end = floor * 2;
-        while healthy_offset < healthy_end {
-            let len = (healthy_end - healthy_offset).min(chunk as u64) as usize;
-            let frame = Frame::StreamData {
-                stream_id,
-                offset: healthy_offset,
-                payload: Bytes::from(vec![0x22; len]),
-            };
-            binding.record_original_flight(healthy, &frame);
-            healthy_offset += len as u64;
+    fn next_requalification_probe(
+        receivers: &mut crate::runtime::path::commands::ReliablePathCommandReceivers,
+    ) -> Option<StreamRequalificationProbe> {
+        match try_recv_reliable_path_command(receivers)? {
+            ReliablePathCommand::SendFrame(Frame::StreamRequalifyData {
+                probe_id,
+                offset,
+                payload,
+                ..
+            }) => Some(StreamRequalificationProbe {
+                id: probe_id,
+                offset,
+                payload_bytes: payload.len() as u32,
+            }),
+            _ => None,
         }
+    }
+
+    #[test]
+    fn response_competing_copies_never_withdraw_or_credit_the_original_owner() {
+        let floor =
+            crate::model::capacity::reliable_path_startup_sample_limit_bytes(MuxLimits::default());
+        assert_eq!(floor, 262_144);
+        // The withdrawn failed-trial rule changed its answer at `V = F / 2`.
+        // The amount of unique feedback applied before the copies must not
+        // matter any more, on either side of that boundary.
+        for verified in [0_u64, 65_536, 131_071, 131_072, 196_608, 262_144] {
+            let stream_id = StreamId(4242);
+            let owner = key(UnderlayProtocol::Tcp, 0);
+            let peer = key(UnderlayProtocol::Tcp, 1);
+            let (owner_commands, _owner_receivers) = reliable_path_command_channels(32);
+            let (peer_commands, _peer_receivers) = reliable_path_command_channels(32);
+            let binding = ResponseStreamBinding::new(
+                SessionId(4242),
+                owner.underlay,
+                owner.path_id,
+                owner_commands,
+                TrafficClass::Throughput,
+            );
+            binding.attach(
+                peer.underlay,
+                peer.path_id,
+                peer_commands,
+                TrafficClass::Throughput,
+            );
+            // The peer delivers its own floor first, so the owner has a
+            // qualified regular peer throughout.
+            for frame in data_quanta(stream_id, 0, floor) {
+                binding.record_original_flight(peer, &frame);
+            }
+            binding.release_normalized_acked_ranges(&[OffsetRange {
+                start: 0,
+                end: floor,
+            }]);
+            assert!(output_facts(&binding, peer).qualified);
+
+            for frame in data_quanta(stream_id, floor, 2 * floor) {
+                binding.record_original_flight(owner, &frame);
+            }
+            let admitted = output_facts(&binding, owner);
+            assert_eq!(admitted.ledger.outstanding_tag_bytes, floor);
+            if verified > 0 {
+                binding.release_normalized_acked_ranges(&[OffsetRange {
+                    start: floor,
+                    end: floor + verified,
+                }]);
+            }
+            assert_eq!(
+                output_facts(&binding, owner).ledger.verified_bytes,
+                verified
+            );
+
+            // The peer accepts a competing copy of every byte the owner has
+            // not had acknowledged. No Data ACK is applied meanwhile.
+            for frame in data_quanta(stream_id, floor + verified, 2 * floor) {
+                binding.record_reinjected_flight(peer, &frame);
+            }
+            let copied = output_facts(&binding, owner);
+            assert!(
+                !copied.stale,
+                "V = {verified}: an accepted competing copy has no failure authority"
+            );
+            assert_eq!(copied.lifecycle, admitted.lifecycle);
+            assert_eq!(copied.ledger.epoch, admitted.ledger.epoch);
+            assert_eq!(
+                copied.ledger.authority,
+                ProductQualificationAuthority::Active
+            );
+            assert_eq!(
+                copied.ledger.verified_bytes, verified,
+                "V = {verified}: an accepted competing copy is not delivery evidence"
+            );
+            assert_eq!(
+                copied.ledger.outstanding_tag_bytes, 0,
+                "V = {verified}: each copy released the tag weight it overlapped"
+            );
+            assert_eq!(copied.original_data_in_flight_bytes, floor - verified);
+            assert_eq!(binding.response_requalification_deadline(), None);
+            assert!(!output_facts(&binding, peer).stale);
+
+            // The receiver then acknowledges the whole range. It cannot say
+            // which copy arrived, so the owner gains no evidence and still
+            // loses none.
+            binding.release_normalized_acked_ranges(&[OffsetRange {
+                start: floor,
+                end: 2 * floor,
+            }]);
+            let acked = output_facts(&binding, owner);
+            assert!(!acked.stale, "V = {verified}: the owner's own ACK");
+            assert_eq!(acked.original_data_in_flight_bytes, 0);
+            assert_eq!(
+                acked.ledger.verified_bytes, verified,
+                "V = {verified}: ambiguous delivery never raises V"
+            );
+            assert_eq!(acked.ledger.epoch, admitted.ledger.epoch);
+            assert_eq!(acked.qualified, verified == floor);
+            assert_eq!(binding.response_requalification_deadline(), None);
+
+            // Later unique delivery completes the same generation.
+            for frame in data_quanta(stream_id, 2 * floor, 3 * floor) {
+                binding.record_original_flight(owner, &frame);
+            }
+            binding.release_normalized_acked_ranges(&[OffsetRange {
+                start: 2 * floor,
+                end: 3 * floor,
+            }]);
+            let finished = output_facts(&binding, owner);
+            assert!(finished.qualified, "V = {verified}");
+            assert_eq!(finished.ledger.verified_bytes, floor);
+            assert_eq!(finished.ledger.epoch, admitted.ledger.epoch);
+            assert!(!finished.stale);
+            assert_eq!(binding.response_requalification_deadline(), None);
+        }
+    }
+
+    #[test]
+    fn response_lost_original_goes_stale_without_a_timer_and_returns_through_the_probe() {
+        let floor =
+            crate::model::capacity::reliable_path_startup_sample_limit_bytes(MuxLimits::default());
+        let stream_id = StreamId(4243);
+        let owner = key(UnderlayProtocol::Tcp, 0);
+        let peer = key(UnderlayProtocol::Udp, 1);
+        let (owner_commands, mut owner_receivers) = reliable_path_command_channels(8);
+        let (peer_commands, _peer_receivers) = reliable_path_command_channels(8);
+        let binding = ResponseStreamBinding::new(
+            SessionId(4243),
+            owner.underlay,
+            owner.path_id,
+            owner_commands,
+            TrafficClass::Throughput,
+        );
+        binding.attach(
+            peer.underlay,
+            peer.path_id,
+            peer_commands,
+            TrafficClass::Throughput,
+        );
+        let mut send_stream = ReliableSendStream::new(stream_id, MuxLimits::default());
+        let lost = send_stream
+            .send_data(Bytes::from(vec![0x51; 4096]))
+            .expect("owner data");
+        let delivered = send_stream
+            .send_data(Bytes::from(vec![0x52; 4096]))
+            .expect("peer data");
+        binding.record_original_flight(owner, &lost);
+        binding.record_original_flight(peer, &delivered);
+        // The peer's range is acknowledged and the owner's lower range is not.
         binding.release_normalized_acked_ranges(&[OffsetRange {
-            start: floor,
-            end: healthy_end,
+            start: 4096,
+            end: 8192,
         }]);
+        let before = output_facts(&binding, owner);
+        assert!(!before.stale);
+
+        // The relay withdraws the owner when its placement-persistence clock
+        // expires while a structural alternative exists.
+        assert!(binding.mark_output_stale(before.identity, TrafficClass::Throughput));
+        let stale = output_facts(&binding, owner);
+        assert!(stale.stale);
+        assert!(binding.output_is_stale(before.identity));
+        assert_eq!(
+            stale.ledger.authority,
+            ProductQualificationAuthority::Revoked
+        );
+        assert_ne!(stale.ledger.epoch, before.ledger.epoch);
+        assert_eq!(
+            binding.response_requalification_deadline(),
+            None,
+            "a stale output is probe-eligible at once and owns no timer"
+        );
         assert!(
-            binding
-                .outputs
-                .lock()
-                .expect("outputs")
-                .entries
-                .iter()
-                .find(|e| e.key == healthy)
-                .unwrap()
-                .product_qualification
-                .qualified()
+            !binding.mark_output_stale(
+                output_facts(&binding, peer).identity,
+                TrafficClass::Throughput
+            ),
+            "the last non-stale output is never withdrawn"
         );
 
-        // 3. Release impaired's earlier ambiguous flights so trial_failed is evaluated
-        //    with `healthy` now qualified -> `impaired` transitions to Stale with future retry_at.
-        let before = Instant::now();
+        // The first visit publishes one data-bearing probe on the stale
+        // output. Only that pending probe owns a deadline.
+        assert!(matches!(
+            binding.try_enqueue_response_requalification_probe(
+                &send_stream,
+                TrafficClass::Throughput,
+                4096,
+            ),
+            Ok(attempt) if attempt.published_payload_bytes() == Some(4096)
+        ));
+        let probe = next_requalification_probe(&mut owner_receivers)
+            .expect("the stale output receives the probe");
+        assert!(binding.response_requalification_deadline().is_some());
+        assert!(
+            output_facts(&binding, owner).stale,
+            "a pending probe is not qualification"
+        );
+
+        let peer_path_instance_id = output_facts(&binding, peer).path_instance_id;
+        assert!(binding.acknowledge_response_requalification_probe(
+            peer,
+            peer_path_instance_id,
+            probe
+        ));
+        let acquiring = output_facts(&binding, owner);
+        assert!(!acquiring.stale);
+        assert!(acquiring.lifecycle.acquiring());
+        assert_eq!(
+            acquiring.ledger.authority,
+            ProductQualificationAuthority::Active
+        );
+        assert_eq!(acquiring.ledger.epoch, stale.ledger.epoch);
+        assert_eq!(acquiring.ledger.verified_bytes, 0);
+        assert!(!acquiring.qualified);
+        assert_eq!(binding.response_requalification_deadline(), None);
+
+        // A Data ACK for the pre-stale flight releases its debt, but the
+        // flight belongs to the revoked epoch and proves nothing.
         binding.release_normalized_acked_ranges(&[OffsetRange {
             start: 0,
-            end: floor,
+            end: 4096,
         }]);
-        let (qual, failed_count, authority) = {
-            let outputs = binding.outputs.lock().expect("outputs");
-            let entry = outputs.entries.iter().find(|e| e.key == impaired).unwrap();
-            (
-                entry.qualification,
-                entry.consecutive_failed_trials,
-                entry.product_qualification.authority(),
-            )
-        };
-        assert_eq!(failed_count, 1);
-        assert_eq!(authority, ProductQualificationAuthority::Revoked);
-        match qual {
-            StreamPathQualification::Stale { retry_at } => {
-                assert!(
-                    retry_at > before,
-                    "failed trial must enter RTT-scaled cooldown instead of retrying at now"
-                );
-            }
-            other => panic!("expected Stale with backoff, got {other:?}"),
+        let after_old_ack = output_facts(&binding, owner);
+        assert!(after_old_ack.lifecycle.acquiring());
+        assert_eq!(after_old_ack.ledger.verified_bytes, 0);
+        assert_eq!(after_old_ack.original_data_in_flight_bytes, 0);
+
+        // Fresh unique delivery of F bytes under the new epoch qualifies it.
+        let fresh_start = send_stream.next_offset();
+        for frame in data_quanta(stream_id, fresh_start, fresh_start + floor) {
+            binding.record_original_flight(owner, &frame);
         }
-        assert!(
-            binding.response_requalification_deadline().is_some(),
-            "future Stale cooldown deadline must be exposed to wake the relay actor"
+        binding.release_normalized_acked_ranges(&[OffsetRange {
+            start: fresh_start,
+            end: fresh_start + floor,
+        }]);
+        let returned = output_facts(&binding, owner);
+        assert_eq!(returned.lifecycle, StreamPathQualification::Qualified);
+        assert!(returned.qualified);
+        assert_eq!(returned.ledger.verified_bytes, floor);
+        assert_eq!(returned.ledger.epoch, stale.ledger.epoch);
+        assert_eq!(binding.response_requalification_deadline(), None);
+    }
+
+    #[test]
+    fn response_sole_survivor_is_never_withdrawn() {
+        let sole = key(UnderlayProtocol::Udp, 0);
+        let (commands, _receivers) = reliable_path_command_channels(8);
+        let binding = ResponseStreamBinding::new(
+            SessionId(4244),
+            sole.underlay,
+            sole.path_id,
+            commands,
+            TrafficClass::Throughput,
         );
+        let before = output_facts(&binding, sole);
+
+        // One attached output: no other output could carry the data.
+        assert!(!binding.mark_output_stale(before.identity, TrafficClass::Throughput));
+        let unchanged = output_facts(&binding, sole);
+        assert!(!unchanged.stale);
+        assert_eq!(unchanged.ledger, before.ledger);
+        assert_eq!(binding.response_requalification_deadline(), None);
+
+        // Two outputs: once the other is stale, this one is the last
+        // non-stale output and keeps its placement.
+        let peer = key(UnderlayProtocol::Tcp, 1);
+        let (peer_commands, _peer_receivers) = reliable_path_command_channels(8);
+        binding.attach(
+            peer.underlay,
+            peer.path_id,
+            peer_commands,
+            TrafficClass::Throughput,
+        );
+        assert!(binding.mark_output_stale(
+            output_facts(&binding, peer).identity,
+            TrafficClass::Throughput
+        ));
+        assert!(!binding.mark_output_stale(before.identity, TrafficClass::Throughput));
+        let survivor = output_facts(&binding, sole);
+        assert!(!survivor.stale);
+        assert_eq!(survivor.ledger, before.ledger);
+    }
+
+    #[test]
+    fn response_successor_incarnation_inherits_no_qualification_staleness_or_probe() {
+        let floor =
+            crate::model::capacity::reliable_path_startup_sample_limit_bytes(MuxLimits::default());
+        let stream_id = StreamId(4245);
+        let reused = key(UnderlayProtocol::Tcp, 0);
+        let peer = key(UnderlayProtocol::Udp, 1);
+        let (old_commands, mut old_receivers) = reliable_path_command_channels(8);
+        let (peer_commands, _peer_receivers) = reliable_path_command_channels(8);
+        let binding = ResponseStreamBinding::new(
+            SessionId(4245),
+            reused.underlay,
+            reused.path_id,
+            old_commands,
+            TrafficClass::Throughput,
+        );
+        binding.attach(
+            peer.underlay,
+            peer.path_id,
+            peer_commands,
+            TrafficClass::Throughput,
+        );
+        let mut send_stream = ReliableSendStream::new(stream_id, MuxLimits::default());
+        let source = send_stream
+            .send_data(Bytes::from(vec![0x71; 4096]))
+            .expect("retained probe source");
+        binding.record_original_flight(peer, &source);
+
+        // The predecessor is stale with a probe pending when its carrier is
+        // replaced.
+        let predecessor = output_facts(&binding, reused);
+        assert!(binding.mark_output_stale(predecessor.identity, TrafficClass::Throughput));
+        assert!(matches!(
+            binding.try_enqueue_response_requalification_probe(
+                &send_stream,
+                TrafficClass::Throughput,
+                4096,
+            ),
+            Ok(attempt) if attempt.published_payload_bytes() == Some(4096)
+        ));
+        let probe = next_requalification_probe(&mut old_receivers)
+            .expect("the stale predecessor receives the probe");
+        assert!(binding.response_requalification_deadline().is_some());
+
+        binding.detach_path_instance(reused, predecessor.path_instance_id);
+        let (successor_commands, _successor_receivers) = reliable_path_command_channels(8);
+        binding.attach(
+            reused.underlay,
+            reused.path_id,
+            successor_commands,
+            TrafficClass::Throughput,
+        );
+        let successor = output_facts(&binding, reused);
+        assert_ne!(successor.identity, predecessor.identity);
+        assert_ne!(successor.path_instance_id, predecessor.path_instance_id);
+        assert!(
+            !successor.stale,
+            "staleness belongs to the exact incarnation"
+        );
+        assert!(!successor.qualified);
+        assert_eq!(
+            successor.ledger.authority,
+            ProductQualificationAuthority::Active
+        );
+        assert_eq!(successor.ledger.floor_bytes, None);
+        assert_eq!(successor.ledger.verified_bytes, 0);
+        assert_eq!(successor.ledger.outstanding_tag_bytes, 0);
+        assert_eq!(
+            binding.response_requalification_deadline(),
+            None,
+            "the predecessor's pending probe left with it"
+        );
+        let peer_path_instance_id = output_facts(&binding, peer).path_instance_id;
+        assert!(
+            !binding.acknowledge_response_requalification_probe(peer, peer_path_instance_id, probe),
+            "the predecessor's probe receipt names no live transaction"
+        );
+        assert!(!output_facts(&binding, reused).stale);
+
+        // The successor qualifies only on its own F bytes of unique delivery.
+        let start = send_stream.next_offset();
+        for frame in data_quanta(stream_id, start, start + floor) {
+            binding.record_original_flight(reused, &frame);
+        }
+        assert!(!output_facts(&binding, reused).qualified);
+        binding.release_normalized_acked_ranges(&[OffsetRange {
+            start,
+            end: start + floor,
+        }]);
+        let qualified = output_facts(&binding, reused);
+        assert!(qualified.qualified);
+        assert_eq!(qualified.ledger.verified_bytes, floor);
+        assert_eq!(binding.response_requalification_deadline(), None);
     }
 }

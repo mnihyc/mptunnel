@@ -47,7 +47,6 @@ pub(in crate::runtime::sender) fn response_target(
             stale_for_original_data: false,
             has_path_proof_evidence: true,
             product_assignment_qualified: true,
-            unproven_trial_restricted: false,
             has_bulk_rate_evidence: true,
         },
         product_admission_active: true,

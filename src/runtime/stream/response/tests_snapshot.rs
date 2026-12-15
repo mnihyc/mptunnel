@@ -62,7 +62,6 @@ fn output_entry(
         original_data_in_flight_bytes: 0,
         qualification: StreamPathQualification::Qualified,
         product_qualification: Default::default(),
-        consecutive_failed_trials: 0,
         bytes_in_flight: 0,
         product_rate_epoch: None,
         tcp_product_rate_evidence: None,

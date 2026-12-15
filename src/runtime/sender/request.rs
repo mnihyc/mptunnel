@@ -690,16 +690,6 @@ impl RequestSenderService {
         self.multipath.mark_path_stale(instance)
     }
 
-    pub(in crate::runtime) fn requalify_failed_trials(
-        &mut self,
-        context: &ClientPathContext,
-        remotes: &ReliableRelayRemoteSet,
-        lane: TrafficClass,
-    ) -> bool {
-        self.multipath
-            .requalify_failed_trials(context, remotes, lane, Instant::now())
-    }
-
     #[cfg(test)]
     pub(in crate::runtime) fn request_path_is_stale(&self, instance: RelayPathInstance) -> bool {
         self.multipath.path_is_stale(instance)
@@ -1805,8 +1795,6 @@ impl RequestSenderService {
             )
             .map_err(RequestFrameAdmissionError::into_runtime)?;
         command.commit();
-        self.multipath
-            .requalify_failed_trials(context, remotes, candidate.lane, Instant::now());
         self.optional_reinjection.record_reinjection(payload_bytes);
         self.record_decision(target.key, payload_bytes, &candidate.frame, candidate.cause);
         Ok(deadline.expect("accepted recovery owns its suppression deadline"))
@@ -2784,14 +2772,6 @@ impl RequestSenderService {
             };
             match publish_result {
                 Ok((payload_bytes, accepted_copy_deadline)) => {
-                    if cause.is_reinjection() {
-                        self.multipath.requalify_failed_trials(
-                            context,
-                            remotes,
-                            lane,
-                            Instant::now(),
-                        );
-                    }
                     return Ok((instance, payload_bytes, accepted_copy_deadline));
                 }
                 Err(

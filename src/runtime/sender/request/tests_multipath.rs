@@ -7923,65 +7923,638 @@ async fn tcp_owner_custody_never_holds_request_repair() {
     assert_eq!(hold(&f, now, 0), None, "nor does delivered TCP custody");
 }
 
-#[tokio::test]
-async fn request_failed_bulk_trial_transitions_to_stale_with_backoff_only_with_qualified_regular_peer()
- {
-    let mut f = PreparedCompletionFixture::new();
-    let limits = f.context.mux_limits;
-    let floor = crate::model::capacity::reliable_path_startup_sample_limit_bytes(limits);
-    let chunk = crate::model::capacity::reliable_relay_buffer_len(limits);
-    let stream_id = f.sender.multipath.stream_id;
-    let impaired = f.owner;
-    let healthy = f.target;
-
-    // 1. Before `healthy` is qualified, competing copies on `impaired` cannot stale it.
-    // Release the fixture's initial 4 KiB original on `impaired` via a competing copy too.
-    let initial_frame = Frame::StreamData {
-        stream_id,
-        offset: 0,
-        payload: Bytes::from(vec![0x5a; 4096]),
-    };
-    f.sender
-        .multipath
-        .record_reinjected_frame_for_test(healthy, &initial_frame);
-    let mut offset = 4096_u64;
-    while offset < floor {
-        let len = (floor - offset).min(chunk as u64) as usize;
-        let frame = Frame::StreamData {
-            stream_id,
-            offset,
-            payload: Bytes::from(vec![0x33; len]),
-        };
-        f.sender
-            .multipath
-            .record_original_frame_with_qualification(impaired, &frame, true, limits)
-            .expect("tag impaired original");
-        f.sender
-            .multipath
-            .record_reinjected_frame_for_test(healthy, &frame);
-        offset += len as u64;
-    }
-    assert!(
-        !f.sender
-            .requalify_failed_trials(&f.context, &f.remotes, TrafficClass::Throughput),
-        "must not stale impaired path before a qualified regular peer exists"
-    );
-    assert!(!f.sender.request_path_is_stale(impaired));
-
-    // 2. Qualify `healthy` via exact Data ACK.
+/// Qualification ledger of one exact request attachment.
+fn request_ledger(
+    f: &PreparedCompletionFixture,
+    instance: RelayPathInstance,
+) -> crate::model::product_qualification::ProductQualificationInvariant {
     f.sender
         .multipath
         .request
         .path_states
-        .qualify_product_assignment_for_test(healthy);
+        .get(instance)
+        .expect("request path state")
+        .product_qualification_invariant()
+}
+
+fn request_output_qualified(f: &PreparedCompletionFixture, instance: RelayPathInstance) -> bool {
+    f.sender
+        .multipath
+        .request
+        .path_states
+        .get(instance)
+        .is_some_and(|state| state.product_assignment_qualified())
+}
+
+/// Sends `bytes` of new stream data in quanta of at most 64 KiB and records
+/// each quantum as tagged OriginalData owned by `instance`.
+fn send_tagged_originals(
+    f: &mut PreparedCompletionFixture,
+    instance: RelayPathInstance,
+    bytes: u64,
+) -> OffsetRange {
+    let limits = f.context.mux_limits;
+    let start = f.send_stream.next_offset();
+    let end = start + bytes;
+    while f.send_stream.next_offset() < end {
+        let quantum = (end - f.send_stream.next_offset()).min(65_536) as usize;
+        let frame = f
+            .send_stream
+            .send_data(Bytes::from(vec![0x5a; quantum]))
+            .expect("stream credit covers the test data");
+        f.sender
+            .multipath
+            .record_original_frame_with_qualification(instance, &frame, true, limits)
+            .expect("OriginalData satisfies qualification admission");
+    }
+    OffsetRange { start, end }
+}
+
+/// Next requalification probe published to one carrier. Attachment proof
+/// refreshes that precede it are consumed.
+fn next_requalification_probe(
+    receivers: &mut crate::runtime::path::commands::ReliablePathCommandReceivers,
+) -> Option<StreamRequalificationProbe> {
+    loop {
+        let command = try_recv_reliable_path_command(receivers)?;
+        receivers.release_pending_command_bytes(reliable_path_command_pending_bytes(&command));
+        match command {
+            ReliablePathCommand::SendFrame(Frame::StreamRequalifyData {
+                probe_id,
+                offset,
+                payload,
+                ..
+            }) => {
+                return Some(StreamRequalificationProbe {
+                    id: probe_id,
+                    offset,
+                    payload_bytes: payload.len() as u32,
+                });
+            }
+            ReliablePathCommand::SendFrame(Frame::PathProofData { .. }) => {}
+            _ => return None,
+        }
+    }
+}
+
+#[tokio::test]
+async fn request_competing_copies_never_withdraw_or_credit_the_original_owner() {
+    // The withdrawn failed-trial rule changed its answer at `V = F / 2`. The
+    // amount of unique feedback applied before the copies must not matter any
+    // more, on either side of that boundary.
+    for verified in [0_u64, 65_536, 131_071, 131_072] {
+        let mut f = PreparedCompletionFixture::new();
+        let floor = reliable_path_startup_sample_limit_bytes(f.context.mux_limits);
+        assert_eq!(floor, 262_144);
+        let stream_id = f.sender.multipath.stream_id;
+        let owner = f.owner;
+        let alternate = f.target;
+        f.sender
+            .multipath
+            .request
+            .path_states
+            .qualify_product_assignment_for_test(alternate);
+
+        // The fixture's owner already holds 0..4096. Extend its
+        // unacknowledged originals to exactly the floor.
+        send_tagged_originals(&mut f, owner, floor - 4096);
+        let admitted = request_ledger(&f, owner);
+        assert_eq!(admitted.authority, ProductQualificationAuthority::Active);
+        assert_eq!(admitted.outstanding_tag_bytes, floor);
+        if verified > 0 {
+            f.ack(
+                None,
+                vec![OffsetRange {
+                    start: 0,
+                    end: verified,
+                }],
+            );
+        }
+        assert_eq!(request_ledger(&f, owner).verified_bytes, verified);
+
+        // The qualified alternate accepts a competing copy of every byte the
+        // owner has not had acknowledged. No Data ACK is applied meanwhile.
+        let mut cursor = verified;
+        while cursor < floor {
+            let bytes = (floor - cursor).min(65_536);
+            f.sender.multipath.record_reinjected_frame_for_test(
+                alternate,
+                &data_frame(stream_id, cursor, bytes as usize),
+            );
+            cursor += bytes;
+            assert!(
+                !f.sender.request_path_is_stale(owner),
+                "V = {verified}: an accepted competing copy has no failure authority"
+            );
+            assert_eq!(f.sender.requalification_deadline(), None);
+        }
+        let copied = request_ledger(&f, owner);
+        assert_eq!(copied.epoch, admitted.epoch);
+        assert_eq!(copied.authority, ProductQualificationAuthority::Active);
+        assert_eq!(
+            copied.verified_bytes, verified,
+            "V = {verified}: an accepted competing copy is not delivery evidence"
+        );
+        assert_eq!(
+            copied.outstanding_tag_bytes, 0,
+            "V = {verified}: each copy released the tag weight it overlapped"
+        );
+        assert!(!f.sender.request_path_is_stale(alternate));
+        assert!(f.ack.gaps().is_empty());
+
+        // A positive-only Data ACK then covers the whole floor with no gap.
+        // The receiver cannot say which copy arrived, so the owner gains no
+        // evidence and still loses none.
+        f.ack(
+            None,
+            vec![OffsetRange {
+                start: 0,
+                end: floor,
+            }],
+        );
+        assert!(f.ack.gaps().is_empty());
+        let acked = request_ledger(&f, owner);
+        assert_eq!(
+            acked.verified_bytes, verified,
+            "V = {verified}: ambiguous delivery never raises V"
+        );
+        assert_eq!(acked.epoch, admitted.epoch);
+        assert!(!request_output_qualified(&f, owner));
+        assert!(
+            !f.sender.request_path_is_stale(owner),
+            "V = {verified}: the owner's own ACK"
+        );
+        assert_eq!(f.sender.requalification_deadline(), None);
+
+        // Later unique delivery completes the same generation.
+        let unique = send_tagged_originals(&mut f, owner, floor);
+        f.ack(None, vec![unique]);
+        let finished = request_ledger(&f, owner);
+        assert_eq!(finished.verified_bytes, floor);
+        assert_eq!(finished.epoch, admitted.epoch);
+        assert!(request_output_qualified(&f, owner), "V = {verified}");
+        assert!(!f.sender.request_path_is_stale(owner));
+        assert_eq!(f.sender.requalification_deadline(), None);
+    }
+}
+
+/// A real repair commit publishes a competing copy on a qualified alternate.
+/// The owner's Data ACK is applied afterwards, while that copy is still in the
+/// alternate's queue.
+async fn request_owner_ack_after_a_committed_competing_copy(lane: TrafficClass) {
+    // One legal 4 KiB Product window and one atomic payload, so one copy
+    // covers the owner's whole qualification floor.
+    let credit = if lane == TrafficClass::Throughput {
+        8192
+    } else {
+        12288
+    };
+    let limits = ResourceLimits {
+        max_stream_window_bytes: credit,
+        max_path_flight_bytes: 4096,
+        max_reliable_relay_chunk_bytes: 4096,
+        ..ResourceLimits::default()
+    };
+    limits.validate().expect("valid settings");
+    let context = ClientPathContext::new(
+        [
+            "tcp://127.0.0.1:10431?initial-srtt-s=0.25&initial-rate-mbps=200",
+            "tcp://127.0.0.1:10432?initial-srtt-s=0.01&initial-rate-mbps=200",
+        ]
+        .iter()
+        .map(|path| path.parse::<PathSpec>().expect("path spec"))
+        .collect(),
+        security(),
+        limits,
+    )
+    .expect("client path context");
+    assert_eq!(
+        reliable_path_startup_sample_limit_bytes(context.mux_limits),
+        4096
+    );
+
+    let mut f = PreparedCompletionFixture::with_initial_credit(context, credit, 4096);
+    let owner = f.owner;
+    let alternate = f.target;
+    // The owner holds 0..4096 and has filled its path flight. The alternate
+    // delivers its own disjoint range and qualifies before the repair.
+    let second = send_tagged_originals(&mut f, alternate, 4096);
+    assert_eq!(
+        second,
+        OffsetRange {
+            start: 4096,
+            end: 8192
+        }
+    );
+    f.ack(None, vec![second]);
+    assert!(request_output_qualified(&f, alternate));
+    assert_eq!(f.send_stream.reinjection_bytes(), 4096);
+    assert!(f.ack.gaps().is_empty());
+    let admitted = request_ledger(&f, owner);
+    assert_eq!(admitted.outstanding_tag_bytes, 4096);
+
+    if lane == TrafficClass::Throughput {
+        seed_client_bulk_evidence_for_test(&f.context, owner);
+    }
+    let start = Instant::now();
+    let mut observation = f.query(lane, &[alternate], start);
+    if observation.candidate.is_none() {
+        let due = observation
+            .next_deadline
+            .expect("a retained frontier without a candidate owns a recovery clock");
+        assert!(due <= start + Duration::from_secs(10));
+        tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await;
+        if lane == TrafficClass::Throughput {
+            seed_client_bulk_evidence_for_test(&f.context, alternate);
+        }
+        observation = f.query(lane, &[alternate], Instant::now());
+    }
+    let choice = observation
+        .candidate
+        .expect("the retained frontier has a recovery candidate on the ready alternate");
+    assert_eq!(choice.early_completion_copy, lane == TrafficClass::Latency);
+    assert_eq!(
+        reliable_stream_frame_extent(&choice.frame),
+        Some((0, 4096, 4096))
+    );
+    let ready = f
+        .target_receivers
+        .writer_ready_boundary(alternate.path_instance_id)
+        .expect("alternate writer boundary");
+    f.sender
+        .commit_prepared_recovery(
+            &f.context,
+            &mut f.remotes,
+            &f.send_stream,
+            &f.queue,
+            &choice,
+            ready,
+            None,
+        )
+        .expect("the ready alternate accepts the copy");
+    assert_eq!(
+        f.sender.multipath.accepted_reinjected_data_bytes(alternate),
+        4096
+    );
+
+    // The copy has not left the alternate's queue. Publication is not
+    // delivery: it removes the overlapped tag weight and nothing else.
+    assert!(
+        !f.sender.request_path_is_stale(owner),
+        "publishing a competing copy must not withdraw the original owner"
+    );
+    assert_eq!(f.sender.requalification_deadline(), None);
+    let copied = request_ledger(&f, owner);
+    assert_eq!(copied.authority, ProductQualificationAuthority::Active);
+    assert_eq!(copied.epoch, admitted.epoch);
+    assert_eq!(copied.verified_bytes, 0);
+    assert_eq!(copied.outstanding_tag_bytes, 0);
+
+    // Feedback for the owner's range is applied after the copy was published.
+    assert!(f.ack.gaps().is_empty());
+    f.ack(
+        Some(0),
+        vec![OffsetRange {
+            start: 0,
+            end: 4096,
+        }],
+    );
+    assert!(f.ack.gaps().is_empty());
+    assert_eq!(f.send_stream.reinjection_bytes(), 0);
+    assert!(
+        !f.sender.request_path_is_stale(owner),
+        "the owner's own ACK must not withdraw it"
+    );
+    assert_eq!(f.sender.requalification_deadline(), None);
+    let acked = request_ledger(&f, owner);
+    assert_eq!(acked.epoch, admitted.epoch);
+    assert_eq!(
+        acked.verified_bytes, 0,
+        "the sender cannot attribute the overlapped range to either copy"
+    );
+    assert!(!request_output_qualified(&f, owner));
+
+    // Later unique delivery qualifies the owner under the same generation.
+    f.send_stream
+        .update_max_offset(f.send_stream.next_offset() + 4096);
+    let unique = send_tagged_originals(&mut f, owner, 4096);
+    f.ack(None, vec![unique]);
+    let finished = request_ledger(&f, owner);
+    assert_eq!(finished.verified_bytes, 4096);
+    assert_eq!(finished.epoch, admitted.epoch);
+    assert!(request_output_qualified(&f, owner));
+    assert!(!f.sender.request_path_is_stale(owner));
+    assert_eq!(f.sender.requalification_deadline(), None);
+}
+
+#[tokio::test]
+async fn request_owner_survives_its_ack_after_a_committed_bulk_recovery_copy() {
+    request_owner_ack_after_a_committed_competing_copy(TrafficClass::Throughput).await;
+}
+
+#[tokio::test]
+async fn request_owner_survives_its_ack_after_an_early_latency_completion_copy() {
+    request_owner_ack_after_a_committed_competing_copy(TrafficClass::Latency).await;
+}
+
+#[tokio::test]
+async fn request_lost_original_goes_stale_without_a_timer_and_returns_through_the_probe() {
+    let mut f = PreparedCompletionFixture::new();
+    let floor = reliable_path_startup_sample_limit_bytes(f.context.mux_limits);
+    let lane = TrafficClass::Throughput;
+    let owner = f.owner;
+    let alternate = f.target;
+    let before = request_ledger(&f, owner);
+    assert_eq!(before.outstanding_tag_bytes, 4096);
+
+    // The alternate delivers a later range. Only a scoped Data ACK that omits
+    // the owner's lower range names the owner as a candidate for withdrawal.
+    let later = send_tagged_originals(&mut f, alternate, 4096);
     assert!(
         f.sender
-            .requalify_failed_trials(&f.context, &f.remotes, TrafficClass::Throughput),
-        "failed bulk trial must transition to Stale once a qualified regular peer exists"
+            .unacked_original_paths_for_gaps(&f.remotes, f.ack.gaps())
+            .is_empty(),
+        "without an authoritative gap no output is a withdrawal candidate"
     );
-    assert!(f.sender.request_path_is_stale(impaired));
+    f.ack(Some(0), vec![later]);
+    assert_eq!(
+        f.ack.gaps(),
+        &[OffsetRange {
+            start: 0,
+            end: 4096
+        }]
+    );
+    assert_eq!(
+        f.sender
+            .unacked_original_paths_for_gaps(&f.remotes, f.ack.gaps())
+            .as_slice(),
+        &[owner]
+    );
+
+    // The relay withdraws the owner when its placement-persistence clock
+    // expires while a structural alternative exists.
     assert!(
-        f.sender.requalification_deadline().is_some(),
-        "failed trial cooldown must expose a future requalification wake deadline"
+        f.sender
+            .mark_request_path_stale(&f.context, &f.remotes, owner, lane)
     );
+    assert!(f.sender.request_path_is_stale(owner));
+    let stale = request_ledger(&f, owner);
+    assert_eq!(stale.authority, ProductQualificationAuthority::Revoked);
+    assert_ne!(stale.epoch, before.epoch);
+    assert_eq!(
+        f.sender.requalification_deadline(),
+        None,
+        "a stale output is probe-eligible at once and owns no timer"
+    );
+    assert!(
+        !f.sender
+            .mark_request_path_stale(&f.context, &f.remotes, alternate, lane),
+        "the last non-stale output is never withdrawn"
+    );
+
+    // The first visit publishes one data-bearing probe on the stale output.
+    // Only that pending probe owns a deadline.
+    let attempt = f
+        .sender
+        .try_send_requalification_probe(&f.context, &f.remotes, &f.send_stream, lane)
+        .expect("requalification attempt");
+    assert!(attempt.published_payload_bytes().is_some());
+    let probe = next_requalification_probe(&mut f.owner_receivers)
+        .expect("the stale output receives the probe");
+    assert!(f.sender.requalification_deadline().is_some());
+    assert!(
+        f.sender.request_path_is_stale(owner),
+        "a pending probe is not qualification"
+    );
+
+    assert!(f.sender.acknowledge_requalification_probe(
+        alternate,
+        probe.id,
+        probe.offset,
+        probe.payload_bytes
+    ));
+    assert!(!f.sender.request_path_is_stale(owner));
+    assert!(
+        f.sender
+            .multipath
+            .request
+            .requalification
+            .state(owner)
+            .acquiring()
+    );
+    assert_eq!(f.sender.requalification_deadline(), None);
+    let acquiring = request_ledger(&f, owner);
+    assert_eq!(acquiring.authority, ProductQualificationAuthority::Active);
+    assert_eq!(acquiring.epoch, stale.epoch);
+    assert_eq!(acquiring.verified_bytes, 0);
+    assert!(!request_output_qualified(&f, owner));
+
+    // A Data ACK for the pre-stale flight releases its debt, but the flight
+    // belongs to the revoked epoch and proves nothing.
+    f.ack(
+        Some(0),
+        vec![OffsetRange {
+            start: 0,
+            end: 8192,
+        }],
+    );
+    assert!(f.ack.gaps().is_empty());
+    assert!(
+        f.sender
+            .multipath
+            .request
+            .requalification
+            .state(owner)
+            .acquiring()
+    );
+    assert_eq!(request_ledger(&f, owner).verified_bytes, 0);
+
+    // Fresh unique delivery of F bytes under the new epoch qualifies it.
+    let fresh = send_tagged_originals(&mut f, owner, floor);
+    f.ack(None, vec![fresh]);
+    assert_eq!(
+        f.sender.multipath.request.requalification.state(owner),
+        StreamPathQualification::Qualified
+    );
+    let returned = request_ledger(&f, owner);
+    assert_eq!(returned.verified_bytes, floor);
+    assert_eq!(returned.epoch, stale.epoch);
+    assert!(request_output_qualified(&f, owner));
+    assert_eq!(f.sender.requalification_deadline(), None);
+}
+
+#[tokio::test]
+async fn request_sole_survivor_is_never_withdrawn() {
+    let mut f = PreparedCompletionFixture::new();
+    let lane = TrafficClass::Throughput;
+    let survivor = f.owner;
+    let peer = f.target;
+    f.sender
+        .multipath
+        .request
+        .path_states
+        .qualify_product_assignment_for_test(peer);
+    let before = request_ledger(&f, survivor);
+
+    assert!(
+        f.sender
+            .mark_request_path_stale(&f.context, &f.remotes, peer, lane)
+    );
+    assert!(
+        !f.sender
+            .mark_request_path_stale(&f.context, &f.remotes, survivor, lane),
+        "the last non-stale output has no structural alternative and keeps its placement"
+    );
+    assert!(!f.sender.request_path_is_stale(survivor));
+    assert_eq!(request_ledger(&f, survivor), before);
+    assert!(!request_output_qualified(&f, peer));
+    assert!(!request_output_qualified(&f, survivor));
+    assert_eq!(f.sender.requalification_deadline(), None);
+}
+
+#[tokio::test]
+async fn request_successor_attachment_inherits_no_qualification_staleness_or_probe() {
+    let limits = MuxLimits::default();
+    let floor = reliable_path_startup_sample_limit_bytes(limits);
+    let context =
+        client_test_context_with_paths(&["tcp://127.0.0.1:10251", "tcp://127.0.0.1:10252"]);
+    let stream_id = StreamId(4301);
+    let (old_commands, mut old_receivers) = reliable_path_command_channels(8);
+    let (mut remotes, _remote_input) =
+        ReliableRelayRemoteSet::new(opened_test_relay_stream(stream_id, 0, old_commands), 8);
+    let old = remotes.paths[0].instance();
+    let (peer_commands, mut peer_receivers) = reliable_path_command_channels(8);
+    remotes.attach_candidate(opened_test_relay_stream(stream_id, 1, peer_commands));
+    let peer = remotes
+        .paths
+        .iter()
+        .find(|path| path.key().index == 1)
+        .expect("peer attachment")
+        .instance();
+    consume_client_path_proof_for_test(&mut old_receivers);
+    consume_client_path_proof_for_test(&mut peer_receivers);
+    context.install_relay_path_instance_for_test(old);
+    context.install_relay_path_instance_for_test(peer);
+
+    let mut send_stream = ReliableSendStream::new(stream_id, limits);
+    let source = send_stream
+        .send_data(Bytes::from(vec![0x41; 4096]))
+        .expect("retained probe source");
+    let mut controller = RequestMultipathController::new(stream_id);
+    controller.record_original_frame_for_test(peer, &source);
+
+    // The predecessor qualifies, is withdrawn, and has a probe pending when
+    // its carrier is replaced.
+    controller
+        .request
+        .path_states
+        .qualify_product_assignment_for_test(old);
+    assert!(controller.mark_path_stale(old));
+    assert!(matches!(
+        controller.try_enqueue_requalification_probe(
+            &context,
+            &remotes,
+            &send_stream,
+            TrafficClass::Throughput,
+            4096,
+        ),
+        Ok(attempt) if attempt.published_payload_bytes() == Some(4096)
+    ));
+    let probe = next_requalification_probe(&mut old_receivers)
+        .expect("the stale predecessor receives the probe");
+    assert!(controller.requalification_deadline().is_some());
+
+    drop(remotes.remove_path_instance(old));
+    let (successor_commands, _successor_receivers) = reliable_path_command_channels(8);
+    remotes.attach_candidate(opened_test_relay_stream(
+        stream_id,
+        old.key.index,
+        successor_commands,
+    ));
+    let successor = remotes
+        .paths
+        .iter()
+        .find(|path| path.key() == old.key)
+        .expect("successor attachment")
+        .instance();
+    assert_ne!(successor, old);
+    context.install_relay_path_instance_for_test(successor);
+
+    // Membership is reconciled before any probe or placement decision.
+    assert!(matches!(
+        controller.try_enqueue_requalification_probe(
+            &context,
+            &remotes,
+            &send_stream,
+            TrafficClass::Throughput,
+            4096,
+        ),
+        Ok(attempt) if attempt.published_payload_bytes().is_none()
+    ));
+    assert_eq!(
+        controller.requalification_deadline(),
+        None,
+        "the predecessor's pending probe left with it"
+    );
+    assert!(
+        !controller.path_is_stale(successor),
+        "staleness belongs to the exact attachment"
+    );
+    assert_eq!(
+        controller.request.requalification.state(successor),
+        StreamPathQualification::Qualified
+    );
+    assert!(controller.request.path_states.get(old).is_none());
+    assert!(
+        controller
+            .request
+            .path_states
+            .get(successor)
+            .is_none_or(
+                |state| !state.product_assignment_qualified() && !state.has_product_evidence()
+            ),
+        "the successor starts without the predecessor's qualification"
+    );
+    assert!(
+        !controller.acknowledge_requalification_probe(peer, probe),
+        "the predecessor's probe receipt names no live transaction"
+    );
+    assert!(!controller.path_is_stale(successor));
+
+    // The successor qualifies only on its own F bytes of unique delivery.
+    let start = send_stream.next_offset();
+    while send_stream.next_offset() < start + floor {
+        let frame = send_stream
+            .send_data(Bytes::from(vec![0x42; 65_536]))
+            .expect("successor data");
+        controller.record_original_frame_for_test(successor, &frame);
+    }
+    let state = |controller: &RequestMultipathController| {
+        controller
+            .request
+            .path_states
+            .get(successor)
+            .expect("successor path state")
+            .product_qualification_invariant()
+    };
+    assert_eq!(state(&controller).verified_bytes, 0);
+    assert_eq!(state(&controller).outstanding_tag_bytes, floor);
+    let _ = controller.apply_product_ack(
+        &context,
+        &remotes,
+        &[OffsetRange {
+            start,
+            end: start + floor,
+        }],
+        Instant::now(),
+    );
+    assert_eq!(state(&controller).verified_bytes, floor);
+    assert!(
+        controller
+            .request
+            .path_states
+            .get(successor)
+            .is_some_and(|state| state.product_assignment_qualified())
+    );
+    assert_eq!(controller.requalification_deadline(), None);
 }

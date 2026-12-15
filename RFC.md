@@ -3989,6 +3989,14 @@ envelope reduction. Those transitions preserve exact debt under P_i, W, and
 reorder authority and admit no new unqualified-additional OriginalData until
 Data ACK or terminal cleanup restores current E_i headroom.
 
+An accepted competing copy of a Product range is not delivery evidence and
+carries no failure authority. For the range's OriginalData owner, its only
+qualification effect is the tag removal stated above. Neither the copy's
+publication, nor the volume of such copies, nor a Data ACK that later covers
+the overlapped range is evidence that the owner failed to deliver: none of
+them may make that owner stale, revoke its epoch or generation, or delay or
+condition its requalification.
+
 Every ordinary positive quantum freezes the current owner's implementation-
 defined finite candidate order. The owner tries candidates until one real
 writer reservation and every Product authority succeed, then ends after that

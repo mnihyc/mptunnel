@@ -61,6 +61,7 @@ impl StreamPathQualification {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn acquiring(self) -> bool {
         matches!(self, Self::Acquiring { .. })
     }
@@ -82,24 +83,16 @@ impl StreamPathQualification {
     }
 }
 
-/// RTT-scaled exponential cooldown after a failed qualification trial.
-///
-/// Uses the carrier's existing `reliable_path_stale_interval` (3 PTO) scaled
-/// by `1x, 2x, 4x, 8x` across consecutive failed trials without verification.
-/// Resets once the attachment reaches durable Product qualification.
-pub(crate) fn failed_trial_requalification_backoff(
-    base_stale_interval: Duration,
-    consecutive_failed_trials: u32,
-) -> Duration {
-    let shift = consecutive_failed_trials.saturating_sub(1).min(3);
-    base_stale_interval.saturating_mul(1_u32 << shift)
-}
-
 /// One stream direction's exact-attachment qualification ledger.
 ///
 /// At most one entry can be `Requalifying`.  This bounds speculative traffic
 /// independently of the number of attached carriers.  Probe IDs are local to
 /// this stream direction and are never reused after exhaustion.
+///
+/// Every transition that writes `Stale` dates it no later than its own clock
+/// reading, so a stale entry is probe-eligible from the moment it exists and
+/// never waits on a timer.  The pending probe's publication deadline is the
+/// only instant this ledger can ask its owner to wake for.
 #[derive(Debug)]
 pub(crate) struct StreamPathRequalification<Candidate> {
     entries: Vec<(Candidate, StreamPathQualification)>,
@@ -149,15 +142,11 @@ impl<Candidate: Copy + Eq> StreamPathRequalification<Candidate> {
     }
 
     pub(crate) fn mark_stale(&mut self, candidate: Candidate, now: Instant) -> bool {
-        self.mark_stale_until(candidate, now)
-    }
-
-    pub(crate) fn mark_stale_until(&mut self, candidate: Candidate, retry_at: Instant) -> bool {
         let state = self.state_mut(candidate);
         if state.stale_for_original_data() {
             return false;
         }
-        *state = StreamPathQualification::Stale { retry_at };
+        *state = StreamPathQualification::Stale { retry_at: now };
         true
     }
 
@@ -297,16 +286,17 @@ impl<Candidate: Copy + Eq> StreamPathRequalification<Candidate> {
         };
     }
 
+    /// Publication deadline of the pending probe, if one exists.
+    ///
+    /// The value is returned without comparing it with a clock.  A deadline
+    /// that passed between the caller's last probe visit and this query is
+    /// therefore still reported, and a timer armed on it fires at once.  A
+    /// comparison here would drop exactly that wake.
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
-        self.next_deadline_at(Instant::now())
-    }
-
-    pub(crate) fn next_deadline_at(&self, now: Instant) -> Option<Instant> {
         self.entries
             .iter()
-            .filter_map(|(_, state)| match *state {
-                StreamPathQualification::Requalifying { retry_at, .. } => Some(retry_at),
-                StreamPathQualification::Stale { retry_at } if retry_at > now => Some(retry_at),
+            .filter_map(|(_, state)| match state {
+                StreamPathQualification::Requalifying { retry_at, .. } => Some(*retry_at),
                 _ => None,
             })
             .min()
@@ -436,21 +426,205 @@ mod tests {
     }
 
     #[test]
-    fn failed_trial_backoff_scales_exponentially_and_exposes_future_stale_deadline() {
-        let base = Duration::from_millis(250);
-        assert_eq!(failed_trial_requalification_backoff(base, 1), base);
-        assert_eq!(failed_trial_requalification_backoff(base, 2), base * 2);
-        assert_eq!(failed_trial_requalification_backoff(base, 3), base * 4);
-        assert_eq!(failed_trial_requalification_backoff(base, 4), base * 8);
-        assert_eq!(failed_trial_requalification_backoff(base, 9), base * 8);
-
+    fn stale_entry_is_due_at_creation_and_owns_no_deadline() {
         let now = Instant::now();
-        let retry_at = now + Duration::from_secs(2);
         let mut state = StreamPathRequalification::<u8>::default();
-        assert!(state.mark_stale_until(3, retry_at));
-        assert_eq!(state.next_deadline_at(now), Some(retry_at));
-        assert_eq!(state.eligible_probe_candidate(now), None);
-        assert_eq!(state.next_deadline_at(retry_at), None);
-        assert_eq!(state.eligible_probe_candidate(retry_at), Some(3));
+        assert!(state.mark_stale(3, now));
+        assert_eq!(
+            state.state(3),
+            StreamPathQualification::Stale { retry_at: now }
+        );
+        assert_eq!(
+            state.next_deadline(),
+            None,
+            "a stale entry without a pending probe needs no timer"
+        );
+        assert_eq!(state.eligible_probe_candidate(now), Some(3));
+    }
+
+    #[test]
+    fn pending_probe_deadline_is_reported_after_it_has_passed() {
+        let published_at = Instant::now();
+        let retry_after = Duration::from_millis(100);
+        let deadline = published_at + retry_after;
+        let mut state = StreamPathRequalification::<u8>::default();
+        assert!(state.mark_stale(4, published_at));
+        let probe = state
+            .start_probe(4, 0, 1200, retry_after, published_at)
+            .expect("probe");
+
+        // The owner scans one nanosecond before the deadline, is descheduled
+        // past it, and only then asks for its timer. The scan sees a pending
+        // probe; the query must still name the deadline so the timer fires at
+        // once instead of never.
+        let scan_at = deadline - Duration::from_nanos(1);
+        assert!(
+            state
+                .eligible_probe_candidates_where(scan_at, |_| true)
+                .is_empty()
+        );
+        assert_eq!(state.pending_probe_candidate(probe), Some(4));
+        assert_eq!(state.next_deadline(), Some(deadline));
+
+        // The immediate retry finds the expired target due and re-arms on the
+        // successor probe.
+        assert_eq!(
+            state.eligible_probe_candidates_where(deadline, |_| true),
+            vec![4]
+        );
+        assert_eq!(
+            state.state(4),
+            StreamPathQualification::Stale { retry_at: deadline }
+        );
+        assert_eq!(state.next_deadline(), None);
+        let successor = state
+            .start_probe(4, 0, 1200, retry_after, deadline)
+            .expect("expired target restarts at once");
+        assert_ne!(successor.id, probe.id);
+        assert_eq!(state.next_deadline(), Some(deadline + retry_after));
+    }
+
+    #[test]
+    fn successor_probe_and_detach_inherit_no_predecessor_authority() {
+        let t0 = Instant::now();
+        let retry_after = Duration::from_millis(100);
+        let mut state = StreamPathRequalification::<u8>::default();
+        assert!(state.mark_stale(1, t0));
+        let first = state
+            .start_probe(1, 0, 1200, retry_after, t0)
+            .expect("first probe");
+        let expired_at = t0 + retry_after;
+        assert_eq!(
+            state.eligible_probe_candidates_where(expired_at, |_| true),
+            vec![1]
+        );
+        let second = state
+            .start_probe(1, 0, 1200, retry_after, expired_at)
+            .expect("successor probe");
+        assert_ne!(first.id, second.id);
+
+        // The predecessor receipt names no pending transaction, and progress
+        // assigned before any probe receipt qualifies nothing.
+        assert_eq!(state.pending_probe_candidate(first), None);
+        assert!(!state.acknowledge_probe(1, first, expired_at));
+        assert!(!state.observe_unique_original_progress(1, t0));
+        assert!(state.stale_for_original_data(1));
+
+        // Detach drops the entry with its probe and deadline. A reattached
+        // candidate with the same identity starts from the default state and
+        // cannot be acknowledged by the old probe.
+        state.retain_live(|_| false);
+        assert_eq!(state.pending_probe_candidate(second), None);
+        assert_eq!(state.next_deadline(), None);
+        assert_eq!(state.state(1), StreamPathQualification::Qualified);
+        assert!(!state.acknowledge_probe(1, second, expired_at));
+        assert_eq!(state.state(1), StreamPathQualification::Qualified);
+    }
+
+    /// Exhaustive bounded model of the ledger under a monotone clock.
+    ///
+    /// Checked after every transition:
+    /// 1. no `Stale` entry is dated after the clock reading of the transition
+    ///    that produced it, so the eligibility cut `retry_at <= now` can never
+    ///    exclude a stale entry at any later scan;
+    /// 2. at most one probe is pending;
+    /// 3. the reported deadline is exactly the pending probe's deadline,
+    ///    whether or not it has passed, and no stale entry contributes one.
+    #[test]
+    fn no_transition_creates_a_future_dated_stale_entry() {
+        const CANDIDATES: [u8; 2] = [1, 2];
+        const OPERATIONS: usize = 9;
+        const DEPTH: u32 = 6;
+        let origin = Instant::now();
+        let unit = Duration::from_millis(10);
+        let retry_after = unit * 2;
+
+        for mut encoded in 0..OPERATIONS.pow(DEPTH) {
+            let mut state = StreamPathRequalification::<u8>::default();
+            let mut now = origin;
+            let mut last_probe: Option<(u8, StreamRequalificationProbe)> = None;
+            for _ in 0..DEPTH {
+                let operation = encoded % OPERATIONS;
+                encoded /= OPERATIONS;
+                match operation {
+                    0 => {
+                        state.mark_stale(1, now);
+                    }
+                    1 => {
+                        state.mark_stale(2, now);
+                    }
+                    2 => {
+                        if let Some(candidate) = state.eligible_probe_candidate(now)
+                            && let Some(probe) =
+                                state.start_probe(candidate, 0, 64, retry_after, now)
+                        {
+                            last_probe = Some((candidate, probe));
+                        }
+                    }
+                    3 => {
+                        if let Some((candidate, probe)) = last_probe {
+                            state.acknowledge_probe(candidate, probe, now);
+                        }
+                    }
+                    4 => {
+                        if let Some((candidate, probe)) = last_probe {
+                            state.cancel_unpublished_probe(candidate, probe, now);
+                        }
+                    }
+                    5 => {
+                        for candidate in CANDIDATES {
+                            state.observe_unique_original_progress(candidate, now);
+                        }
+                    }
+                    6 => now += unit,
+                    7 => now += retry_after,
+                    8 => {
+                        let mut eligible = state.eligible_probe_candidates_where(now, |_| true);
+                        eligible.sort_unstable();
+                        let pending = CANDIDATES.iter().any(|candidate| {
+                            matches!(
+                                state.state(*candidate),
+                                StreamPathQualification::Requalifying { .. }
+                            )
+                        });
+                        let mut stale = CANDIDATES
+                            .iter()
+                            .copied()
+                            .filter(|candidate| {
+                                matches!(
+                                    state.state(*candidate),
+                                    StreamPathQualification::Stale { .. }
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        stale.sort_unstable();
+                        if pending {
+                            assert!(eligible.is_empty(), "one probe per direction");
+                        } else {
+                            assert_eq!(eligible, stale, "every stale entry is due at every scan");
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+
+                let mut pending_deadlines = Vec::new();
+                for candidate in CANDIDATES {
+                    match state.state(candidate) {
+                        StreamPathQualification::Stale { retry_at } => assert!(
+                            retry_at <= now,
+                            "stale entry dated {:?} after its creating transition",
+                            retry_at.saturating_duration_since(now)
+                        ),
+                        StreamPathQualification::Requalifying { retry_at, .. } => {
+                            pending_deadlines.push(retry_at);
+                        }
+                        StreamPathQualification::Qualified
+                        | StreamPathQualification::Acquiring { .. } => {}
+                    }
+                }
+                assert!(pending_deadlines.len() <= 1);
+                assert_eq!(state.next_deadline(), pending_deadlines.first().copied());
+            }
+        }
     }
 }

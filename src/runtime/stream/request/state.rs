@@ -75,7 +75,6 @@ pub(in crate::runtime) struct RequestPathState {
     rate_evidence: Option<RequestPathRateEvidence>,
     product_rate_epoch: Option<RequestProductRateEpoch>,
     product_qualification: ProductQualificationLedger,
-    consecutive_failed_trials: u32,
     product_path_use_proven: bool,
     ack_clock_first_window: bool,
     ack_clock_proven: bool,
@@ -122,25 +121,6 @@ impl RequestPathState {
 
     pub(in crate::runtime) fn product_assignment_qualified(&self) -> bool {
         self.product_qualification.qualified()
-    }
-
-    pub(in crate::runtime) fn trial_failed_without_verification(&self) -> bool {
-        self.product_qualification
-            .trial_failed_without_verification()
-    }
-
-    pub(in crate::runtime) fn has_competing_copy_without_verification(&self) -> bool {
-        self.product_qualification
-            .has_competing_copy_without_verification()
-    }
-
-    pub(in crate::runtime) fn consecutive_failed_trials(&self) -> u32 {
-        self.consecutive_failed_trials
-    }
-
-    pub(in crate::runtime) fn record_failed_trial(&mut self) -> u32 {
-        self.consecutive_failed_trials = self.consecutive_failed_trials.saturating_add(1);
-        self.consecutive_failed_trials
     }
 
     #[cfg(test)]
@@ -337,26 +317,9 @@ impl RequestPathStates {
     ) -> u64 {
         self.get_existing_mut(authority.instance)
             .map_or(0, |state| {
-                let released = state
-                    .product_qualification
-                    .release_exact(authority.receipt, event_range);
-                if state.product_qualification.qualified() {
-                    state.consecutive_failed_trials = 0;
-                }
-                released
-            })
-    }
-
-    pub(in crate::runtime) fn release_competing_copy_product_qualification(
-        &mut self,
-        authority: RequestProductQualificationReceipt,
-        event_range: OffsetRange,
-    ) -> u64 {
-        self.get_existing_mut(authority.instance)
-            .map_or(0, |state| {
                 state
                     .product_qualification
-                    .release_competing_copy(authority.receipt, event_range)
+                    .release_exact(authority.receipt, event_range)
             })
     }
 

@@ -18,16 +18,14 @@ use crate::lab_diagnostics::lab_diagnostic;
 use crate::model::capacity::{reliable_path_startup_sample_limit_bytes, reliable_relay_buffer_len};
 use crate::model::path::CarrierPathKey;
 use crate::model::product_qualification::ProductQualificationReceipt;
-use crate::model::requalification::{
-    StreamPathQualification, failed_trial_requalification_backoff,
-};
+use crate::model::requalification::StreamPathQualification;
 #[cfg(test)]
 use crate::model::response::CarrierPathFlightDebt;
 use crate::model::revision::StateRevision;
 use crate::model::timing::{
     OrderedCarrierCustodyMark, ReliableDataAckGapTiming, ordered_custody_bulk_regime,
     ordered_custody_hold_until, ordered_custody_owns_repair, reliable_data_ack_gap_timing,
-    reliable_data_retransmission_interval, reliable_path_stale_interval,
+    reliable_data_retransmission_interval,
 };
 #[cfg(test)]
 use crate::model::work::ambiguous_flight_intervals;
@@ -2113,7 +2111,6 @@ impl ResponseStreamBinding {
 
         let mut changed = false;
         let mut evidence_changed = false;
-        let mut trial_failed = false;
         let mut data_ack_progress_outputs = SmallVec::<[ServerReinjectionOutputIdentity; 4]>::new();
         let mut path_samples =
             SmallVec::<[((CarrierPathKey, u64), (u64, u64, Instant, Instant)); 4]>::new();
@@ -2174,19 +2171,10 @@ impl ResponseStreamBinding {
                         for exact in unambiguous_qualification_ranges {
                             entry.product_qualification.release_exact(receipt, exact);
                         }
-                        if entry.product_qualification.qualified() {
-                            entry.consecutive_failed_trials = 0;
-                        }
                     }
                     if entry.product_qualification.authority() != authority_before {
                         evidence_changed = true;
                     }
-                }
-                if entry
-                    .product_qualification
-                    .trial_failed_without_verification()
-                {
-                    trial_failed = true;
                 }
                 let product_evidence_eligible = release.path_proving && current_generation_original;
                 if product_evidence_eligible {
@@ -2258,75 +2246,11 @@ impl ResponseStreamBinding {
             self.evidence_generation.fetch_add(1, Ordering::AcqRel);
         }
         drop(outputs);
-        if trial_failed {
-            self.requalify_failed_trials_for_lane(self.lane(), now);
-        }
         if changed || ordering_update.changed {
             self.notify_update();
         }
         ResponseDataAckRelease {
             path_progress_outputs: data_ack_progress_outputs,
-        }
-    }
-
-    fn requalify_failed_trials_for_lane(&self, lane: TrafficClass, now: Instant) {
-        if !lane.is_bulk() {
-            return;
-        }
-        let mut outputs = self
-            .outputs
-            .lock()
-            .expect("server reliable stream binding lock");
-        let queue = outputs.data_level_queue_bytes;
-        // Require a live, proven, regular, inexpensive peer in this same
-        // transaction so sole-survivor and emergency fallback stay intact.
-        let has_qualified_regular_peer = outputs.entries.iter().any(|entry| {
-            entry.product_qualification.qualified()
-                && !entry.local_policy.backup
-                && !entry.local_policy.expensive
-                && entry.peer_usage != Some(crate::protocol::PathUsage::Backup)
-                && !entry.qualification.stale_for_original_data()
-                && server_output_payload_schedulable(entry, queue, lane, self.mux_limits)
-        });
-        if !has_qualified_regular_peer {
-            return;
-        }
-        let mut staled = SmallVec::<[(CarrierPathKey, u64); 4]>::new();
-        for entry in &mut outputs.entries {
-            if entry
-                .product_qualification
-                .trial_failed_without_verification()
-                && !entry.qualification.stale_for_original_data()
-                && server_output_payload_schedulable(entry, queue, lane, self.mux_limits)
-            {
-                entry.consecutive_failed_trials = entry.consecutive_failed_trials.saturating_add(1);
-                let snapshot =
-                    server_bulk_output_snapshot_at(entry, queue, lane, self.mux_limits, now);
-                let base_interval =
-                    reliable_path_stale_interval(Some(entry.key.underlay), Some(snapshot));
-                let backoff = failed_trial_requalification_backoff(
-                    base_interval,
-                    entry.consecutive_failed_trials,
-                );
-                let retry_at = now.checked_add(backoff).unwrap_or(now);
-                entry.qualification = StreamPathQualification::Stale { retry_at };
-                entry.product_rate_epoch = None;
-                entry.tcp_product_rate_evidence = None;
-                entry.delivery_samples = 0;
-                entry.original_data_acked_bytes = 0;
-                entry.product_qualification.revoke();
-                staled.push((entry.key, entry.incarnation));
-            }
-        }
-        if !staled.is_empty() {
-            drop(outputs);
-            for (key, incarnation) in staled {
-                self.invalidate_path_flight_evidence(key, incarnation);
-            }
-            self.response_model_generation
-                .fetch_add(1, Ordering::AcqRel);
-            self.evidence_generation.fetch_add(1, Ordering::AcqRel);
-            self.notify_update();
         }
     }
 
@@ -2659,7 +2583,7 @@ impl ResponseStreamBinding {
         if bound_expires_at.is_some_and(|deadline| accepted_at >= deadline) {
             return Err(RuntimeError::SenderServiceBlocked);
         }
-        let trial_failed = self.record_product_flight_with_outputs(
+        self.record_product_flight_with_outputs(
             &mut outputs,
             target.key,
             target.incarnation,
@@ -2672,11 +2596,6 @@ impl ResponseStreamBinding {
             ready,
         )?;
         commit_queue();
-        drop(outputs);
-        drop(current_lane);
-        if trial_failed {
-            self.requalify_failed_trials_for_lane(lane, accepted_at);
-        }
         Ok(accepted_at
             .checked_add(suppression_interval)
             .unwrap_or(accepted_at))
@@ -2788,7 +2707,7 @@ impl ResponseStreamBinding {
                 reliable_data_retransmission_interval(Some(key.underlay), snapshot),
             )
         });
-        let trial_failed = self.record_product_flight_with_outputs(
+        self.record_product_flight_with_outputs(
             &mut outputs,
             key,
             output_incarnation,
@@ -2799,12 +2718,7 @@ impl ResponseStreamBinding {
             false,
             &ResponseCopyAuthority::Due,
             None,
-        )?;
-        drop(outputs);
-        if trial_failed {
-            self.requalify_failed_trials_for_lane(lane, Instant::now());
-        }
-        Ok(())
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2820,7 +2734,7 @@ impl ResponseStreamBinding {
         enforce_stable_slot_vacancy: bool,
         authority: &ResponseCopyAuthority,
         ready: Option<&ReliableWriterReadyGuard>,
-    ) -> Result<bool, RuntimeError> {
+    ) -> Result<(), RuntimeError> {
         let Some((offset, end, bytes)) = reliable_stream_frame_extent(frame) else {
             return Err(RuntimeError::SenderServiceBlocked);
         };
@@ -2999,7 +2913,6 @@ impl ResponseStreamBinding {
         let reinjection_suppression_deadline = reinjection_suppression
             .and_then(|(accepted_at, interval)| accepted_at.checked_add(interval))
             .or(reinjection_suppression.map(|(accepted_at, _)| accepted_at));
-        let mut trial_failed = false;
         if kind == CarrierWorkKind::ReinjectedData {
             // An accepted duplicate destroys uniqueness only for the exact
             // OriginalData receipts whose current flights overlap this range.
@@ -3031,13 +2944,7 @@ impl ResponseStreamBinding {
                 {
                     owner
                         .product_qualification
-                        .release_competing_copy(receipt, range);
-                    if owner
-                        .product_qualification
-                        .trial_failed_without_verification()
-                    {
-                        trial_failed = true;
-                    }
+                        .release_ambiguous(receipt, range);
                 }
             }
         }
@@ -3065,7 +2972,7 @@ impl ResponseStreamBinding {
         // The generation becomes visible only after the matching exact range.
         self.response_model_generation
             .fetch_add(1, Ordering::AcqRel);
-        Ok(trial_failed)
+        Ok(())
     }
 
     /// The caller holds the outputs guard across final retirement and this

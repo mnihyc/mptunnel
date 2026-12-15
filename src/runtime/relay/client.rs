@@ -982,7 +982,6 @@ pub(super) fn apply_client_stream_ack(
         relay_lane,
         stream_id,
     );
-    sender.requalify_failed_trials(context, remotes, relay_lane);
     #[cfg(feature = "lab-diagnostics")]
     lab_diagnostic(
         "stream_ack_received",

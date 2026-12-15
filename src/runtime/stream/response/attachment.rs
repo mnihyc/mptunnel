@@ -178,9 +178,6 @@ pub(in crate::runtime) struct ResponseStreamOutputEntry {
     /// Durable exact-volume Product qualification for this attachment
     /// incarnation. Numeric rate evidence has an independent lifetime.
     pub(super) product_qualification: ProductQualificationLedger,
-    /// Consecutive failed qualification trials (`V == 0`, full `F` beaten by
-    /// competing repairs) on this attachment incarnation; resets once qualified.
-    pub(super) consecutive_failed_trials: u32,
     pub(super) bytes_in_flight: u64,
     /// Exact OriginalData ACK goodput. It is per-flow evidence, not carrier
     /// capacity, and its immutable deadline owns all placement authority.
@@ -853,7 +850,6 @@ impl ResponseStreamBinding {
                 original_data_in_flight_bytes: 0,
                 qualification: StreamPathQualification::Qualified,
                 product_qualification: ProductQualificationLedger::default(),
-                consecutive_failed_trials: 0,
                 bytes_in_flight: 0,
                 product_rate_epoch: None,
                 tcp_product_rate_evidence: None,

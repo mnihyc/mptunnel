@@ -331,46 +331,72 @@ fn exhaustive_small_transition_sequences_preserve_the_invariant() {
 }
 
 #[test]
-fn competing_copies_fail_trial_when_majority_of_floor_is_beaten_but_not_on_single_glitch() {
-    // 1. All F bytes beaten with V == 0 -> failed trial.
-    let mut impaired = ProductQualificationLedger::default();
-    let r1 = tag(&mut impaired, 8, 4, range(0, 4));
-    let r2 = tag(&mut impaired, 8, 4, range(4, 8));
-    assert_eq!(impaired.release_competing_copy(r1, range(0, 4)), 4);
-    assert!(impaired.has_competing_copy_without_verification());
-    assert!(!impaired.trial_failed_without_verification());
-    assert_eq!(impaired.release_competing_copy(r2, range(4, 8)), 4);
-    assert!(impaired.trial_failed_without_verification());
-    assert_invariant(&impaired);
+fn competing_copies_release_tags_without_evidence_or_failure_authority() {
+    // Every tagged byte is beaten by a competing copy before its own ACK is
+    // applied. The ledger loses the tags and gains nothing: no verified
+    // volume, no failure state, no epoch change.
+    let mut contested = ProductQualificationLedger::default();
+    let epoch = contested.epoch();
+    let first = tag(&mut contested, 8, 4, range(0, 4));
+    let second = tag(&mut contested, 8, 4, range(4, 8));
+    assert_eq!(contested.release_ambiguous(first, range(0, 4)), 4);
+    assert_eq!(contested.release_ambiguous(second, range(4, 8)), 4);
+    assert_eq!(contested.authority(), ProductQualificationAuthority::Active);
+    assert_eq!(contested.epoch(), epoch);
+    assert!(!contested.qualified());
+    assert_eq!(contested.invariant().verified_bytes, 0);
+    assert_eq!(contested.invariant().outstanding_tag_bytes, 0);
+    assert_eq!(contested.deficit_bytes(), Some(8));
 
-    // 2. Partial verification (V = 2) with majority beaten (A = 6, V + A = 8 == F) -> failed trial.
-    let mut partial = ProductQualificationLedger::default();
-    let p1 = tag(&mut partial, 8, 4, range(0, 4));
-    let p2 = tag(&mut partial, 8, 4, range(4, 8));
-    assert_eq!(partial.release_exact(p1, range(0, 2)), 2);
-    assert_eq!(partial.release_competing_copy(p1, range(2, 4)), 2);
-    assert_eq!(partial.release_competing_copy(p2, range(4, 8)), 4);
-    assert!(!partial.qualified());
-    assert!(partial.trial_failed_without_verification());
-    assert_invariant(&partial);
+    // The late ACKs for the copied ranges name receipts whose tags are gone.
+    assert_eq!(contested.release_exact(first, range(0, 4)), 0);
+    assert_eq!(contested.release_exact(second, range(4, 8)), 0);
+    assert_eq!(contested.invariant().verified_bytes, 0);
 
-    // 3. Healthy path with one small competing copy (A = 2, V = 6) -> NOT failed, finishes qualifying.
-    let mut healthy = ProductQualificationLedger::default();
-    let h1 = tag(&mut healthy, 8, 4, range(0, 4));
-    let h2 = tag(&mut healthy, 8, 4, range(4, 8));
-    assert_eq!(healthy.release_competing_copy(h1, range(0, 2)), 2);
-    assert_eq!(healthy.release_exact(h1, range(2, 4)), 2);
-    assert_eq!(healthy.release_exact(h2, range(4, 8)), 4);
-    assert!(!healthy.trial_failed_without_verification());
-    let h3 = tag(&mut healthy, 8, 4, range(8, 10));
-    assert_eq!(healthy.release_exact(h3, range(8, 10)), 2);
-    assert!(healthy.qualified());
-    assert!(!healthy.trial_failed_without_verification());
-    assert_invariant(&healthy);
+    // The same generation still qualifies on later unique delivery.
+    let third = tag(&mut contested, 8, 4, range(8, 12));
+    let fourth = tag(&mut contested, 8, 4, range(12, 16));
+    assert_eq!(contested.release_exact(third, range(8, 12)), 4);
+    assert!(!contested.qualified());
+    assert_eq!(contested.release_exact(fourth, range(12, 16)), 4);
+    assert!(contested.qualified());
+    assert_eq!(contested.epoch(), epoch);
+    assert_invariant(&contested);
+}
 
-    // 4. Revoke resets competing-copy evidence cleanly.
-    impaired.revoke();
-    assert!(!impaired.trial_failed_without_verification());
-    assert_eq!(impaired.invariant().copied_without_verification, 0);
-    assert_invariant(&impaired);
+#[test]
+fn competing_copy_volume_never_changes_how_a_generation_qualifies() {
+    // For every split of the floor into copied and uniquely delivered bytes,
+    // the generation stays active under its epoch, counts only the unique
+    // bytes, and reaches `q = 1` after exactly the missing unique volume.
+    const FLOOR: u64 = 8;
+    for copied in 0..=FLOOR {
+        let mut ledger = ProductQualificationLedger::default();
+        let epoch = ledger.epoch();
+        let receipt = tag(&mut ledger, FLOOR, FLOOR, range(0, FLOOR));
+        if copied > 0 {
+            assert_eq!(ledger.release_ambiguous(receipt, range(0, copied)), copied);
+        }
+        if copied < FLOOR {
+            assert_eq!(
+                ledger.release_exact(receipt, range(copied, FLOOR)),
+                FLOOR - copied
+            );
+        }
+        assert_eq!(ledger.authority(), ProductQualificationAuthority::Active);
+        assert_eq!(ledger.epoch(), epoch);
+        assert_eq!(ledger.invariant().verified_bytes, FLOOR - copied);
+        assert_eq!(ledger.qualified(), copied == 0, "copied={copied}");
+        assert_eq!(ledger.deficit_bytes(), Some(copied));
+        if copied > 0 {
+            let refill = tag(&mut ledger, FLOOR, FLOOR, range(FLOOR, FLOOR + copied));
+            assert_eq!(
+                ledger.release_exact(refill, range(FLOOR, FLOOR + copied)),
+                copied
+            );
+        }
+        assert!(ledger.qualified(), "copied={copied}");
+        assert_eq!(ledger.epoch(), epoch);
+        assert_invariant(&ledger);
+    }
 }

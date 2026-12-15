@@ -6121,3 +6121,99 @@ async fn prepared_advisory_product_lock_after_native_capture_returns_busy() {
 async fn prepared_advisory_product_lock_busy_cancellation_preserves_source() {
     prepared_advisory_lock_case(PreparedAdvisoryLockCut::Initial, true);
 }
+
+#[tokio::test]
+async fn request_steady_state_quiet_recovery_deduplicates_to_single_deferred_watcher() {
+    let endpoints = [
+        "tcp://127.0.0.1:10731",
+        "tcp://127.0.0.1:10732",
+        "tcp://127.0.0.1:10733",
+    ];
+    let context = client_test_context_with_paths(&endpoints);
+    let stream_id = StreamId(733);
+    let limits = context.mux_limits;
+    let capacity = crate::runtime::path::commands::reliable_path_command_queue(limits);
+    let mut writers = Vec::new();
+    let mut opened = Vec::new();
+    let mut input_guards = Vec::new();
+    for index in 0..endpoints.len() {
+        let (commands, receivers) = reliable_path_command_channels(capacity);
+        let (path, input) =
+            opened_request_stream_with_retained_input(stream_id, index, commands.clone());
+        opened.push(path);
+        input_guards.push(input);
+        writers.push((commands, receivers));
+    }
+    let mut opened = opened.into_iter();
+    let (mut remotes, _remote_input) =
+        ReliableRelayRemoteSet::new(opened.next().unwrap(), capacity);
+    for path in opened {
+        assert_eq!(remotes.attach(path), ReliableRelayAttachOutcome::Attached);
+    }
+    let instances = remotes.path_instances();
+    for (instance, (_, receivers)) in instances.iter().zip(&mut writers) {
+        consume_client_path_proof_for_test(receivers);
+        context.install_relay_path_instance_for_test(*instance);
+    }
+    let quantum = 4096;
+    let mut queue = ReliableRelaySenderQueue::default();
+    queue.push_data(Bytes::from(vec![0x5a; 1024]));
+    let shared = SharedRequestProduct::new(RequestProductState {
+        sender: RequestSenderService::new(stream_id),
+        sender_queue: queue,
+        send_stream: ReliableSendStream::new(stream_id, limits),
+        last_send_ack: Default::default(),
+        remotes,
+        prepared: RequestPreparedSource::new(TrafficClass::Throughput, quantum),
+    });
+    let _actor_lifetime = shared.actor_lifetime();
+    {
+        let mut state = shared.lock();
+        crate::runtime::relay::control::publish_prepared_request_work(
+            &mut state,
+            &shared,
+            &context,
+            TrafficClass::Throughput,
+            quantum,
+            true,
+        );
+    }
+    // Commit the single 1 KiB chunk on writer 0 so the stream enters quiet
+    // steady-state with 1024 B in flight and 0 unsent data bytes.
+    let reg0 = shared.lock().prepared.registrations[0].clone();
+    let reg1 = shared.lock().prepared.registrations[1].clone();
+    let reg2 = shared.lock().prepared.registrations[2].clone();
+    let ready0 = writers[0]
+        .1
+        .writer_ready_boundary(instances[0].path_instance_id)
+        .unwrap();
+    let claim0 = claim_prepared_request_data(&shared, &context, instances[0], ready0, &reg0);
+    assert!(matches!(claim0, PreparedOriginalClaim::Claimed { .. }));
+
+    // Writer 1 drains its prepared notice, parks as the single recovery watcher.
+    let work1 = loop {
+        match try_recv_request_command_after_path_proofs_for_test(&mut writers[1].1) {
+            Some(ReliablePathCommand::PreparedOriginal(work)) => break work,
+            Some(_) => continue,
+            None => panic!("expected prepared notice on writer 1"),
+        }
+    };
+    let ready1 = writers[1]
+        .1
+        .writer_ready_boundary(instances[1].path_instance_id)
+        .unwrap();
+    let PreparedOriginalClaim::Blocked(wait1) = work1.try_claim(ready1) else {
+        panic!("first quiet request watcher must park");
+    };
+    writers[1].1.defer_prepared_work(work1, wait1);
+    assert!(reg1.is_deferred_waiting());
+
+    // Writer 2 sees writer 1 actively deferred-waiting and exits with Empty
+    // instead of duplicating a parked recovery wait across all N paths.
+    let ready2 = writers[2]
+        .1
+        .writer_ready_boundary(instances[2].path_instance_id)
+        .unwrap();
+    let claim2 = claim_prepared_request_data(&shared, &context, instances[2], ready2, &reg2);
+    assert!(matches!(claim2, PreparedOriginalClaim::Empty));
+}

@@ -46,6 +46,9 @@ pub(in crate::runtime) struct RequestPreparedSource {
     pub(in crate::runtime) actor_changed: VersionedNotify,
     pub(in crate::runtime) pending_error: Option<RuntimeError>,
     pub(in crate::runtime) last_claimed_at: Option<Instant>,
+    pub(in crate::runtime) last_original_winner: Option<RelayPathInstance>,
+    pub(in crate::runtime) recovery_watcher: Option<RelayPathInstance>,
+    pub(in crate::runtime) targeted_wake_pending: bool,
 }
 
 impl RequestPreparedSource {
@@ -60,6 +63,9 @@ impl RequestPreparedSource {
             actor_changed: VersionedNotify::new(),
             pending_error: None,
             last_claimed_at: None,
+            last_original_winner: None,
+            recovery_watcher: None,
+            targeted_wake_pending: false,
         }
     }
 }
@@ -117,7 +123,15 @@ struct RequestWorkChangeSnapshot {
     work_changed: VersionedNotify,
     work_gen0: u64,
     path_model_gen0: u64,
-    remotes: SmallVec<[RequestRemoteWakeSnapshot; 8]>,
+    path_structural_gen0: u64,
+    remotes: SmallVec<[RequestRemoteWakeSnapshot; 4]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestTcpServiceWakeScope {
+    All,
+    Pair(RelayPathInstance, RelayPathInstance),
+    None,
 }
 
 impl RequestWorkChangeSnapshot {
@@ -126,32 +140,93 @@ impl RequestWorkChangeSnapshot {
         context: &ClientPathContext,
         instance: RelayPathInstance,
     ) -> Self {
-        let mut remotes = SmallVec::with_capacity(state.remotes.paths.len());
-        for remote in &state.remotes.paths {
-            let ReliablePathStreamOutput::Fixed(output) = &remote.stream.output else {
-                continue;
+        Self::capture_filtered(state, context, instance, None)
+    }
+
+    fn capture_scoped_tcp(
+        state: &RequestProductState,
+        context: &ClientPathContext,
+        instance: RelayPathInstance,
+        boundary_scope: BoundaryWakeScope<RelayPathInstance>,
+        tcp_service_scope: RequestTcpServiceWakeScope,
+    ) -> Self {
+        let filter: Option<SmallVec<[RelayPathInstance; 3]>> =
+            match (boundary_scope, tcp_service_scope) {
+                (BoundaryWakeScope::None, RequestTcpServiceWakeScope::None) => {
+                    Some(SmallVec::new())
+                }
+                (BoundaryWakeScope::Competitor(w), RequestTcpServiceWakeScope::Pair(a, b)) => {
+                    let mut keep = SmallVec::new();
+                    keep.push(w);
+                    if a != w {
+                        keep.push(a);
+                    }
+                    if b != w && b != a {
+                        keep.push(b);
+                    }
+                    Some(keep)
+                }
+                (BoundaryWakeScope::Competitor(w), RequestTcpServiceWakeScope::None) => {
+                    let mut keep = SmallVec::new();
+                    keep.push(w);
+                    Some(keep)
+                }
+                (BoundaryWakeScope::None, RequestTcpServiceWakeScope::Pair(a, b)) => {
+                    let mut keep = SmallVec::new();
+                    keep.push(a);
+                    if b != a {
+                        keep.push(b);
+                    }
+                    Some(keep)
+                }
+                _ => None,
             };
-            let commands = output.commands();
-            remotes.push(RequestRemoteWakeSnapshot {
-                instance: remote.instance(),
-                commands: commands.clone(),
-                boundary_gen: (remote.instance() != instance)
-                    .then(|| commands.writer_boundary().generation()),
-                tcp_peer_service_ver: (remote.instance().key.underlay == UnderlayProtocol::Tcp)
-                    .then(|| commands.tcp_peer_service_version()),
-                native_stamp: commands
-                    .native_rate_authority()
-                    .map(|native| native.accepted_change_stamp()),
-            });
+        Self::capture_filtered(state, context, instance, filter.as_deref())
+    }
+
+    fn capture_filtered(
+        state: &RequestProductState,
+        context: &ClientPathContext,
+        instance: RelayPathInstance,
+        only_instances: Option<&[RelayPathInstance]>,
+    ) -> Self {
+        let cap = only_instances.map_or(state.remotes.paths.len(), <[RelayPathInstance]>::len);
+        let mut remotes = SmallVec::with_capacity(cap);
+        if cap > 0 {
+            for remote in &state.remotes.paths {
+                let remote_instance = remote.instance();
+                if let Some(allowed) = only_instances
+                    && !allowed.contains(&remote_instance)
+                {
+                    continue;
+                }
+                let ReliablePathStreamOutput::Fixed(output) = &remote.stream.output else {
+                    continue;
+                };
+                let commands = output.commands();
+                remotes.push(RequestRemoteWakeSnapshot {
+                    instance: remote_instance,
+                    commands: commands.clone(),
+                    boundary_gen: (remote_instance != instance)
+                        .then(|| commands.writer_boundary().generation()),
+                    tcp_peer_service_ver: (remote_instance.key.underlay == UnderlayProtocol::Tcp)
+                        .then(|| commands.tcp_peer_service_version()),
+                    native_stamp: commands
+                        .native_rate_authority()
+                        .map(|native| native.accepted_change_stamp()),
+                });
+            }
         }
         Self {
             work_changed: state.prepared.work_changed.clone(),
             work_gen0: state.prepared.work_changed.generation(),
             path_model_gen0: context.path_model_generation(),
+            path_structural_gen0: context.path_structural_generation(),
             remotes,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn arm_or_ready(
         self,
         context: &ClientPathContext,
@@ -160,16 +235,27 @@ impl RequestWorkChangeSnapshot {
         mut extra_waits: Vec<PreparedOriginalWait>,
         deadline: Option<Instant>,
         boundary_scope: BoundaryWakeScope<RelayPathInstance>,
+        tcp_service_scope: RequestTcpServiceWakeScope,
     ) -> RequestPreparedWake {
-        let base = if self.work_changed.generation() != self.work_gen0
-            || context.path_model_generation() != self.path_model_gen0
-        {
+        let structural_only_model = tcp_service_scope == RequestTcpServiceWakeScope::None;
+        let model_changed = |ctx: &ClientPathContext| {
+            if structural_only_model {
+                ctx.path_structural_generation() != self.path_structural_gen0
+            } else {
+                ctx.path_model_generation() != self.path_model_gen0
+            }
+        };
+        let base = if self.work_changed.generation() != self.work_gen0 || model_changed(context) {
             Box::pin(std::future::ready(())) as RequestPreparedWake
         } else {
             let work_wait = arm_owned_notified(self.work_changed.notified_owned());
-            let path_model_wait = context.arm_path_model_publication(self.path_model_gen0);
-            let mut already_changed = self.work_changed.generation() != self.work_gen0
-                || context.path_model_generation() != self.path_model_gen0;
+            let path_model_wait = if structural_only_model {
+                context.arm_path_structural_publication(self.path_structural_gen0)
+            } else {
+                context.arm_path_model_publication(self.path_model_gen0)
+            };
+            let mut already_changed =
+                self.work_changed.generation() != self.work_gen0 || model_changed(context);
             let mut boundary_waits: SmallVec<[Pin<Box<tokio::sync::futures::OwnedNotified>>; 4]> =
                 SmallVec::new();
             let mut native_watches = SmallVec::new();
@@ -217,7 +303,14 @@ impl RequestWorkChangeSnapshot {
             }
             if !already_changed {
                 for snapped in &self.remotes {
-                    if let Some(ver0) = snapped.tcp_peer_service_ver {
+                    let watch_tcp = match tcp_service_scope {
+                        RequestTcpServiceWakeScope::All => true,
+                        RequestTcpServiceWakeScope::Pair(a, b) => {
+                            snapped.instance == a || snapped.instance == b
+                        }
+                        RequestTcpServiceWakeScope::None => false,
+                    };
+                    if watch_tcp && let Some(ver0) = snapped.tcp_peer_service_ver {
                         let wait = arm_owned_notified(
                             snapped.commands.tcp_peer_service_notify().notified_owned(),
                         );
@@ -261,9 +354,121 @@ impl RequestWorkChangeSnapshot {
     }
 }
 
+enum LazyRequestWake {
+    Unarmed,
+    Captured(Box<RequestWorkChangeSnapshot>),
+}
+
+impl LazyRequestWake {
+    fn ensure_captured(
+        &mut self,
+        state: &RequestProductState,
+        context: &ClientPathContext,
+        instance: RelayPathInstance,
+    ) {
+        if matches!(self, Self::Unarmed) {
+            *self = Self::Captured(Box::new(RequestWorkChangeSnapshot::capture(
+                state, context, instance,
+            )));
+        }
+    }
+
+    fn ensure_captured_scoped(
+        &mut self,
+        state: &RequestProductState,
+        context: &ClientPathContext,
+        instance: RelayPathInstance,
+        boundary_scope: BoundaryWakeScope<RelayPathInstance>,
+        tcp_service_scope: RequestTcpServiceWakeScope,
+    ) {
+        if matches!(self, Self::Unarmed) {
+            *self = Self::Captured(Box::new(RequestWorkChangeSnapshot::capture_scoped_tcp(
+                state,
+                context,
+                instance,
+                boundary_scope,
+                tcp_service_scope,
+            )));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn arm_or_ready(
+        self,
+        context: &ClientPathContext,
+        instance: RelayPathInstance,
+        commitments: Option<&PreparedNativeCommitmentInputs<RelayPathInstance>>,
+        extra_waits: Vec<PreparedOriginalWait>,
+        deadline: Option<Instant>,
+        boundary_scope: BoundaryWakeScope<RelayPathInstance>,
+        tcp_service_scope: RequestTcpServiceWakeScope,
+    ) -> RequestPreparedWake {
+        match self {
+            Self::Captured(snapshot) => snapshot.arm_or_ready(
+                context,
+                instance,
+                commitments,
+                extra_waits,
+                deadline,
+                boundary_scope,
+                tcp_service_scope,
+            ),
+            Self::Unarmed => {
+                debug_assert!(false, "unarmed request wake must be captured before drop");
+                Box::pin(std::future::ready(()))
+            }
+        }
+    }
+}
+
+fn other_active_request_recovery_watcher(
+    state: &RequestProductState,
+    instance: RelayPathInstance,
+) -> bool {
+    let Some(watcher) = state.prepared.recovery_watcher else {
+        return false;
+    };
+    if watcher == instance {
+        return false;
+    }
+    state.prepared.registrations.iter().any(|reg| {
+        reg.request_instance() == Some(watcher)
+            && reg.is_deferred_waiting()
+            && reg.is_writer_ready()
+    })
+}
+
+fn flush_targeted_request_wake_to_peers(
+    state: &mut RequestProductState,
+    skip: Option<RelayPathInstance>,
+) {
+    if !state.prepared.targeted_wake_pending {
+        return;
+    }
+    state.prepared.targeted_wake_pending = false;
+    state.prepared.work_changed.notify_waiters();
+    for reg in &state.prepared.registrations {
+        if skip.is_none_or(|id| reg.request_instance() != Some(id)) {
+            reg.notify();
+        }
+    }
+}
+
+pub(in crate::runtime) fn notify_request_peers_if_targeted(
+    owner: &SharedRequestProduct,
+    deferred_writer: RelayPathInstance,
+) {
+    let Ok(mut state) = owner.arm_claim().try_lock() else {
+        return;
+    };
+    flush_targeted_request_wake_to_peers(&mut state, Some(deferred_writer));
+}
+
 fn record_source_error(state: &mut RequestProductState, error: RuntimeError) {
     state.prepared.pending_error = Some(error);
     state.prepared.claims_active = false;
+    state.prepared.recovery_watcher = None;
+    state.prepared.targeted_wake_pending = false;
     state.prepared.work_changed.notify_waiters();
     state.prepared.actor_changed.notify_waiters();
 }
@@ -346,11 +551,11 @@ fn arm_recovery_change(
         state
             .sender
             .multipath
-            .sole_original_clock(crate::protocol::OffsetRange {
+            .head_original_clock(crate::protocol::OffsetRange {
                 start: stream.data_ack_frontier(),
                 end: stream.next_offset(),
             })?;
-    if due != clock.fallback_at || due <= Instant::now() {
+    if due < clock.fallback_at || due <= Instant::now() {
         return None;
     }
     // Neither another Ready writer nor a different path's metrics can
@@ -571,17 +776,24 @@ fn commit_current_original(
     match result {
         Ok(_) => {
             state.prepared.last_claimed_at = Some(Instant::now());
+            state.prepared.last_original_winner = Some(instance);
+            state.prepared.targeted_wake_pending = false;
             state.prepared.actor_changed.notify_waiters();
-            if state.sender_queue.data_bytes() > 0
-                || state.send_stream.next_offset() == state.send_stream.peer_max_offset()
-                || had_no_inflight_before
-            {
+            let data_bytes = state.sender_queue.data_bytes();
+            let credit_exhausted =
+                state.send_stream.next_offset() == state.send_stream.peer_max_offset();
+            if data_bytes > 0 || credit_exhausted || had_no_inflight_before {
                 state.prepared.work_changed.notify_waiters();
             }
+            let requeue_needed = data_bytes > 0
+                || !state.last_send_ack.gaps().is_empty()
+                || credit_exhausted
+                || lane != TrafficClass::Throughput
+                || !other_active_request_recovery_watcher(state, instance);
             Some(PreparedOriginalClaim::Claimed {
                 frame: frame.clone(),
-                source_backlogged: state.sender_queue.data_bytes() > 0,
-                requeue_needed: true,
+                source_backlogged: data_bytes > 0,
+                requeue_needed,
             })
         }
         Err(RequestFrameAdmissionError::Source(error)) => {
@@ -620,7 +832,6 @@ pub(in crate::runtime) fn claim_prepared_request_data(
     if !registration_is_current(&state, instance, registration) {
         return PreparedOriginalClaim::Empty;
     }
-    let wake = RequestWorkChangeSnapshot::capture(&state, context, instance);
     let lane = state.prepared.request_lane;
     let quantum = state.prepared.data_quantum_bytes;
     let payload = state
@@ -645,6 +856,23 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             return PreparedOriginalClaim::Empty;
         }
     };
+    if frame.is_none()
+        && state.sender_queue.front().is_none()
+        && state.send_stream.reinjection_bytes() == 0
+    {
+        return PreparedOriginalClaim::Empty;
+    }
+    let quiet_steady_state = frame.is_none()
+        && lane == TrafficClass::Throughput
+        && state.sender_queue.is_empty()
+        && state.last_send_ack.gaps().is_empty()
+        && state.send_stream.next_offset() < state.send_stream.peer_max_offset();
+    if quiet_steady_state
+        && state.prepared.last_original_winner.is_some()
+        && other_active_request_recovery_watcher(&state, instance)
+    {
+        return PreparedOriginalClaim::Empty;
+    }
     // Original preparation may publish proofs before Native sampling, but its
     // detached-predecessor refusal must not suppress separate recovery service.
     let original_prepared = frame.as_ref().is_some_and(|frame| {
@@ -657,6 +885,8 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             .is_ok()
     });
     if !ready.receipt().is_current() {
+        flush_targeted_request_wake_to_peers(&mut state, Some(instance));
+        let wake = RequestWorkChangeSnapshot::capture(&state, context, instance);
         drop(state);
         return PreparedOriginalClaim::Blocked(wake.arm_or_ready(
             context,
@@ -665,37 +895,74 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             Vec::new(),
             None,
             BoundaryWakeScope::AnyReady,
+            RequestTcpServiceWakeScope::All,
         ));
     }
-    let capture =
-        RequestRelayNativeCapture::new(state.remotes.membership_generation(), &state.remotes.paths);
-    let commitment_handles: SmallVec<[_; 8]> = state
-        .remotes
-        .paths
-        .iter()
-        .filter_map(|path| {
-            let ReliablePathStreamOutput::Fixed(output) = &path.stream.output else {
-                return None;
-            };
-            Some((path.instance(), output.commands().native_commitment()))
-        })
-        .collect();
-    drop(state);
     #[cfg(test)]
-    owner.run_before_prepared_native_resolve_for_test();
-    let inputs = capture.resolve();
-    let commitments = PreparedNativeCommitmentInputs::capture(commitment_handles);
-    let mut commitment_waits = Vec::new();
-    // Arm anew after our earlier unlock; it is not a release credit for a
-    // competing holder. Busy discards this advisory capture and retries fresh.
-    let mut state = match owner.arm_claim().try_lock() {
-        Ok(state) => state,
-        Err(wait) => return PreparedOriginalClaim::Busy(wait),
+    let has_test_resolve_hook = owner.has_before_prepared_native_resolve_for_test();
+    #[cfg(not(test))]
+    let has_test_resolve_hook = false;
+    let all_tcp_no_native = !has_test_resolve_hook
+        && state.remotes.paths.iter().all(|path| {
+            path.key().underlay == UnderlayProtocol::Tcp
+                && match &path.stream.output {
+                    ReliablePathStreamOutput::Fixed(output) => {
+                        output.commands().native_rate_authority().is_none()
+                            && !output.commands().has_native_commitment()
+                    }
+                    ReliablePathStreamOutput::Switchable(_) => false,
+                }
+        });
+    let (mut wake, inputs, commitments, mut state) = if all_tcp_no_native {
+        let inputs = RequestRelayNativeInputs::tcp_only(
+            state.remotes.membership_generation(),
+            &state.remotes.paths,
+        );
+        (
+            LazyRequestWake::Unarmed,
+            inputs,
+            PreparedNativeCommitmentInputs::empty(),
+            state,
+        )
+    } else {
+        let wake = LazyRequestWake::Captured(Box::new(RequestWorkChangeSnapshot::capture(
+            &state, context, instance,
+        )));
+        let capture = RequestRelayNativeCapture::new(
+            state.remotes.membership_generation(),
+            &state.remotes.paths,
+        );
+        let commitment_handles: SmallVec<[_; 8]> = state
+            .remotes
+            .paths
+            .iter()
+            .filter_map(|path| {
+                let ReliablePathStreamOutput::Fixed(output) = &path.stream.output else {
+                    return None;
+                };
+                Some((path.instance(), output.commands().native_commitment()))
+            })
+            .collect();
+        drop(state);
+        #[cfg(test)]
+        owner.run_before_prepared_native_resolve_for_test();
+        let inputs = capture.resolve();
+        let commitments = PreparedNativeCommitmentInputs::capture(commitment_handles);
+        // Arm anew after our earlier unlock; it is not a release credit for a
+        // competing holder. Busy discards this advisory capture and retries fresh.
+        let state = match owner.arm_claim().try_lock() {
+            Ok(state) => state,
+            Err(wait) => return PreparedOriginalClaim::Busy(wait),
+        };
+        if !registration_is_current(&state, instance, registration) {
+            return PreparedOriginalClaim::Empty;
+        }
+        (wake, inputs, commitments, state)
     };
-    if !registration_is_current(&state, instance, registration) {
-        return PreparedOriginalClaim::Empty;
-    }
+    let mut commitment_waits = Vec::new();
     if state.prepared.request_lane != lane || !ready.receipt().is_current() {
+        flush_targeted_request_wake_to_peers(&mut state, Some(instance));
+        wake.ensure_captured(&state, context, instance);
         drop(state);
         return PreparedOriginalClaim::Blocked(wake.arm_or_ready(
             context,
@@ -704,15 +971,30 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             Vec::new(),
             None,
             BoundaryWakeScope::AnyReady,
+            RequestTcpServiceWakeScope::All,
         ));
     }
     if let Err(error) = commitments.check_selected(instance) {
         return PreparedOriginalClaim::CarrierFailed(RuntimeError::from(error));
     }
+    let quiet_steady_state = frame.is_none()
+        && lane == TrafficClass::Throughput
+        && state.sender_queue.is_empty()
+        && state.last_send_ack.gaps().is_empty()
+        && state.send_stream.next_offset() < state.send_stream.peer_max_offset();
+    if quiet_steady_state
+        && state.prepared.last_original_winner.is_some()
+        && other_active_request_recovery_watcher(&state, instance)
+    {
+        return PreparedOriginalClaim::Empty;
+    }
     let recovery = current_recovery(&mut state, context, lane, &inputs);
     if frame.is_none()
         && let Some(changed) = arm_recovery_change(&state, context, &recovery)
     {
+        if quiet_steady_state && state.prepared.last_original_winner.is_some() {
+            state.prepared.recovery_watcher = Some(instance);
+        }
         // Arm before releasing Product. Keep the original deadline and
         // invoking Native failure independent of the assignment owner.
         drop(state);
@@ -734,6 +1016,13 @@ pub(in crate::runtime) fn claim_prepared_request_data(
                 .iter()
                 .find(|registration| registration.request_instance() == Some(winner))
                 .cloned();
+            wake.ensure_captured_scoped(
+                &state,
+                context,
+                instance,
+                BoundaryWakeScope::Competitor(winner),
+                RequestTcpServiceWakeScope::Pair(instance, winner),
+            );
             drop(state);
             if let Some(selected) = selected {
                 selected.notify();
@@ -745,9 +1034,11 @@ pub(in crate::runtime) fn claim_prepared_request_data(
                 Vec::new(),
                 recovery_deadline,
                 BoundaryWakeScope::Competitor(winner),
+                RequestTcpServiceWakeScope::Pair(instance, winner),
             ));
         }
         let Some(commands) = selected_commands(&state, instance) else {
+            wake.ensure_captured(&state, context, instance);
             drop(state);
             return PreparedOriginalClaim::Blocked(wake.arm_or_ready(
                 context,
@@ -756,11 +1047,13 @@ pub(in crate::runtime) fn claim_prepared_request_data(
                 Vec::new(),
                 recovery_deadline,
                 BoundaryWakeScope::AnyReady,
+                RequestTcpServiceWakeScope::All,
             ));
         };
         if candidate.plan.product_only_commit(&commands) {
             return commit_current_recovery(&mut state, context, &candidate, ready, None)
                 .unwrap_or_else(|| {
+                    wake.ensure_captured(&state, context, instance);
                     drop(state);
                     PreparedOriginalClaim::Blocked(wake.arm_or_ready(
                         context,
@@ -769,9 +1062,11 @@ pub(in crate::runtime) fn claim_prepared_request_data(
                         Vec::new(),
                         recovery_deadline,
                         BoundaryWakeScope::None,
+                        RequestTcpServiceWakeScope::All,
                     ))
                 });
         }
+        wake.ensure_captured(&state, context, instance);
         drop(state);
         let attempt = owner.arm_claim();
         let mut other_selected = None;
@@ -837,6 +1132,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
                     recovery_deadline,
                     other_selected_id
                         .map_or(BoundaryWakeScope::AnyReady, BoundaryWakeScope::Competitor),
+                    RequestTcpServiceWakeScope::All,
                 ),
             )
         });
@@ -846,6 +1142,24 @@ pub(in crate::runtime) fn claim_prepared_request_data(
         {
             PreparedOriginalClaim::Empty
         } else {
+            if quiet_steady_state && state.prepared.last_original_winner.is_some() {
+                if other_active_request_recovery_watcher(&state, instance) {
+                    return PreparedOriginalClaim::Empty;
+                }
+                state.prepared.recovery_watcher = Some(instance);
+            }
+            let tcp_service_scope = if quiet_steady_state {
+                RequestTcpServiceWakeScope::None
+            } else {
+                RequestTcpServiceWakeScope::All
+            };
+            wake.ensure_captured_scoped(
+                &state,
+                context,
+                instance,
+                BoundaryWakeScope::None,
+                tcp_service_scope,
+            );
             drop(state);
             PreparedOriginalClaim::Blocked(wake.arm_or_ready(
                 context,
@@ -854,10 +1168,13 @@ pub(in crate::runtime) fn claim_prepared_request_data(
                 Vec::new(),
                 recovery_deadline,
                 BoundaryWakeScope::None,
+                tcp_service_scope,
             ))
         };
     };
     if !original_prepared || !source_matches(&mut state, &frame, lane, quantum) {
+        flush_targeted_request_wake_to_peers(&mut state, Some(instance));
+        wake.ensure_captured(&state, context, instance);
         drop(state);
         return PreparedOriginalClaim::Blocked(wake.arm_or_ready(
             context,
@@ -866,6 +1183,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             Vec::new(),
             recovery_deadline,
             BoundaryWakeScope::AnyReady,
+            RequestTcpServiceWakeScope::All,
         ));
     }
     let Some(plan) = select_current_original(
@@ -878,6 +1196,8 @@ pub(in crate::runtime) fn claim_prepared_request_data(
         &mut commitment_waits,
         true,
     ) else {
+        flush_targeted_request_wake_to_peers(&mut state, Some(instance));
+        wake.ensure_captured(&state, context, instance);
         drop(state);
         return PreparedOriginalClaim::Blocked(wake.arm_or_ready(
             context,
@@ -886,9 +1206,11 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             commitment_waits,
             recovery_deadline,
             BoundaryWakeScope::None,
+            RequestTcpServiceWakeScope::All,
         ));
     };
     if plan.target().1 != instance {
+        state.prepared.targeted_wake_pending = false;
         let winner = plan.target().1;
         let selected = state
             .prepared
@@ -896,6 +1218,13 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             .iter()
             .find(|current| current.request_instance() == Some(winner))
             .cloned();
+        wake.ensure_captured_scoped(
+            &state,
+            context,
+            instance,
+            BoundaryWakeScope::Competitor(winner),
+            RequestTcpServiceWakeScope::Pair(instance, winner),
+        );
         drop(state);
         if let Some(selected) = selected {
             selected.notify();
@@ -907,9 +1236,12 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             commitment_waits,
             recovery_deadline,
             BoundaryWakeScope::Competitor(winner),
+            RequestTcpServiceWakeScope::Pair(instance, winner),
         ));
     }
     let Some(commands) = selected_commands(&state, instance) else {
+        flush_targeted_request_wake_to_peers(&mut state, Some(instance));
+        wake.ensure_captured(&state, context, instance);
         drop(state);
         return PreparedOriginalClaim::Blocked(wake.arm_or_ready(
             context,
@@ -918,11 +1250,14 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             Vec::new(),
             recovery_deadline,
             BoundaryWakeScope::AnyReady,
+            RequestTcpServiceWakeScope::All,
         ));
     };
     if plan.product_only_commit(&commands) {
         return commit_current_original(&mut state, context, instance, lane, &plan, &frame, ready)
             .unwrap_or_else(|| {
+                flush_targeted_request_wake_to_peers(&mut state, Some(instance));
+                wake.ensure_captured(&state, context, instance);
                 drop(state);
                 PreparedOriginalClaim::Blocked(wake.arm_or_ready(
                     context,
@@ -931,9 +1266,11 @@ pub(in crate::runtime) fn claim_prepared_request_data(
                     commitment_waits,
                     recovery_deadline,
                     BoundaryWakeScope::AnyReady,
+                    RequestTcpServiceWakeScope::All,
                 ))
             });
     }
+    wake.ensure_captured(&state, context, instance);
     drop(state);
 
     let attempt = owner.arm_claim();
@@ -1014,6 +1351,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             commitment_waits,
             recovery_deadline,
             other_selected_id.map_or(BoundaryWakeScope::AnyReady, BoundaryWakeScope::Competitor),
+            RequestTcpServiceWakeScope::All,
         ))
     })
 }

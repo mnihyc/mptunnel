@@ -1422,6 +1422,9 @@ impl ServerResponseSenderService {
         &mut self,
         path_stream: &ReliablePathStream,
     ) -> usize {
+        if !self.queue.has_reinjections() {
+            return 0;
+        }
         self.queue.discard_unusable_tail_reinjections(|frame| {
             path_stream.has_tail_reinjection_output_for_frame(frame)
         })
@@ -1431,6 +1434,9 @@ impl ServerResponseSenderService {
         &mut self,
         path_stream: &ReliablePathStream,
     ) -> usize {
+        if !self.queue.has_reinjections() {
+            return 0;
+        }
         self.queue.discard_stale_bound_reinjections(|cause| {
             cause.server_bound_target().is_none_or(|target| {
                 path_stream.has_output_incarnation(target.key, target.incarnation)
@@ -1442,6 +1448,9 @@ impl ServerResponseSenderService {
         &mut self,
         path_stream: &ReliablePathStream,
     ) -> usize {
+        if !self.queue.has_reinjections() {
+            return 0;
+        }
         let active = path_stream.stale_response_original_outputs();
         self.queue
             .discard_resolved_stale_response_path_reinjections(|identity| {

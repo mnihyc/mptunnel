@@ -433,6 +433,10 @@ impl ReliableRelaySenderQueue {
         released
     }
 
+    pub(in crate::runtime) fn has_reinjections(&self) -> bool {
+        !self.critical_reinjection.is_empty() || !self.reinjection.is_empty()
+    }
+
     pub(in crate::runtime) fn discard_unusable_tail_reinjections(
         &mut self,
         usable: impl Fn(&Frame) -> bool,

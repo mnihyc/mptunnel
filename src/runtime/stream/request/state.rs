@@ -14,7 +14,7 @@ use crate::model::product_qualification::{
 use crate::model::requalification::StreamPathRequalification;
 use crate::model::request_evidence::{RequestPathRateEvidence, RequestProductRateEpoch};
 use crate::protocol::OffsetRange;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::Instant;
 
 /// Exact request attachment plus the only authority that may release one
@@ -259,32 +259,50 @@ impl RequestPathState {
 }
 
 /// Exact-instance path_state records for one request stream.
+///
+/// Streams attach a small bounded number of carrier paths (typically 1..16),
+/// so a contiguous `Vec` avoids cryptographic SipHash overhead on every hot-path
+/// lookup while keeping iteration cache-local.
 #[derive(Debug, Default)]
 pub(in crate::runtime) struct RequestPathStates {
-    entries: HashMap<RelayPathInstance, RequestPathState>,
+    entries: Vec<(RelayPathInstance, RequestPathState)>,
 }
 
 impl RequestPathStates {
     pub(in crate::runtime) fn get(&self, instance: RelayPathInstance) -> Option<&RequestPathState> {
-        self.entries.get(&instance)
+        self.entries
+            .iter()
+            .find(|(key, _)| *key == instance)
+            .map(|(_, state)| state)
     }
 
     pub(in crate::runtime) fn get_mut(
         &mut self,
         instance: RelayPathInstance,
     ) -> &mut RequestPathState {
-        self.entries.entry(instance).or_default()
+        if let Some(index) = self.entries.iter().position(|(key, _)| *key == instance) {
+            return &mut self.entries[index].1;
+        }
+        self.entries.push((instance, RequestPathState::default()));
+        &mut self
+            .entries
+            .last_mut()
+            .expect("just pushed request path state")
+            .1
     }
 
     pub(in crate::runtime) fn get_existing_mut(
         &mut self,
         instance: RelayPathInstance,
     ) -> Option<&mut RequestPathState> {
-        self.entries.get_mut(&instance)
+        self.entries
+            .iter_mut()
+            .find(|(key, _)| *key == instance)
+            .map(|(_, state)| state)
     }
 
     pub(in crate::runtime) fn retain_live(&mut self, live: &HashSet<RelayPathInstance>) {
-        self.entries.retain(|instance, state| {
+        self.entries.retain_mut(|(instance, state)| {
             let retained = live.contains(instance);
             if !retained {
                 state.product_qualification.revoke();
@@ -317,8 +335,7 @@ impl RequestPathStates {
         authority: RequestProductQualificationReceipt,
         event_range: OffsetRange,
     ) -> u64 {
-        self.entries
-            .get_mut(&authority.instance)
+        self.get_existing_mut(authority.instance)
             .map_or(0, |state| {
                 let released = state
                     .product_qualification
@@ -335,8 +352,7 @@ impl RequestPathStates {
         authority: RequestProductQualificationReceipt,
         event_range: OffsetRange,
     ) -> u64 {
-        self.entries
-            .get_mut(&authority.instance)
+        self.get_existing_mut(authority.instance)
             .map_or(0, |state| {
                 state
                     .product_qualification
@@ -349,8 +365,7 @@ impl RequestPathStates {
         authority: RequestProductQualificationReceipt,
         event_range: OffsetRange,
     ) -> u64 {
-        self.entries
-            .get_mut(&authority.instance)
+        self.get_existing_mut(authority.instance)
             .map_or(0, |state| {
                 state
                     .product_qualification
@@ -359,7 +374,7 @@ impl RequestPathStates {
     }
 
     pub(in crate::runtime) fn revoke_all_product_qualification(&mut self) {
-        for state in self.entries.values_mut() {
+        for (_, state) in &mut self.entries {
             state.product_qualification.revoke();
         }
     }

@@ -43,8 +43,8 @@ use std::time::Instant;
 
 struct BulkPathCandidatesWithSnapshots {
     candidates: SmallVec<[BulkPathCandidate; 4]>,
-    tcp_snapshots: SmallVec<[PathSnapshot; 4]>,
-    udp_snapshots: SmallVec<[PathSnapshot; 4]>,
+    tcp_snapshots: Vec<PathSnapshot>,
+    udp_snapshots: Vec<PathSnapshot>,
 }
 
 /// Queue and peer service belong to the attachment, outside the health lock.
@@ -745,32 +745,27 @@ impl ClientPathContext {
         let scoring_payload_bytes = bulk_scheduling_horizon_bytes(payload_bytes, self.mux_limits);
         let per_output_limit =
             reliable_bulk_product_windows(self.mux_limits).per_output_product_limit_bytes;
-        let tcp_snapshots = self
-            .tcp_paths
-            .iter()
-            .enumerate()
-            .map(|(index, path)| {
-                let observation = tcp_observations.get(index).copied().unwrap_or_default();
-                path_snapshot(path, index, observation)
-            })
-            .collect::<SmallVec<[PathSnapshot; 4]>>();
-        let udp_snapshots = self
-            .udp_paths
-            .iter()
-            .enumerate()
-            .map(|(index, path)| {
-                let observation = udp_observations.get(index).copied().unwrap_or_default();
-                path_snapshot(path, index, observation)
-            })
-            .collect::<SmallVec<[PathSnapshot; 4]>>();
-        let mut tcp_scores = tcp_snapshots
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &snapshot)| {
-                scheduler::score_path(snapshot, TrafficClass::Throughput, scoring_payload_bytes)
-                    .map(|score| (index, score.eta_ms, scheduler::path_is_backup(snapshot)))
-            })
-            .collect::<SmallVec<[(usize, f64, bool); 4]>>();
+        let mut tcp_snapshots = Vec::with_capacity(self.tcp_paths.len());
+        tcp_snapshots.extend(self.tcp_paths.iter().enumerate().map(|(index, path)| {
+            let observation = tcp_observations.get(index).copied().unwrap_or_default();
+            path_snapshot(path, index, observation)
+        }));
+        let mut udp_snapshots = Vec::with_capacity(self.udp_paths.len());
+        udp_snapshots.extend(self.udp_paths.iter().enumerate().map(|(index, path)| {
+            let observation = udp_observations.get(index).copied().unwrap_or_default();
+            path_snapshot(path, index, observation)
+        }));
+        let mut tcp_scores =
+            SmallVec::<[(usize, f64, bool); 16]>::with_capacity(tcp_snapshots.len());
+        tcp_scores.extend(
+            tcp_snapshots
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &snapshot)| {
+                    scheduler::score_path(snapshot, TrafficClass::Throughput, scoring_payload_bytes)
+                        .map(|score| (index, score.eta_ms, scheduler::path_is_backup(snapshot)))
+                }),
+        );
         tcp_scores.sort_by(|left, right| {
             left.2.cmp(&right.2).then_with(|| {
                 left.1
@@ -778,14 +773,17 @@ impl ClientPathContext {
                     .then_with(|| left.0.cmp(&right.0))
             })
         });
-        let mut udp_scores = udp_snapshots
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &snapshot)| {
-                scheduler::score_path(snapshot, TrafficClass::Throughput, scoring_payload_bytes)
-                    .map(|score| (index, score.eta_ms, scheduler::path_is_backup(snapshot)))
-            })
-            .collect::<SmallVec<[(usize, f64, bool); 4]>>();
+        let mut udp_scores =
+            SmallVec::<[(usize, f64, bool); 16]>::with_capacity(udp_snapshots.len());
+        udp_scores.extend(
+            udp_snapshots
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &snapshot)| {
+                    scheduler::score_path(snapshot, TrafficClass::Throughput, scoring_payload_bytes)
+                        .map(|score| (index, score.eta_ms, scheduler::path_is_backup(snapshot)))
+                }),
+        );
         udp_scores.sort_by(|left, right| {
             left.2.cmp(&right.2).then_with(|| {
                 left.1
@@ -793,46 +791,51 @@ impl ClientPathContext {
                     .then_with(|| left.0.cmp(&right.0))
             })
         });
-        let candidates = tcp_scores
-            .into_iter()
-            .filter_map(|(index, eta_ms, _)| {
-                let path = self.tcp_paths.get(index)?;
-                let observation = tcp_observations.get(index).copied().unwrap_or_default();
-                let mut snapshot = tcp_snapshots[index];
-                // Global discovery has no exact stream/output debt yet. Publish the
-                // configured Product envelope only as its planning projection; the
-                // request-local snapshot and apply transaction later replace it
-                // with exact-instance authority and debt.
-                snapshot.data_level_limit_bytes = per_output_limit;
-                path_can_be_auto_discovered(path, observation).then_some(bulk_path_candidate(
-                    RelayPathKey {
-                        underlay: UnderlayProtocol::Tcp,
-                        index,
-                    },
-                    eta_ms,
-                    path,
-                    observation,
-                    snapshot,
-                ))
-            })
-            .chain(udp_scores.into_iter().filter_map(|(index, eta_ms, _)| {
-                let path = self.udp_paths.get(index)?;
-                let observation = udp_observations.get(index).copied().unwrap_or_default();
-                let mut snapshot = udp_snapshots[index];
-                snapshot.data_level_limit_bytes = per_output_limit;
-                path_can_be_auto_discovered(path, observation).then_some(bulk_path_candidate(
-                    RelayPathKey {
-                        underlay: UnderlayProtocol::Udp,
-                        index,
-                    },
-                    eta_ms
-                        + udp_reliable_stream_loss_reinjection_penalty_ms(snapshot, payload_bytes),
-                    path,
-                    observation,
-                    snapshot,
-                ))
-            }))
-            .collect::<SmallVec<[BulkPathCandidate; 4]>>();
+        let mut candidates = SmallVec::with_capacity(tcp_scores.len() + udp_scores.len());
+        candidates.extend(
+            tcp_scores
+                .into_iter()
+                .filter_map(|(index, eta_ms, _)| {
+                    let path = self.tcp_paths.get(index)?;
+                    let observation = tcp_observations.get(index).copied().unwrap_or_default();
+                    let mut snapshot = tcp_snapshots[index];
+                    // Global discovery has no exact stream/output debt yet. Publish the
+                    // configured Product envelope only as its planning projection; the
+                    // request-local snapshot and apply transaction later replace it
+                    // with exact-instance authority and debt.
+                    snapshot.data_level_limit_bytes = per_output_limit;
+                    path_can_be_auto_discovered(path, observation).then_some(bulk_path_candidate(
+                        RelayPathKey {
+                            underlay: UnderlayProtocol::Tcp,
+                            index,
+                        },
+                        eta_ms,
+                        path,
+                        observation,
+                        snapshot,
+                    ))
+                })
+                .chain(udp_scores.into_iter().filter_map(|(index, eta_ms, _)| {
+                    let path = self.udp_paths.get(index)?;
+                    let observation = udp_observations.get(index).copied().unwrap_or_default();
+                    let mut snapshot = udp_snapshots[index];
+                    snapshot.data_level_limit_bytes = per_output_limit;
+                    path_can_be_auto_discovered(path, observation).then_some(bulk_path_candidate(
+                        RelayPathKey {
+                            underlay: UnderlayProtocol::Udp,
+                            index,
+                        },
+                        eta_ms
+                            + udp_reliable_stream_loss_reinjection_penalty_ms(
+                                snapshot,
+                                payload_bytes,
+                            ),
+                        path,
+                        observation,
+                        snapshot,
+                    ))
+                })),
+        );
         BulkPathCandidatesWithSnapshots {
             candidates,
             tcp_snapshots,
@@ -1123,12 +1126,91 @@ impl ClientPathContext {
         self.path_snapshot_for_carrier(instance.key, instance.path_instance_id)
     }
 
+    /// Observes a single live TCP attachment for steady-state unmature recovery
+    /// checks without scanning or locking across every configured carrier path.
+    pub(in crate::runtime) fn observe_single_tcp_request_path(
+        &self,
+        instance: RelayPathInstance,
+        proof: Option<RelayPathProofEpoch>,
+    ) -> Option<RequestRelayPathObservation> {
+        if instance.key.underlay != UnderlayProtocol::Tcp {
+            return None;
+        }
+        let path = self.tcp_path_spec(instance.key.index)?;
+        let now = Instant::now();
+        let mut health = self.state.health().lock().expect("client path health lock");
+        let record = health.tcp_record_mut(instance.key.index)?;
+        record.mutate_eligibility(|record| record.maintain(now));
+        let observation = record.observation_for_instance_at(instance.path_instance_id, now)?;
+        let fresh_proof = proof.filter(|proof| {
+            observation.state == SchedulerPathState::Active
+                && !observation.manual_disabled
+                && record.path_proof_generation() == proof.proof_generation
+                && record
+                    .successful_path_proof_acked_at(proof.proof_id, proof.attached_at, now)
+                    .is_some()
+        });
+        let snapshot = path_snapshot(path, instance.key.index, observation);
+        Some(RequestRelayPathObservation {
+            output: RequestRelayOutputObservation::default(),
+            instance,
+            shared_snapshot: Some(snapshot),
+            initial_rate: Some(path.metadata.initial_rate),
+            has_bulk_model_evidence: bulk_candidate_has_bulk_rate_evidence(path, observation),
+            has_fresh_native_carrier_rate_evidence: fresh_proof.is_some()
+                && proof.is_some_and(|proof| {
+                    bulk_candidate_has_fresh_native_carrier_rate_evidence(
+                        path,
+                        observation,
+                        proof.attached_at,
+                        now,
+                    )
+                }),
+            fresh_proof,
+            native_authority_stamp: None,
+            native_authority_unavailable: false,
+            config_ordinal: self.relay_path_config_ordinal(instance.key),
+            member_ordinal: self.relay_path_member_ordinal(instance.key),
+        })
+    }
+
+    /// Collects live `(instance, snapshot)` pairs for all requested carrier
+    /// instances under one single `health` lock and one `Instant::now()` read.
+    pub(in crate::runtime) fn reliable_path_instance_snapshots(
+        &self,
+        instances: impl IntoIterator<Item = RelayPathInstance>,
+    ) -> smallvec::SmallVec<[(RelayPathInstance, PathSnapshot); 16]> {
+        let now = Instant::now();
+        let health = self.state.health().lock().expect("client path health lock");
+        let mut snapshots = smallvec::SmallVec::new();
+        for instance in instances {
+            let Some(path) = (match instance.key.underlay {
+                UnderlayProtocol::Tcp => self.tcp_path_spec(instance.key.index),
+                UnderlayProtocol::Udp => self.udp_paths.get(instance.key.index),
+            }) else {
+                continue;
+            };
+            let Some(record) = health.path_record(instance.key) else {
+                continue;
+            };
+            if let Some(observation) =
+                record.observation_for_instance_at(instance.path_instance_id, now)
+            {
+                snapshots.push((
+                    instance,
+                    path_snapshot(path, instance.key.index, observation),
+                ));
+            }
+        }
+        snapshots
+    }
+
     /// Collects live snapshots for all requested carrier instances under one
     /// single `health` lock and one `Instant::now()` read.
     pub(in crate::runtime) fn reliable_path_snapshots_for_instances(
         &self,
         instances: impl IntoIterator<Item = RelayPathInstance>,
-    ) -> smallvec::SmallVec<[PathSnapshot; 8]> {
+    ) -> smallvec::SmallVec<[PathSnapshot; 16]> {
         let now = Instant::now();
         let health = self.state.health().lock().expect("client path health lock");
         let mut snapshots = smallvec::SmallVec::new();

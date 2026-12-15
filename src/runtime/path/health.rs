@@ -154,6 +154,7 @@ pub(in crate::runtime) struct ClientPathHealthRecord {
     path_proof_generation: u64,
     path_proof_valid_after: Instant,
     successful_path_proofs: HashMap<u64, SuccessfulPathProof>,
+    latest_successful_path_proof: Option<SuccessfulPathProof>,
     successful_path_proof_order: VecDeque<u64>,
     successful_path_proof_limit: usize,
 }
@@ -306,6 +307,7 @@ impl Default for ClientPathHealthRecord {
             path_proof_generation: 0,
             path_proof_valid_after: Instant::now(),
             successful_path_proofs: HashMap::new(),
+            latest_successful_path_proof: None,
             successful_path_proof_order: VecDeque::new(),
             successful_path_proof_limit: 1,
         }
@@ -594,7 +596,6 @@ impl ClientPathHealthRecord {
         self.native_capacity_epoch
     }
 
-    #[cfg(test)]
     pub(in crate::runtime) fn eligibility_epoch(&self) -> Option<u64> {
         self.eligibility_epoch
     }
@@ -815,8 +816,11 @@ impl ClientPathHealthRecord {
         attached_at: Instant,
         now: Instant,
     ) -> Option<Instant> {
-        self.successful_path_proofs
-            .get(&proof_id)
+        let proof = match self.latest_successful_path_proof {
+            Some(proof) if proof.proof_id == proof_id => Some(proof),
+            _ => self.successful_path_proofs.get(&proof_id).copied(),
+        };
+        proof
             .filter(|proof| {
                 proof.proof_id == proof_id && proof.sent_at >= attached_at && proof.acked_at <= now
             })
@@ -1345,6 +1349,7 @@ impl ClientPathHealthRecord {
             sent_at: observation.sent_at,
             acked_at: Instant::now(),
         };
+        self.latest_successful_path_proof = Some(proof);
         if self
             .successful_path_proofs
             .insert(observation.proof_id, proof)
@@ -1356,6 +1361,12 @@ impl ClientPathHealthRecord {
         while self.successful_path_proofs.len() > self.successful_path_proof_limit {
             if let Some(proof_id) = self.successful_path_proof_order.pop_front() {
                 self.successful_path_proofs.remove(&proof_id);
+                if self
+                    .latest_successful_path_proof
+                    .is_some_and(|latest| latest.proof_id == proof_id)
+                {
+                    self.latest_successful_path_proof = None;
+                }
             }
         }
         true
@@ -1363,6 +1374,7 @@ impl ClientPathHealthRecord {
 
     pub(in crate::runtime) fn invalidate_path_proofs(&mut self) {
         self.path_proof_success = false;
+        self.latest_successful_path_proof = None;
         self.successful_path_proofs.clear();
         self.successful_path_proof_order.clear();
         self.path_proof_generation = self.path_proof_generation.wrapping_add(1);

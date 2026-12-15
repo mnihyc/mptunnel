@@ -128,6 +128,8 @@ pub(in crate::runtime) struct ResponsePreparedCopyObservation<'binding> {
     // The inline path covers the established one-to-four-member common case.
     // Wider memberships retain the existing batched debt query, not a cap.
     debt: Option<PreparedCopyDebtView>,
+    /// True when the flight ledger had zero reinjected entries at capture time.
+    zero_debt: bool,
 }
 
 struct PreparedCopyDebtDomain {
@@ -217,6 +219,16 @@ impl ResponsePreparedCopyObservation<'_> {
     ) -> SmallVec<[usize; 4]> {
         if identities.is_empty() {
             return SmallVec::new();
+        }
+        if self.zero_debt
+            && self
+                .binding
+                .response_model_generation
+                .load(Ordering::Acquire)
+                == self.model_generation
+            && !self.binding.flights.is_poisoned()
+        {
+            return smallvec::smallvec![0; identities.len()];
         }
         if let Some(view) = &self.debt {
             let outputs = self
@@ -3188,7 +3200,7 @@ impl ResponseStreamBinding {
                 key: entry.key,
                 incarnation: entry.incarnation,
             })
-            .collect::<SmallVec<[_; 4]>>();
+            .collect::<SmallVec<[_; 16]>>();
         let flights = self
             .flights
             .lock()
@@ -3366,7 +3378,7 @@ impl ResponseStreamBinding {
         observed_at: Instant,
         collect_debt: bool,
     ) -> ResponsePreparedCopyObservation<'_> {
-        if !collect_debt {
+        {
             let flights = self
                 .flights
                 .lock()
@@ -3379,6 +3391,7 @@ impl ResponseStreamBinding {
                     next_deadline: None,
                     recovery_revision: flights.recovery_revision.receipt(),
                     debt: None,
+                    zero_debt: true,
                 };
             }
         }
@@ -3390,6 +3403,17 @@ impl ResponseStreamBinding {
             .flights
             .lock()
             .expect("server reliable stream flight lock");
+        if flights.reinjected_count() == 0 {
+            return ResponsePreparedCopyObservation {
+                binding: self,
+                model_generation: self.response_model_generation.load(Ordering::Acquire),
+                covered: Vec::new(),
+                next_deadline: None,
+                recovery_revision: flights.recovery_revision.receipt(),
+                debt: None,
+                zero_debt: true,
+            };
+        }
         let mut debt = collect_debt
             .then(|| PreparedCopyDebtView::from_outputs(&outputs))
             .flatten();
@@ -3442,6 +3466,7 @@ impl ResponseStreamBinding {
             next_deadline,
             recovery_revision: flights.recovery_revision.receipt(),
             debt,
+            zero_debt: false,
         }
     }
 
@@ -3605,7 +3630,7 @@ impl ResponseStreamBinding {
             .lock()
             .expect("server reliable stream flight lock");
         let mut covered_until = range.start;
-        let mut assignments = Vec::<CarrierPathFlight>::new();
+        let mut assignments = SmallVec::<[CarrierPathFlight; 8]>::new();
         let mut boundary = range.end;
         for (&start, entries) in flights.range(..range.end) {
             for flight in entries

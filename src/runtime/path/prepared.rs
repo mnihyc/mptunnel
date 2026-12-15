@@ -419,20 +419,27 @@ impl PreparedOriginalRegistration {
     }
 
     pub(in crate::runtime) fn is_idle_tcp_writer(&self) -> bool {
-        matches!(
-            self.instance,
-            PreparedOriginalInstance::Response(id)
-                if id.key.underlay == crate::protocol::UnderlayProtocol::Tcp
-        ) && self.commands.pending_bytes() == 0
-            && self.commands.active_flow_counts().0 <= 2
+        let is_tcp = match self.instance {
+            PreparedOriginalInstance::Response(id) => {
+                id.key.underlay == crate::protocol::UnderlayProtocol::Tcp
+            }
+            PreparedOriginalInstance::Request(id) => {
+                id.key.underlay == crate::protocol::UnderlayProtocol::Tcp
+            }
+        };
+        is_tcp && self.commands.pending_bytes() == 0 && self.commands.active_flow_counts().0 <= 2
     }
 
     pub(in crate::runtime) fn is_tcp_writer_unloaded(&self) -> bool {
-        matches!(
-            self.instance,
-            PreparedOriginalInstance::Response(id)
-                if id.key.underlay == crate::protocol::UnderlayProtocol::Tcp
-        ) && self.commands.pending_bytes() == 0
+        let is_tcp = match self.instance {
+            PreparedOriginalInstance::Response(id) => {
+                id.key.underlay == crate::protocol::UnderlayProtocol::Tcp
+            }
+            PreparedOriginalInstance::Request(id) => {
+                id.key.underlay == crate::protocol::UnderlayProtocol::Tcp
+            }
+        };
+        is_tcp && self.commands.pending_bytes() == 0
     }
 
     pub(in crate::runtime) fn is_deferred_waiting(&self) -> bool {
@@ -539,16 +546,25 @@ impl PreparedOriginalWork {
         }
     }
 
-    /// If a single-target response wake deferred before `try_claim`, wake
-    /// sibling outputs so work cannot strand behind a newly occupied writer.
+    /// If a single-target wake deferred before `try_claim`, wake sibling
+    /// outputs so work cannot strand behind a newly occupied writer.
     pub(in crate::runtime::path) fn notify_peers_on_writer_defer(&self) {
         let Some(registration) = self.registration.upgrade() else {
             return;
         };
-        if let PreparedOriginalSource::Response { product, instance } = &registration.source
-            && let Some(product) = product.upgrade()
-        {
-            crate::runtime::sender::notify_response_peers_if_targeted(&product, *instance);
+        match &registration.source {
+            PreparedOriginalSource::Response { product, instance } => {
+                if let Some(product) = product.upgrade() {
+                    crate::runtime::sender::notify_response_peers_if_targeted(&product, *instance);
+                }
+            }
+            PreparedOriginalSource::Request {
+                product, instance, ..
+            } => {
+                if let Some(product) = product.upgrade() {
+                    crate::runtime::sender::notify_request_peers_if_targeted(&product, *instance);
+                }
+            }
         }
     }
 

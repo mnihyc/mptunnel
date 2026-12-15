@@ -114,7 +114,9 @@ mod owner;
 mod prepared;
 mod scheduling;
 pub(in crate::runtime) use owner::{SharedRequestProduct, WeakSharedRequestProduct};
-pub(in crate::runtime) use prepared::{RequestPreparedSource, claim_prepared_request_data};
+pub(in crate::runtime) use prepared::{
+    RequestPreparedSource, claim_prepared_request_data, notify_request_peers_if_targeted,
+};
 #[cfg(test)]
 mod tcp_capacity;
 #[cfg(test)]
@@ -1052,6 +1054,138 @@ impl RequestSenderService {
     /// The caller captures Native outside Product. The final query and queue
     /// reservation share one Product guard, under the selected Native fence
     /// when that output has a separate Native authority.
+    /// Single-owner fast check for steady-state Throughput TCP recovery,
+    /// avoiding an N-path `observe_prepared_recovery_from_inputs` health scan
+    /// when the headmost retained flight is unmature and has no ACK gap.
+    /// Returns `None` whenever canonical N-path discovery is needed.
+    #[allow(clippy::too_many_arguments)]
+    fn fast_unmature_tcp_recovery_check(
+        &mut self,
+        context: &ClientPathContext,
+        remotes: &ReliableRelayRemoteSet,
+        send_stream: &ReliableSendStream,
+        sender_queue: &ReliableRelaySenderQueue,
+        authoritative_ack: &AuthoritativeStreamAckSnapshot,
+        lane: TrafficClass,
+        live: &[RelayPathInstance],
+        mut range: OffsetRange,
+        mut next_deadline: Option<Instant>,
+        observed_at: Instant,
+    ) -> Option<RequestPreparedRecoveryObservation> {
+        if lane != TrafficClass::Throughput
+            || !authoritative_ack.gaps().is_empty()
+            || send_stream.next_offset() == send_stream.peer_max_offset()
+            || send_stream.reinjection_bytes() == 0
+            || context.mux_limits.max_repair_bytes == 0
+            || context.mux_limits.max_path_flight_bytes == 0
+        {
+            return None;
+        }
+        for queued in sender_queue.queued_reinjection_ranges() {
+            if queued.start <= range.start && queued.end > range.start {
+                return Some(RequestPreparedRecoveryObservation {
+                    candidate: None,
+                    next_deadline,
+                    covered_only: false,
+                });
+            }
+            if queued.start > range.start {
+                range.end = range.end.min(queued.start);
+            }
+        }
+        if flight_interval_bytes(range.start, range.end)
+            > crate::model::capacity::PATH_OPEN_SCORE_BYTES
+        {
+            return None;
+        }
+        let boundary = self
+            .multipath
+            .recovery_service_boundaries(&[range])
+            .into_iter()
+            .find(|end| *end > range.start)
+            .unwrap_or(range.end);
+        let mut cached_owner: Option<(RelayPathInstance, Option<PathSnapshot>)> = None;
+        loop {
+            let frontier = self.multipath.live_owner_uniform_frontier(range, live)?;
+            if frontier.owners.len() != 1 {
+                return None;
+            }
+            let owner = frontier.owners[0];
+            if owner.key.underlay != UnderlayProtocol::Tcp {
+                return None;
+            }
+            let owner_timing = match cached_owner {
+                Some((id, snap)) if id == owner => snap,
+                _ => {
+                    let snap = self
+                        .multipath
+                        .single_tcp_recovery_owner_snapshot(context, remotes, owner);
+                    cached_owner = Some((owner, snap));
+                    snap
+                }
+            };
+            let scored = frontier.range;
+            let (timing, custody_mark) = self
+                .multipath
+                .observe_original_recovery_clock_for_range(scored, |_| owner_timing)?;
+            let owner_custody = custody_mark
+                .filter(|mark| mark.instance == owner.path_instance_id)
+                .and_then(|mark| {
+                    remotes
+                        .paths
+                        .iter()
+                        .find(|remote| remote.instance() == owner)?
+                        .stream
+                        .carrier_custody(mark.instance)?
+                        .project(
+                            timing.assignment_at,
+                            mark.fifo_end,
+                            reliable_data_retransmission_interval(
+                                Some(owner.key.underlay),
+                                owner_timing,
+                            ),
+                            observed_at,
+                        )
+                });
+            let effective_custody = owner_custody.filter(|custody| {
+                ordered_custody_bulk_regime(lane, sender_queue.data_bytes())
+                    || !matches!(custody, OrderedCarrierCustody::Progressing { .. })
+            });
+            let fast_deadline = match effective_custody {
+                None | Some(OrderedCarrierCustody::Stalled) => Some(timing.fallback_at),
+                Some(OrderedCarrierCustody::Delivered) => Some(
+                    timing
+                        .fallback_at
+                        .checked_add(
+                            timing
+                                .fallback_at
+                                .saturating_duration_since(timing.assignment_at),
+                        )
+                        .unwrap_or(timing.fallback_at),
+                ),
+                Some(OrderedCarrierCustody::Progressing { lapses_at, .. })
+                    if sender_queue.data_bytes() > 0 =>
+                {
+                    Some(timing.fallback_at.min(lapses_at))
+                }
+                Some(OrderedCarrierCustody::Progressing { .. }) => None,
+            }?;
+            if fast_deadline <= observed_at {
+                return None;
+            }
+            next_deadline = Some(next_deadline.map_or(fast_deadline, |old| old.min(fast_deadline)));
+            if boundary < scored.end {
+                range.end = boundary;
+                continue;
+            }
+            return Some(RequestPreparedRecoveryObservation {
+                candidate: None,
+                next_deadline,
+                covered_only: false,
+            });
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn next_prepared_recovery(
         &mut self,
@@ -1117,6 +1251,22 @@ impl RequestSenderService {
                 && sender_queue.is_empty();
             return result;
         };
+        if !exceptional_head
+            && let Some(fast) = self.fast_unmature_tcp_recovery_check(
+                context,
+                remotes,
+                send_stream,
+                sender_queue,
+                authoritative_ack,
+                lane,
+                &live,
+                range,
+                next_deadline,
+                observed_at,
+            )
+        {
+            return fast;
+        }
         let ordinary = self.prepared_recovery_for_range(
             context,
             remotes,
@@ -1253,8 +1403,30 @@ impl RequestSenderService {
                                 observed_at,
                             )
                     });
-                if owner_custody.is_none() && timing.fallback_at > observed_at {
-                    let deadline = timing.fallback_at;
+                let effective_custody = owner_custody.filter(|custody| {
+                    ordered_custody_bulk_regime(lane, sender_queue.data_bytes())
+                        || !matches!(custody, OrderedCarrierCustody::Progressing { .. })
+                });
+                let fast_deadline = match effective_custody {
+                    None | Some(OrderedCarrierCustody::Stalled) => Some(timing.fallback_at),
+                    Some(OrderedCarrierCustody::Delivered) => Some(
+                        timing
+                            .fallback_at
+                            .checked_add(
+                                timing
+                                    .fallback_at
+                                    .saturating_duration_since(timing.assignment_at),
+                            )
+                            .unwrap_or(timing.fallback_at),
+                    ),
+                    Some(OrderedCarrierCustody::Progressing { lapses_at, .. })
+                        if sender_queue.data_bytes() > 0 =>
+                    {
+                        Some(timing.fallback_at.min(lapses_at))
+                    }
+                    Some(OrderedCarrierCustody::Progressing { .. }) => None,
+                };
+                if let Some(deadline) = fast_deadline.filter(|&deadline| deadline > observed_at) {
                     result.next_deadline = Some(
                         result
                             .next_deadline
@@ -2918,33 +3090,34 @@ impl RequestSenderService {
         {
             return RequestTailReinjectionOutcome::default();
         }
-        let live_instances = self
+        let live_snapshots = self
             .multipath
-            .owner_capable_instances(context, remotes, lane);
-        let live_keys = live_instances
-            .iter()
-            .map(|instance| instance.key)
-            .collect::<Vec<_>>();
-        if live_keys.len() <= 1 {
+            .owner_capable_instances_with_snapshots(context, remotes, lane);
+        if live_snapshots.len() <= 1 {
             return RequestTailReinjectionOutcome::default();
         }
-        let selection_reinjection_quantum = live_instances
+        let live_instances: smallvec::SmallVec<[RelayPathInstance; 16]> = live_snapshots
             .iter()
-            .map(|instance| {
-                adaptive_reliable_relay_reinjection_bytes(
-                    context.reliable_path_snapshot_for_instance(*instance),
-                    lane,
-                    context.mux_limits,
-                )
-            })
-            .max()
-            .unwrap_or(0);
+            .map(|(instance, _)| *instance)
+            .collect();
         let exact_frontier_extent = usize::try_from(
             reinjection_horizon
                 .min(send_stream.next_offset())
                 .saturating_sub(last_send_ack_frontier),
         )
         .unwrap_or(usize::MAX);
+        let mut selection_reinjection_quantum = 0usize;
+        for (_, snapshot) in &live_snapshots {
+            selection_reinjection_quantum =
+                selection_reinjection_quantum.max(adaptive_reliable_relay_reinjection_bytes(
+                    Some(*snapshot),
+                    lane,
+                    context.mux_limits,
+                ));
+            if selection_reinjection_quantum >= exact_frontier_extent {
+                break;
+            }
+        }
         let observed_at = Instant::now();
         if completion_tail_fallback {
             return RequestTailReinjectionOutcome {
@@ -2958,12 +3131,15 @@ impl RequestSenderService {
                     reinjection_horizon,
                     lane,
                     &live_instances,
+                    &live_snapshots,
                     selection_reinjection_quantum,
                     exact_frontier_extent,
                     observed_at,
                 )),
             };
         }
+        let live_keys: smallvec::SmallVec<[RelayPathKey; 16]> =
+            live_instances.iter().map(|instance| instance.key).collect();
         let reinjection_limit = reliable_live_frontier_reinjection_limit_bytes(
             selection_reinjection_quantum,
             selection_reinjection_quantum,
@@ -3093,6 +3269,7 @@ impl RequestSenderService {
         horizon: u64,
         lane: TrafficClass,
         live_instances: &[RelayPathInstance],
+        live_snapshots: &[(RelayPathInstance, PathSnapshot)],
         selection_reinjection_quantum: usize,
         exact_frontier_extent: usize,
         observed_at: Instant,
@@ -3113,7 +3290,8 @@ impl RequestSenderService {
                 .min(send_stream.next_offset())
                 .min(frontier.saturating_add(selection_limit as u64)),
         };
-        let attached_instances = remotes.path_instances();
+        let attached_instances: smallvec::SmallVec<[RelayPathInstance; 16]> =
+            remotes.paths.iter().map(|path| path.instance()).collect();
         let Some(scoring_frontier) = self
             .multipath
             .live_owner_uniform_frontier(range, &attached_instances)
@@ -3132,16 +3310,6 @@ impl RequestSenderService {
         if scoring_extent == 0 {
             return RequestCompletionTailEnqueueOutcome::default();
         }
-        let Some(scoring_frames) =
-            exact_contiguous_retransmission_frames(send_stream, scoring_range)
-        else {
-            return RequestCompletionTailEnqueueOutcome::default();
-        };
-        let preview = scoring_frames
-            .first()
-            .expect("non-empty exact cache prefix")
-            .clone();
-
         if !live_instances
             .iter()
             .any(|instance| !scoring_frontier.owners.contains(instance))
@@ -3151,10 +3319,12 @@ impl RequestSenderService {
         let Some(owner_recovery_timing) = reliable_data_ack_gap_timing_for_assignments(
             &scoring_frontier.owner_assignments,
             |instance| {
-                (
-                    instance.key.underlay,
-                    context.reliable_path_snapshot_for_instance(instance),
-                )
+                let snap = live_snapshots
+                    .iter()
+                    .find(|(id, _)| *id == instance)
+                    .map(|(_, s)| *s)
+                    .or_else(|| context.reliable_path_snapshot_for_instance(instance));
+                (instance.key.underlay, snap)
             },
         ) else {
             return RequestCompletionTailEnqueueOutcome::default();
@@ -3167,6 +3337,15 @@ impl RequestSenderService {
         if observed_at < owner_recovery_deadline {
             return RequestCompletionTailEnqueueOutcome::default();
         }
+        let Some(scoring_frames) =
+            exact_contiguous_retransmission_frames(send_stream, scoring_range)
+        else {
+            return RequestCompletionTailEnqueueOutcome::default();
+        };
+        let preview = scoring_frames
+            .first()
+            .expect("non-empty exact cache prefix")
+            .clone();
         // The owner's carrier custody holds an in-transit frontier back from
         // optional repair; the prepared repair owns any earlier copy, and the
         // tail wake follows the hold.

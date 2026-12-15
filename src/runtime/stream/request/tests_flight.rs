@@ -2098,3 +2098,49 @@ fn request_clock_needs_one_observed_original_and_the_exact_surviving_interval() 
             .is_none()
     );
 }
+
+#[test]
+fn request_head_original_clock_tracks_headmost_nonoverlapping_chunk() {
+    let owner = path(UnderlayProtocol::Tcp, 0, 1);
+    let sibling = path(UnderlayProtocol::Tcp, 1, 2);
+    let head = OffsetRange { start: 0, end: 64 };
+    let tail = OffsetRange {
+        start: 64,
+        end: 128,
+    };
+    let combined = OffsetRange { start: 0, end: 128 };
+    let mut ledger = RequestFlightLedger::default();
+    ledger.record_original_frame_instance(owner, &data_frame(0, 64));
+    ledger.record_original_frame_instance(sibling, &data_frame(64, 64));
+    assert!(ledger.head_original_clock(combined).is_none());
+
+    let head_timing = ledger
+        .observe_original_recovery_timing_for_range(head, |_| None)
+        .unwrap();
+    assert_eq!(
+        ledger.head_original_clock(combined),
+        Some((owner, head_timing)),
+        "a disjoint trailing chunk must not prevent head-clock fast path",
+    );
+    assert!(
+        ledger.sole_original_clock(combined).is_none(),
+        "sole_original_clock remains restricted to a single exact flight",
+    );
+
+    let mut overlapping = ledger.clone();
+    overlapping.record_reinjection_frame_instance(sibling, &data_frame(32, 32));
+    assert!(
+        overlapping.head_original_clock(combined).is_none(),
+        "an overlapping accepted copy must disqualify head_original_clock",
+    );
+
+    drop(ledger.release_normalized_acked_ranges(&[head]));
+    assert!(ledger.head_original_clock(tail).is_none());
+    let tail_timing = ledger
+        .observe_original_recovery_timing_for_range(tail, |_| None)
+        .unwrap();
+    assert_eq!(
+        ledger.head_original_clock(tail),
+        Some((sibling, tail_timing)),
+    );
+}

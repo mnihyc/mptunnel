@@ -206,21 +206,22 @@ pub(in crate::runtime) fn publish_prepared_response_work(
             && state.send_stream.next_offset() < state.send_stream.peer_max_offset()
         {
             state.prepared.last_original_winner.and_then(|winner| {
-                state
-                    .prepared
-                    .registrations
+                let regs = &state.prepared.registrations;
+                let winner_pos = regs
                     .iter()
-                    .find(|reg| {
-                        reg.response_instance() == Some(winner)
-                            && reg.is_writer_ready()
-                            && reg.is_tcp_writer_unloaded()
+                    .position(|reg| reg.response_instance() == Some(winner));
+                winner_pos
+                    .and_then(|pos| {
+                        let reg = &regs[pos];
+                        (reg.is_writer_ready() && reg.is_tcp_writer_unloaded()).then_some(reg)
                     })
                     .or_else(|| {
-                        state
-                            .prepared
-                            .registrations
-                            .iter()
-                            .find(|reg| reg.is_writer_ready() && reg.is_tcp_writer_unloaded())
+                        let start = winner_pos.map_or(0, |pos| pos + 1);
+                        let len = regs.len();
+                        (0..len).find_map(|offset| {
+                            let reg = &regs[(start + offset) % len];
+                            (reg.is_writer_ready() && reg.is_tcp_writer_unloaded()).then_some(reg)
+                        })
                     })
             })
         } else {
@@ -230,6 +231,52 @@ pub(in crate::runtime) fn publish_prepared_response_work(
             let registration = registration.clone();
             state.prepared.targeted_wake_pending = true;
             registration.notify();
+        } else if lane == TrafficClass::Throughput
+            && !policy_changed
+            && !membership_changed
+            && data_bytes == 0
+            && state.send_stream.reinjection_bytes() > 0
+            && state.prepared.registrations.len() > 1
+            && state.last_send_ack.gaps().is_empty()
+            && state.send_stream.next_offset() < state.send_stream.peer_max_offset()
+        {
+            // Quiet steady-state ACK/MAX_DATA update with no fresh data and no
+            // ACK gap: wake only the active recovery watcher (or a single ready
+            // candidate) instead of waking all N idle writers. If a real
+            // recovery candidate targets a different path, its discovery path
+            // immediately notifies that winner directly.
+            state.prepared.targeted_wake_pending = false;
+            state.prepared.work_changed.notify_waiters();
+            let single = state
+                .prepared
+                .recovery_watcher
+                .and_then(|watcher| {
+                    state.prepared.registrations.iter().find(|reg| {
+                        reg.response_instance() == Some(watcher) && reg.is_writer_ready()
+                    })
+                })
+                .or_else(|| {
+                    state.prepared.last_original_winner.and_then(|winner| {
+                        state.prepared.registrations.iter().find(|reg| {
+                            reg.response_instance() == Some(winner) && reg.is_writer_ready()
+                        })
+                    })
+                })
+                .or_else(|| {
+                    state
+                        .prepared
+                        .registrations
+                        .iter()
+                        .find(|reg| reg.is_writer_ready())
+                })
+                .cloned();
+            if let Some(registration) = single {
+                registration.notify();
+            } else {
+                for registration in &state.prepared.registrations {
+                    registration.notify();
+                }
+            }
         } else {
             state.prepared.targeted_wake_pending = false;
             state.prepared.work_changed.notify_waiters();
@@ -830,11 +877,11 @@ fn claim_prepared_response_data_inner(
             .map(|proposed| source.slice(..proposed))
     });
     let offset = state.send_stream.next_offset();
-    // For pure-TCP streams with fresh source bytes and no Native commitments
-    // or rate authorities, keep the Product lock continuously and defer
-    // ResponseWorkChangeSnapshot capture until an actual Blocked exit.
+    // For pure-TCP streams with no Native commitments or rate authorities,
+    // keep the Product lock continuously and defer ResponseWorkChangeSnapshot
+    // capture until an actual Blocked exit (covering both fresh data and quiet
+    // recovery checks).
     let all_tcp_no_native = refusal.is_none()
-        && source.is_some()
         && outputs.iter().all(|o| {
             o.commands.native_rate_authority().is_none() && !o.commands.has_native_commitment()
         });
@@ -1023,6 +1070,7 @@ fn claim_prepared_response_data_inner(
                 }
                 state.prepared.recovery_watcher = Some(identity);
             }
+            wake.ensure_captured(&state, owner.binding(), identity, &outputs);
             wake.refresh_observed_recovery_revision(owner.binding().response_recovery_revision());
             drop(state);
             return PreparedOriginalClaim::Blocked(wake.into_wait(
@@ -1037,6 +1085,8 @@ fn claim_prepared_response_data_inner(
             ));
         }
         let Some(targets) = owner.binding().observe_prepared_recovery(&inputs, lane) else {
+            wake.ensure_captured(&state, owner.binding(), identity, &outputs);
+            drop(state);
             return PreparedOriginalClaim::Blocked(wake.into_wait(
                 owner.binding(),
                 &outputs,
@@ -1056,6 +1106,8 @@ fn claim_prepared_response_data_inner(
         (Some(observation), _) => observation.debt_projection.targets(),
         (_, Some(targets)) => targets.as_slice(),
         (None, None) => {
+            wake.ensure_captured(&state, owner.binding(), identity, &outputs);
+            drop(state);
             return PreparedOriginalClaim::Blocked(wake.into_wait(
                 owner.binding(),
                 &outputs,
@@ -1294,6 +1346,7 @@ fn claim_prepared_response_data_inner(
                 }
                 state.prepared.recovery_watcher = Some(identity);
             }
+            wake.ensure_captured(&state, owner.binding(), identity, &outputs);
             let tcp_service_scope = if quiet_recovery {
                 // Canonical recovery above may have tightened a flight deadline
                 // (bumping recovery_revision without an external event). Align

@@ -327,6 +327,7 @@ impl RequestFlightLedger {
 
     /// Only a single surviving Original with an already initialized clock.
     /// A second assignment or any copy has independent service obligations.
+    #[cfg(test)]
     pub(in crate::runtime) fn sole_original_clock(
         &self,
         retained: OffsetRange,
@@ -341,6 +342,34 @@ impl RequestFlightLedger {
         if start != retained.start
             || flight.end != retained.end
             || !flight.kind.is_original_transmission()
+        {
+            return None;
+        }
+        Some((flight.instance, flight.original_recovery_timing?))
+    }
+
+    /// Headmost surviving Original assignment with an already initialized clock
+    /// and no overlapping flight covering any part of its span. Even when later
+    /// original assignments sit behind it, `next_prepared_recovery` evaluates
+    /// only the headmost uncovered range first.
+    pub(in crate::runtime) fn head_original_clock(
+        &self,
+        retained: OffsetRange,
+    ) -> Option<(RelayPathInstance, ReliableDataAckGapTiming)> {
+        let mut iter = self.flights.iter();
+        let (&start, entries) = iter.next()?;
+        let [flight] = entries.as_slice() else {
+            return None;
+        };
+        if start != retained.start
+            || flight.end <= retained.start
+            || flight.end > retained.end
+            || !flight.kind.is_original_transmission()
+        {
+            return None;
+        }
+        if let Some((&next_start, _)) = iter.next()
+            && next_start < flight.end
         {
             return None;
         }

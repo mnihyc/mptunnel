@@ -164,7 +164,7 @@ type RequestRelayNativePathCapture = (
 /// only clones handles; resolve it after leaving Product ownership.
 pub(super) struct RequestRelayNativeCapture {
     membership_generation: u64,
-    paths: SmallVec<[RequestRelayNativePathCapture; 4]>,
+    paths: Vec<RequestRelayNativePathCapture>,
 }
 
 impl RequestRelayNativeCapture {
@@ -172,50 +172,46 @@ impl RequestRelayNativeCapture {
         membership_generation: u64,
         remote_paths: &[ReliableRelayRemotePath],
     ) -> Self {
+        let mut paths = Vec::with_capacity(remote_paths.len());
+        paths.extend(remote_paths.iter().map(|path| {
+            let authority = if path.key().underlay == UnderlayProtocol::Udp {
+                match &path.stream.output {
+                    ReliablePathStreamOutput::Fixed(output) => {
+                        output.commands().native_rate_authority().cloned()
+                    }
+                    ReliablePathStreamOutput::Switchable(_) => None,
+                }
+            } else {
+                None
+            };
+            (path.instance(), request_path_proof(path), authority)
+        }));
         Self {
             membership_generation,
-            paths: remote_paths
-                .iter()
-                .map(|path| {
-                    let authority = if path.key().underlay == UnderlayProtocol::Udp {
-                        match &path.stream.output {
-                            ReliablePathStreamOutput::Fixed(output) => {
-                                output.commands().native_rate_authority().cloned()
-                            }
-                            ReliablePathStreamOutput::Switchable(_) => None,
-                        }
-                    } else {
-                        None
-                    };
-                    (path.instance(), request_path_proof(path), authority)
-                })
-                .collect(),
+            paths,
         }
     }
 
     pub(super) fn resolve(self) -> RequestRelayNativeInputs {
-        let attached_paths = self
-            .paths
-            .into_iter()
-            .map(|(instance, proof, authority)| {
-                let shape = if instance.key.underlay != UnderlayProtocol::Udp {
-                    ReliableRequestNativeShape::NotApplicable
-                } else {
-                    authority
-                        .and_then(|authority| {
-                            authority
-                                .scheduling_shape_snapshot(CarrierRateAuthorityScope::new(
-                                    instance.path_instance_id,
-                                    PathMetricDirection::ClientToServer,
-                                ))
-                                .ok()
-                        })
-                        .map(ReliableRequestNativeShape::Current)
-                        .unwrap_or(ReliableRequestNativeShape::Unavailable)
-                };
-                (instance, proof, shape)
-            })
-            .collect();
+        let mut attached_paths = Vec::with_capacity(self.paths.len());
+        attached_paths.extend(self.paths.into_iter().map(|(instance, proof, authority)| {
+            let shape = if instance.key.underlay != UnderlayProtocol::Udp {
+                ReliableRequestNativeShape::NotApplicable
+            } else {
+                authority
+                    .and_then(|authority| {
+                        authority
+                            .scheduling_shape_snapshot(CarrierRateAuthorityScope::new(
+                                instance.path_instance_id,
+                                PathMetricDirection::ClientToServer,
+                            ))
+                            .ok()
+                    })
+                    .map(ReliableRequestNativeShape::Current)
+                    .unwrap_or(ReliableRequestNativeShape::Unavailable)
+            };
+            (instance, proof, shape)
+        }));
         RequestRelayNativeInputs {
             membership_generation: self.membership_generation,
             attached_paths,
@@ -228,16 +224,33 @@ impl RequestRelayNativeCapture {
 #[derive(Clone)]
 pub(super) struct RequestRelayNativeInputs {
     membership_generation: u64,
-    attached_paths: SmallVec<
-        [(
-            RelayPathInstance,
-            Option<RelayPathProofEpoch>,
-            ReliableRequestNativeShape,
-        ); 4],
-    >,
+    attached_paths: Vec<(
+        RelayPathInstance,
+        Option<RelayPathProofEpoch>,
+        ReliableRequestNativeShape,
+    )>,
 }
 
 impl RequestRelayNativeInputs {
+    /// Pure-TCP fast-path inputs with zero native-authority handles or locks.
+    pub(super) fn tcp_only(
+        membership_generation: u64,
+        remote_paths: &[ReliableRelayRemotePath],
+    ) -> Self {
+        let mut attached_paths = Vec::with_capacity(remote_paths.len());
+        attached_paths.extend(remote_paths.iter().map(|path| {
+            debug_assert_eq!(path.key().underlay, UnderlayProtocol::Tcp);
+            (
+                path.instance(),
+                request_path_proof(path),
+                ReliableRequestNativeShape::NotApplicable,
+            )
+        }));
+        Self {
+            membership_generation,
+            attached_paths,
+        }
+    }
     /// Retain the detached membership/proof receipt and all other advisory
     /// inputs while replacing only the selected fence's current Native shape.
     pub(super) fn with_fenced_target(
@@ -1910,6 +1923,15 @@ impl RequestMultipathController {
         self.request_owner_capable_instances(context, remotes, lane)
     }
 
+    pub(super) fn owner_capable_instances_with_snapshots(
+        &self,
+        context: &ClientPathContext,
+        remotes: &ReliableRelayRemoteSet,
+        lane: TrafficClass,
+    ) -> SmallVec<[(RelayPathInstance, PathSnapshot); 16]> {
+        self.request_owner_capable_instances_with_snapshots(context, remotes, lane)
+    }
+
     /// Read the same live eligibility predicate for this exact owner. Other
     /// paths' eligibility reads have no publication or observation side effect.
     pub(super) fn owner_instance_is_capable(
@@ -2016,6 +2038,7 @@ impl RequestMultipathController {
             .original_owner_covers_in_view(range, owner, view)
     }
 
+    #[cfg(test)]
     pub(super) fn sole_original_clock(
         &self,
         retained: OffsetRange,
@@ -2024,6 +2047,16 @@ impl RequestMultipathController {
         crate::model::timing::ReliableDataAckGapTiming,
     )> {
         self.request.flights.sole_original_clock(retained)
+    }
+
+    pub(super) fn head_original_clock(
+        &self,
+        retained: OffsetRange,
+    ) -> Option<(
+        RelayPathInstance,
+        crate::model::timing::ReliableDataAckGapTiming,
+    )> {
+        self.request.flights.head_original_clock(retained)
     }
 
     pub(super) fn live_copy_coverage(
@@ -2793,6 +2826,38 @@ impl RequestMultipathController {
             .max(u64::from(shape.current_mtu()));
         snapshot.app_limited = shape.app_limited();
         Some(snapshot)
+    }
+
+    /// Single-owner TCP timing snapshot for steady-state unmature recovery
+    /// checks without scanning all `N` attached paths.
+    pub(super) fn single_tcp_recovery_owner_snapshot(
+        &self,
+        context: &ClientPathContext,
+        remotes: &ReliableRelayRemoteSet,
+        instance: RelayPathInstance,
+    ) -> Option<PathSnapshot> {
+        let remote = remotes.paths.iter().find(|p| p.instance() == instance)?;
+        let mut observed =
+            context.observe_single_tcp_request_path(instance, request_path_proof(remote))?;
+        observed.output = RequestRelayOutputObservation {
+            tcp_peer_service: remote.stream.tcp_peer_service(instance.path_instance_id),
+            can_enqueue_frame: false,
+            can_enqueue_stream_lane: false,
+            carrier_pending_bytes: remote.stream.carrier_pending_bytes(),
+            load_owned: remote.has_load_reservation(),
+        };
+        let mut paths = SmallVec::new();
+        paths.push(observed);
+        let observation = RequestRelaySchedulingObservation {
+            stream_id: self.stream_id,
+            membership_generation: remotes.membership_generation(),
+            mux_limits: context.mux_limits,
+            paths,
+            global_bulk_candidates: SmallVec::new(),
+            latency_pressure: false,
+            observed_at: Instant::now(),
+        };
+        self.request_reinjection_target_snapshot_from_observation(&observation, instance)
     }
 
     pub(super) fn request_reinjection_target_snapshot_from_observation(
@@ -4139,6 +4204,9 @@ impl RequestMultipathController {
         remotes: &ReliableRelayRemoteSet,
         lane: TrafficClass,
     ) -> usize {
+        if !sender_queue.has_reinjections() {
+            return 0;
+        }
         let live_instances = self.request_owner_capable_instances(context, remotes, lane);
         let live_keys = live_instances
             .iter()
@@ -4158,6 +4226,9 @@ impl RequestMultipathController {
         sender_queue: &mut ReliableRelaySenderQueue,
         remotes: &ReliableRelayRemoteSet,
     ) -> usize {
+        if !sender_queue.has_reinjections() {
+            return 0;
+        }
         let live_instances = remotes.path_instances();
         sender_queue.discard_stale_bound_reinjections(|cause| {
             cause
@@ -4167,17 +4238,39 @@ impl RequestMultipathController {
         })
     }
 
+    fn request_owner_capable_instances_with_snapshots(
+        &self,
+        context: &ClientPathContext,
+        remotes: &ReliableRelayRemoteSet,
+        lane: TrafficClass,
+    ) -> SmallVec<[(RelayPathInstance, PathSnapshot); 16]> {
+        let active = remotes
+            .paths
+            .iter()
+            .filter(|path| {
+                path.stream.product_admission_active()
+                    && !self
+                        .request
+                        .requalification
+                        .stale_for_original_data(path.instance())
+            })
+            .map(ReliableRelayRemotePath::instance);
+        let mut snapshots = context.reliable_path_instance_snapshots(active);
+        snapshots.retain(|(_, snapshot)| {
+            request_path_eligibility(Some(*snapshot), lane) != RequestPathEligibility::Unavailable
+        });
+        snapshots
+    }
+
     fn request_owner_capable_instances(
         &self,
         context: &ClientPathContext,
         remotes: &ReliableRelayRemoteSet,
         lane: TrafficClass,
     ) -> Vec<RelayPathInstance> {
-        remotes
-            .paths
-            .iter()
-            .filter(|path| self.path_is_payload_schedulable(context, path, lane))
-            .map(ReliableRelayRemotePath::instance)
+        self.request_owner_capable_instances_with_snapshots(context, remotes, lane)
+            .into_iter()
+            .map(|(instance, _)| instance)
             .collect()
     }
 

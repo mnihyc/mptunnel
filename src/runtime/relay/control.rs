@@ -197,17 +197,20 @@ pub(in crate::runtime) fn publish_prepared_request_work(
     let membership = product.remotes.membership_generation();
     let membership_changed = prepared.published_membership != Some(membership);
     let lane_changed = prepared.request_lane != request_lane;
-    let mut changed = work_changed
-        || membership_changed
-        || lane_changed
-        || prepared.data_quantum_bytes != data_quantum_bytes;
+    let policy_changed = lane_changed || prepared.data_quantum_bytes != data_quantum_bytes;
+    let mut changed = work_changed || membership_changed || policy_changed;
     prepared.request_lane = request_lane;
     prepared.data_quantum_bytes = data_quantum_bytes;
+    let mut registrations_changed = false;
     if !prepared.claims_active {
+        prepared.last_original_winner = None;
+        prepared.recovery_watcher = None;
+        prepared.targeted_wake_pending = false;
         if !prepared.registrations.is_empty() {
             prepared.registrations.clear();
             prepared.published_membership = None;
             changed = true;
+            registrations_changed = true;
         }
     } else if membership_changed
         || lane_changed
@@ -227,7 +230,7 @@ pub(in crate::runtime) fn publish_prepared_request_work(
                         && path.stream.product_admission_active()
                 })
         });
-        changed |= previous_len != prepared.registrations.len();
+        registrations_changed |= previous_len != prepared.registrations.len();
         for path in &product.remotes.paths {
             if !path.stream.product_admission_active()
                 || prepared
@@ -250,19 +253,108 @@ pub(in crate::runtime) fn publish_prepared_request_work(
                     output.commands().clone(),
                     request_lane,
                 ));
+            registrations_changed = true;
+        }
+        if registrations_changed || membership_changed || lane_changed {
+            prepared.last_original_winner = None;
+            prepared.recovery_watcher = None;
             changed = true;
         }
     }
     if changed {
-        prepared.work_changed.notify_waiters();
-        // Recovery also needs a notice on a newly attached writer after the
-        // source becomes quiet; the existing registration coalesces notices.
-        if prepared.claims_active
-            && (product.sender_queue.data_bytes() > 0
-                || product.send_stream.reinjection_bytes() > 0)
+        let data_bytes = product.sender_queue.data_bytes();
+        let targeted = if prepared.claims_active
+            && request_lane == TrafficClass::Throughput
+            && !policy_changed
+            && !membership_changed
+            && !registrations_changed
+            && data_bytes > 0
+            && data_bytes <= prepared.data_quantum_bytes
+            && prepared.registrations.len() > 1
+            && product.last_send_ack.gaps().is_empty()
+            && product.send_stream.next_offset() < product.send_stream.peer_max_offset()
         {
-            for registration in &prepared.registrations {
+            prepared.last_original_winner.and_then(|winner| {
+                let regs = &prepared.registrations;
+                let winner_pos = regs
+                    .iter()
+                    .position(|reg| reg.request_instance() == Some(winner));
+                winner_pos
+                    .and_then(|pos| {
+                        let reg = &regs[pos];
+                        (reg.is_writer_ready() && reg.is_tcp_writer_unloaded()).then_some(reg)
+                    })
+                    .or_else(|| {
+                        let start = winner_pos.map_or(0, |pos| pos + 1);
+                        let len = regs.len();
+                        (0..len).find_map(|offset| {
+                            let reg = &regs[(start + offset) % len];
+                            (reg.is_writer_ready() && reg.is_tcp_writer_unloaded()).then_some(reg)
+                        })
+                    })
+            })
+        } else {
+            None
+        };
+        if let Some(registration) = targeted {
+            let registration = registration.clone();
+            prepared.targeted_wake_pending = true;
+            registration.notify();
+        } else if prepared.claims_active
+            && request_lane == TrafficClass::Throughput
+            && !policy_changed
+            && !membership_changed
+            && !registrations_changed
+            && data_bytes == 0
+            && product.send_stream.reinjection_bytes() > 0
+            && prepared.registrations.len() > 1
+            && product.last_send_ack.gaps().is_empty()
+            && product.send_stream.next_offset() < product.send_stream.peer_max_offset()
+        {
+            // Quiet steady-state ACK/MAX_DATA update with no fresh data and no
+            // ACK gap: wake only the active recovery watcher (or a single ready
+            // candidate) instead of waking all N idle client writers.
+            prepared.targeted_wake_pending = false;
+            prepared.work_changed.notify_waiters();
+            let single = prepared
+                .recovery_watcher
+                .and_then(|watcher| {
+                    prepared.registrations.iter().find(|reg| {
+                        reg.request_instance() == Some(watcher) && reg.is_writer_ready()
+                    })
+                })
+                .or_else(|| {
+                    prepared.last_original_winner.and_then(|winner| {
+                        prepared.registrations.iter().find(|reg| {
+                            reg.request_instance() == Some(winner) && reg.is_writer_ready()
+                        })
+                    })
+                })
+                .or_else(|| {
+                    prepared
+                        .registrations
+                        .iter()
+                        .find(|reg| reg.is_writer_ready())
+                })
+                .cloned();
+            if let Some(registration) = single {
                 registration.notify();
+            } else {
+                for registration in &prepared.registrations {
+                    registration.notify();
+                }
+            }
+        } else {
+            prepared.targeted_wake_pending = false;
+            prepared.work_changed.notify_waiters();
+            // Recovery also needs a notice on a newly attached writer after the
+            // source becomes quiet; the existing registration coalesces notices.
+            if prepared.claims_active
+                && (data_bytes > 0 || product.send_stream.reinjection_bytes() > 0)
+            {
+                for registration in &prepared.registrations {
+                    registration.notify();
+                }
             }
         }
     }
@@ -950,7 +1042,18 @@ where
         TrafficClass,
         Option<crate::scheduler::PathSnapshot>,
     );
+    type CachedClientSourceAdmission = (
+        u64,
+        u64,
+        u64,
+        Instant,
+        TrafficClass,
+        crate::model::capacity::ReliableStreamSourceAdmission,
+    );
+    type CachedClientRetainedFrontier = (u64, u64, u64, u64, TrafficClass, bool, Instant);
     let mut cached_client_snapshots: Option<CachedClientRelaySnapshots> = None;
+    let mut cached_source_admission: Option<CachedClientSourceAdmission> = None;
+    let mut cached_retained_frontier: Option<CachedClientRetainedFrontier> = None;
     const CLIENT_RELAY_SNAPSHOT_CACHE_TTL: std::time::Duration =
         std::time::Duration::from_millis(50);
     let mut observed_claimed_offset = 0u64;
@@ -1283,12 +1386,13 @@ where
             // generation-backed arm below then closes the publication/read/arm
             // race without making the relay poll shared path health.
             let path_model_generation_before_recovery_observation = context.path_model_generation();
+            let path_structural_gen = context.path_structural_generation();
             let snapshot_membership_gen = remotes.membership_generation();
             let snapshot_now = Instant::now();
             let mut response_demand_update = None;
             let mut request_demand_update = None;
             let (timing_path_snapshot, path_snapshot, response_path_snapshot) = if let Some((
-                cached_model_gen,
+                cached_structural_gen,
                 cached_member_gen,
                 cached_at,
                 cached_timing,
@@ -1298,7 +1402,7 @@ where
                 cached_resp_snap,
             )) =
                 cached_client_snapshots
-                && cached_model_gen == path_model_generation_before_recovery_observation
+                && cached_structural_gen == path_structural_gen
                 && cached_member_gen == snapshot_membership_gen
                 && snapshot_now.saturating_duration_since(cached_at)
                     < CLIENT_RELAY_SNAPSHOT_CACHE_TTL
@@ -1346,7 +1450,7 @@ where
                         remotes.lowest_eta_path_snapshot(context, resp_lane, PATH_OPEN_SCORE_BYTES)
                     };
                     cached_client_snapshots = Some((
-                        cached_model_gen,
+                        cached_structural_gen,
                         cached_member_gen,
                         cached_at,
                         cached_timing,
@@ -1395,7 +1499,7 @@ where
                     .expect("resolved response demand update")
                     .lane;
                 cached_client_snapshots = Some((
-                    path_model_generation_before_recovery_observation,
+                    path_structural_gen,
                     snapshot_membership_gen,
                     snapshot_now,
                     timing,
@@ -1469,6 +1573,8 @@ where
                 ) {
                     request_recovery_dirty = true;
                     prepared_work_changed = true;
+                    cached_source_admission = None;
+                    cached_retained_frontier = None;
                 }
                 request_path_staleness_dirty = false;
             }
@@ -1585,7 +1691,9 @@ where
             }
             let topology_preopen = request_demand_update.preopen_additional_paths
                 || response_demand_update.preopen_additional_paths;
-            if topology_preopen && !topology_lane.is_bulk() {
+            let has_unattached_configured_paths =
+                remotes.accepted_path_count() < context.tcp_paths.len() + context.udp_paths.len();
+            if topology_preopen && !topology_lane.is_bulk() && has_unattached_configured_paths {
                 #[cfg(feature = "lab-diagnostics")]
                 lab_diagnostic(
                     "client_stream_additional_path_open_due",
@@ -1798,12 +1906,60 @@ where
                 if rebalance_requested {
                     send_stream.update_max_offset(remotes.max_offset());
                 }
-                let source_admission = sender.reliable_stream_source_admission(
-                    context,
-                    remotes,
-                    request_lane,
-                    PATH_OPEN_SCORE_BYTES,
-                );
+                let admission_now = Instant::now();
+                let admission_structural_gen = context.path_structural_generation();
+                let admission_mask = if remotes.paths.len() <= 64 {
+                    let mut mask = 0u64;
+                    for (idx, path) in remotes.paths.iter().enumerate() {
+                        if path.stream.product_admission_active() {
+                            mask |= 1u64 << idx;
+                        }
+                    }
+                    Some(mask)
+                } else {
+                    None
+                };
+                let source_admission = if !rebalance_requested
+                    && let Some(mask) = admission_mask
+                    && let Some((
+                        cached_structural_gen,
+                        cached_member_gen,
+                        cached_mask,
+                        cached_at,
+                        cached_lane,
+                        cached_admission,
+                    )) = cached_source_admission
+                    && cached_structural_gen == admission_structural_gen
+                    && cached_member_gen == remotes.membership_generation()
+                    && cached_mask == mask
+                    && cached_lane == request_lane
+                    && admission_now.saturating_duration_since(cached_at)
+                        < CLIENT_RELAY_SNAPSHOT_CACHE_TTL
+                {
+                    cached_admission
+                } else {
+                    let admission = sender.reliable_stream_source_admission(
+                        context,
+                        remotes,
+                        request_lane,
+                        PATH_OPEN_SCORE_BYTES,
+                    );
+                    if admission.selected_path.is_some()
+                        && let Some(mask) = admission_mask
+                    {
+                        cached_source_admission = Some((
+                            admission_structural_gen,
+                            remotes.membership_generation(),
+                            mask,
+                            admission_now,
+                            request_lane,
+                            admission,
+                        ));
+                    } else {
+                        cached_source_admission = None;
+                    }
+                    admission
+                };
                 let source_path_snapshot = source_admission.selected_path;
                 let has_source_output = source_path_snapshot.is_some();
                 // An authenticated QUIC attachment can briefly precede publication of
@@ -1920,22 +2076,61 @@ where
                 // Snapshot capacity generations before exact-target selection;
                 // arm OwnedNotified waiters only if capacity is actually exhausted.
                 let mut retained_frontier_capacity_snapshot = LazyCarrierCapacityWait::new();
-                if retained_request_live_tail {
+                let retained_frontier_now = Instant::now();
+                let retained_frontier_has_data = sender_queue.data_bytes() > 0;
+                let retained_frontier_outcome = if retained_request_live_tail
+                    && let Some((
+                        cached_ack_frontier,
+                        cached_next_offset,
+                        cached_member_gen,
+                        cached_structural_gen,
+                        cached_lane,
+                        cached_has_data,
+                        cached_deadline,
+                    )) = cached_retained_frontier
+                    && cached_ack_frontier == send_stream.data_ack_frontier()
+                    && cached_next_offset == send_stream.next_offset()
+                    && cached_member_gen == remotes.membership_generation()
+                    && cached_structural_gen == admission_structural_gen
+                    && cached_lane == request_lane
+                    && cached_has_data == retained_frontier_has_data
+                    && retained_frontier_now < cached_deadline
+                {
+                    Default::default()
+                } else if retained_request_live_tail {
                     for path in &remotes.paths {
                         path.stream.push_capacity_versioned_notifies(
                             &mut retained_frontier_capacity_snapshot,
                         );
                     }
-                }
-                let retained_frontier_outcome = if retained_request_live_tail {
-                    sender.enqueue_retained_frontier_reinjection(
+                    let outcome = sender.enqueue_retained_frontier_reinjection(
                         sender_queue,
                         context,
                         remotes,
                         send_stream,
                         request_lane,
-                    )
+                    );
+                    cached_retained_frontier = if !outcome.queued
+                        && !outcome.blocked_for_carrier_capacity
+                        && !outcome.waiting_for_path_model_publication
+                        && let Some(deadline) = sender.completion_tail_owner_fallback_deadline()
+                        && retained_frontier_now < deadline
+                    {
+                        Some((
+                            send_stream.data_ack_frontier(),
+                            send_stream.next_offset(),
+                            remotes.membership_generation(),
+                            admission_structural_gen,
+                            request_lane,
+                            retained_frontier_has_data,
+                            deadline,
+                        ))
+                    } else {
+                        None
+                    };
+                    outcome
                 } else {
+                    cached_retained_frontier = None;
                     Default::default()
                 };
                 let retained_frontier_capacity_wait =
@@ -3817,6 +4012,8 @@ where
                                     state.progress.sender_retry_at = None;
                                     request_recovery_dirty = true;
                                     prepared_work_changed = true;
+                                    cached_source_admission = None;
+                                    cached_retained_frontier = None;
                                 }
                             }
                             Frame::StreamData {
@@ -3937,34 +4134,34 @@ where
                                 if flushed_now {
                                     remotes.observe_delivered_offset(flushed_offset);
                                 }
-                                let ack_model_gen = context.path_model_generation();
-                                let ack_member_gen = remotes.membership_generation();
-                                let ack_now = Instant::now();
-                                let response_path_snapshot = if let Some((
-                                    cached_model_gen,
-                                    cached_member_gen,
-                                    cached_at,
-                                    _,
-                                    _,
-                                    _,
-                                    cached_resp_lane,
-                                    cached_resp_snap,
-                                )) = cached_client_snapshots
-                                    && cached_model_gen == ack_model_gen
-                                    && cached_member_gen == ack_member_gen
-                                    && cached_resp_lane == response_lane
-                                    && ack_now.saturating_duration_since(cached_at)
-                                        < CLIENT_RELAY_SNAPSHOT_CACHE_TTL
-                                {
-                                    cached_resp_snap
-                                } else {
-                                    remotes.lowest_eta_path_snapshot(
-                                        context,
-                                        response_lane,
-                                        PATH_OPEN_SCORE_BYTES,
-                                    )
-                                };
                                 let progress_send = if flushed_now {
+                                    let ack_model_gen = context.path_model_generation();
+                                    let ack_member_gen = remotes.membership_generation();
+                                    let ack_now = Instant::now();
+                                    let response_path_snapshot = if let Some((
+                                        cached_model_gen,
+                                        cached_member_gen,
+                                        cached_at,
+                                        _,
+                                        _,
+                                        _,
+                                        cached_resp_lane,
+                                        cached_resp_snap,
+                                    )) = cached_client_snapshots
+                                        && cached_model_gen == ack_model_gen
+                                        && cached_member_gen == ack_member_gen
+                                        && cached_resp_lane == response_lane
+                                        && ack_now.saturating_duration_since(cached_at)
+                                            < CLIENT_RELAY_SNAPSHOT_CACHE_TTL
+                                    {
+                                        cached_resp_snap
+                                    } else {
+                                        remotes.lowest_eta_path_snapshot(
+                                            context,
+                                            response_lane,
+                                            PATH_OPEN_SCORE_BYTES,
+                                        )
+                                    };
                                     recv_progress_send(
                                         &target_delivery,
                                         &recv_stream,
@@ -3974,10 +4171,7 @@ where
                                         false,
                                     )
                                 } else {
-                                    RelayRecvProgressSend::ack_only(
-                                        response_path_snapshot,
-                                        response_lane,
-                                    )
+                                    RelayRecvProgressSend::ack_only(None, response_lane)
                                 };
                                 match sender.send_recv_progress(
                                     remotes,
@@ -4085,6 +4279,7 @@ where
                                 // Existing prepared registrations can claim upon unlock.
                                 // Refresh recovery first, not at a later actor iteration.
                                 if ack_facts_changed {
+                                    cached_retained_frontier = None;
                                     let product = &mut *product_guard;
                                     evaluate_client_data_ack_reinjection(
                                         &mut state,
@@ -4105,14 +4300,21 @@ where
                                 // distinguishes this from a redundant report.
                                 claim_inputs_changed |= ack_facts_changed
                                     || previous_queue_bytes != product_guard.sender_queue.bytes();
-                                publish_prepared_request_work(
-                                    &mut product_guard,
-                                    &request_product,
-                                    context,
-                                    request_lane,
-                                    adaptive_chunk,
-                                    claim_inputs_changed,
-                                );
+                                if claim_inputs_changed
+                                    || product_guard.prepared.request_lane != request_lane
+                                    || product_guard.prepared.data_quantum_bytes != adaptive_chunk
+                                    || product_guard.prepared.published_membership
+                                        != Some(product_guard.remotes.membership_generation())
+                                {
+                                    publish_prepared_request_work(
+                                        &mut product_guard,
+                                        &request_product,
+                                        context,
+                                        request_lane,
+                                        adaptive_chunk,
+                                        claim_inputs_changed,
+                                    );
+                                }
                                 let (sender_queue, sender, send_stream, remotes) = {
                                     let product = &mut *product_guard;
                                     (&mut product.sender_queue, &mut product.sender,

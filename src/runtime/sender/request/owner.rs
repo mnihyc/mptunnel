@@ -77,6 +77,15 @@ impl SharedRequestProduct {
     }
 
     #[cfg(test)]
+    pub(super) fn has_before_prepared_native_resolve_for_test(&self) -> bool {
+        self.inner
+            .before_prepared_native_resolve
+            .lock()
+            .expect("request native test hook lock")
+            .is_some()
+    }
+
+    #[cfg(test)]
     pub(super) fn run_before_prepared_native_resolve_for_test(&self) {
         let hook = self
             .inner
@@ -129,6 +138,9 @@ impl Drop for RequestProductActorLifetime {
         let mut state = self.owner.lock();
         state.prepared.claims_active = false;
         state.prepared.published_membership = None;
+        state.prepared.last_original_winner = None;
+        state.prepared.recovery_watcher = None;
+        state.prepared.targeted_wake_pending = false;
         state.prepared.registrations.clear();
         state.prepared.work_changed.notify_waiters();
         state.prepared.actor_changed.notify_waiters();

@@ -155,9 +155,10 @@ async fn refusal_coverage_preserves_effects_with_two_existing_claims() {
             for expected_hits in 0..3 {
                 let claims = f.owner.writer_claims_for_test();
                 pending(claim(&f.owner, &reg, &mut receiver));
+                let expected_claims = if !native && expected_hits == 0 { 1 } else { 2 };
                 assert_eq!(
                     f.owner.writer_claims_for_test() - claims,
-                    2,
+                    expected_claims,
                     "lookup/publication must not create another Product acquisition"
                 );
                 let state = f.owner.lock();

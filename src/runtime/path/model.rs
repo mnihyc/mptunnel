@@ -147,11 +147,10 @@ pub(in crate::runtime) fn health_observations(
 pub(in crate::runtime) fn health_observations_inline(
     records: &[ClientPathHealthRecord],
     now: Instant,
-) -> SmallVec<[ClientPathObservation; 4]> {
-    records
-        .iter()
-        .map(|record| record.observation_at(now))
-        .collect()
+) -> Vec<ClientPathObservation> {
+    let mut out = Vec::with_capacity(records.len());
+    out.extend(records.iter().map(|record| record.observation_at(now)));
+    out
 }
 
 pub(in crate::runtime) fn path_observation_is_idle_for_probe(

@@ -273,11 +273,12 @@ impl ClientTcpPathSessionRuntime {
                 ),
             );
         }
-        let _ = self.state.mutate_path_model(
+        let _ = self.state.mutate_path_model_telemetry(
             crate::model::path::RelayPathKey {
                 underlay: crate::protocol::UnderlayProtocol::Tcp,
                 index: self.path_index,
             },
+            observation.retransmission_advanced() == Some(true),
             |record| {
                 record.mark_tcp_transport_state(connection.path_instance_id, observation);
             },

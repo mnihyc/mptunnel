@@ -124,7 +124,7 @@ fn apply_attachment_state(
 ) -> bool {
     let mut changed = state
         .metrics
-        .is_some_and(|metrics| install_path_metrics_entry(entry, metrics));
+        .is_some_and(|metrics| install_path_metrics_entry(entry, metrics).0);
     if let Some(shape) = state.native_scheduling_shape
         && entry.native_scheduling_shape != Some(shape)
     {

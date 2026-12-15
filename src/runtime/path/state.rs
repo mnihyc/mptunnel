@@ -79,7 +79,9 @@ pub(in crate::runtime) struct ClientPathState {
     // a newly measured alternate selectable, while the latter would create a
     // self-wake loop during ordinary queue/in-flight accounting.
     path_model_generation: AtomicU64,
+    path_structural_generation: AtomicU64,
     path_model_publication: Arc<Notify>,
+    path_structural_publication: Arc<Notify>,
     // Setup, policy or recovery of an existing carrier can resolve an
     // initial tier. Ordinary traffic samples must not wake all openers.
     initial_tier_changed: Notify,
@@ -98,7 +100,9 @@ impl ClientPathState {
             next_datagram_flow_id: Mutex::new(0),
             request_tcp_capacity_probe: RequestTcpCapacityProbeSession::new(tcp_path_count),
             path_model_generation: AtomicU64::new(0),
+            path_structural_generation: AtomicU64::new(0),
             path_model_publication: Arc::new(Notify::new()),
+            path_structural_publication: Arc::new(Notify::new()),
             initial_tier_changed: Notify::new(),
             webhook_observer: OnceLock::new(),
         })
@@ -226,6 +230,46 @@ impl ClientPathState {
         mutation: impl FnOnce(&mut ClientPathHealthRecord) -> R,
     ) -> Option<R> {
         let result = self.mutate_path_eligibility(key, mutation)?;
+        self.path_structural_generation
+            .fetch_add(1, Ordering::Release);
+        self.path_structural_publication.notify_waiters();
+        self.path_model_generation.fetch_add(1, Ordering::Release);
+        self.path_model_publication.notify_waiters();
+        Some(result)
+    }
+
+    /// Publishes routine steady-state telemetry while advancing
+    /// `path_structural_generation` only if structural eligibility, evidence
+    /// presence, or carrier recovery status changed.
+    pub(in crate::runtime) fn mutate_path_model_telemetry<R>(
+        &self,
+        key: RelayPathKey,
+        force_structural: bool,
+        mutation: impl FnOnce(&mut ClientPathHealthRecord) -> R,
+    ) -> Option<R> {
+        let mut structural_changed = force_structural;
+        let result = self.mutate_path_eligibility(key, |record| {
+            let before = (
+                record.eligibility_epoch(),
+                record.product_delivery_samples > 0,
+                record.carrier_srtt_ms.is_some(),
+            );
+            let out = mutation(record);
+            let after = (
+                record.eligibility_epoch(),
+                record.product_delivery_samples > 0,
+                record.carrier_srtt_ms.is_some(),
+            );
+            if before != after {
+                structural_changed = true;
+            }
+            out
+        })?;
+        if structural_changed {
+            self.path_structural_generation
+                .fetch_add(1, Ordering::Release);
+            self.path_structural_publication.notify_waiters();
+        }
         self.path_model_generation.fetch_add(1, Ordering::Release);
         self.path_model_publication.notify_waiters();
         Some(result)
@@ -233,6 +277,10 @@ impl ClientPathState {
 
     pub(in crate::runtime) fn path_model_generation(&self) -> u64 {
         self.path_model_generation.load(Ordering::Acquire)
+    }
+
+    pub(in crate::runtime) fn path_structural_generation(&self) -> u64 {
+        self.path_structural_generation.load(Ordering::Acquire)
     }
 
     /// Arms the notification before re-reading the generation. This covers
@@ -244,6 +292,19 @@ impl ClientPathState {
         let mut publication = Box::pin(self.path_model_publication.clone().notified_owned());
         publication.as_mut().enable();
         if self.path_model_generation() != observed_generation {
+            Box::pin(std::future::ready(()))
+        } else {
+            publication
+        }
+    }
+
+    pub(in crate::runtime) fn arm_path_structural_publication(
+        &self,
+        observed_generation: u64,
+    ) -> ArmedClientPathModelPublication {
+        let mut publication = Box::pin(self.path_structural_publication.clone().notified_owned());
+        publication.as_mut().enable();
+        if self.path_structural_generation() != observed_generation {
             Box::pin(std::future::ready(()))
         } else {
             publication
@@ -1130,11 +1191,23 @@ impl ClientPathContext {
         self.state.path_model_generation()
     }
 
+    pub(in crate::runtime) fn path_structural_generation(&self) -> u64 {
+        self.state.path_structural_generation()
+    }
+
     pub(in crate::runtime) fn arm_path_model_publication(
         &self,
         observed_generation: u64,
     ) -> ArmedClientPathModelPublication {
         self.state.arm_path_model_publication(observed_generation)
+    }
+
+    pub(in crate::runtime) fn arm_path_structural_publication(
+        &self,
+        observed_generation: u64,
+    ) -> ArmedClientPathModelPublication {
+        self.state
+            .arm_path_structural_publication(observed_generation)
     }
 
     pub(in crate::runtime) fn session_retirement(&self) -> ClientSessionRetirement {
@@ -1516,9 +1589,11 @@ impl ClientPathContext {
         instance: RelayPathInstance,
         sample: PathRateSample,
     ) {
-        let _ = self.state.mutate_path_model(instance.key, |current| {
-            current.mark_product_delivery_for_instance(instance.path_instance_id, sample);
-        });
+        let _ = self
+            .state
+            .mutate_path_model_telemetry(instance.key, false, |current| {
+                current.mark_product_delivery_for_instance(instance.path_instance_id, sample);
+            });
     }
 
     #[cfg(test)]
@@ -1538,16 +1613,19 @@ impl ClientPathContext {
         sample: PathRateSample,
         replace_startup_rate: bool,
     ) {
-        let _ = self.state.mutate_path_model(instance.key, |current| {
-            if replace_startup_rate {
-                current.mark_product_delivery_replacing_rate_for_instance(
-                    instance.path_instance_id,
-                    sample,
-                );
-            } else {
-                current.mark_product_delivery_for_instance(instance.path_instance_id, sample);
-            }
-        });
+        let _ =
+            self.state
+                .mutate_path_model_telemetry(instance.key, replace_startup_rate, |current| {
+                    if replace_startup_rate {
+                        current.mark_product_delivery_replacing_rate_for_instance(
+                            instance.path_instance_id,
+                            sample,
+                        );
+                    } else {
+                        current
+                            .mark_product_delivery_for_instance(instance.path_instance_id, sample);
+                    }
+                });
     }
 
     #[cfg(test)]

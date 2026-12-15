@@ -870,3 +870,45 @@ fn path_failures_never_fence_the_last_live_carrier() {
         "the lost TCP carrier keeps its path schedulable without a live QUIC carrier",
     );
 }
+
+#[test]
+fn steady_state_telemetry_advances_model_without_structural_churn() {
+    let context = tcp_path_test_context(1);
+    let tcp = tcp_path_instance(0, 7);
+    context.install_relay_path_instance_for_test(tcp);
+
+    // First delivery sample establishes product evidence presence -> structural.
+    let gen_before_first = context.state.path_structural_generation();
+    let model_before_first = context.state.path_model_generation();
+    context.mark_relay_path_rate_sample(
+        tcp,
+        PathRateSample::new(32_768, Duration::from_millis(20)).expect("rate sample"),
+    );
+    let structural_after_first = context.state.path_structural_generation();
+    let model_after_first = context.state.path_model_generation();
+    assert_eq!(structural_after_first, gen_before_first + 1);
+    assert_eq!(model_after_first, model_before_first + 1);
+
+    // Subsequent routine rate sample updates the model without structural churn.
+    context.mark_relay_path_rate_sample(
+        tcp,
+        PathRateSample::new(32_768, Duration::from_millis(18)).expect("rate sample"),
+    );
+    assert_eq!(
+        context.state.path_structural_generation(),
+        structural_after_first,
+        "routine steady-state telemetry must not bump path_structural_generation",
+    );
+    assert_eq!(context.state.path_model_generation(), model_after_first + 1);
+
+    // Explicit startup-rate replacement must still advance structural generation.
+    context.mark_relay_path_ack_clock_rate_sample(
+        tcp,
+        PathRateSample::new(65_536, Duration::from_millis(20)).expect("rate sample"),
+        true,
+    );
+    assert_eq!(
+        context.state.path_structural_generation(),
+        structural_after_first + 1,
+    );
+}

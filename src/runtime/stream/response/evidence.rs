@@ -249,7 +249,6 @@ impl ResponseStreamBinding {
         if changed {
             self.response_model_generation
                 .fetch_add(1, Ordering::AcqRel);
-            self.evidence_generation.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -473,17 +472,23 @@ impl ResponseStreamBinding {
             .expect("server reliable stream binding lock");
         let mut matched = false;
         let mut changed = false;
+        let mut structural_changed = false;
         for entry in &mut outputs.entries {
             if entry.key == key
                 && path_instance_id.is_none_or(|instance| entry.path_instance_id == instance)
             {
                 matched = true;
-                changed |= install_path_metrics_entry(entry, path_metrics);
+                let (entry_changed, entry_structural) =
+                    install_path_metrics_entry(entry, path_metrics);
+                changed |= entry_changed;
+                structural_changed |= entry_structural;
             }
         }
         if changed {
             self.response_model_generation
                 .fetch_add(1, Ordering::AcqRel);
+        }
+        if structural_changed {
             self.evidence_generation.fetch_add(1, Ordering::AcqRel);
         }
         drop(outputs);
@@ -497,7 +502,7 @@ impl ResponseStreamBinding {
 pub(super) fn install_path_metrics_entry(
     entry: &mut ResponseStreamOutputEntry,
     path_metrics: ServerPathMetricsEntry,
-) -> bool {
+) -> (bool, bool) {
     let source = path_metrics.source;
     let native_quic_diagnostics_only = entry.key.underlay == UnderlayProtocol::Udp
         && entry.commands.native_rate_authority().is_some();
@@ -509,7 +514,7 @@ pub(super) fn install_path_metrics_entry(
         // Lineage-scoped ACK/loss/peer telemetry remains inspectable, but it
         // cannot wake or modify the NativeMode scheduling model.
         *current = Some(path_metrics);
-        return false;
+        return (false, false);
     }
     let native_window_authority_changed = source == ServerPathMetricsSource::LocalSender
         && current.is_none_or(|previous| {
@@ -520,19 +525,32 @@ pub(super) fn install_path_metrics_entry(
                 || (previous.is_none_or(|sample| !sample.fresh_at(path_metrics.recorded_at))
                     && replacement.is_some_and(|sample| sample.fresh_at(path_metrics.recorded_at)))
         });
-    let scheduling_changed = native_window_authority_changed
+    let structural_changed = native_window_authority_changed
         || current.is_none_or(|previous| {
             previous.source != source
                 || previous.native_drain_observed != path_metrics.native_drain_observed
-                || previous.carrier_delivery_rate_sample
-                    != path_metrics.carrier_delivery_rate_sample
+                || previous.carrier_delivery_rate_sample.is_some()
+                    != path_metrics.carrier_delivery_rate_sample.is_some()
+                || previous.metrics.rate_observed != path_metrics.metrics.rate_observed
+                || previous.metrics.loss_ppm != path_metrics.metrics.loss_ppm
+                || previous.metrics.ecn_ppm != path_metrics.metrics.ecn_ppm
+                || previous
+                    .metrics
+                    .srtt_us
+                    .abs_diff(path_metrics.metrics.srtt_us)
+                    .saturating_mul(4)
+                    > previous.metrics.srtt_us.max(1)
+        });
+    let scheduling_changed = structural_changed
+        || current.is_none_or(|previous| {
+            previous.carrier_delivery_rate_sample != path_metrics.carrier_delivery_rate_sample
                 || !server_path_metrics_scheduling_equivalent(
                     previous.metrics,
                     path_metrics.metrics,
                 )
         });
     *current = Some(path_metrics);
-    scheduling_changed
+    (scheduling_changed, structural_changed)
 }
 
 pub(in crate::runtime::stream) fn server_path_metrics_entries_scheduling_equivalent(

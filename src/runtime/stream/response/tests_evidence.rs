@@ -577,3 +577,65 @@ fn identical_metrics_cannot_mask_new_window_or_rate_lifetimes() {
         entry(1, false, false),
     ));
 }
+
+#[test]
+fn steady_state_srtt_jitter_advances_model_without_evidence_churn() {
+    let (binding, key, _receivers) = binding_for_underlay(UnderlayProtocol::Tcp);
+    let path_instance_id = with_output_entry_for_key(&binding, key, |entry| entry.path_instance_id);
+
+    let baseline = PathMetrics {
+        srtt_us: 20_000,
+        loss_ppm: 0,
+        ecn_ppm: 0,
+        inflight_limit_bytes: 256 * 1024,
+        ..response_metrics(key)
+    };
+    binding.update_path_metrics_for_instance(
+        key,
+        path_instance_id,
+        baseline,
+        ServerPathMetricsSource::LocalSender,
+    );
+    let model_after_install = binding.response_model_generation();
+    let evidence_after_install = binding.evidence_generation();
+
+    // Small routine TCP_INFO srtt jitter (<= 25%) updates the response model
+    // without forcing a structural evidence-generation invalidation.
+    binding.update_path_metrics_for_instance(
+        key,
+        path_instance_id,
+        PathMetrics {
+            srtt_us: 21_000,
+            ..baseline
+        },
+        ServerPathMetricsSource::LocalSender,
+    );
+    assert_eq!(binding.response_model_generation(), model_after_install + 1);
+    assert_eq!(binding.evidence_generation(), evidence_after_install);
+
+    // Genuine structural transitions (> 25% srtt jump, loss, or cwnd change)
+    // must immediately advance evidence_generation.
+    binding.update_path_metrics_for_instance(
+        key,
+        path_instance_id,
+        PathMetrics {
+            srtt_us: 30_000,
+            ..baseline
+        },
+        ServerPathMetricsSource::LocalSender,
+    );
+    assert_eq!(binding.response_model_generation(), model_after_install + 2);
+    assert_eq!(binding.evidence_generation(), evidence_after_install + 1);
+
+    binding.update_path_metrics_for_instance(
+        key,
+        path_instance_id,
+        PathMetrics {
+            srtt_us: 30_000,
+            loss_ppm: 10_000,
+            ..baseline
+        },
+        ServerPathMetricsSource::LocalSender,
+    );
+    assert_eq!(binding.evidence_generation(), evidence_after_install + 2);
+}

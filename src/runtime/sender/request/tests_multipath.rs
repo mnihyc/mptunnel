@@ -8413,6 +8413,46 @@ async fn request_sole_survivor_is_never_withdrawn() {
 }
 
 #[tokio::test]
+async fn request_stale_peer_is_reported_to_the_frontier_cap_premise() {
+    let mut f = PreparedCompletionFixture::new();
+    let lane = TrafficClass::Throughput;
+    let survivor = f.owner;
+    let peer = f.target;
+    f.sender
+        .multipath
+        .request
+        .path_states
+        .qualify_product_assignment_for_test(peer);
+    assert!(
+        f.sender
+            .mark_request_path_stale(&f.context, &f.remotes, peer, lane)
+    );
+
+    // The withdrawn peer lost its qualification, and the scheduling
+    // observation reports it stale. It therefore cannot be the qualified
+    // regular peer of the unqualified-frontier floor cap, so the unqualified
+    // survivor keeps its ordinary envelope.
+    assert!(!request_output_qualified(&f, peer));
+    assert!(!request_output_qualified(&f, survivor));
+    let observation = observe_request_relay_scheduling(
+        &f.context,
+        f.remotes.stream_id(),
+        f.remotes.membership_generation(),
+        &f.remotes.paths,
+        None,
+        lane,
+        4096,
+        true,
+        &f.sender.multipath.request.requalification,
+    );
+    assert_eq!(
+        observation.lifecycle.stale_for_original_data.as_slice(),
+        &[peer]
+    );
+    assert!(observation.lifecycle.admission_closed.is_empty());
+}
+
+#[tokio::test]
 async fn request_successor_attachment_inherits_no_qualification_staleness_or_probe() {
     let limits = MuxLimits::default();
     let floor = reliable_path_startup_sample_limit_bytes(limits);

@@ -20,6 +20,9 @@ use crate::model::admission::{
 };
 use crate::model::capacity::reliable_product_feedback_window_bytes;
 use crate::model::path::{RelayPathInstance, RelayPathKey, RelayPathProofEpoch};
+use crate::model::product_qualification::{
+    FrontierCapPeerObservation, unqualified_frontier_flight_cap_bytes,
+};
 use crate::model::request_evidence::RequestProductRateEpoch;
 use crate::mux::MuxLimits;
 use crate::protocol::frame::reliable_stream_frame_extent;
@@ -79,6 +82,27 @@ pub(super) fn choose_observed_ordinary_data_path(
     request_state: Option<RequestSchedulingState<'_>>,
 ) -> ObservedOrdinaryPathChoice {
     let allowed = |path: &&RequestRelayPathObservation| path.output.can_enqueue_stream_lane;
+    // This route places throughput-class OriginalData when no attached output
+    // owns a lower range, so position has no meaning here. The
+    // unqualified-frontier floor cap still bounds the flight of an unqualified
+    // output; otherwise the cap would depend on which route ranked the quantum.
+    let has_qualified_regular_peer =
+        request_has_qualified_regular_peer(observation, lane, request_state);
+    let exceeds_unqualified_frontier_cap =
+        |path: &RequestRelayPathObservation, snapshot: PathSnapshot| {
+            request_exceeds_unqualified_frontier_cap(
+                unqualified_frontier_flight_cap_bytes(
+                    lane,
+                    request_state.is_some_and(|request| {
+                        request.product_assignment_qualified(path.instance, observation.observed_at)
+                    }),
+                    has_qualified_regular_peer,
+                    observation.mux_limits,
+                ),
+                snapshot.data_level_bytes_in_flight,
+                payload_bytes,
+            )
+        };
     let choose = |allow_backup: bool, prefer_avoiding: bool| {
         observation
             .paths
@@ -95,7 +119,9 @@ pub(super) fn choose_observed_ordinary_data_path(
                     request_state,
                     path.output.load_owned,
                 )?;
-                if !original_data_assignment_has_product_headroom(snapshot) {
+                if !original_data_assignment_has_product_headroom(snapshot)
+                    || exceeds_unqualified_frontier_cap(path, snapshot)
+                {
                     return None;
                 }
                 if !allow_backup && scheduler::path_is_backup(snapshot) {
@@ -150,6 +176,7 @@ pub(super) fn choose_observed_ordinary_data_path(
                     return false;
                 };
                 original_data_assignment_has_product_headroom(snapshot)
+                    && !exceeds_unqualified_frontier_cap(path, snapshot)
                     && (allow_backup || !scheduler::path_is_backup(snapshot))
             })
     };
@@ -175,6 +202,21 @@ pub(super) struct ObservedBulkPathCandidate {
     pub(super) member_ordinal: u16,
 }
 
+/// Attached instances that lifecycle state withholds from new OriginalData.
+///
+/// These instances stay in the observation's `paths`, so ordering debt and
+/// membership remain exact. The unqualified-frontier floor cap reads the lists
+/// to decide whether another output is a qualified regular peer; an instance
+/// named here cannot take the bytes the cap would withhold from a candidate.
+/// Empty lists mean every observed live instance admits OriginalData.
+#[derive(Debug, Clone, Default)]
+pub(super) struct RequestOutputLifecycleObservation {
+    /// The attachment no longer admits new Product data.
+    pub(super) admission_closed: SmallVec<[RelayPathInstance; 2]>,
+    /// This stream direction holds the attachment stale or requalifying.
+    pub(super) stale_for_original_data: SmallVec<[RelayPathInstance; 2]>,
+}
+
 /// Complete path-owner observation consumed by the read-only request policy.
 ///
 /// Membership generation travels with the evidence so the apply phase cannot
@@ -185,6 +227,7 @@ pub(super) struct RequestRelaySchedulingObservation {
     pub(super) membership_generation: u64,
     pub(super) mux_limits: MuxLimits,
     pub(super) paths: SmallVec<[RequestRelayPathObservation; 4]>,
+    pub(super) lifecycle: RequestOutputLifecycleObservation,
     pub(super) global_bulk_candidates: SmallVec<[ObservedBulkPathCandidate; 4]>,
     pub(super) latency_pressure: bool,
     pub(super) observed_at: Instant,
@@ -272,6 +315,53 @@ impl<'a> RequestSchedulingState<'a> {
             .filter(|(_, state)| state.capacity_admitted())
             .count()
     }
+}
+
+/// Whether this stream direction has a qualified regular peer for the
+/// unqualified-frontier floor cap (RFC Section 15.1).
+///
+/// The cap applies to throughput-class placement only, and without exact
+/// request state no output's qualification is known. Both cases report no
+/// peer, which leaves every candidate uncapped.
+fn request_has_qualified_regular_peer(
+    observation: &RequestRelaySchedulingObservation,
+    lane: TrafficClass,
+    request_state: Option<RequestSchedulingState<'_>>,
+) -> bool {
+    let Some(request) = request_state.filter(|_| lane.is_bulk()) else {
+        return false;
+    };
+    observation.paths.iter().any(|path| {
+        let instance = path.instance();
+        path.shared_snapshot.is_some_and(|snapshot| {
+            FrontierCapPeerObservation {
+                admission_active: !observation.lifecycle.admission_closed.contains(&instance),
+                stale_for_original_data: observation
+                    .lifecycle
+                    .stale_for_original_data
+                    .contains(&instance),
+                product_assignment_qualified: request
+                    .product_assignment_qualified(instance, observation.observed_at),
+                backup: scheduler::path_is_backup(snapshot),
+                expensive: snapshot.policy.expensive,
+                schedulable: scheduler::path_is_schedulable(snapshot, lane),
+            }
+            .is_qualified_regular_peer()
+        })
+    })
+}
+
+/// True when placing `payload_bytes` on an output that already owns
+/// `original_data_in_flight_bytes` would exceed its unqualified-frontier
+/// floor cap. The complete quantum must fit; there is no overshoot.
+fn request_exceeds_unqualified_frontier_cap(
+    cap_bytes: Option<u64>,
+    original_data_in_flight_bytes: u64,
+    payload_bytes: usize,
+) -> bool {
+    cap_bytes.is_some_and(|cap_bytes| {
+        original_data_in_flight_bytes.saturating_add(payload_bytes as u64) > cap_bytes
+    })
 }
 
 #[cfg(test)]
@@ -1384,6 +1474,8 @@ fn choose_bulk_relay_path_for_extent_with_mode(
     let lead_key = lead.map(|lead| lead.key);
     #[cfg(feature = "lab-diagnostics")]
     let lead_baseline = lead.map(|lead| (lead.snapshot, lead.eta_ms));
+    let has_qualified_regular_peer =
+        normal_bulk_send && request_has_qualified_regular_peer(observation, lane, request_state);
     let mut best: Option<(usize, f64, usize, PathSnapshot)> = None;
     let mut old_lead_candidate: Option<(usize, f64, PathSnapshot)> = None;
     #[cfg(feature = "lab-diagnostics")]
@@ -1661,16 +1753,37 @@ fn choose_bulk_relay_path_for_extent_with_mode(
                 .map(|flights| flights.ordering_debt_bytes_before_offset(key, offset))
                 .unwrap_or(0);
             let owns_lower_frontier = lower_flight_owner == Some(key);
-            let position =
-                if owns_lower_frontier && frontier_state.owner_has_live_contiguous_frontier() {
-                    BulkCandidatePosition::ContiguousFrontier
-                } else if Some(key) == lead_key && cross_path_ordering_debt == 0 {
-                    BulkCandidatePosition::FirstPath
-                } else if lower_flight_owner.is_some() || lead_key.is_some() {
-                    BulkCandidatePosition::AdditionalPath
-                } else {
-                    BulkCandidatePosition::FirstPath
-                };
+            let product_assignment_qualified = request_state.is_some_and(|request| {
+                request.product_assignment_qualified(path.instance(), observation.observed_at)
+            });
+            // Unqualified-frontier floor cap (RFC Section 15.1). While the
+            // direction has a qualified regular peer, an unqualified output
+            // takes neither the first-owner nor the frontier position, and
+            // its OriginalData flight is bounded by the cap below.
+            let unqualified_frontier_cap = unqualified_frontier_flight_cap_bytes(
+                lane,
+                product_assignment_qualified,
+                has_qualified_regular_peer,
+                mux_limits,
+            );
+            let position = if owns_lower_frontier
+                && frontier_state.owner_has_live_contiguous_frontier()
+                && unqualified_frontier_cap.is_none()
+            {
+                BulkCandidatePosition::ContiguousFrontier
+            } else if Some(key) == lead_key
+                && cross_path_ordering_debt == 0
+                && unqualified_frontier_cap.is_none()
+            {
+                BulkCandidatePosition::FirstPath
+            } else if lower_flight_owner.is_some()
+                || lead_key.is_some()
+                || unqualified_frontier_cap.is_some()
+            {
+                BulkCandidatePosition::AdditionalPath
+            } else {
+                BulkCandidatePosition::FirstPath
+            };
             let admission_ordering_debt = cross_path_ordering_debt;
             #[cfg(feature = "lab-diagnostics")]
             {
@@ -1709,11 +1822,19 @@ fn choose_bulk_relay_path_for_extent_with_mode(
                 mux_limits,
                 position,
                 stream_ordering_debt_bytes: admission_ordering_debt,
-                product_assignment_qualified: request_state.is_some_and(|request| {
-                    request.product_assignment_qualified(path.instance(), observation.observed_at)
-                }),
+                product_assignment_qualified,
             };
-            let ordering_suppression = bulk_product_candidate_resource_suppression(admission_check);
+            let ordering_suppression = if request_exceeds_unqualified_frontier_cap(
+                unqualified_frontier_cap,
+                request_state
+                    .and_then(|request| request.original_data_in_flight_bytes(path.instance()))
+                    .unwrap_or(snapshot.data_level_bytes_in_flight),
+                payload_bytes,
+            ) {
+                Some("unqualified_frontier_cap")
+            } else {
+                bulk_product_candidate_resource_suppression(admission_check)
+            };
             if let Some(reason) = ordering_suppression {
                 #[cfg(feature = "lab-diagnostics")]
                 if let Some(diagnostics) = candidate_diagnostics {

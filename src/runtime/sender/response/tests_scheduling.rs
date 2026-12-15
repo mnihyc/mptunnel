@@ -2338,3 +2338,359 @@ fn failed_paths_do_not_receive_new_data() {
 
     assert_eq!(select(&[tcp, quic], &[], 0), None);
 }
+
+#[test]
+fn unqualified_lower_owner_cannot_exceed_qualification_floor_when_qualified_regular_peer_exists() {
+    let limits = MuxLimits::default();
+    let floor = crate::model::capacity::reliable_path_startup_sample_limit_bytes(limits);
+    let mut healthy = response_target(0, UnderlayProtocol::Tcp, 30.0, 0, 16 * 1024 * 1024, true);
+    healthy.observation.product_assignment_qualified = true;
+    block_data_queue(&mut healthy);
+
+    // Unqualified impaired path holds the lowest offset (e.g. after healthy
+    // already ACKed earlier bytes) and already has `floor` bytes in flight.
+    let mut impaired = response_target(
+        1,
+        UnderlayProtocol::Udp,
+        200.0,
+        floor,
+        16 * 1024 * 1024,
+        false,
+    );
+    impaired.observation.product_assignment_qualified = false;
+    impaired.observation.snapshot.has_durable_product_progress = false;
+    let lower = [CarrierPathFlightDebt {
+        key: impaired.observation.key,
+        output_incarnation: impaired.observation.incarnation,
+        bytes: floor,
+    }];
+
+    assert!(
+        select_response_data_path(
+            &[healthy, impaired.clone()],
+            TrafficClass::Throughput,
+            64 * 1024,
+            limits,
+            &lower,
+            floor as usize,
+        )
+        .is_none(),
+        "an unqualified lower owner must not bypass the qualification floor when a qualified regular peer exists"
+    );
+
+    // Sole-survivor preserves full work-conserving headroom even while unqualified.
+    assert!(
+        select_response_data_path(
+            &[impaired],
+            TrafficClass::Throughput,
+            64 * 1024,
+            limits,
+            &lower,
+            floor as usize,
+        )
+        .is_some(),
+        "sole survivor must retain work-conserving headroom"
+    );
+}
+
+const FRONTIER_CAP_QUANTUM_BYTES: usize = 64 * 1024;
+
+/// A qualified regular peer whose queue is full beside an unqualified owner
+/// of the lowest outstanding range, so the owner is the only output that can
+/// take the next quantum. A selection therefore shows the unqualified-frontier
+/// floor cap did not refuse it.
+struct ResponseFrontierCapScenario {
+    peer: ResponseSenderPathTarget,
+    owner: ResponseSenderPathTarget,
+}
+
+impl ResponseFrontierCapScenario {
+    fn new(owner_flight_bytes: u64) -> Self {
+        let mut peer = response_target(0, UnderlayProtocol::Tcp, 30.0, 0, 16 * 1024 * 1024, true);
+        // Momentary queue capacity is not part of the cap premise.
+        block_data_queue(&mut peer);
+        let mut owner = response_target(
+            1,
+            UnderlayProtocol::Udp,
+            200.0,
+            owner_flight_bytes,
+            16 * 1024 * 1024,
+            false,
+        );
+        owner.observation.product_assignment_qualified = false;
+        owner.observation.snapshot.has_durable_product_progress = false;
+        Self { peer, owner }
+    }
+
+    fn select(&self) -> Option<ResponseDataPathSelection> {
+        let flight = self.owner.observation.original_data_in_flight_bytes;
+        let lower = [CarrierPathFlightDebt {
+            key: self.owner.observation.key,
+            output_incarnation: self.owner.observation.incarnation,
+            bytes: flight,
+        }];
+        select_response_data_path_with_payload(
+            &[self.peer.clone(), self.owner.clone()],
+            TrafficClass::Throughput,
+            FRONTIER_CAP_QUANTUM_BYTES,
+            MuxLimits::default(),
+            if flight == 0 { &[] } else { &lower },
+            flight as usize,
+            ReliableDataAckFrontierState::Live,
+        )
+    }
+
+    fn selects_owner(&self) -> bool {
+        self.select()
+            .is_some_and(|selection| selection.target.observation.key == self.owner.observation.key)
+    }
+}
+
+fn response_qualification_floor_bytes() -> u64 {
+    crate::model::capacity::reliable_path_startup_sample_limit_bytes(MuxLimits::default())
+}
+
+#[test]
+fn unqualified_response_owner_is_capped_at_the_floor_beside_a_qualified_regular_peer() {
+    let floor = response_qualification_floor_bytes();
+    assert_eq!(floor, 262_144);
+    let quantum = FRONTIER_CAP_QUANTUM_BYTES as u64;
+
+    // The complete quantum must fit: a flight of exactly `F` after placement
+    // is admitted, one byte more is not.
+    let fits = ResponseFrontierCapScenario::new(floor - quantum);
+    let selection = fits
+        .select()
+        .expect("an unqualified owner may hold exactly F");
+    assert_eq!(selection.target.observation.key, fits.owner.observation.key);
+    assert_eq!(selection.payload_bytes, FRONTIER_CAP_QUANTUM_BYTES);
+    assert_eq!(
+        selection.position,
+        BulkCandidatePosition::AdditionalPath,
+        "a capped output is placed as an additional output even while it owns the frontier"
+    );
+    let exceeds = ResponseFrontierCapScenario::new(floor - quantum + 1);
+    assert!(
+        exceeds.select().is_none(),
+        "an unqualified owner is not admitted beyond F while a qualified regular peer exists"
+    );
+
+    // The cap is the complete admission rule for a capped output. No other
+    // progress observation enlarges it.
+    let mut other_progress = ResponseFrontierCapScenario::new(floor);
+    other_progress
+        .owner
+        .observation
+        .snapshot
+        .has_durable_product_progress = true;
+    assert!(other_progress.select().is_none());
+
+    // Qualification ends the cap and restores the frontier position.
+    let mut qualified = ResponseFrontierCapScenario::new(floor);
+    qualified.owner.observation.product_assignment_qualified = true;
+    qualified
+        .owner
+        .observation
+        .snapshot
+        .has_durable_product_progress = true;
+    let selection = qualified.select().expect("a qualified owner is not capped");
+    assert_eq!(
+        selection.target.observation.key,
+        qualified.owner.observation.key
+    );
+    assert_eq!(
+        selection.position,
+        BulkCandidatePosition::ContiguousFrontier
+    );
+}
+
+#[test]
+fn response_frontier_cap_ignores_peers_that_cannot_take_the_withheld_bytes() {
+    let floor = response_qualification_floor_bytes();
+    let uncapped = |name: &str, scenario: &ResponseFrontierCapScenario| {
+        assert!(
+            scenario.selects_owner(),
+            "{name} peer must not cap the unqualified owner"
+        );
+    };
+
+    let mut unqualified = ResponseFrontierCapScenario::new(floor);
+    unqualified.peer.observation.product_assignment_qualified = false;
+    uncapped("unqualified", &unqualified);
+
+    let mut backup = ResponseFrontierCapScenario::new(floor);
+    backup.peer.observation.snapshot.policy.backup = true;
+    uncapped("locally backup", &backup);
+
+    let mut peer_backup = ResponseFrontierCapScenario::new(floor);
+    peer_backup.peer.observation.snapshot.peer_usage = Some(PathUsage::Backup);
+    uncapped("peer-declared backup", &peer_backup);
+
+    let mut expensive = ResponseFrontierCapScenario::new(floor);
+    expensive.peer.observation.snapshot.policy.expensive = true;
+    uncapped("expensive", &expensive);
+
+    let mut stale = ResponseFrontierCapScenario::new(floor);
+    stale.peer.observation.stale_for_original_data = true;
+    uncapped("stale", &stale);
+
+    let mut closed = ResponseFrontierCapScenario::new(floor);
+    closed.peer.product_admission_active = false;
+    uncapped("admission-closed", &closed);
+
+    for state in [PathState::Failed, PathState::Draining] {
+        let mut unschedulable = ResponseFrontierCapScenario::new(floor);
+        unschedulable.peer.observation.snapshot.state = state;
+        uncapped("unschedulable", &unschedulable);
+    }
+
+    let mut bulk_forbidden = ResponseFrontierCapScenario::new(floor);
+    bulk_forbidden.peer.observation.snapshot.policy.bulk_allowed = false;
+    uncapped("lane-ineligible", &bulk_forbidden);
+
+    // Control: the same scenario with nothing changed is capped.
+    assert!(ResponseFrontierCapScenario::new(floor).select().is_none());
+}
+
+#[test]
+fn unqualified_response_output_is_not_first_owner_beside_a_qualified_regular_peer() {
+    // No output owns a lower range (`O = 0`).
+    let capped = ResponseFrontierCapScenario::new(0);
+    let selection = capped
+        .select()
+        .expect("an unqualified output still explores up to F");
+    assert_eq!(
+        selection.target.observation.key,
+        capped.owner.observation.key
+    );
+    assert_eq!(selection.position, BulkCandidatePosition::AdditionalPath);
+
+    let mut no_qualified_peer = ResponseFrontierCapScenario::new(0);
+    no_qualified_peer
+        .peer
+        .observation
+        .product_assignment_qualified = false;
+    let selection = no_qualified_peer
+        .select()
+        .expect("without a qualified regular peer the first-owner rule is unchanged");
+    assert_eq!(
+        selection.target.observation.key,
+        no_qualified_peer.owner.observation.key
+    );
+    assert_eq!(selection.position, BulkCandidatePosition::FirstPath);
+}
+
+#[test]
+fn sole_live_response_output_is_exempt_from_the_frontier_cap() {
+    let floor = response_qualification_floor_bytes();
+    // The same unqualified owner, already holding `F`, with no other output:
+    // the premise needs a different output, so nothing bounds it at `F`.
+    let scenario = ResponseFrontierCapScenario::new(floor);
+    let lower = [CarrierPathFlightDebt {
+        key: scenario.owner.observation.key,
+        output_incarnation: scenario.owner.observation.incarnation,
+        bytes: floor,
+    }];
+    let selection = select_response_data_path_with_payload(
+        std::slice::from_ref(&scenario.owner),
+        TrafficClass::Throughput,
+        FRONTIER_CAP_QUANTUM_BYTES,
+        MuxLimits::default(),
+        &lower,
+        floor as usize,
+        ReliableDataAckFrontierState::Live,
+    )
+    .expect("a sole live output keeps its frontier envelope beyond F");
+    assert_eq!(
+        selection.target.observation.key,
+        scenario.owner.observation.key
+    );
+    assert_eq!(
+        selection.position,
+        BulkCandidatePosition::ContiguousFrontier
+    );
+}
+
+#[test]
+fn unqualified_additional_response_output_is_bounded_by_the_floor_not_the_startup_flight() {
+    let limits = MuxLimits::default();
+    let floor = response_qualification_floor_bytes();
+    assert!(
+        floor + FRONTIER_CAP_QUANTUM_BYTES as u64
+            <= reliable_unproven_path_startup_flight_limit_bytes(limits),
+        "the ordinary startup flight would admit this quantum"
+    );
+    // Here the qualified peer owns the lower range, so the unqualified output
+    // is an additional output by position as well.
+    let select = |scenario: &ResponseFrontierCapScenario| {
+        let lower = [CarrierPathFlightDebt {
+            key: scenario.peer.observation.key,
+            output_incarnation: scenario.peer.observation.incarnation,
+            bytes: FRONTIER_CAP_QUANTUM_BYTES as u64,
+        }];
+        select_response_data_path(
+            &[scenario.peer.clone(), scenario.owner.clone()],
+            TrafficClass::Throughput,
+            FRONTIER_CAP_QUANTUM_BYTES,
+            limits,
+            &lower,
+            FRONTIER_CAP_QUANTUM_BYTES + floor as usize,
+        )
+        .map(|target| target.observation.key)
+    };
+    let mut scenario = ResponseFrontierCapScenario::new(floor);
+    scenario.peer.observation.original_data_in_flight_bytes = FRONTIER_CAP_QUANTUM_BYTES as u64;
+
+    assert_eq!(
+        select(&scenario),
+        None,
+        "beside a qualified regular peer the unqualified output stops at F"
+    );
+    scenario.peer.observation.product_assignment_qualified = false;
+    assert_eq!(
+        select(&scenario),
+        Some(scenario.owner.observation.key),
+        "without one it keeps the ordinary startup flight"
+    );
+}
+
+#[test]
+fn response_frontier_cap_does_not_apply_to_latency_sensitive_placement() {
+    let limits = MuxLimits::default();
+    let floor = response_qualification_floor_bytes();
+    // Both outputs can enqueue. The unqualified owner is the faster output, so
+    // ordinary ranking selects it and the result exposes its position.
+    let peer = response_target(0, UnderlayProtocol::Tcp, 200.0, 0, 16 * 1024 * 1024, true);
+    let mut owner = response_target(
+        1,
+        UnderlayProtocol::Udp,
+        10.0,
+        floor,
+        16 * 1024 * 1024,
+        false,
+    );
+    owner.observation.product_assignment_qualified = false;
+    owner.observation.snapshot.has_durable_product_progress = false;
+    let lower = [CarrierPathFlightDebt {
+        key: owner.observation.key,
+        output_incarnation: owner.observation.incarnation,
+        bytes: floor,
+    }];
+
+    let selection = select_response_data_path_with_payload(
+        &[peer, owner.clone()],
+        TrafficClass::Latency,
+        FRONTIER_CAP_QUANTUM_BYTES,
+        limits,
+        &lower,
+        floor as usize,
+        ReliableDataAckFrontierState::Live,
+    )
+    .expect("latency-sensitive placement is not flight-capped");
+    assert_eq!(selection.target.observation.key, owner.observation.key);
+    assert_eq!(
+        selection.position,
+        BulkCandidatePosition::ContiguousFrontier,
+        "latency-sensitive placement keeps the frontier position"
+    );
+}

@@ -115,6 +115,7 @@ fn scheduling_observation(
         membership_generation: 1,
         mux_limits: MuxLimits::default(),
         paths,
+        lifecycle: Default::default(),
         global_bulk_candidates,
         latency_pressure: false,
         observed_at: Instant::now(),
@@ -1907,4 +1908,268 @@ fn request_rate_prior_allows_only_unknown_tcp_to_explore_at_reference_capacity()
         assert_eq!(projected.delivery_rate_bps, expected);
         assert!(!projected.has_durable_product_progress);
     }
+}
+
+/// An unqualified lower-flight owner beside one other attached output whose
+/// queue is full, so the owner is the only output that can take the quantum.
+///
+/// With the unqualified-frontier floor cap the owner is refused beyond the
+/// qualification floor and the decision blocks. Without it the owner keeps
+/// the live-frontier envelope `P` and is selected. The result therefore shows
+/// whether the cap applied.
+struct FrontierCapScenario {
+    owner: RelayPathInstance,
+    peer: RelayPathInstance,
+    owner_path: RequestRelayPathObservation,
+    peer_path: RequestRelayPathObservation,
+    evidence: RequestEvidence,
+}
+
+impl FrontierCapScenario {
+    /// `peer` starts as a qualified regular peer: live, admission-active,
+    /// non-stale, qualified, neither backup nor expensive, and schedulable.
+    fn new(owner_flight_bytes: u64) -> Self {
+        let owner = instance(UnderlayProtocol::Udp, 0, 71);
+        let peer = instance(UnderlayProtocol::Udp, 1, 72);
+        let mut owner_path = observed_path(owner, 10.0, 500_000_000.0);
+        owner_path
+            .shared_snapshot
+            .as_mut()
+            .expect("owner snapshot")
+            .data_level_bytes_in_flight = owner_flight_bytes;
+        let mut peer_path = observed_path(peer, 8.0, 500_000_000.0);
+        // Momentary queue capacity is not part of the cap premise.
+        peer_path.output.can_enqueue_frame = false;
+        peer_path.output.can_enqueue_stream_lane = false;
+        Self {
+            owner,
+            peer,
+            owner_path,
+            peer_path,
+            evidence: RequestEvidence::default().prove_rate([peer]),
+        }
+    }
+
+    fn peer_snapshot(&mut self) -> &mut PathSnapshot {
+        self.peer_path
+            .shared_snapshot
+            .as_mut()
+            .expect("peer snapshot")
+    }
+
+    fn observation(&self) -> RequestRelaySchedulingObservation {
+        scheduling_observation([self.owner_path, self.peer_path])
+    }
+
+    fn choose(&self, observation: &RequestRelaySchedulingObservation) -> BulkRelayPathChoice {
+        choose_bulk(
+            observation,
+            &original_flights(self.owner),
+            Some(&self.evidence),
+        )
+    }
+}
+
+fn qualification_floor_bytes() -> u64 {
+    crate::model::capacity::reliable_path_startup_sample_limit_bytes(MuxLimits::default())
+}
+
+#[test]
+fn unqualified_request_owner_is_capped_at_the_floor_beside_a_qualified_regular_peer() {
+    let floor = qualification_floor_bytes();
+    assert_eq!(floor, 262_144);
+    let quantum = PAYLOAD_BYTES as u64;
+
+    // The complete quantum must fit: a flight of exactly `F` after placement
+    // is admitted, one byte more is not.
+    let fits = FrontierCapScenario::new(floor - quantum);
+    assert_eq!(
+        fits.choose(&fits.observation()),
+        BulkRelayPathChoice::Selected(fits.owner),
+        "an unqualified owner may hold exactly F"
+    );
+    let exceeds = FrontierCapScenario::new(floor - quantum + 1);
+    assert_eq!(
+        exceeds.choose(&exceeds.observation()),
+        BulkRelayPathChoice::Blocked,
+        "an unqualified owner is not admitted beyond F while a qualified regular peer exists"
+    );
+
+    // The cap is an OriginalData flight bound, not a pause: after Data ACK
+    // releases the flight the same owner is admitted again.
+    let released = FrontierCapScenario::new(0);
+    assert_eq!(
+        released.choose(&released.observation()),
+        BulkRelayPathChoice::Selected(released.owner),
+    );
+}
+
+#[test]
+fn request_frontier_cap_needs_a_qualified_peer_and_ends_when_the_owner_qualifies() {
+    let floor = qualification_floor_bytes();
+
+    let mut no_qualified_peer = FrontierCapScenario::new(floor);
+    no_qualified_peer.evidence = RequestEvidence::default();
+    assert_eq!(
+        no_qualified_peer.choose(&no_qualified_peer.observation()),
+        BulkRelayPathChoice::Selected(no_qualified_peer.owner),
+        "an unqualified peer has no more proven delivery than the owner"
+    );
+
+    let mut owner_qualified = FrontierCapScenario::new(floor);
+    owner_qualified.evidence =
+        RequestEvidence::default().prove_rate([owner_qualified.owner, owner_qualified.peer]);
+    assert_eq!(
+        owner_qualified.choose(&owner_qualified.observation()),
+        BulkRelayPathChoice::Selected(owner_qualified.owner),
+        "a qualified owner keeps the live-frontier envelope"
+    );
+
+    let unknown_state = FrontierCapScenario::new(floor);
+    assert_eq!(
+        choose_bulk(
+            &unknown_state.observation(),
+            &original_flights(unknown_state.owner),
+            None,
+        ),
+        BulkRelayPathChoice::Selected(unknown_state.owner),
+        "without exact request state no qualification is known and no cap applies"
+    );
+}
+
+#[test]
+fn request_frontier_cap_ignores_peers_that_cannot_take_the_withheld_bytes() {
+    let floor = qualification_floor_bytes();
+    let uncapped = |name: &str,
+                    scenario: &FrontierCapScenario,
+                    observation: &RequestRelaySchedulingObservation| {
+        assert_eq!(
+            scenario.choose(observation),
+            BulkRelayPathChoice::Selected(scenario.owner),
+            "{name} peer must not cap the unqualified owner"
+        );
+    };
+
+    let mut backup = FrontierCapScenario::new(floor);
+    backup.peer_snapshot().policy.backup = true;
+    uncapped("locally backup", &backup, &backup.observation());
+
+    let mut peer_backup = FrontierCapScenario::new(floor);
+    peer_backup.peer_snapshot().peer_usage = Some(PathUsage::Backup);
+    uncapped(
+        "peer-declared backup",
+        &peer_backup,
+        &peer_backup.observation(),
+    );
+
+    let mut expensive = FrontierCapScenario::new(floor);
+    expensive.peer_snapshot().policy.expensive = true;
+    uncapped("expensive", &expensive, &expensive.observation());
+
+    for state in [PathState::Failed, PathState::Draining] {
+        let mut unschedulable = FrontierCapScenario::new(floor);
+        unschedulable.peer_snapshot().state = state;
+        uncapped(
+            "unschedulable",
+            &unschedulable,
+            &unschedulable.observation(),
+        );
+    }
+
+    let mut bulk_forbidden = FrontierCapScenario::new(floor);
+    bulk_forbidden.peer_snapshot().policy.bulk_allowed = false;
+    uncapped(
+        "lane-ineligible",
+        &bulk_forbidden,
+        &bulk_forbidden.observation(),
+    );
+
+    let stale = FrontierCapScenario::new(floor);
+    let mut observation = stale.observation();
+    observation
+        .lifecycle
+        .stale_for_original_data
+        .push(stale.peer);
+    uncapped("stale", &stale, &observation);
+
+    let closed = FrontierCapScenario::new(floor);
+    let mut observation = closed.observation();
+    observation.lifecycle.admission_closed.push(closed.peer);
+    uncapped("admission-closed", &closed, &observation);
+
+    let mut dead = FrontierCapScenario::new(floor);
+    dead.peer_path.shared_snapshot = None;
+    uncapped("not live", &dead, &dead.observation());
+
+    // Control: the same scenario with nothing changed is capped.
+    let capped = FrontierCapScenario::new(floor);
+    assert_eq!(
+        capped.choose(&capped.observation()),
+        BulkRelayPathChoice::Blocked
+    );
+}
+
+#[test]
+fn sole_live_request_output_is_exempt_from_the_frontier_cap() {
+    let floor = qualification_floor_bytes();
+    let scenario = FrontierCapScenario::new(floor);
+    let sole = scheduling_observation([scenario.owner_path]);
+    assert_eq!(
+        scenario.choose(&sole),
+        BulkRelayPathChoice::NotApplicable,
+        "one attached output has no multipath admission transaction"
+    );
+    assert_eq!(
+        choose_observed_ordinary_data_path(
+            &sole,
+            TrafficClass::Throughput,
+            PAYLOAD_BYTES,
+            0,
+            &[],
+            Some(scenario.evidence.state()),
+        ),
+        ObservedOrdinaryPathChoice::Selected(scenario.owner),
+        "a sole unqualified output keeps its ordinary envelope far beyond F"
+    );
+}
+
+#[test]
+fn request_frontier_cap_also_bounds_placement_without_an_attached_lower_owner() {
+    // No attached output owns a lower range, so the ordinary route ranks the
+    // quantum. The flight bound must not depend on which route ran.
+    let floor = qualification_floor_bytes();
+    let quantum = PAYLOAD_BYTES as u64;
+    let choose = |scenario: &FrontierCapScenario, lane: TrafficClass| {
+        choose_observed_ordinary_data_path(
+            &scenario.observation(),
+            lane,
+            PAYLOAD_BYTES,
+            0,
+            &[],
+            Some(scenario.evidence.state()),
+        )
+    };
+
+    let exceeds = FrontierCapScenario::new(floor - quantum + 1);
+    assert_eq!(
+        choose(&exceeds, TrafficClass::Throughput),
+        ObservedOrdinaryPathChoice::Blocked
+    );
+    let fits = FrontierCapScenario::new(floor - quantum);
+    assert_eq!(
+        choose(&fits, TrafficClass::Throughput),
+        ObservedOrdinaryPathChoice::Selected(fits.owner)
+    );
+    assert_eq!(
+        choose(&exceeds, TrafficClass::Latency),
+        ObservedOrdinaryPathChoice::Selected(exceeds.owner),
+        "latency-sensitive placement does not explore for capacity and is not capped"
+    );
+
+    let mut no_qualified_peer = FrontierCapScenario::new(floor);
+    no_qualified_peer.evidence = RequestEvidence::default();
+    assert_eq!(
+        choose(&no_qualified_peer, TrafficClass::Throughput),
+        ObservedOrdinaryPathChoice::Selected(no_qualified_peer.owner)
+    );
 }

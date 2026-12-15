@@ -3989,13 +3989,61 @@ envelope reduction. Those transitions preserve exact debt under P_i, W, and
 reorder authority and admit no new unqualified-additional OriginalData until
 Data ACK or terminal cleanup restores current E_i headroom.
 
+Conservative exploratory admission limits the OriginalData an unproven output
+may hold while a proven output is available. A qualified regular peer of exact
+output i is a different current output of the same stream direction that is
+admission-active, non-stale, and qualified, that is Regular by local policy
+and by accepted directional usage and not locally `expensive`, and whose
+health and lane policy permit payload scheduling on the lane being placed. As
+for the structural predicate of Section 15.2, immediately available queue,
+flight, receive-credit, or pacing capacity is not part of it.
+
+As the one exception to the first-owner and live-contiguous-frontier rows of
+L_i, while unqualified output i has a qualified regular peer, a
+throughput-class placement decision MUST NOT apply either row to i. It places
+i as an additional output, and only for a quantum of N bytes that satisfies:
+
+    O_i + N <= min(P_i, F)
+
+where F is the configured qualification floor that a generation on i freezes
+as F_i. This bound never exceeds E_i, and it holds even when i is the only
+output that can currently enqueue. A refused quantum is not consumed: it
+remains for the peer or for a later decision. Latency-sensitive placement is
+not changed.
+
+F is the bound because a generation holds at most F_i - V_i outstanding
+tagged bytes. OriginalData outstanding on i beyond F cannot raise V_i, so it
+cannot bring qualification forward; it only adds unique bytes whose delivery
+depends on an output without proven delivery. The bound is the fixed F rather
+than the remaining deficit so that the quantum completing the floor fits once
+earlier flight on i is acknowledged. It omits the maximum-quantum allowance
+of E_i for the first reason: a quantum that would cross F waits for Data ACK
+release, and a quantum longer than min(P_i, F) is not placed on i while the
+premise holds. The peer must be qualified because otherwise no output has more
+proven delivery than i and the bound would only slow startup. It must be
+Regular and not `expensive` because the bound moves demand onto the peer, and
+configured usage asks that a Backup or expensive output not be loaded while a
+Regular cheap output is usable. It must be admission-active, non-stale, and
+schedulable because an output that cannot accept new OriginalData cannot take
+the withheld bytes. The premise names an output other than i, so a sole live
+output is never bounded by this rule.
+
+This rule is admission only and is not part of the attachment lifecycle. A
+placement decision evaluates it from q_i and the observation that decision
+already uses. It ends with the first decision after i qualifies or the
+premise fails, and writer-boundary revalidation does not re-evaluate it. It
+MUST NOT make an output stale, revoke an output-admission epoch or a
+qualification generation, change V_i, M_i, or T_i, or arm a timer. Withdrawal
+of a live output for lack of progress remains the placement-persistence rule
+of Section 15.2 alone.
+
 An accepted competing copy of a Product range is not delivery evidence and
 carries no failure authority. For the range's OriginalData owner, its only
 qualification effect is the tag removal stated above. Neither the copy's
 publication, nor the volume of such copies, nor a Data ACK that later covers
 the overlapped range is evidence that the owner failed to deliver: none of
-them may make that owner stale, revoke its epoch or generation, or delay or
-condition its requalification.
+them may make that owner stale, revoke its epoch or generation, delay or
+condition its requalification, or tighten the admission rule above.
 
 Every ordinary positive quantum freezes the current owner's implementation-
 defined finite candidate order. The owner tries candidates until one real
@@ -5462,7 +5510,11 @@ A conforming implementation preserves all of the following:
     demote an active exact output from `P_i` to `E_i`. Concurrent outputs remain
     jointly bounded by shared receive credit, reorder, queue, native-transport,
     and ordinary recovery authority; no output owns a direction-global
-    acquisition token.
+    acquisition token. The first sentence has one exception, the conservative
+    exploratory admission of Section 15.1: while an unqualified output has a
+    qualified regular peer, throughput-class placement admits a new quantum
+    on it, whatever its position, only within `min(P_i, F)`. That exception
+    changes no lifecycle or qualification state and preserves prior debt.
 34. The PATH_CAPACITY transaction is diagnostic in Core Profile 9. It
     creates no Product, lifecycle, usage, health, congestion-control, or typed
     Section 10.2 scheduling-rate authority and cannot gate unrelated Product

@@ -8,9 +8,10 @@ use super::super::queue::ReliableRelaySenderQueue;
 use super::super::work::{ClientReinjectionOutputIdentity, RelaySendCause};
 use super::scheduling::{
     BulkRelayFrameRequest, BulkRelayPathChoice, ObservedBulkPathCandidate,
-    ObservedOrdinaryPathChoice, RequestRelaySchedulingObservation, RequestSchedulingState,
-    choose_observed_ordinary_data_path, choose_ordinary_bulk_relay_path_avoiding,
-    request_ack_clock_measurement_for_ordinary_target, request_original_data_authority_snapshot,
+    ObservedOrdinaryPathChoice, RequestOutputLifecycleObservation,
+    RequestRelaySchedulingObservation, RequestSchedulingState, choose_observed_ordinary_data_path,
+    choose_ordinary_bulk_relay_path_avoiding, request_ack_clock_measurement_for_ordinary_target,
+    request_original_data_authority_snapshot,
 };
 #[cfg(test)]
 use super::tcp_capacity::{
@@ -425,7 +426,7 @@ pub(super) fn observe_request_relay_scheduling_from_native_inputs(
                         scheduler::score_path(snapshot, lane, payload_bytes).is_some()
                     })
             });
-    Some(project_request_relay_scheduling_observation(
+    let mut observation = project_request_relay_scheduling_observation(
         context,
         stream_id,
         membership_generation,
@@ -436,7 +437,9 @@ pub(super) fn observe_request_relay_scheduling_from_native_inputs(
         |instance| {
             !requalification.stale_for_original_data(instance) || !has_nonstale_product_output
         },
-    ))
+    );
+    observation.lifecycle = observe_request_output_lifecycle(remote_paths, requalification);
+    Some(observation)
 }
 
 /// Prepared work has no future command-queue reservation. Its current writer
@@ -450,6 +453,7 @@ fn observe_prepared_request_relay_scheduling_from_native_inputs(
     remote_paths: &[ReliableRelayRemotePath],
     lane: TrafficClass,
     scope: RequestPathEvidenceScope,
+    requalification: &StreamPathRequalification<RelayPathInstance>,
     native_inputs: &RequestRelayNativeInputs,
 ) -> Option<RequestRelaySchedulingObservation> {
     let path_evidence = observe_request_relay_path_evidence_from_native_inputs(
@@ -459,7 +463,7 @@ fn observe_prepared_request_relay_scheduling_from_native_inputs(
         scope,
         native_inputs,
     )?;
-    Some(project_request_relay_scheduling_observation(
+    let mut observation = project_request_relay_scheduling_observation(
         context,
         stream_id,
         membership_generation,
@@ -468,7 +472,34 @@ fn observe_prepared_request_relay_scheduling_from_native_inputs(
         lane,
         path_evidence,
         |_| true,
-    ))
+    );
+    observation.lifecycle = observe_request_output_lifecycle(remote_paths, requalification);
+    Some(observation)
+}
+
+/// Lifecycle facts the unqualified-frontier floor cap reads about attached
+/// instances, taken from the attachments and this stream direction's
+/// requalification ledger.
+///
+/// They are recorded as facts, separately from the `original_data_eligible`
+/// projection: that projection readmits a stale output when it is the only
+/// survivor, which is a placement fallback and not a statement about the
+/// output.
+fn observe_request_output_lifecycle(
+    remote_paths: &[ReliableRelayRemotePath],
+    requalification: &StreamPathRequalification<RelayPathInstance>,
+) -> RequestOutputLifecycleObservation {
+    let mut lifecycle = RequestOutputLifecycleObservation::default();
+    for path in remote_paths {
+        let instance = path.instance();
+        if !path.stream.product_admission_active() {
+            lifecycle.admission_closed.push(instance);
+        }
+        if requalification.stale_for_original_data(instance) {
+            lifecycle.stale_for_original_data.push(instance);
+        }
+    }
+    lifecycle
 }
 
 fn observe_request_relay_path_evidence_from_native_inputs(
@@ -531,6 +562,9 @@ fn project_request_relay_scheduling_observation(
         membership_generation,
         mux_limits: context.mux_limits,
         paths,
+        // Completed by the observing caller, which owns the requalification
+        // ledger; see `observe_request_output_lifecycle`.
+        lifecycle: RequestOutputLifecycleObservation::default(),
         global_bulk_candidates: path_evidence
             .bulk_candidates
             .into_iter()
@@ -1264,6 +1298,7 @@ impl RequestMultipathController {
                 reliable_stream_frame_accounted_bytes(frame),
                 include_bulk_admission,
             ),
+            &self.request.requalification,
             inputs,
         )
     }
@@ -1282,6 +1317,7 @@ impl RequestMultipathController {
             &remotes.paths,
             lane,
             RequestPathEvidenceScope::PreparedRecovery,
+            &self.request.requalification,
             inputs,
         )
     }
@@ -2757,6 +2793,9 @@ impl RequestMultipathController {
             membership_generation: remotes.membership_generation(),
             mux_limits: context.mux_limits,
             paths,
+            // This single-row observation prices one recovery target and
+            // never ranks OriginalData, so the cap premise is not read.
+            lifecycle: RequestOutputLifecycleObservation::default(),
             global_bulk_candidates: SmallVec::new(),
             latency_pressure: false,
             observed_at: Instant::now(),

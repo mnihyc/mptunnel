@@ -13,6 +13,9 @@ use crate::model::admission::{
 };
 use crate::model::capacity::reliable_unproven_path_startup_flight_limit_bytes;
 use crate::model::path::carrier_path_key_order;
+use crate::model::product_qualification::{
+    FrontierCapPeerObservation, unqualified_frontier_flight_cap_bytes,
+};
 #[cfg(test)]
 use crate::model::response::CarrierPathFlightDebt;
 use crate::mux::MuxLimits;
@@ -189,6 +192,20 @@ fn select_response_data_path_with_service(
     if connection_credit == 0 {
         return None;
     }
+    // Premise of the unqualified-frontier floor cap (RFC Section 15.1),
+    // evaluated once for this placement decision.
+    let has_qualified_regular_peer = lane.is_bulk()
+        && targets.iter().any(|target| {
+            FrontierCapPeerObservation {
+                admission_active: target.product_admission_active,
+                stale_for_original_data: target.observation.stale_for_original_data,
+                product_assignment_qualified: target.observation.product_assignment_qualified,
+                backup: scheduler::path_is_backup(target.observation.snapshot),
+                expensive: target.observation.snapshot.policy.expensive,
+                schedulable: scheduler::path_is_schedulable(target.observation.snapshot, lane),
+            }
+            .is_qualified_regular_peer()
+        });
     let lower_owner = debt_projection.oldest_owner();
     let select = |allow_backup: bool, allow_stale: bool| {
         let candidates = targets
@@ -272,11 +289,27 @@ fn select_response_data_path_with_service(
                 let key = target.observation.key;
                 let owns_lower_frontier =
                     lower_owner == Some((key, target.observation.incarnation));
+                // Unqualified-frontier floor cap (RFC Section 15.1). While
+                // the direction has a qualified regular peer, an unqualified
+                // output takes neither the first-owner nor the frontier
+                // position, and its OriginalData flight is bounded by the cap
+                // instead of the startup flight. A sole live output cannot be
+                // capped, so the work-conserving gate below is unaffected.
+                let unqualified_frontier_cap = unqualified_frontier_flight_cap_bytes(
+                    lane,
+                    target.observation.product_assignment_qualified,
+                    has_qualified_regular_peer,
+                    mux_limits,
+                );
                 let position = if owns_lower_frontier
                     && frontier_state.owner_has_live_contiguous_frontier()
+                    && unqualified_frontier_cap.is_none()
                 {
                     BulkCandidatePosition::ContiguousFrontier
-                } else if lower_owner.is_none() && key == lead_key {
+                } else if lower_owner.is_none()
+                    && key == lead_key
+                    && unqualified_frontier_cap.is_none()
+                {
                     BulkCandidatePosition::FirstPath
                 } else {
                     BulkCandidatePosition::AdditionalPath
@@ -284,15 +317,23 @@ fn select_response_data_path_with_service(
                 // Every unproven additional path may own only one bounded
                 // startup flight until exact Data ACKs prove progress. A live
                 // contiguous owner may enter admission directly, but still
-                // requires Product and (for QUIC) native window headroom.
-                let may_attempt_product_admission = (owns_lower_frontier
-                    && frontier_state.owner_has_live_contiguous_frontier())
-                    || snapshot.has_durable_product_progress
-                    || target
-                        .observation
-                        .original_data_in_flight_bytes
-                        .saturating_add(target_payload_bytes as u64)
-                        <= reliable_unproven_path_startup_flight_limit_bytes(mux_limits);
+                // requires Product and (for QUIC) native window headroom. A
+                // capped output is admitted on the cap alone: neither its
+                // position nor any other progress observation enlarges it.
+                let original_flight_after_quantum = target
+                    .observation
+                    .original_data_in_flight_bytes
+                    .saturating_add(target_payload_bytes as u64);
+                let may_attempt_product_admission = match unqualified_frontier_cap {
+                    Some(cap_bytes) => original_flight_after_quantum <= cap_bytes,
+                    None => {
+                        (owns_lower_frontier
+                            && frontier_state.owner_has_live_contiguous_frontier())
+                            || snapshot.has_durable_product_progress
+                            || original_flight_after_quantum
+                                <= reliable_unproven_path_startup_flight_limit_bytes(mux_limits)
+                    }
+                };
                 // Exact Product resources govern admission; ETA is used only
                 // by the finite order below. A sole enqueueable contiguous
                 // output may use a work-conserving gate that still checks

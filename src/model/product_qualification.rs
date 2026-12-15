@@ -2,8 +2,14 @@
 //!
 //! This ledger owns only qualification metadata. Product admission, native
 //! transport authority, and the complete committed quantum remain independent.
+//!
+//! The module also holds the one placement rule keyed on that metadata, the
+//! unqualified-frontier floor cap. It reads `q_i` and writes nothing.
 
+use crate::model::capacity::reliable_path_startup_sample_limit_bytes;
+use crate::mux::MuxLimits;
 use crate::protocol::OffsetRange;
+use crate::scheduler::TrafficClass;
 
 /// Non-repeating identity of one exact attachment's qualification authority.
 ///
@@ -488,6 +494,95 @@ impl ProductQualificationLedger {
             ..Self::default()
         }
     }
+}
+
+/// One output of a stream direction as the unqualified-frontier floor cap
+/// sees it.
+///
+/// Every field is an observation the placement decision already holds. The
+/// cap keeps no state of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FrontierCapPeerObservation {
+    /// The exact attachment is live and still admits new OriginalData.
+    pub(crate) admission_active: bool,
+    /// The stream-direction lifecycle holds the output stale or requalifying.
+    pub(crate) stale_for_original_data: bool,
+    /// `q_i = 1`: exact tagged Product delivery reached the frozen floor `F`.
+    pub(crate) product_assignment_qualified: bool,
+    /// Local policy or the peer's accepted usage marks the output backup.
+    pub(crate) backup: bool,
+    /// Local policy marks the output expensive.
+    pub(crate) expensive: bool,
+    /// Carrier state and lane policy permit payload scheduling on the lane.
+    pub(crate) schedulable: bool,
+}
+
+impl FrontierCapPeerObservation {
+    /// True for an output that can carry the stream with proven Product
+    /// delivery and without overriding configured placement preference.
+    ///
+    /// Each conjunct excludes an output that could not take the bytes the cap
+    /// withholds from an unqualified candidate. An attachment that is not
+    /// admission-active, or a stale or requalifying one, accepts no new
+    /// OriginalData. An unqualified one has no more proven delivery than the
+    /// candidate. A backup or expensive one is an output the configuration
+    /// asks not to load while a regular output works. One that is not
+    /// schedulable for the lane cannot be selected at all. Momentary queue or
+    /// window capacity is deliberately absent: the premise is structural, like
+    /// the placement-persistence alternative.
+    pub(crate) fn is_qualified_regular_peer(self) -> bool {
+        self.admission_active
+            && !self.stale_for_original_data
+            && self.product_assignment_qualified
+            && !self.backup
+            && !self.expensive
+            && self.schedulable
+    }
+}
+
+/// Unqualified-frontier floor cap: conservative exploratory admission for
+/// throughput-class OriginalData (RFC Section 15.1).
+///
+/// Returns `Some(F)`, the largest OriginalData flight `O_i + N` that placement
+/// may give the candidate output, while the candidate is unqualified
+/// (`q_i = 0`) and its stream direction has a qualified regular peer as
+/// defined by [`FrontierCapPeerObservation::is_qualified_regular_peer`].
+/// Returns `None` when the cap does not apply. A capped candidate is ranked as
+/// an additional output even when it would otherwise be the first owner or the
+/// live contiguous-frontier owner.
+///
+/// `F` is the qualification floor, the same value the ledger freezes. A
+/// generation holds at most `F - V` outstanding tagged bytes, so OriginalData
+/// beyond `F` outstanding on an unqualified output can add no qualification
+/// evidence. It only adds bytes whose delivery is unproven while an output
+/// with proven delivery is available. The bound is the fixed `F` and not the
+/// remaining deficit `F - V`, so that the quantum completing the floor fits
+/// once earlier flight is acknowledged.
+///
+/// `F` is at most the exploration envelope `E_i`, which is at most `P_i`, so
+/// under the cap this bound is the binding Product limit. It omits the
+/// maximum-quantum allowance of `E_i`: a quantum that would cross `F` waits
+/// for Data ACK release, and a quantum longer than `F` is never placed on a
+/// capped output.
+///
+/// A sole live output is never capped: the premise names a qualified output,
+/// which cannot be the unqualified candidate itself.
+///
+/// The rule is admission only. It reads `q_i` and writes nothing: it cannot
+/// make an output stale, revoke an epoch or a generation, or arm a timer, and
+/// it stops applying at the first placement decision after the candidate
+/// qualifies or the premise fails.
+///
+/// This function is the single definition of the rule for both stream
+/// directions. Returning `None` unconditionally removes the cap everywhere.
+pub(crate) fn unqualified_frontier_flight_cap_bytes(
+    lane: TrafficClass,
+    candidate_product_assignment_qualified: bool,
+    has_qualified_regular_peer: bool,
+    mux_limits: MuxLimits,
+) -> Option<u64> {
+    (lane.is_bulk() && !candidate_product_assignment_qualified && has_qualified_regular_peer)
+        .then(|| reliable_path_startup_sample_limit_bytes(mux_limits))
 }
 
 #[cfg(test)]

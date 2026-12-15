@@ -400,3 +400,118 @@ fn competing_copy_volume_never_changes_how_a_generation_qualifies() {
         assert_invariant(&ledger);
     }
 }
+
+fn qualified_regular_peer() -> FrontierCapPeerObservation {
+    FrontierCapPeerObservation {
+        admission_active: true,
+        stale_for_original_data: false,
+        product_assignment_qualified: true,
+        backup: false,
+        expensive: false,
+        schedulable: true,
+    }
+}
+
+#[test]
+fn frontier_cap_peer_requires_every_conjunct() {
+    let peer = qualified_regular_peer();
+    assert!(peer.is_qualified_regular_peer());
+    for (name, observation) in [
+        (
+            "admission closed",
+            FrontierCapPeerObservation {
+                admission_active: false,
+                ..peer
+            },
+        ),
+        (
+            "stale",
+            FrontierCapPeerObservation {
+                stale_for_original_data: true,
+                ..peer
+            },
+        ),
+        (
+            "unqualified",
+            FrontierCapPeerObservation {
+                product_assignment_qualified: false,
+                ..peer
+            },
+        ),
+        (
+            "backup",
+            FrontierCapPeerObservation {
+                backup: true,
+                ..peer
+            },
+        ),
+        (
+            "expensive",
+            FrontierCapPeerObservation {
+                expensive: true,
+                ..peer
+            },
+        ),
+        (
+            "unschedulable",
+            FrontierCapPeerObservation {
+                schedulable: false,
+                ..peer
+            },
+        ),
+    ] {
+        assert!(!observation.is_qualified_regular_peer(), "{name}");
+    }
+}
+
+#[test]
+fn unqualified_frontier_cap_is_the_qualification_floor_for_bulk_exploration_only() {
+    let limits = MuxLimits::default();
+    let floor = reliable_path_startup_sample_limit_bytes(limits);
+    assert_eq!(floor, 262_144, "default qualification floor F");
+
+    // Unqualified candidate, throughput class, qualified regular peer.
+    assert_eq!(
+        unqualified_frontier_flight_cap_bytes(TrafficClass::Throughput, false, true, limits),
+        Some(floor)
+    );
+    // A qualified candidate keeps its ordinary envelope.
+    assert_eq!(
+        unqualified_frontier_flight_cap_bytes(TrafficClass::Throughput, true, true, limits),
+        None
+    );
+    // Without a qualified regular peer there is nothing to prefer. This is
+    // also the sole-live-output case: the candidate cannot be its own peer.
+    assert_eq!(
+        unqualified_frontier_flight_cap_bytes(TrafficClass::Throughput, false, false, limits),
+        None
+    );
+    // Latency-sensitive classes do not explore for capacity.
+    for lane in [
+        TrafficClass::Control,
+        TrafficClass::Latency,
+        TrafficClass::RealtimeDatagram,
+    ] {
+        assert_eq!(
+            unqualified_frontier_flight_cap_bytes(lane, false, true, limits),
+            None,
+            "{lane:?}"
+        );
+    }
+}
+
+#[test]
+fn unqualified_frontier_cap_follows_a_configured_envelope_below_the_floor() {
+    // When the configured per-output envelope is smaller than the portable
+    // floor, the frozen floor and therefore the cap equal that envelope.
+    let limits = MuxLimits {
+        max_path_flight_bytes: 64 * 1024,
+        ..MuxLimits::default()
+    };
+    let floor = reliable_path_startup_sample_limit_bytes(limits);
+    assert!(floor <= 64 * 1024);
+    assert_eq!(
+        unqualified_frontier_flight_cap_bytes(TrafficClass::Throughput, false, true, limits),
+        Some(floor)
+    );
+}

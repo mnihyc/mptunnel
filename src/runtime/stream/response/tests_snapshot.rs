@@ -74,6 +74,8 @@ fn output_entry(
         pending_feedback_receipt: None,
         local_path_metrics: None,
         peer_path_metrics: None,
+        local_structural_srtt_us: None,
+        peer_structural_srtt_us: None,
         native_scheduling_shape: None,
         peer_usage: None,
         peer_usage_sequence: None,

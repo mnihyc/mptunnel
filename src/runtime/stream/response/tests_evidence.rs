@@ -639,3 +639,83 @@ fn steady_state_srtt_jitter_advances_model_without_evidence_churn() {
     );
     assert_eq!(binding.evidence_generation(), evidence_after_install + 2);
 }
+
+/// Each step is under a quarter of the previous sample, so a filter that
+/// compares neighbouring samples never advances the structural generation
+/// while SRTT grows tenfold. Measured from the last advance, every retained
+/// decision is invalidated before SRTT has moved by more than a quarter.
+#[test]
+fn gradual_srtt_drift_advances_structural_evidence_within_a_quarter() {
+    let (binding, key, _receivers) = binding_for_underlay(UnderlayProtocol::Tcp);
+    let path_instance_id = with_output_entry_for_key(&binding, key, |entry| entry.path_instance_id);
+    let baseline = PathMetrics {
+        srtt_us: 20_000,
+        loss_ppm: 0,
+        ecn_ppm: 0,
+        inflight_limit_bytes: 256 * 1024,
+        ..response_metrics(key)
+    };
+    let update = |srtt_us| {
+        binding.update_path_metrics_for_instance(
+            key,
+            path_instance_id,
+            PathMetrics {
+                srtt_us,
+                ..baseline
+            },
+            ServerPathMetricsSource::LocalSender,
+        );
+    };
+    update(baseline.srtt_us);
+    let model_after_install = binding.response_model_generation();
+    let evidence_after_install = binding.evidence_generation();
+
+    let mut last_advance_us = baseline.srtt_us;
+    let mut evidence = evidence_after_install;
+    let drift = [
+        24_000, 28_000, 33_000, 39_000, 46_000, 55_000, 65_000, 78_000, 93_000, 110_000, 130_000,
+        150_000, 180_000, 200_000,
+    ];
+    let mut previous_us = baseline.srtt_us;
+    for srtt_us in drift {
+        assert!(
+            previous_us.abs_diff(srtt_us) * 4 <= previous_us,
+            "each step stays inside the jitter allowance of its neighbour"
+        );
+        previous_us = srtt_us;
+        update(srtt_us);
+        let now = binding.evidence_generation();
+        if now == evidence {
+            assert!(
+                last_advance_us.abs_diff(srtt_us) * 4 <= last_advance_us,
+                "{srtt_us} us is retained against decisions made at {last_advance_us} us"
+            );
+        } else {
+            assert_eq!(now, evidence + 1);
+            evidence = now;
+            last_advance_us = srtt_us;
+        }
+    }
+    assert_eq!(
+        binding.response_model_generation(),
+        model_after_install + drift.len() as u64,
+        "the full model follows every sample"
+    );
+    assert_eq!(
+        evidence,
+        evidence_after_install + 7,
+        "a tenfold drift invalidates retained decisions seven times, not never"
+    );
+
+    // Control: jitter around a fixed value stays inside the allowance however
+    // long it lasts, in either direction.
+    update(200_000);
+    let settled = binding.evidence_generation();
+    for round in 0..64 {
+        update(if round % 2 == 0 { 160_000 } else { 240_000 });
+    }
+    assert_eq!(binding.evidence_generation(), settled);
+    // A single step beyond the allowance still advances at once.
+    update(140_000);
+    assert_eq!(binding.evidence_generation(), settled + 1);
+}

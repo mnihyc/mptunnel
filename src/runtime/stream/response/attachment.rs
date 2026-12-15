@@ -203,6 +203,11 @@ pub(in crate::runtime) struct ResponseStreamOutputEntry {
     pub(super) pending_feedback_receipt: Option<(u64, u64)>,
     pub(super) local_path_metrics: Option<ServerPathMetricsEntry>,
     pub(super) peer_path_metrics: Option<ServerPathMetricsEntry>,
+    /// `srtt_us` of the sample, per source, that last advanced the structural
+    /// evidence generation. SRTT movement is measured from it, not from the
+    /// previous sample, so a gradual drift cannot stay below the threshold.
+    pub(super) local_structural_srtt_us: Option<u32>,
+    pub(super) peer_structural_srtt_us: Option<u32>,
     /// Complete endpoint-local NativeMode decision/shape for this exact QUIC
     /// output. It is separate from peer/ACK/Product evidence.
     pub(super) native_scheduling_shape: Option<NativeCarrierSchedulingShapeSnapshot>,
@@ -860,6 +865,8 @@ impl ResponseStreamBinding {
                 pending_feedback_receipt: None,
                 local_path_metrics: None,
                 peer_path_metrics: None,
+                local_structural_srtt_us: None,
+                peer_structural_srtt_us: None,
                 native_scheduling_shape: None,
                 peer_usage: None,
                 peer_usage_sequence: None,

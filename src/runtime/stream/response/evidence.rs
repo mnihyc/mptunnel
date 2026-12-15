@@ -506,9 +506,15 @@ pub(super) fn install_path_metrics_entry(
     let source = path_metrics.source;
     let native_quic_diagnostics_only = entry.key.underlay == UnderlayProtocol::Udp
         && entry.commands.native_rate_authority().is_some();
-    let current = match source {
-        ServerPathMetricsSource::LocalSender => &mut entry.local_path_metrics,
-        ServerPathMetricsSource::PeerHint => &mut entry.peer_path_metrics,
+    let (current, structural_srtt_us) = match source {
+        ServerPathMetricsSource::LocalSender => (
+            &mut entry.local_path_metrics,
+            &mut entry.local_structural_srtt_us,
+        ),
+        ServerPathMetricsSource::PeerHint => (
+            &mut entry.peer_path_metrics,
+            &mut entry.peer_structural_srtt_us,
+        ),
     };
     if native_quic_diagnostics_only {
         // Lineage-scoped ACK/loss/peer telemetry remains inspectable, but it
@@ -534,13 +540,14 @@ pub(super) fn install_path_metrics_entry(
                 || previous.metrics.rate_observed != path_metrics.metrics.rate_observed
                 || previous.metrics.loss_ppm != path_metrics.metrics.loss_ppm
                 || previous.metrics.ecn_ppm != path_metrics.metrics.ecn_ppm
-                || previous
-                    .metrics
-                    .srtt_us
-                    .abs_diff(path_metrics.metrics.srtt_us)
-                    .saturating_mul(4)
-                    > previous.metrics.srtt_us.max(1)
+                || srtt_moved_structurally(
+                    structural_srtt_us.unwrap_or(previous.metrics.srtt_us),
+                    path_metrics.metrics.srtt_us,
+                )
         });
+    if structural_changed {
+        *structural_srtt_us = Some(path_metrics.metrics.srtt_us);
+    }
     let scheduling_changed = structural_changed
         || current.is_none_or(|previous| {
             previous.carrier_delivery_rate_sample != path_metrics.carrier_delivery_rate_sample
@@ -551,6 +558,19 @@ pub(super) fn install_path_metrics_entry(
         });
     *current = Some(path_metrics);
     (scheduling_changed, structural_changed)
+}
+
+/// SRTT movement that invalidates decisions retained on the structural
+/// evidence generation: more than a quarter of the SRTT at which that
+/// generation last advanced for this source.
+///
+/// The quarter is the existing jitter allowance. Measuring it from the last
+/// advance bounds what a retained decision can straddle: every sample since
+/// lies within `[3/4, 5/4]` of that baseline, so two of them differ by at
+/// most a factor of 5/3. Measured from the previous sample instead, a drift
+/// in steps of under a quarter never advanced the generation at all.
+fn srtt_moved_structurally(baseline_us: u32, srtt_us: u32) -> bool {
+    baseline_us.abs_diff(srtt_us).saturating_mul(4) > baseline_us.max(1)
 }
 
 pub(in crate::runtime::stream) fn server_path_metrics_entries_scheduling_equivalent(

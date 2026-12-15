@@ -75,6 +75,18 @@ impl TcpNativeSnapshot {
     }
 }
 
+/// Which side of the TCP handshake this endpoint was.
+///
+/// Linux counts the SYN's sequence byte in `tcpi_bytes_acked` only on the side
+/// that sent the SYN: an accepted socket is created with that byte already
+/// behind its send-unacknowledged pointer. The exact flight estimate needs to
+/// know which of the two baselines applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TcpSocketOrigin {
+    Connected,
+    Accepted,
+}
+
 /// Owns a duplicate of the carrier socket when native telemetry is supported.
 #[derive(Debug)]
 pub(crate) struct TcpTelemetrySocket {
@@ -89,19 +101,23 @@ pub(crate) struct TcpTelemetrySocket {
 impl TcpTelemetrySocket {
     /// Distinguishes an unsupported host from failure to capture a supported
     /// native socket. Either outcome remains optional to carrier operation.
-    pub(crate) fn capture(socket: &TcpStream) -> io::Result<Option<Self>> {
+    pub(crate) fn capture(socket: &TcpStream, origin: TcpSocketOrigin) -> io::Result<Option<Self>> {
         #[cfg(target_os = "macos")]
         {
+            // XNU reports its transmit estimate without a handshake byte.
+            let _ = origin;
             apple::PlatformTcpTelemetrySocket::capture(socket)
                 .map(|platform| Some(Self { platform }))
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            linux::PlatformTcpTelemetrySocket::capture(socket)
+            linux::PlatformTcpTelemetrySocket::capture(socket, origin)
                 .map(|platform| Some(Self { platform }))
         }
         #[cfg(windows)]
         {
+            // Windows reports its transmit estimate without a handshake byte.
+            let _ = origin;
             windows::PlatformTcpTelemetrySocket::capture(socket)
                 .map(|platform| Some(Self { platform }))
         }
@@ -112,7 +128,7 @@ impl TcpTelemetrySocket {
             windows
         )))]
         {
-            let _ = socket;
+            let _ = (socket, origin);
             Ok(None)
         }
     }

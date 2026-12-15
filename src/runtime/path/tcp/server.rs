@@ -32,6 +32,7 @@ use crate::runtime::path::{
     fence_server_carrier_readiness,
 };
 use crate::transport::encrypted::{EncryptedFramedStream, ServerEncryptedStreamAdmission};
+use crate::transport::tcp_telemetry::TcpSocketOrigin;
 use crate::transport::tcp_write_admission::TcpWriteAdmission;
 use std::sync::Arc;
 use tokio::net::TcpStream;
@@ -142,7 +143,7 @@ pub(in crate::runtime) async fn handle_server_path_with_authentication_slot(
             None
         }
     };
-    let mut tcp_metrics = TcpMetricPublisher::capture(&stream);
+    let mut tcp_metrics = TcpMetricPublisher::capture(&stream, TcpSocketOrigin::Accepted);
     let tls = &context.tls;
     let authentication_deadline =
         tokio::time::Instant::now() + context.security.authentication_timeout;

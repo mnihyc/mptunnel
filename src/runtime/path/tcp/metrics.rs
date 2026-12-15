@@ -11,13 +11,22 @@ use crate::protocol::{
 };
 use crate::runtime::path::model::{metric_epoch_now, ratio_to_ppm};
 use crate::transport::tcp_telemetry::{
-    TcpNativeLossCounters, TcpNativeSnapshot, TcpTelemetrySocket,
+    TcpNativeLossCounters, TcpNativeSnapshot, TcpSocketOrigin, TcpTelemetrySocket,
 };
 use std::sync::Once;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 
 const TCP_METRIC_DRAIN_MIN_INTERVAL: Duration = Duration::from_millis(5);
+/// Flight plus unsent queue at the previous sample from which an inbound
+/// frame may refresh on the drain spacing instead of the adaptive one.
+///
+/// A fixed byte count, not this socket's MSS: 1,460 is the payload of one
+/// full segment at a 1,500-byte MTU without TCP options. A carrier with a
+/// smaller negotiated MSS (1,448 with timestamps, less inside a tunnel) needs
+/// more than one segment outstanding to reach it, and loopback's 65,483-byte
+/// MSS reaches it with a fraction of one. It decides only how soon a stale
+/// nonzero flight reading is refreshed.
 const TCP_METRIC_DRAIN_FAST_THRESHOLD_BYTES: u64 = 1_460;
 const TCP_METRIC_MIN_INTERVAL: Duration = Duration::from_millis(25);
 const TCP_METRIC_MAX_INTERVAL: Duration = Duration::from_millis(250);
@@ -322,9 +331,9 @@ pub(in crate::runtime) struct TcpMetricPublisher {
 }
 
 impl TcpMetricPublisher {
-    pub(in crate::runtime) fn capture(socket: &TcpStream) -> Option<Self> {
+    pub(in crate::runtime) fn capture(socket: &TcpStream, origin: TcpSocketOrigin) -> Option<Self> {
         let now = Instant::now();
-        match TcpTelemetrySocket::capture(socket) {
+        match TcpTelemetrySocket::capture(socket, origin) {
             Ok(Some(socket)) => Some(Self {
                 socket,
                 tracker: None,
@@ -397,9 +406,10 @@ impl TcpMetricPublisher {
     }
 
     /// Refreshes native sender state on inbound peer frames (e.g., feedback or
-    /// responses). When prior flight was at least one MSS, uses the shorter
-    /// drain floor so low-RTT links clear material `bytes_in_flight` promptly
-    /// upon ACK arrival while small feedback-only sockets keep the 25 ms floor.
+    /// responses). When the prior flight and unsent queue held at least
+    /// `TCP_METRIC_DRAIN_FAST_THRESHOLD_BYTES`, uses the shorter drain floor
+    /// so low-RTT links clear material `bytes_in_flight` promptly upon ACK
+    /// arrival while small feedback-only sockets keep the 25 ms floor.
     pub(in crate::runtime) fn maybe_observe_inbound(
         &mut self,
         path_id: PathId,

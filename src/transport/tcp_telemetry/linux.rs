@@ -1,6 +1,8 @@
 //! Linux UAPI implementation shared by Linux and Android kernels.
 
-use super::{TcpNativeFlight, TcpNativeLossCounters, TcpNativeRtt, TcpNativeSnapshot};
+use super::{
+    TcpNativeFlight, TcpNativeLossCounters, TcpNativeRtt, TcpNativeSnapshot, TcpSocketOrigin,
+};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use tokio::net::TcpStream;
@@ -12,13 +14,29 @@ const TCP_INFINITE_SSTHRESH: u32 = 0x7fff_ffff;
 #[derive(Debug)]
 pub(super) struct PlatformTcpTelemetrySocket {
     fd: OwnedFd,
+    handshake_acked_bytes: u64,
+}
+
+/// Sequence bytes `tcpi_bytes_acked` holds that are not payload.
+///
+/// `tcpi_bytes_acked` advances with the send-unacknowledged pointer. A
+/// connecting socket starts that pointer at its initial sequence number, so
+/// the peer's SYN-ACK moves it by the SYN's one sequence byte. An accepted
+/// socket is created with the pointer already past its SYN-ACK, so it holds
+/// none. `tests_linux.rs` checks both baselines against the running kernel.
+pub(super) const fn handshake_acked_bytes(origin: TcpSocketOrigin) -> u64 {
+    match origin {
+        TcpSocketOrigin::Connected => 1,
+        TcpSocketOrigin::Accepted => 0,
+    }
 }
 
 impl PlatformTcpTelemetrySocket {
     /// Duplicates the exact carrier fd before higher-level framing hides it.
-    pub(super) fn capture(socket: &TcpStream) -> io::Result<Self> {
+    pub(super) fn capture(socket: &TcpStream, origin: TcpSocketOrigin) -> io::Result<Self> {
         Ok(Self {
             fd: socket.as_fd().try_clone_to_owned()?,
+            handshake_acked_bytes: handshake_acked_bytes(origin),
         })
     }
 
@@ -43,11 +61,16 @@ impl PlatformTcpTelemetrySocket {
         Ok(parse_tcp_info_prefix(
             &bytes,
             usize::try_from(returned).unwrap_or(usize::MAX),
+            self.handshake_acked_bytes,
         ))
     }
 }
 
-pub(super) fn parse_tcp_info_prefix(bytes: &[u8], returned: usize) -> Option<TcpNativeSnapshot> {
+pub(super) fn parse_tcp_info_prefix(
+    bytes: &[u8],
+    returned: usize,
+    handshake_acked_bytes: u64,
+) -> Option<TcpNativeSnapshot> {
     let available = returned.min(bytes.len());
     let u32_at = |offset| {
         u32::from_ne_bytes(
@@ -79,16 +102,20 @@ pub(super) fn parse_tcp_info_prefix(bytes: &[u8], returned: usize) -> Option<Tcp
             // tcpi_bytes_retrans (offset 208) alongside tcpi_bytes_acked (120).
             // Subtracting retransmits and ACKed bytes avoids inflating a single
             // small segment (e.g., 200 B datagram or DNS query) to a full MSS
-            // (1,448 B on Ethernet or 65,483 B on loopback). Active opens start
-            // tcpi_bytes_acked at 1 for SYN, so saturating_sub(1) keeps the
-            // exact active-open byte count without underestimating passive opens.
+            // (1,448 B on Ethernet or 65,483 B on loopback). tcpi_bytes_sent
+            // counts payload only; tcpi_bytes_acked also holds this side's
+            // handshake sequence byte when it sent the SYN, so that byte is
+            // removed per socket origin rather than assumed for both sides.
+            // The clamp keeps the estimate inside what the unacknowledged
+            // segments can hold: at least one byte (a bare FIN carries no
+            // payload) and at most `unacked * mss`.
             let bytes_sent = u64_at(200);
             let bytes_retrans = u64_at(208);
-            let bytes_acked = u64_at(120);
+            let payload_acked = u64_at(120).saturating_sub(handshake_acked_bytes);
             if bytes_sent > 0 {
                 bytes_sent
                     .saturating_sub(bytes_retrans)
-                    .saturating_sub(bytes_acked.saturating_sub(1))
+                    .saturating_sub(payload_acked)
                     .clamp(1, mss_flight)
             } else {
                 mss_flight

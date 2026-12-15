@@ -25,6 +25,7 @@ use crate::transport::encrypted::{
     EncryptedFramedStream, EncryptedFramedTransportError, TcpClientTlsConfig,
 };
 use crate::transport::tcp::{self as tcp_transport, TcpConnectOptions};
+use crate::transport::tcp_telemetry::TcpSocketOrigin;
 use crate::transport::tcp_write_admission::TcpWriteAdmission;
 use crate::transport::{CarrierNetworkProvider, CarrierPathIdentity, PathSpec};
 use std::sync::Arc;
@@ -177,7 +178,7 @@ pub(in crate::runtime) async fn connect_client_tcp_carrier(
                 None
             }
         };
-        let mut tcp_metrics = TcpMetricPublisher::capture(&tcp_stream);
+        let mut tcp_metrics = TcpMetricPublisher::capture(&tcp_stream, TcpSocketOrigin::Connected);
         let mut framed = EncryptedFramedStream::connect(tcp_stream, tls, codec_limits).await?;
         let transport_binding = framed.tcp_admission_binding()?;
         let (admission_prelude, path_join) = ClientTcpPathAuthentication::for_session(

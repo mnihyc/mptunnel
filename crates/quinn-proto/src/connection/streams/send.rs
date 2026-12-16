@@ -23,6 +23,8 @@ pub(super) struct Send {
     pub(super) acked_at: Option<Instant>,
     /// Latest instant bytes of this stream were declared lost.
     pub(super) lost_at: Option<Instant>,
+    /// Optional per-stream revision counter bumped whenever `lost_at` advances.
+    pub(super) custody_revision: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl Send {
@@ -38,6 +40,7 @@ impl Send {
             packetization_target: None,
             acked_at: None,
             lost_at: None,
+            custody_revision: None,
         })
     }
 

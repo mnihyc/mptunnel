@@ -278,10 +278,32 @@ impl<'a> SendStream<'a> {
         Ok(progress)
     }
 
+    /// Attach or detach a per-stream atomic revision counter bumped whenever
+    /// bytes of this stream are declared lost (`lost_at`).
+    pub fn set_custody_revision(
+        &mut self,
+        revision: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) {
+        if revision.is_some() {
+            let max_send_data = self.state.max_send_data(self.id);
+            if let Some(stream) = self
+                .state
+                .send
+                .get_mut(&self.id)
+                .map(get_or_insert_send(max_send_data))
+            {
+                stream.custody_revision = revision;
+            }
+        } else if let Some(Some(stream)) = self.state.send.get_mut(&self.id) {
+            stream.custody_revision = None;
+        }
+    }
+
     /// Remove the observation arm when the last observer of this stream leaves.
     pub fn cancel_packetization_notification(&mut self) {
         if let Some(Some(stream)) = self.state.send.get_mut(&self.id) {
             stream.packetization_target = None;
+            stream.custody_revision = None;
         }
     }
 

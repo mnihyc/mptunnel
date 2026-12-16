@@ -210,6 +210,47 @@ fn delivery_progress_follows_the_contiguous_acknowledged_prefix() {
 }
 
 #[test]
+fn custody_revision_is_per_stream_and_cleared_on_cancel() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    let (mut state, first, second) = fixture(4096);
+    let rev_first = Arc::new(AtomicU64::new(0));
+    let rev_second = Arc::new(AtomicU64::new(0));
+    with_sender(&mut state, first, |s| {
+        s.set_custody_revision(Some(Arc::clone(&rev_first)));
+        s.write(&[1; 1024]).unwrap();
+    });
+    with_sender(&mut state, second, |s| {
+        s.set_custody_revision(Some(Arc::clone(&rev_second)));
+        s.write(&[2; 1024]).unwrap();
+    });
+    let mut packet = Vec::new();
+    let frames = state.write_stream_frames(&mut packet, 4096, true);
+    let first_frame = frames
+        .iter()
+        .find(|f| f.id == first)
+        .expect("first stream frame")
+        .clone();
+    state.retransmit_at(first_frame.clone(), Instant::now());
+    assert_eq!(rev_first.load(Ordering::Acquire), 1);
+    assert_eq!(
+        rev_second.load(Ordering::Acquire),
+        0,
+        "loss on stream first must not advance sibling stream second's custody revision"
+    );
+    with_sender(&mut state, first, |s| s.cancel_packetization_notification());
+    state.retransmit_at(first_frame, Instant::now());
+    assert_eq!(
+        rev_first.load(Ordering::Acquire),
+        1,
+        "cancelling observation must detach the per-stream custody revision handle"
+    );
+}
+
+#[test]
 fn queued_priority_headers_get_the_next_fair_turn_after_promotion() {
     let (mut state, active, header) = fixture(8192);
     with_sender(&mut state, active, |send| {

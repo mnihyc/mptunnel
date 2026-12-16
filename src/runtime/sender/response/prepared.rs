@@ -73,6 +73,10 @@ pub(in crate::runtime) struct PreparedResponseSource {
     pub(in crate::runtime) response_lane: TrafficClass,
     pub(in crate::runtime) data_quantum_bytes: usize,
     pub(in crate::runtime) claims_active: bool,
+    /// Whether the relay actor's latest retained-frontier check is held by live
+    /// carrier custody; when set, draining buffered bulk source to zero wakes
+    /// `actor_urgent` immediately so RFC 15.2.4 abstention runs without delay.
+    pub(in crate::runtime) custody_hold_active: bool,
     pub(in crate::runtime) published_membership: Option<u64>,
     pub(in crate::runtime) registrations: SmallVec<[Arc<PreparedOriginalRegistration>; 4]>,
     pub(in crate::runtime) work_changed: VersionedNotify,
@@ -99,6 +103,7 @@ impl PreparedResponseSource {
             response_lane,
             data_quantum_bytes,
             claims_active: true,
+            custody_hold_active: false,
             published_membership: None,
             registrations: SmallVec::new(),
             work_changed: VersionedNotify::new(),
@@ -747,6 +752,9 @@ fn notify_after_original_commit(
     state.prepared.actor_changed.notify_waiters();
     let data_bytes = state.sender.data_bytes();
     if data_bytes == 0 {
+        if state.prepared.custody_hold_active {
+            state.prepared.actor_urgent.notify_waiters();
+        }
         // Nothing is queued any more for a sole notice to answer for.
         for registration in &state.prepared.registrations {
             registration.discharge_sole_notice();
@@ -2148,5 +2156,74 @@ mod tests {
                 derived_checksums[index],
             );
         }
+    }
+
+    #[tokio::test]
+    async fn custody_hold_active_wakes_actor_urgent_only_when_source_drains() {
+        use crate::mux::MuxLimits;
+        use crate::protocol::{PathId, SessionId, StreamId, UnderlayProtocol};
+        use crate::runtime::{AuthoritativeStreamAckSnapshot, ReliableSendStream};
+        use crate::scheduler::TrafficClass;
+        use std::future::Future;
+        use std::task::Poll;
+
+        let limits = MuxLimits::default();
+        let stream_id = StreamId(841);
+        let committer = ResponseAcquisitionOutputId {
+            key: crate::model::path::CarrierPathKey {
+                underlay: UnderlayProtocol::Udp,
+                path_id: PathId(0),
+            },
+            path_instance_id: crate::model::path::CarrierPathInstanceId::from_raw(1),
+            incarnation: 1,
+        };
+        let mut state = ResponseProductState {
+            sender: ServerResponseSenderService::new(SessionId(841), stream_id),
+            send_stream: ReliableSendStream::new_with_initial_max_offset(
+                stream_id,
+                limits,
+                u64::MAX,
+            ),
+            last_send_ack: AuthoritativeStreamAckSnapshot::default(),
+            prepared: PreparedResponseSource::new(TrafficClass::Throughput, 4096),
+        };
+        let actor_urgent = state.prepared.actor_urgent.clone();
+
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+
+        // 1. Source still buffered (`data_bytes > 0`) under an active custody
+        //    hold must NOT wake `actor_urgent` (avoiding per-chunk wake churn).
+        state.prepared.custody_hold_active = true;
+        state
+            .sender
+            .enqueue_data_for_lane(Bytes::from_static(b"buffered"), TrafficClass::Throughput);
+        let mut urgent = std::pin::pin!(actor_urgent.notified());
+        urgent.as_mut().enable();
+        notify_after_original_commit(&mut state, committer, false);
+        assert!(
+            matches!(urgent.as_mut().poll(&mut cx), Poll::Pending),
+            "actor_urgent must stay quiet while buffered bulk source remains"
+        );
+
+        // 2. Draining buffered source to zero with `custody_hold_active == false`
+        //    must NOT wake `actor_urgent`.
+        state.prepared.custody_hold_active = false;
+        state.sender = ServerResponseSenderService::new(SessionId(841), stream_id);
+        assert_eq!(state.sender.data_bytes(), 0);
+        notify_after_original_commit(&mut state, committer, false);
+        assert!(
+            matches!(urgent.as_mut().poll(&mut cx), Poll::Pending),
+            "actor_urgent must stay quiet when custody_hold_active is false"
+        );
+
+        // 3. Draining buffered source to zero while `custody_hold_active == true`
+        //    MUST wake `actor_urgent` immediately for RFC 15.2.4 abstention.
+        state.prepared.custody_hold_active = true;
+        notify_after_original_commit(&mut state, committer, false);
+        assert!(
+            matches!(urgent.as_mut().poll(&mut cx), Poll::Ready(())),
+            "draining bulk source to zero under live custody hold must wake actor_urgent immediately"
+        );
     }
 }

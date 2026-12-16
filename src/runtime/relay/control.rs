@@ -1046,11 +1046,25 @@ where
         u64,
         u64,
         u64,
+        u64,
         Instant,
         TrafficClass,
         crate::model::capacity::ReliableStreamSourceAdmission,
     );
-    type CachedClientRetainedFrontier = (u64, u64, u64, u64, TrafficClass, bool, Instant);
+    type CachedClientRetainedFrontier = (
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        TrafficClass,
+        bool,
+        bool,
+        Instant,
+        Instant,
+    );
     let mut cached_client_snapshots: Option<CachedClientRelaySnapshots> = None;
     let mut cached_source_admission: Option<CachedClientSourceAdmission> = None;
     let mut cached_retained_frontier: Option<CachedClientRetainedFrontier> = None;
@@ -1908,12 +1922,18 @@ where
                 }
                 let admission_now = Instant::now();
                 let admission_structural_gen = context.path_structural_generation();
+                let mut admission_peer_timing_rev = 0u64;
+                let mut admission_custody_rev = 0u64;
                 let admission_mask = if remotes.paths.len() <= 64 {
                     let mut mask = 0u64;
                     for (idx, path) in remotes.paths.iter().enumerate() {
                         if path.stream.product_admission_active() {
                             mask |= 1u64 << idx;
                         }
+                        admission_peer_timing_rev = admission_peer_timing_rev
+                            .wrapping_add(path.stream.peer_timing_revision());
+                        admission_custody_rev = admission_custody_rev
+                            .wrapping_add(path.stream.native_custody_revision());
                     }
                     Some(mask)
                 } else {
@@ -1925,6 +1945,7 @@ where
                         cached_structural_gen,
                         cached_member_gen,
                         cached_mask,
+                        cached_timing_rev,
                         cached_at,
                         cached_lane,
                         cached_admission,
@@ -1932,6 +1953,7 @@ where
                     && cached_structural_gen == admission_structural_gen
                     && cached_member_gen == remotes.membership_generation()
                     && cached_mask == mask
+                    && cached_timing_rev == admission_peer_timing_rev
                     && cached_lane == request_lane
                     && admission_now.saturating_duration_since(cached_at)
                         < CLIENT_RELAY_SNAPSHOT_CACHE_TTL
@@ -1951,6 +1973,7 @@ where
                             admission_structural_gen,
                             remotes.membership_generation(),
                             mask,
+                            admission_peer_timing_rev,
                             admission_now,
                             request_lane,
                             admission,
@@ -2079,21 +2102,32 @@ where
                 let retained_frontier_now = Instant::now();
                 let retained_frontier_has_data = sender_queue.data_bytes() > 0;
                 let retained_frontier_outcome = if retained_request_live_tail
+                    && let Some(mask) = admission_mask
                     && let Some((
                         cached_ack_frontier,
                         cached_next_offset,
                         cached_member_gen,
                         cached_structural_gen,
+                        cached_mask,
+                        cached_timing_rev,
+                        cached_custody_rev,
                         cached_lane,
                         cached_has_data,
+                        cached_held_by_custody,
+                        cached_at,
                         cached_deadline,
                     )) = cached_retained_frontier
                     && cached_ack_frontier == send_stream.data_ack_frontier()
                     && cached_next_offset == send_stream.next_offset()
                     && cached_member_gen == remotes.membership_generation()
                     && cached_structural_gen == admission_structural_gen
+                    && cached_mask == mask
+                    && cached_timing_rev == admission_peer_timing_rev
+                    && (!cached_held_by_custody || cached_custody_rev == admission_custody_rev)
                     && cached_lane == request_lane
                     && cached_has_data == retained_frontier_has_data
+                    && retained_frontier_now.saturating_duration_since(cached_at)
+                        < CLIENT_RELAY_SNAPSHOT_CACHE_TTL
                     && retained_frontier_now < cached_deadline
                 {
                     Default::default()
@@ -2110,10 +2144,18 @@ where
                         send_stream,
                         request_lane,
                     );
+                    // Cache an unmature owner-fallback deadline, live QUIC
+                    // custody hold, or accepted-copy repeat-delay deadline
+                    // returned directly by this observation, keyed on
+                    // admission mask, peer-timing revision, per-stream native
+                    // custody revision (when custody-held), source-data
+                    // presence, and a short TTL.
                     cached_retained_frontier = if !outcome.queued
                         && !outcome.blocked_for_carrier_capacity
                         && !outcome.waiting_for_path_model_publication
-                        && let Some(deadline) = sender.completion_tail_owner_fallback_deadline()
+                        && let Some(mask) = admission_mask
+                        && let Some(deadline) =
+                            outcome.owner_fallback_deadline.or(outcome.retry_after)
                         && retained_frontier_now < deadline
                     {
                         Some((
@@ -2121,8 +2163,13 @@ where
                             send_stream.next_offset(),
                             remotes.membership_generation(),
                             admission_structural_gen,
+                            mask,
+                            admission_peer_timing_rev,
+                            admission_custody_rev,
                             request_lane,
                             retained_frontier_has_data,
+                            outcome.held_by_custody,
+                            retained_frontier_now,
                             deadline,
                         ))
                     } else {
@@ -2763,11 +2810,11 @@ where
                     let product = &mut *product_guard;
                     let (sender, remotes) = (&mut product.sender, &mut product.remotes);
                     remotes.observe_delivered_offset(flushed_offset);
-                    let flush_model_gen = context.path_model_generation();
+                    let flush_structural_gen = context.path_structural_generation();
                     let flush_member_gen = remotes.membership_generation();
                     let flush_now = Instant::now();
                     let response_path_snapshot = if let Some((
-                        cached_model_gen,
+                        cached_structural_gen,
                         cached_member_gen,
                         cached_at,
                         _,
@@ -2776,7 +2823,7 @@ where
                         cached_resp_lane,
                         cached_resp_snap,
                     )) = cached_client_snapshots
-                        && cached_model_gen == flush_model_gen
+                        && cached_structural_gen == flush_structural_gen
                         && cached_member_gen == flush_member_gen
                         && cached_resp_lane == response_lane
                         && flush_now.saturating_duration_since(cached_at)
@@ -4135,11 +4182,11 @@ where
                                     remotes.observe_delivered_offset(flushed_offset);
                                 }
                                 let progress_send = if flushed_now {
-                                    let ack_model_gen = context.path_model_generation();
+                                    let ack_structural_gen = context.path_structural_generation();
                                     let ack_member_gen = remotes.membership_generation();
                                     let ack_now = Instant::now();
                                     let response_path_snapshot = if let Some((
-                                        cached_model_gen,
+                                        cached_structural_gen,
                                         cached_member_gen,
                                         cached_at,
                                         _,
@@ -4148,7 +4195,7 @@ where
                                         cached_resp_lane,
                                         cached_resp_snap,
                                     )) = cached_client_snapshots
-                                        && cached_model_gen == ack_model_gen
+                                        && cached_structural_gen == ack_structural_gen
                                         && cached_member_gen == ack_member_gen
                                         && cached_resp_lane == response_lane
                                         && ack_now.saturating_duration_since(cached_at)

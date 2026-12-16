@@ -8265,6 +8265,232 @@ fn persistent_tail_reinjection_preserves_original_flight_attribution() {
 }
 
 #[test]
+fn retained_frontier_custody_hold_marks_outcome_uncacheable_and_releases_on_loss_or_drain() {
+    use crate::model::timing::OrderedCarrierCustodyMark;
+    use crate::runtime::path::native_commitment::tests::fixture as native_fixture;
+    use quinn::{SendStreamCustody, SendStreamDelivery, SendStreamProgress};
+
+    let limits = MuxLimits::default();
+    let stream_id = StreamId(101);
+    let quic_key = CarrierPathKey {
+        underlay: UnderlayProtocol::Udp,
+        path_id: PathId(0),
+    };
+    let tcp_key = CarrierPathKey {
+        underlay: UnderlayProtocol::Tcp,
+        path_id: PathId(1),
+    };
+    let (quic_commands, mut quic_receivers) = reliable_path_command_channels(8);
+    let (commitment, native) = native_fixture();
+    quic_receivers
+        .bind_native_commitment(commitment.clone())
+        .expect("bind native QUIC commitment");
+    let binding = ResponseStreamBinding::new(
+        SessionId(101),
+        quic_key.underlay,
+        quic_key.path_id,
+        quic_commands,
+        TrafficClass::Throughput,
+    );
+    let (tcp_commands, _tcp_receivers) = reliable_path_command_channels(8);
+    assert_eq!(
+        binding.attach(
+            tcp_key.underlay,
+            tcp_key.path_id,
+            tcp_commands,
+            TrafficClass::Throughput,
+        ),
+        ResponseStreamAttachOutcome::Attached
+    );
+    let quic_instance = binding
+        .output_path_instance_for_test(quic_key)
+        .expect("QUIC owner output instance");
+
+    let (_frame_tx, frame_rx) = mpsc::channel(1);
+    let path_stream = ReliablePathStream {
+        stream_id,
+        max_offset: u64::MAX,
+        lane: TrafficClass::Throughput,
+        underlay: quic_key.underlay,
+        max_frame_payload_bytes: reliable_relay_buffer_len(limits),
+        output: ReliablePathStreamOutput::Switchable(binding.clone()),
+        frames: frame_rx.into(),
+    };
+    let mut send_stream =
+        ReliableSendStream::new_with_initial_max_offset(stream_id, limits, u64::MAX);
+    let first = send_stream
+        .send_data(Bytes::from(vec![0x11; 4096]))
+        .expect("seed first frame");
+    let second = send_stream
+        .send_data(Bytes::from(vec![0x22; 4096]))
+        .expect("seed second frame");
+    binding.record_original_flight(quic_key, &first);
+    binding.record_original_flight(quic_key, &second);
+
+    let mut native_end = 0u64;
+    for frame in [&first, &second] {
+        let Frame::StreamData { payload, .. } = frame else {
+            unreachable!()
+        };
+        native_end += payload.len() as u64 + 64;
+        native.publish(Ok(SendStreamProgress {
+            accepted_end: native_end,
+            first_unpacketized: native_end,
+        }));
+        commitment.record_written(std::slice::from_ref(frame));
+    }
+    binding.mark_original_custody_for_test(OrderedCarrierCustodyMark {
+        instance: quic_instance,
+        fifo_end: 8192,
+    });
+
+    let ack_ranges = [OffsetRange {
+        start: 0,
+        end: 4096,
+    }];
+    let _ = send_stream.apply_ack(&ack_ranges);
+    path_stream.release_normalized_acked_ranges(&ack_ranges);
+    age_retained_response_originals_for_test(&binding, &path_stream, &send_stream);
+
+    let now = Instant::now() + Duration::from_millis(50);
+    // Publish live progressing QUIC custody with no native loss yet.
+    native.publish_custody(SendStreamCustody {
+        delivery: SendStreamDelivery {
+            accepted_end: native_end,
+            acked_end: 4096 + 64,
+            acked_at: Some(now - Duration::from_millis(1)),
+            lost_at: None,
+        },
+        min_rtt: Duration::from_millis(10),
+    });
+
+    let mut response_sender = ServerResponseSenderService::new_with_performance(
+        SessionId(101),
+        stream_id,
+        MppPerformanceConfig {
+            optional_reinjection_budget_percent: 5,
+        },
+    );
+    response_sender.record_delivered_data(4096);
+    response_sender.enqueue_data_for_lane(
+        Bytes::from_static(b"bulk source waiting"),
+        TrafficClass::Throughput,
+    );
+
+    let held = enqueue_live_response_retained_frontier_reinjection(
+        &mut response_sender,
+        &path_stream,
+        &send_stream,
+        path_stream.max_frame_payload_bytes,
+        ResponseRetainedFrontierPhase::Active,
+        limits,
+        now,
+    );
+    assert_eq!(
+        held.queued, 0,
+        "progressing bulk custody holds optional repair"
+    );
+    assert!(
+        held.held_by_custody,
+        "a live custody hold reports held_by_custody for urgent source-drain wakes"
+    );
+    assert!(held.owner_fallback_deadline.is_some_and(|at| at > now));
+    let stamp_while_held = binding
+        .admission_and_custody_stamp()
+        .expect("stamp while custody is live");
+
+    // Once QUIC observes native packet loss, the per-stream native custody
+    // revision in `admission_and_custody_stamp()` advances immediately so any
+    // cached custody hold misses on the next loop turn and the alternate TCP
+    // path rescues at once, while `admission_state_stamp()` stays untouched.
+    native.publish_custody(SendStreamCustody {
+        delivery: SendStreamDelivery {
+            accepted_end: native_end,
+            acked_end: 4096 + 64,
+            acked_at: Some(now - Duration::from_millis(1)),
+            lost_at: Some(now),
+        },
+        min_rtt: Duration::from_millis(10),
+    });
+    let stamp_after_loss = binding
+        .admission_and_custody_stamp()
+        .expect("stamp after native loss");
+    assert_eq!(
+        stamp_after_loss.0, stamp_while_held.0,
+        "native QUIC packet loss must not bust advisory admission_state_stamp"
+    );
+    assert_ne!(
+        stamp_after_loss.1, stamp_while_held.1,
+        "native QUIC loss must immediately invalidate per-stream custody revision"
+    );
+    let rescued = enqueue_live_response_retained_frontier_reinjection(
+        &mut response_sender,
+        &path_stream,
+        &send_stream,
+        path_stream.max_frame_payload_bytes,
+        ResponseRetainedFrontierPhase::Active,
+        limits,
+        now,
+    );
+    assert!(!rescued.held_by_custody);
+    assert_eq!(
+        rescued.queued, 1,
+        "native loss abstention must release the custody hold immediately"
+    );
+}
+
+#[test]
+fn admission_state_stamp_invalidates_on_peer_round_trip_record_and_replacement() {
+    use crate::runtime::path::peer_round_trip::PeerRoundTripSource;
+
+    let key = CarrierPathKey {
+        underlay: UnderlayProtocol::Tcp,
+        path_id: PathId(91),
+    };
+    let (commands, _receivers) = reliable_path_command_channels(8);
+    let binding = ResponseStreamBinding::new(
+        SessionId(102),
+        key.underlay,
+        key.path_id,
+        commands,
+        TrafficClass::Throughput,
+    );
+    let stamp_initial = binding
+        .admission_state_stamp()
+        .expect("single-output binding stamp");
+    let peer_timing = binding.set_output_peer_timing_for_test(key, 40.0, 5.0);
+    let stamp_after_install = binding
+        .admission_state_stamp()
+        .expect("stamp after installing peer timing");
+    assert_ne!(
+        stamp_after_install, stamp_initial,
+        "attaching a PeerRoundTrip reader must change admission_state_stamp"
+    );
+
+    peer_timing.record(
+        Duration::from_millis(120),
+        Instant::now() + Duration::from_millis(10),
+        PeerRoundTripSource::Heartbeat,
+    );
+    let stamp_after_record = binding
+        .admission_state_stamp()
+        .expect("stamp after PeerRoundTrip::record");
+    assert_ne!(
+        stamp_after_record, stamp_after_install,
+        "recording a fresh TCP PeerRoundTrip heartbeat must invalidate admission_state_stamp immediately"
+    );
+
+    let _replacement = binding.set_output_peer_timing_for_test(key, 40.0, 5.0);
+    let stamp_after_replace = binding
+        .admission_state_stamp()
+        .expect("stamp after replacing peer timing");
+    assert_ne!(
+        stamp_after_replace, stamp_after_record,
+        "replacing PeerRoundTrip with a fresh instance must also invalidate admission_state_stamp"
+    );
+}
+
+#[test]
 fn tcp_multipath_progress_timer_stays_enabled_with_reinjection_alternatives() {
     assert!(reliable_relay_recv_progress_timer_enabled(
         UnderlayProtocol::Udp,

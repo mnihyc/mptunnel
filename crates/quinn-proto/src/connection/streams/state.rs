@@ -723,6 +723,9 @@ impl StreamsState {
         if frame.offsets.start < frame.offsets.end {
             if let Some(Some(stream)) = self.send.get_mut(&frame.id) {
                 stream.lost_at = Some(now);
+                if let Some(revision) = &stream.custody_revision {
+                    revision.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
             }
         }
         self.retransmit(frame);

@@ -1030,6 +1030,7 @@ struct LiveResponseRetainedFrontierEnqueueOutcome {
     service_limit: usize,
     blocked_frontier_offset: Option<u64>,
     blocked_for_carrier_capacity: bool,
+    held_by_custody: bool,
     owner_fallback_deadline: Option<Instant>,
 }
 
@@ -1195,6 +1196,7 @@ fn enqueue_live_response_retained_frontier_reinjection_with_snapshot(
         return LiveResponseRetainedFrontierEnqueueOutcome {
             frontier_limit: selection_limit,
             blocked_frontier_offset: Some(frontier),
+            held_by_custody: true,
             owner_fallback_deadline: Some(owner_recovery_deadline.max(until)),
             ..LiveResponseRetainedFrontierEnqueueOutcome::default()
         };
@@ -1361,6 +1363,7 @@ fn enqueue_live_response_retained_frontier_reinjection_with_snapshot(
         owner_fallback_deadline: Some(owner_recovery_deadline),
         blocked_frontier_offset,
         blocked_for_carrier_capacity: queued == 0 && blocked_frontier_offset.is_some(),
+        held_by_custody: false,
     }
 }
 
@@ -2467,9 +2470,15 @@ where
             product.prepared.actor_urgent.clone(),
         )
     };
-    type CachedReqFbSnapshot = ((u64, u64), u64, TrafficClass, Instant, Option<PathSnapshot>);
+    type CachedReqFbSnapshot = (
+        (u64, u64, u64),
+        u64,
+        TrafficClass,
+        Instant,
+        Option<PathSnapshot>,
+    );
     type CachedSendSnapshot = (
-        (u64, u64),
+        (u64, u64, u64),
         TrafficClass,
         usize,
         Instant,
@@ -2480,10 +2489,14 @@ where
         u64,
         u64,
         u64,
+        (u64, u64, u64),
         u64,
         Option<std::num::NonZeroU64>,
         ResponseRetainedFrontierPhase,
         TrafficClass,
+        bool,
+        bool,
+        Instant,
         Instant,
     );
     let mut cached_req_fb_snapshot: Option<CachedReqFbSnapshot> = None;
@@ -2963,6 +2976,7 @@ where
                 + reliable_stream_recv_progress_interval(request_feedback_path_snapshot),
         );
         let recv_progress_ack_update_pending = remote_open && recv_progress.ack_update_pending();
+        let rf_stamps = response_product.binding().admission_and_custody_stamp();
         let mut prepared_work_wait = std::pin::pin!(prepared_work_notify.notified());
         let mut actor_urgent_wait = std::pin::pin!(actor_urgent_notify.notified());
         let (
@@ -3111,30 +3125,39 @@ where
                 let rf_frontier = send_stream.data_ack_frontier();
                 let rf_next = send_stream.next_offset();
                 let rf_mem_gen = path_stream.output_membership_generation();
-                let rf_ev_gen = response_product.binding().evidence_generation();
                 let rf_rec_rev = response_product.binding().response_recovery_revision();
+                let rf_has_data = response_sender.data_bytes() > 0;
                 if send_stream.reinjection_bytes() > 0
                     && ack_gap_recovery.base_limit > 0
+                    && let Some((stamp, custody_rev)) = rf_stamps
                     && let Some((
                         c_frontier,
                         c_next,
                         c_mem,
-                        c_ev,
+                        c_stamp,
+                        c_custody_rev,
                         c_rev,
                         c_phase,
                         c_lane,
+                        c_has_data,
+                        c_held_by_custody,
+                        c_at,
                         c_deadline,
                     )) = cached_retained_frontier
                     && c_frontier == rf_frontier
                     && c_next == rf_next
                     && c_mem == rf_mem_gen
-                    && c_ev == rf_ev_gen
+                    && c_stamp == stamp
+                    && (!c_held_by_custody || c_custody_rev == custody_rev)
                     && c_rev == rf_rec_rev
                     && c_phase == retained_frontier_phase
                     && c_lane == response_lane
+                    && c_has_data == rf_has_data
+                    && rf_now.saturating_duration_since(c_at) < SERVER_RELAY_SNAPSHOT_CACHE_TTL
                     && rf_now < c_deadline
                 {
                     LiveResponseRetainedFrontierEnqueueOutcome {
+                        held_by_custody: c_held_by_custody,
                         owner_fallback_deadline: Some(c_deadline),
                         ..LiveResponseRetainedFrontierEnqueueOutcome::default()
                     }
@@ -3149,9 +3172,16 @@ where
                         rf_now,
                         None,
                     );
+                    // Cache an unmature owner-fallback deadline or live QUIC
+                    // custody hold keyed on the coherent admission/timing
+                    // stamp, per-stream native custody revision (when
+                    // custody-held), source-data presence, and TTL so native
+                    // loss (`lost_at`), source drain (`actor_urgent`), or
+                    // carrier replacement invalidates immediately.
                     cached_retained_frontier = if outcome.queued == 0
                         && !outcome.pending
                         && !outcome.blocked_for_carrier_capacity
+                        && let Some((stamp, custody_rev)) = rf_stamps
                         && let Some(deadline) = outcome.owner_fallback_deadline
                         && rf_now < deadline
                     {
@@ -3159,10 +3189,14 @@ where
                             rf_frontier,
                             rf_next,
                             rf_mem_gen,
-                            rf_ev_gen,
+                            stamp,
+                            custody_rev,
                             rf_rec_rev,
                             retained_frontier_phase,
                             response_lane,
+                            rf_has_data,
+                            outcome.held_by_custody,
+                            rf_now,
                             deadline,
                         ))
                     } else {
@@ -3441,6 +3475,7 @@ where
             }
 
             let recovery_work_changed = response_sender.bytes() != queued_bytes_before_recovery;
+            product.prepared.custody_hold_active = retained_frontier_outcome.held_by_custody;
             // Publish only real source/policy/membership changes. Writer commits
             // notify this actor; an unchanged observation must not wake itself.
             publish_prepared_response_work(
@@ -3786,6 +3821,13 @@ where
                     scope_start,
                     ranges,
                 } if ack_stream_id == stream_id => {
+                    // Snapshot output admission, peer-timing, and per-stream
+                    // custody revisions outside `response_product.lock()` and
+                    // strictly before retained-frontier custody observation so
+                    // concurrent native loss or carrier drain invalidates any
+                    // newly cached hold without nested lock acquisition.
+                    let ack_rf_stamps_before =
+                        response_product.binding().admission_and_custody_stamp();
                     let released_bytes = {
             let mut product = response_product.lock();
             let ResponseProductState {
@@ -3882,6 +3924,8 @@ where
                     let retained_frontier_outcome = if reinjection.frame_count == 0
                         && !failed_original_tail_reinjection_ready
                     {
+                        let post_ack_evidence_gen =
+                            response_product.binding().evidence_generation();
                         let outcome =
                             enqueue_live_response_retained_frontier_reinjection_with_snapshot(
                                 response_sender,
@@ -3896,6 +3940,7 @@ where
                         cached_retained_frontier = if outcome.queued == 0
                             && !outcome.pending
                             && !outcome.blocked_for_carrier_capacity
+                            && let Some(((_, mask, timing_rev), custody_rev)) = ack_rf_stamps_before
                             && let Some(deadline) = outcome.owner_fallback_deadline
                             && retained_frontier_observed_at < deadline
                         {
@@ -3903,10 +3948,14 @@ where
                                 send_stream.data_ack_frontier(),
                                 send_stream.next_offset(),
                                 path_stream.output_membership_generation(),
-                                response_product.binding().evidence_generation(),
+                                (post_ack_evidence_gen, mask, timing_rev),
+                                custody_rev,
                                 response_product.binding().response_recovery_revision(),
                                 retained_frontier_phase,
                                 response_lane,
+                                response_sender.data_bytes() > 0,
+                                outcome.held_by_custody,
+                                retained_frontier_observed_at,
                                 deadline,
                             ))
                         } else {
@@ -3986,11 +4035,20 @@ where
                         pending_local_fin = false;
                     }
                     let released_bytes = ack.released_bytes;
+                    product.prepared.custody_hold_active = retained_frontier_outcome.held_by_custody;
+                    // Wake writers on buffered source, ACK gaps, or credit-
+                    // blocked retained flight; for quiet multipath Throughput
+                    // ACKs that released or advanced the frontier, wake only
+                    // the single recovery watcher via `notify_sole` without
+                    // disturbing Latency-lane or idle writers.
                     let wake_writers = product.sender.data_bytes() > 0
                         || !product.last_send_ack.gaps().is_empty()
                         || (product.send_stream.reinjection_bytes() > 0
-                            && product.send_stream.next_offset()
-                                == product.send_stream.peer_max_offset());
+                            && (product.send_stream.next_offset()
+                                == product.send_stream.peer_max_offset()
+                                || ((ack_made_progress || released_bytes > 0)
+                                    && response_lane == TrafficClass::Throughput
+                                    && product.prepared.registrations.len() > 1)));
                     publish_prepared_response_work(
                         &mut product,
                         &response_product,
@@ -4128,6 +4186,7 @@ where
             let _ = last_send_ack;
             let retained_frontier_candidate = !failed_original_tail_reinjection_ready
                 && response_retained_frontier_candidate(path_stream, send_stream);
+            cached_retained_frontier = None;
             let retained_frontier_outcome = if retained_frontier_candidate {
                 let output_tail_snap = (send_stream.reinjection_bytes() > 0)
                     .then(|| {
@@ -4156,6 +4215,7 @@ where
             } else {
                 LiveResponseRetainedFrontierEnqueueOutcome::default()
             };
+            let output_held_by_custody = retained_frontier_outcome.held_by_custody;
             #[cfg(feature = "lab-diagnostics")]
             lab_diagnostic(
                 "server_output_update",
@@ -4207,6 +4267,7 @@ where
                     response_sender_retry_at = None;
                 }
             }
+            product.prepared.custody_hold_active = output_held_by_custody;
                 // Writers already subscribe to this binding publication before
                 // observing its paths. Republish only a Product queue change:
                 // reflecting unchanged path evidence as source work wakes every

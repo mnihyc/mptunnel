@@ -454,6 +454,7 @@ struct ReliablePathCommandQueueMetrics {
     has_native_commitment: AtomicBool,
     has_prepared_activity: AtomicBool,
     native_commitment: Mutex<Option<NativeOperationCommitment>>,
+    native_custody_revision: std::sync::OnceLock<Arc<AtomicU64>>,
     /// Upper/lower 32 bits hold total and latency-sensitive live flows.
     flow_counts: AtomicU64,
     peer_service: TcpPeerServicePublication,
@@ -1348,7 +1349,9 @@ impl ReliablePathCommandReceivers {
         if current.is_some() {
             return Err(RuntimeError::Protocol("native FIFO commitment bound twice"));
         }
+        let custody_revision = commitment.custody_revision_handle();
         *current = Some(commitment);
+        let _ = self.metrics.native_custody_revision.set(custody_revision);
         self.metrics
             .has_native_commitment
             .store(true, Ordering::Release);
@@ -1823,6 +1826,19 @@ impl ReliablePathCommandSender {
         self.peer_timing
             .as_ref()
             .map(|timing| timing.timing_at(now))
+    }
+
+    pub(in crate::runtime) fn peer_timing_revision(&self) -> u64 {
+        self.peer_timing
+            .as_ref()
+            .map_or(0, |timing| timing.revision())
+    }
+
+    pub(in crate::runtime) fn native_custody_revision(&self) -> u64 {
+        self.metrics
+            .native_custody_revision
+            .get()
+            .map_or(0, |rev| rev.load(Ordering::Acquire).wrapping_add(1))
     }
 
     pub(in crate::runtime) fn peer_timing_change(

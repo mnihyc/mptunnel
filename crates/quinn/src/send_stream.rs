@@ -206,8 +206,8 @@ impl SendStream {
             return Ok(());
         }
         conn.inner.send_stream(self.stream).reset(error_code)?;
-        if let Some(notify) = conn.packetization_observers.remove(&self.stream) {
-            notify.notify_waiters();
+        if let Some(cell) = conn.packetization_observers.remove(&self.stream) {
+            cell.notify_terminal();
         }
         conn.wake();
         Ok(())

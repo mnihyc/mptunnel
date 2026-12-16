@@ -142,11 +142,20 @@ impl ResponseStreamBinding {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Coherent stamp of `(evidence_generation, product_admission_active_mask)`
-    /// for short-lived relay-loop advisory snapshot caches. Any carrier drain,
-    /// close, metric update, staleness change, or qualification transition
+    /// Coherent stamp of `(evidence_generation, product_admission_active_mask,
+    /// peer_timing_revision)` for short-lived relay-loop advisory snapshot
+    /// caches. Any carrier drain, close, metric update, authenticated TCP
+    /// peer-timing sample, staleness change, or qualification transition
     /// invalidates the stamp immediately.
-    pub(in crate::runtime) fn admission_state_stamp(&self) -> Option<(u64, u64)> {
+    pub(in crate::runtime) fn admission_state_stamp(&self) -> Option<(u64, u64, u64)> {
+        self.admission_and_custody_stamp().map(|(stamp, _)| stamp)
+    }
+
+    /// Coherent `(admission_state_stamp, native_custody_revision)` read under
+    /// one outputs lock so retained-frontier custody-hold caching invalidates
+    /// immediately on per-stream native QUIC loss/termination without
+    /// invalidating advisory snapshot caches on packet loss.
+    pub(in crate::runtime) fn admission_and_custody_stamp(&self) -> Option<((u64, u64, u64), u64)> {
         let outputs = self
             .outputs
             .lock()
@@ -155,15 +164,19 @@ impl ResponseStreamBinding {
             return None;
         }
         let mut mask = 0u64;
+        let mut timing_rev = 0u64;
+        let mut custody_rev = 0u64;
         for (idx, entry) in outputs.entries.iter().enumerate() {
             if entry.commands.product_admission_active() {
                 mask |= 1u64 << idx;
             }
+            timing_rev = timing_rev.wrapping_add(entry.commands.peer_timing_revision());
+            custody_rev = custody_rev.wrapping_add(entry.commands.native_custody_revision());
         }
         let evidence_gen = self
             .evidence_generation
             .load(std::sync::atomic::Ordering::Acquire);
-        Some((evidence_gen, mask))
+        Some(((evidence_gen, mask, timing_rev), custody_rev))
     }
 
     pub(in crate::runtime) fn response_output_snapshot(

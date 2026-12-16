@@ -4825,6 +4825,16 @@ async fn retained_frontier_suppresses_new_target_until_accepted_copy_deadline() 
             !suppressed.queued && queue.is_empty(),
             "a fresh vacant C does not bypass B's global same-range repeat delay: {suppressed:?}"
         );
+        assert_eq!(
+            suppressed.owner_fallback_deadline, None,
+            "an early repeat-delay return must not expose a cacheable unmature owner-fallback deadline"
+        );
+        assert_eq!(
+            suppressed.retry_after,
+            Some(accepted_copy_deadline),
+            "an early repeat-delay return must expose its exact suppression deadline as retry_after"
+        );
+        assert!(!suppressed.held_by_custody);
         (accepted_copy_deadline, alternate)
     };
 

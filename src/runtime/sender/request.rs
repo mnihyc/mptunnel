@@ -249,6 +249,9 @@ pub(in crate::runtime) struct RequestCompletionTailEnqueueOutcome {
     pub(in crate::runtime) queued: bool,
     pub(in crate::runtime) blocked_for_carrier_capacity: bool,
     pub(in crate::runtime) waiting_for_path_model_publication: bool,
+    pub(in crate::runtime) held_by_custody: bool,
+    pub(in crate::runtime) owner_fallback_deadline: Option<Instant>,
+    pub(in crate::runtime) retry_after: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -3313,7 +3316,28 @@ impl RequestSenderService {
             owner_recovery_timing,
         );
         if observed_at < owner_recovery_deadline {
-            return RequestCompletionTailEnqueueOutcome::default();
+            return RequestCompletionTailEnqueueOutcome {
+                owner_fallback_deadline: Some(owner_recovery_deadline),
+                ..RequestCompletionTailEnqueueOutcome::default()
+            };
+        }
+        // The owner's carrier custody holds an in-transit frontier back from
+        // optional repair (RFC 15.2.4); check before cloning cached frames so a
+        // live hold does no wasted frame copies and returns its exact deadline.
+        if let Some(until) = self.custody_hold_until(
+            context,
+            remotes,
+            scoring_range,
+            lane,
+            sender_queue.data_bytes(),
+            observed_at,
+        ) {
+            self.completion_tail_owner_fallback.hold_until(until);
+            return RequestCompletionTailEnqueueOutcome {
+                held_by_custody: true,
+                owner_fallback_deadline: Some(until),
+                ..RequestCompletionTailEnqueueOutcome::default()
+            };
         }
         let Some(scoring_frames) =
             exact_contiguous_retransmission_frames(send_stream, scoring_range)
@@ -3324,31 +3348,21 @@ impl RequestSenderService {
             .first()
             .expect("non-empty exact cache prefix")
             .clone();
-        // The owner's carrier custody holds an in-transit frontier back from
-        // optional repair; the prepared repair owns any earlier copy, and the
-        // tail wake follows the hold.
-        if let Some(until) = self.custody_hold_until(
-            context,
-            remotes,
-            scoring_range,
-            lane,
-            sender_queue.data_bytes(),
-            observed_at,
-        ) {
-            self.completion_tail_owner_fallback.hold_until(until);
-            return RequestCompletionTailEnqueueOutcome::default();
-        }
 
         // A copy on any still-attached output owns the same-range repeat
         // delay, even if that output is no longer eligible for new work.
         // Merely excluding its target would allow an immediate copy on C.
         // Preserve the existing accepted-copy deadline/wake and stop at the
         // retained prefix instead of skipping to unsuppressed suffix data.
-        if scoring_frames.iter().any(|frame| {
-            self.reinjection_suppression_deadline_for_frame(frame, remotes)
-                .is_some()
-        }) {
-            return RequestCompletionTailEnqueueOutcome::default();
+        if let Some(suppression_deadline) = scoring_frames
+            .iter()
+            .filter_map(|frame| self.reinjection_suppression_deadline_for_frame(frame, remotes))
+            .min()
+        {
+            return RequestCompletionTailEnqueueOutcome {
+                retry_after: Some(suppression_deadline),
+                ..RequestCompletionTailEnqueueOutcome::default()
+            };
         }
 
         let target_observation = self
@@ -3434,6 +3448,9 @@ impl RequestSenderService {
             queued,
             blocked_for_carrier_capacity: false,
             waiting_for_path_model_publication: false,
+            held_by_custody: false,
+            owner_fallback_deadline: None,
+            retry_after: None,
         }
     }
 

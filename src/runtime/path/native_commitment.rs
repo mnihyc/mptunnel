@@ -83,6 +83,14 @@ impl NativeObserver {
         }
     }
 
+    fn custody_revision_handle(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        match self {
+            Self::Quic(observer) => observer.custody_revision_handle(),
+            #[cfg(test)]
+            Self::Controlled(observer) => observer.custody_revision_handle(),
+        }
+    }
+
     async fn wait_until_terminated(&self) -> SendStreamObservationError {
         match self {
             Self::Quic(observer) => observer.wait_until_terminated().await,
@@ -196,6 +204,12 @@ impl NativeOperationCommitment {
                 .expect("native FIFO custody")
                 .observe(native),
         )
+    }
+
+    /// Lock-free monotonic revision bumped on native send-stream loss
+    /// detection, stream finish/stop/reset, or connection termination.
+    pub(in crate::runtime) fn custody_revision_handle(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.observer.custody_revision_handle()
     }
 
     /// Capture outside Product ownership and before the final writer Ready check.

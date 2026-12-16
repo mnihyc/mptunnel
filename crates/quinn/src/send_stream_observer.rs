@@ -6,9 +6,8 @@ use proto::{
     ClosedStream, ConnectionError, Dir, SendStreamDelivery, SendStreamProgress, StreamId, VarInt,
 };
 use thiserror::Error;
-use tokio::sync::Notify;
 
-use crate::connection::{ConnectionRef, State};
+use crate::connection::{ConnectionRef, PacketizationObserverCell, State};
 
 /// Read-only native progress for one established send-stream lifetime.
 ///
@@ -21,7 +20,7 @@ use crate::connection::{ConnectionRef, State};
 pub struct SendStreamObserver {
     conn: ConnectionRef,
     stream: StreamId,
-    notify: Arc<Notify>,
+    cell: Arc<PacketizationObserverCell>,
 }
 
 impl SendStreamObserver {
@@ -29,20 +28,21 @@ impl SendStreamObserver {
         conn: ConnectionRef,
         stream: StreamId,
     ) -> Result<Self, SendStreamObservationError> {
-        let notify = {
+        let cell = {
             let mut state = conn.state.lock("observe_send_stream");
             progress(&mut state, stream)?;
-            state
+            let cell = state
                 .packetization_observers
                 .entry(stream)
                 .or_default()
-                .clone()
+                .clone();
+            state
+                .inner
+                .send_stream(stream)
+                .set_custody_revision(Some(Arc::clone(&cell.custody_revision)));
+            cell
         };
-        Ok(Self {
-            conn,
-            stream,
-            notify,
-        })
+        Ok(Self { conn, stream, cell })
     }
 
     /// Return one coherent native-stream snapshot, including adapter headers.
@@ -70,6 +70,14 @@ impl SendStreamObserver {
         })
     }
 
+    /// Per-stream lock-free monotonic revision bumped on native packet-loss
+    /// detection (`lost_at`), stream finish/stop/reset, or connection
+    /// termination. Losses on other streams of the same connection never bump
+    /// this counter.
+    pub fn custody_revision_handle(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(&self.cell.custody_revision)
+    }
+
     /// Wait for this send half to stop, reset, finish, or lose its connection.
     ///
     /// This works with no accepted bytes or pending packetization target. It
@@ -84,7 +92,7 @@ impl SendStreamObserver {
             loop {
                 // Register before checking under the same connection lock used
                 // to publish terminal events. A stop cannot fall between them.
-                let mut changed = pin!(observer.notify.notified());
+                let mut changed = pin!(observer.cell.notify.notified());
                 changed.as_mut().enable();
                 if let Err(error) = observer.snapshot() {
                     return error;
@@ -112,7 +120,7 @@ impl SendStreamObserver {
                 // Register before examining/arming under the connection lock.
                 // The packetizer and event forwarding use that same lock, so a
                 // crossing cannot disappear between the check and this wait.
-                let mut changed = pin!(observer.notify.notified());
+                let mut changed = pin!(observer.cell.notify.notified());
                 changed.as_mut().enable();
                 {
                     let mut state = observer.conn.state.lock("wait_stream_packetized");
@@ -141,11 +149,11 @@ impl Drop for SendStreamObserver {
         let mut state = self.conn.state.lock("drop_send_stream_observer");
         // Only this handle and the map retain the cell. Pending wait futures
         // each own a cloned observer and therefore prevent this last-drop path.
-        if Arc::strong_count(&self.notify) == 2
+        if Arc::strong_count(&self.cell) == 2
             && state
                 .packetization_observers
                 .get(&self.stream)
-                .is_some_and(|cell| Arc::ptr_eq(cell, &self.notify))
+                .is_some_and(|cell| Arc::ptr_eq(cell, &self.cell))
         {
             state.packetization_observers.remove(&self.stream);
             state

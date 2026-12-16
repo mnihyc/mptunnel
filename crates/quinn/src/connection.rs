@@ -7,7 +7,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll, Waker, ready},
 };
@@ -1367,6 +1367,20 @@ pub(crate) struct Shared {
     ref_count: AtomicUsize,
 }
 
+/// Per-stream observer cell shared by `SendStreamObserver` handles.
+#[derive(Debug, Default)]
+pub(crate) struct PacketizationObserverCell {
+    pub(crate) notify: Notify,
+    pub(crate) custody_revision: Arc<AtomicU64>,
+}
+
+impl PacketizationObserverCell {
+    pub(crate) fn notify_terminal(&self) {
+        self.custody_revision.fetch_add(1, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+}
+
 pub(crate) struct State {
     pub(crate) inner: proto::Connection,
     driver: Option<Waker>,
@@ -1383,7 +1397,7 @@ pub(crate) struct State {
     pub(crate) stopped: FxHashMap<StreamId, Arc<Notify>>,
     /// At most one notification cell per observed native stream, not per write
     /// or target. The final observer drop removes the cell and its proto arm.
-    pub(crate) packetization_observers: FxHashMap<StreamId, Arc<Notify>>,
+    pub(crate) packetization_observers: FxHashMap<StreamId, Arc<PacketizationObserverCell>>,
     /// Always set to Some before the connection becomes drained
     pub(crate) error: Option<ConnectionError>,
     socket: Arc<dyn AsyncUdpSocket>,
@@ -1582,11 +1596,11 @@ impl State {
                 Stream(StreamEvent::PacketizationChanged { id }) => {
                     packetization_changed = true;
                     if self.inner.send_stream(id).packetization_progress().is_err() {
-                        wake_stream_notify(id, &mut self.packetization_observers);
+                        wake_stream_observer(id, &mut self.packetization_observers);
                         continue;
                     }
-                    if let Some(notify) = self.packetization_observers.get(&id) {
-                        notify.notify_waiters();
+                    if let Some(cell) = self.packetization_observers.get(&id) {
+                        cell.notify.notify_waiters();
                     }
                 }
                 Stream(StreamEvent::Opened { dir: Dir::Uni }) => {
@@ -1609,12 +1623,12 @@ impl State {
                 }
                 Stream(StreamEvent::Finished { id }) => {
                     wake_stream_notify(id, &mut self.stopped);
-                    wake_stream_notify(id, &mut self.packetization_observers);
+                    wake_stream_observer(id, &mut self.packetization_observers);
                 }
                 Stream(StreamEvent::Stopped { id, .. }) => {
                     wake_stream_notify(id, &mut self.stopped);
                     wake_stream(id, &mut self.blocked_writers);
-                    wake_stream_notify(id, &mut self.packetization_observers);
+                    wake_stream_observer(id, &mut self.packetization_observers);
                 }
             }
         }
@@ -1695,7 +1709,7 @@ impl State {
             let _ = x.send(false);
         }
         wake_all_notify(&mut self.stopped);
-        wake_all_notify(&mut self.packetization_observers);
+        wake_all_observers(&mut self.packetization_observers);
         shared.closed.notify_waiters();
         shared.validated_remote_changed.notify_waiters();
     }
@@ -1760,6 +1774,21 @@ fn wake_all_notify(wakers: &mut FxHashMap<StreamId, Arc<Notify>>) {
     wakers
         .drain()
         .for_each(|(_, notify)| notify.notify_waiters())
+}
+
+fn wake_stream_observer(
+    stream_id: StreamId,
+    observers: &mut FxHashMap<StreamId, Arc<PacketizationObserverCell>>,
+) {
+    if let Some(cell) = observers.remove(&stream_id) {
+        cell.notify_terminal();
+    }
+}
+
+fn wake_all_observers(observers: &mut FxHashMap<StreamId, Arc<PacketizationObserverCell>>) {
+    observers
+        .drain()
+        .for_each(|(_, cell)| cell.notify_terminal())
 }
 
 /// Errors that can arise when sending a datagram

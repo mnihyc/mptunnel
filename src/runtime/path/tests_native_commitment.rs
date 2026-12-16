@@ -12,6 +12,7 @@ use tokio::sync::Notify;
 pub(in crate::runtime) struct ControlledObserver {
     state: Mutex<Result<SendStreamProgress, SendStreamObservationError>>,
     custody: Mutex<quinn::SendStreamCustody>,
+    custody_revision: Arc<std::sync::atomic::AtomicU64>,
     snapshots: AtomicUsize,
     changed: Notify,
     paused_snapshot: Mutex<Option<SnapshotPause>>,
@@ -31,6 +32,7 @@ impl ControlledObserver {
                 delivery: quinn::SendStreamDelivery::default(),
                 min_rtt: std::time::Duration::ZERO,
             }),
+            custody_revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             snapshots: AtomicUsize::new(0),
             changed: Notify::new(),
             paused_snapshot: Mutex::new(None),
@@ -57,7 +59,11 @@ impl ControlledObserver {
         &self,
         value: Result<SendStreamProgress, SendStreamObservationError>,
     ) {
+        let is_err = value.is_err();
         *self.state.lock().unwrap() = value;
+        if is_err {
+            self.custody_revision.fetch_add(1, Ordering::Release);
+        }
         self.changed.notify_waiters();
     }
 
@@ -67,8 +73,13 @@ impl ControlledObserver {
         Ok(*self.custody.lock().unwrap())
     }
 
+    pub(super) fn custody_revision_handle(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(&self.custody_revision)
+    }
+
     pub(in crate::runtime) fn publish_custody(&self, custody: quinn::SendStreamCustody) {
         *self.custody.lock().unwrap() = custody;
+        self.custody_revision.fetch_add(1, Ordering::Release);
     }
 
     pub(in crate::runtime) fn snapshot_count(&self) -> usize {

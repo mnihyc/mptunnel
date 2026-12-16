@@ -51,10 +51,13 @@ impl PeerRoundTripObservation {
     }
 }
 
+static NEXT_PEER_ROUND_TRIP_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Shared by the exact carrier's authenticated reader and sender projections.
 /// No Product ACK, native counter or target-open completion can update it.
 #[derive(Debug)]
 pub(in crate::runtime) struct PeerRoundTrip {
+    instance_id: u64,
     max_age: Duration,
     startup: PeerTiming,
     origin: Instant,
@@ -78,6 +81,15 @@ pub(in crate::runtime) struct PeerRoundTripReader(std::sync::Arc<PeerRoundTrip>)
 impl PeerRoundTripReader {
     pub(in crate::runtime) fn timing_at(&self, now: Instant) -> PeerTiming {
         self.0.timing_or_prior_at(now)
+    }
+
+    /// Monotonic revision covering both carrier-timing replacement and every
+    /// accepted authenticated `PeerRoundTrip::record` update.
+    pub(in crate::runtime) fn revision(&self) -> u64 {
+        self.0
+            .instance_id
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(self.0.fast_seq.load(Ordering::Acquire))
     }
 
     /// Arm before inspecting the current sample. The consumer revalidates
@@ -121,6 +133,7 @@ impl PeerRoundTrip {
         startup: PeerTiming,
     ) -> Self {
         Self {
+            instance_id: NEXT_PEER_ROUND_TRIP_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             // Allow one scheduled challenge and its existing response budget.
             max_age: interval.saturating_add(timeout),
             startup: PeerTiming::prior(startup.srtt_ms(), startup.rttvar_ms()),
@@ -142,6 +155,7 @@ impl PeerRoundTrip {
         let timing = PeerTiming::new(srtt_ms, rttvar_ms);
         let now = Instant::now();
         std::sync::Arc::new(Self {
+            instance_id: NEXT_PEER_ROUND_TRIP_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             max_age: limits.tcp_path_heartbeat_interval + limits.tcp_path_heartbeat_timeout,
             startup: PeerTiming::prior(crate::runtime::path::model::default_path_srtt_ms(), 0.0),
             origin: now,

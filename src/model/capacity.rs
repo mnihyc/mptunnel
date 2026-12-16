@@ -125,19 +125,6 @@ pub(crate) fn reliable_path_startup_sample_limit_bytes(mux_limits: MuxLimits) ->
         .min(configured_envelope)
 }
 
-/// Bounds unique DSN assignment to a path before Data ACK evidence.
-///
-/// One bounded startup flight is enough to establish path-local Data ACK
-/// evidence. The current frontier owner avoids cross-path reorder penalties,
-/// but still uses this floor inside its modeled carrier service window.
-pub(crate) fn reliable_unproven_path_startup_flight_limit_bytes(mux_limits: MuxLimits) -> u64 {
-    let configured_envelope =
-        reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes;
-    RELIABLE_STREAM_STARTUP_PRODUCT_WINDOW_BYTES
-        .max(PATH_OPEN_SCORE_BYTES as u64)
-        .min(configured_envelope)
-}
-
 /// Shared Product-measurement envelope for one reliable stream and path.
 ///
 /// Capacity measurement reuses this existing resource geometry and creates no
@@ -274,23 +261,25 @@ pub(crate) fn adaptive_reliable_relay_chunk_bytes_with_frame_limit(
         .max(1)
 }
 
-/// Bounded exploration window `E` for one unproven additional bulk output.
-///
-/// `carrier_inflight_limit_bytes` must already be scoped to a fresh observation
-/// of this exact carrier instance. A stale or unavailable native window is zero
-/// and therefore retains the portable startup allowance. Neither delivery-rate
-/// evidence nor Product debt can enlarge this window.
+/// Bounded Product exploration window `E_i` for one unqualified additional
+/// bulk output (RFC Section 15.1): `E_i = min(P_i, max(I_0, F + N_max))`,
+/// where `F` is the configured qualification floor
+/// (`reliable_path_startup_sample_limit_bytes`) and `N_max` is the maximum
+/// atomic Product quantum (`reliable_relay_buffer_len`). Native windows,
+/// native send credit, pacing, connection-wide QUIC limits, delivery-rate
+/// evidence, and Product debt cannot enlarge this Product envelope; native
+/// admission remains independently enforced below it.
 pub(crate) fn reliable_bulk_unproven_exploration_limit_bytes(
-    path: PathSnapshot,
+    _path: PathSnapshot,
     mux_limits: MuxLimits,
 ) -> u64 {
     let product_limit = reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes;
-    let startup = reliable_unproven_path_startup_flight_limit_bytes(mux_limits);
-    let native = (path.carrier_inflight_limit_bytes > 0).then(|| {
-        path.carrier_inflight_limit_bytes
-            .saturating_add(reliable_bulk_carrier_feed_quantum_bytes(mux_limits) as u64)
-    });
-    native.unwrap_or(0).max(startup).min(product_limit)
+    let qualification_floor = reliable_path_startup_sample_limit_bytes(mux_limits);
+    let max_atomic_quantum = reliable_relay_buffer_len(mux_limits) as u64;
+    qualification_floor
+        .saturating_add(max_atomic_quantum)
+        .max(PATH_OPEN_SCORE_BYTES as u64)
+        .min(product_limit)
 }
 
 /// Total unique Product-outstanding window `P` released by MPP Data ACKs.

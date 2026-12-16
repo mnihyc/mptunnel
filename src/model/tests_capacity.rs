@@ -3,12 +3,12 @@ use super::{
     ReliableOriginalDataOutput, TcpCapacityProofCandidate, adaptive_reliable_relay_chunk_bytes,
     adaptive_reliable_relay_chunk_bytes_with_frame_limit, reliable_bulk_carrier_feed_quantum_bytes,
     reliable_bulk_product_windows, reliable_bulk_unproven_exploration_limit_bytes,
-    reliable_product_feedback_window_bytes, reliable_product_measurement_session_envelope_bytes,
-    reliable_product_recovery_window_bytes, reliable_relay_buffer_len,
-    reliable_relay_scheduler_quantum_cap, reliable_relay_sender_dispatch_budget,
-    reliable_stream_ack_batch_limit_bytes, reliable_stream_ack_update_bytes,
-    reliable_stream_advertised_window_bytes, reliable_stream_initial_advertised_window_bytes,
-    reliable_stream_source_admission, reliable_unproven_path_startup_flight_limit_bytes,
+    reliable_path_startup_sample_limit_bytes, reliable_product_feedback_window_bytes,
+    reliable_product_measurement_session_envelope_bytes, reliable_product_recovery_window_bytes,
+    reliable_relay_buffer_len, reliable_relay_scheduler_quantum_cap,
+    reliable_relay_sender_dispatch_budget, reliable_stream_ack_batch_limit_bytes,
+    reliable_stream_ack_update_bytes, reliable_stream_advertised_window_bytes,
+    reliable_stream_initial_advertised_window_bytes, reliable_stream_source_admission,
     valid_tcp_capacity_proof_candidate_at,
 };
 use crate::mux::MuxLimits;
@@ -210,10 +210,14 @@ fn exact_bulk_output_uses_product_p_while_unproven_exploration_stays_bounded() {
         inflight,
         reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes as usize,
     );
+    let expected_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
+        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .max(PATH_OPEN_SCORE_BYTES as u64)
+        .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
     assert_eq!(
         reliable_bulk_unproven_exploration_limit_bytes(path, mux_limits),
-        reliable_unproven_path_startup_flight_limit_bytes(mux_limits),
-        "the separate unproven-additional-path envelope E retains portable startup",
+        expected_exploration,
+        "the separate unqualified-additional-path envelope E_i follows RFC Section 15.1",
     );
 }
 
@@ -300,10 +304,14 @@ fn quic_native_window_downshift_does_not_revoke_product_p() {
     path.carrier_delivery_rate_bps = Some(500_000_000.0);
     path.carrier_inflight_limit_bytes = 1024 * 1024;
 
+    let expected_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
+        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .max(PATH_OPEN_SCORE_BYTES as u64)
+        .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
     assert_eq!(
         reliable_bulk_unproven_exploration_limit_bytes(path, mux_limits),
-        1_114_112,
-        "fresh exact C plus the bounded acquisition quantum shapes E",
+        expected_exploration,
+        "native C owns writer admission; it cannot enlarge Product exploration E_i",
     );
     assert_eq!(
         reliable_product_feedback_window_bytes(Some(path), TrafficClass::Throughput, mux_limits,),
@@ -325,7 +333,7 @@ fn native_rate_changes_do_not_change_product_p() {
         reliable_product_feedback_window_bytes(Some(path), TrafficClass::Throughput, mux_limits);
     assert!(
         low_rate as u64 >= exploration,
-        "bounded C-derived acquisition remains inside Product P"
+        "bounded RFC 15.1 exploration E_i remains inside Product P"
     );
 
     path.product_progress_rate_bps = Some(500_000_000.0);
@@ -391,9 +399,10 @@ fn unqualified_pacing_cannot_enlarge_native_or_exploration_authority() {
     path.carrier_inflight_limit_bytes = 1024 * 1024;
     path.app_limited = false;
 
-    let expected_exploration = path
-        .carrier_inflight_limit_bytes
-        .saturating_add(reliable_bulk_carrier_feed_quantum_bytes(mux_limits) as u64);
+    let expected_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
+        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .max(PATH_OPEN_SCORE_BYTES as u64)
+        .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
     let product =
         reliable_product_feedback_window_bytes(Some(path), TrafficClass::Throughput, mux_limits);
     assert_eq!(
@@ -403,7 +412,7 @@ fn unqualified_pacing_cannot_enlarge_native_or_exploration_authority() {
     assert_eq!(
         reliable_bulk_unproven_exploration_limit_bytes(path, mux_limits),
         expected_exploration,
-        "E may use fresh C+Q, but pacing intent and app-limited state cannot enlarge it",
+        "neither native C, pacing intent, nor app-limited state can enlarge RFC 15.1 E_i",
     );
 }
 
@@ -458,18 +467,20 @@ fn quic_product_p_and_native_exploration_authorities_remain_separate() {
     let inflight =
         reliable_product_feedback_window_bytes(Some(path), TrafficClass::Throughput, mux_limits);
 
-    let native_exploration = (path.carrier_inflight_limit_bytes as usize)
-        .saturating_add(reliable_bulk_carrier_feed_quantum_bytes(mux_limits));
+    let expected_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
+        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .max(PATH_OPEN_SCORE_BYTES as u64)
+        .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
     assert_eq!(
         inflight,
         reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes as usize,
     );
     assert_eq!(
         reliable_bulk_unproven_exploration_limit_bytes(path, mux_limits),
-        native_exploration as u64,
+        expected_exploration,
     );
     assert!(
-        inflight > native_exploration,
+        (inflight as u64) > expected_exploration,
         "Product memory authority must not become a duplicate QUIC congestion window",
     );
 }
@@ -482,6 +493,10 @@ fn cold_quic_product_p_does_not_replace_its_bounded_exploration_e() {
 
     let inflight =
         reliable_product_feedback_window_bytes(Some(path), TrafficClass::Throughput, mux_limits);
+    let expected_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
+        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .max(PATH_OPEN_SCORE_BYTES as u64)
+        .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
 
     assert_eq!(
         inflight,
@@ -489,13 +504,13 @@ fn cold_quic_product_p_does_not_replace_its_bounded_exploration_e() {
     );
     assert_eq!(
         reliable_bulk_unproven_exploration_limit_bytes(path, mux_limits),
-        (2 * 1024 * 1024 + reliable_bulk_carrier_feed_quantum_bytes(mux_limits)) as u64,
-        "unqualified additional-path acquisition remains bounded by fresh C+Q",
+        expected_exploration,
+        "unqualified additional-path acquisition remains bounded by RFC 15.1 E_i",
     );
 }
 
 #[test]
-fn tcp_product_p_is_invariant_while_exploration_tracks_native_credit() {
+fn tcp_product_p_and_exploration_e_are_invariant_across_native_credit() {
     let mux_limits = MuxLimits::default();
     let path = PathSnapshot::new(PathId(0), UnderlayProtocol::Tcp, 425.0, 25_000_000.0);
     let modeled =
@@ -508,16 +523,22 @@ fn tcp_product_p_is_invariant_while_exploration_tracks_native_credit() {
         TrafficClass::Throughput,
         mux_limits,
     );
-    let expected_exploration = (with_cached_native_window.carrier_inflight_limit_bytes as usize)
-        .saturating_add(reliable_bulk_carrier_feed_quantum_bytes(mux_limits));
+    let expected_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
+        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .max(PATH_OPEN_SCORE_BYTES as u64)
+        .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
     assert_eq!(with_headroom, modeled);
     assert_eq!(
         with_headroom,
         reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes as usize,
     );
     assert_eq!(
+        reliable_bulk_unproven_exploration_limit_bytes(path, mux_limits),
+        expected_exploration,
+    );
+    assert_eq!(
         reliable_bulk_unproven_exploration_limit_bytes(with_cached_native_window, mux_limits),
-        expected_exploration as u64,
+        expected_exploration,
     );
 }
 
@@ -531,19 +552,20 @@ fn tcp_product_p_cannot_enlarge_exploration_e() {
 
     let product_window =
         reliable_product_feedback_window_bytes(Some(path), TrafficClass::Throughput, mux_limits);
-    let native_window = (path.carrier_inflight_limit_bytes as usize)
-        .saturating_add(reliable_bulk_carrier_feed_quantum_bytes(mux_limits))
-        .max(reliable_relay_buffer_len(mux_limits));
+    let expected_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
+        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .max(PATH_OPEN_SCORE_BYTES as u64)
+        .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
 
     assert_eq!(
         reliable_bulk_unproven_exploration_limit_bytes(path, mux_limits),
-        native_window as u64,
+        expected_exploration,
     );
     assert_eq!(
         product_window,
         reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes as usize,
     );
-    assert!(product_window > native_window);
+    assert!((product_window as u64) > expected_exploration);
 }
 
 #[test]

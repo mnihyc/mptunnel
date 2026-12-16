@@ -6,7 +6,10 @@ fn bulk_evidence(qualified: bool) -> BulkAdmissionEvidence {
         fresh_completion_rate: qualified,
     }
 }
-use crate::model::capacity::reliable_unproven_path_startup_flight_limit_bytes;
+use crate::model::capacity::{
+    PATH_OPEN_SCORE_BYTES, reliable_bulk_carrier_feed_quantum_bytes,
+    reliable_path_startup_sample_limit_bytes, reliable_relay_buffer_len,
+};
 use crate::protocol::{PathId, PathUsage, UnderlayProtocol};
 
 fn mbps(value: f64) -> f64 {
@@ -759,6 +762,10 @@ fn unqualified_additional_path_keeps_bounded_exploration_until_rate_is_qualified
     publish_configured_product(&mut candidate, mux_limits);
     let payload = 64 * 1024;
 
+    let expected_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
+        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .max(PATH_OPEN_SCORE_BYTES as u64)
+        .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
     assert_eq!(
         bulk_product_inflight_limit_bytes(
             candidate,
@@ -767,8 +774,8 @@ fn unqualified_additional_path_keeps_bounded_exploration_until_rate_is_qualified
             BulkCandidatePosition::AdditionalPath,
             false,
         ),
-        reliable_unproven_path_startup_flight_limit_bytes(mux_limits),
-        "an immature point rate cannot expand or collapse portable exploration E"
+        expected_exploration,
+        "an immature point rate cannot expand or collapse RFC 15.1 exploration E_i"
     );
 }
 
@@ -1927,21 +1934,26 @@ fn exact_low_product_p_caps_unqualified_and_qualified_assignment() {
 }
 
 #[test]
-fn unqualified_path_can_fill_native_window_without_completion_authority() {
+fn unqualified_path_can_fill_exploration_envelope_without_completion_authority() {
+    let mux_limits = MuxLimits::default();
+    let rfc_e = reliable_path_startup_sample_limit_bytes(mux_limits)
+        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .max(PATH_OPEN_SCORE_BYTES as u64)
+        .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
     let lead = candidate(0, 100.0, 20.0, 80.0);
     let mut extra = candidate(1, 2_000.0, 180.0, 0.351);
     extra.snapshot.confidence = 1.0;
     extra.snapshot.app_limited = false;
     extra.snapshot.carrier_inflight_limit_bytes = 2 * 1024 * 1024;
     extra.snapshot.data_level_limit_bytes = 2 * 1024 * 1024;
-    extra.snapshot.data_level_bytes_in_flight = 1024 * 1024;
+    extra.snapshot.data_level_bytes_in_flight = rfc_e - 64 * 1024;
     let mut check = BulkAdmissionCheck {
         best_snapshot: lead.snapshot,
         best_eta_ms: lead.eta_ms,
         candidate_snapshot: extra.snapshot,
         candidate_eta_ms: extra.eta_ms,
         payload_bytes: 64 * 1024,
-        mux_limits: MuxLimits::default(),
+        mux_limits,
         position: BulkCandidatePosition::AdditionalPath,
         stream_ordering_debt_bytes: 0,
     };
@@ -1949,13 +1961,13 @@ fn unqualified_path_can_fill_native_window_without_completion_authority() {
     assert_eq!(
         bulk_measurement_start_suppression_with_completion_backlog(check, 0, bulk_evidence(false),),
         None,
-        "an unqualified path may use native congestion credit to finish measuring its pipe"
+        "an unqualified path may fill its RFC 15.1 exploration envelope E_i to qualify"
     );
-    check.candidate_snapshot.data_level_bytes_in_flight = 2 * 1024 * 1024 + 64 * 1024;
+    check.candidate_snapshot.data_level_bytes_in_flight = rfc_e;
     assert_eq!(
         bulk_measurement_start_suppression_with_completion_backlog(check, 0, bulk_evidence(false),),
         Some("inflight_limit"),
-        "native acquisition credit remains a bounded product flight window"
+        "native congestion credit cannot enlarge unqualified exploration beyond RFC 15.1 E_i"
     );
 }
 
@@ -2037,6 +2049,11 @@ fn optional_measurement_uses_retained_completion_evidence_when_app_limited() {
 
 #[test]
 fn unqualified_native_acquisition_cannot_reuse_a_larger_product_window() {
+    let mux_limits = MuxLimits::default();
+    let rfc_e = reliable_path_startup_sample_limit_bytes(mux_limits)
+        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .max(PATH_OPEN_SCORE_BYTES as u64)
+        .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
     let lead = candidate(0, 900.0, 20.0, 30.0);
     let mut extra = candidate(1, 2_300.0, 900.0, 70.0);
     extra.snapshot.confidence = 1.0;
@@ -2044,14 +2061,14 @@ fn unqualified_native_acquisition_cannot_reuse_a_larger_product_window() {
     extra.snapshot.has_durable_product_progress = true;
     extra.snapshot.carrier_inflight_limit_bytes = 4 * 1024 * 1024;
     extra.snapshot.data_level_limit_bytes = 48 * 1024 * 1024;
-    extra.snapshot.data_level_bytes_in_flight = 3 * 1024 * 1024;
+    extra.snapshot.data_level_bytes_in_flight = rfc_e - 64 * 1024;
     let mut check = BulkAdmissionCheck {
         best_snapshot: lead.snapshot,
         best_eta_ms: lead.eta_ms,
         candidate_snapshot: extra.snapshot,
         candidate_eta_ms: extra.eta_ms,
         payload_bytes: 64 * 1024,
-        mux_limits: MuxLimits::default(),
+        mux_limits,
         position: BulkCandidatePosition::AdditionalPath,
         stream_ordering_debt_bytes: 15 * 1024 * 1024,
     };
@@ -2059,18 +2076,18 @@ fn unqualified_native_acquisition_cannot_reuse_a_larger_product_window() {
     assert_eq!(
         bulk_measurement_start_suppression_with_completion_backlog(check, 0, bulk_evidence(false),),
         None,
-        "an output without qualified completion evidence may fill current native credit"
+        "an output without qualified completion evidence may fill RFC 15.1 E_i"
     );
     assert_eq!(
         bulk_measurement_start_suppression_with_completion_backlog(check, 0, bulk_evidence(true),),
         Some("ecf_no_completion_gain"),
         "current app-limited state cannot revoke retained completion evidence"
     );
-    check.candidate_snapshot.data_level_bytes_in_flight = 4 * 1024 * 1024 + 64 * 1024;
+    check.candidate_snapshot.data_level_bytes_in_flight = rfc_e;
     assert_eq!(
         bulk_measurement_start_suppression_with_completion_backlog(check, 0, bulk_evidence(false),),
         Some("inflight_limit"),
-        "an older Product service window cannot enlarge native acquisition credit"
+        "neither a larger Product window nor native cwnd can enlarge RFC 15.1 E_i"
     );
     check.candidate_snapshot.app_limited = false;
     assert_eq!(
@@ -2562,4 +2579,77 @@ fn low_confidence_additional_path_remains_a_bounded_startup_candidate() {
 
     assert_eq!(admitted.len(), 2);
     assert_eq!(admitted[1].key.index, 1);
+}
+
+#[test]
+fn unqualified_additional_path_exploration_matches_rfc_15_1_independently_of_native_window() {
+    let mux = MuxLimits::default();
+    let product = reliable_bulk_product_windows(mux).per_output_product_limit_bytes;
+    let quantum = reliable_bulk_carrier_feed_quantum_bytes(mux);
+    let floor = reliable_path_startup_sample_limit_bytes(mux);
+    let max_quantum = reliable_relay_buffer_len(mux) as u64;
+    let rfc_e = product.min(
+        floor
+            .saturating_add(max_quantum)
+            .max(PATH_OPEN_SCORE_BYTES as u64),
+    );
+    assert_eq!(
+        (product, quantum, floor, max_quantum, rfc_e),
+        (67_108_864, 65_536, 262_144, 524_288, 786_432)
+    );
+    for protocol in [UnderlayProtocol::Udp, UnderlayProtocol::Tcp] {
+        let mut path = PathSnapshot::new(PathId(0), protocol, 100.0, mbps(500.0));
+        path.data_level_limit_bytes = product;
+        for native in [0, 1_400, 2 * 1024 * 1024, 32 * 1024 * 1024] {
+            path.carrier_inflight_limit_bytes = native;
+            let position = BulkCandidatePosition::AdditionalPath;
+
+            // At O_i == E_i, an extra quantum is always refused regardless of
+            // native cwnd or send credit.
+            path.data_level_bytes_in_flight = rfc_e;
+            let assignment =
+                bulk_original_data_assignment_authority(path, quantum, mux, position, false);
+            assert_eq!(assignment.assignment_limit_bytes, rfc_e);
+            assert!(!assignment.has_headroom(rfc_e));
+            let suppressed = bulk_product_candidate_resource_suppression(
+                BulkAdmissionCheck {
+                    best_snapshot: path,
+                    best_eta_ms: 100.0,
+                    candidate_snapshot: path,
+                    candidate_eta_ms: 100.0,
+                    payload_bytes: quantum,
+                    mux_limits: mux,
+                    position,
+                    stream_ordering_debt_bytes: 0,
+                }
+                .product_resource_check(false),
+            );
+            assert!(
+                suppressed.is_some(),
+                "native window {native} must not admit beyond RFC 15.1 E_i for {protocol:?}"
+            );
+
+            // At O_i == E_i - quantum, the completing quantum fits regardless
+            // of whether native cwnd is absent or large.
+            path.data_level_bytes_in_flight = rfc_e - quantum as u64;
+            assert!(assignment.has_headroom(path.data_level_bytes_in_flight));
+            let admitted = bulk_product_candidate_resource_suppression(
+                BulkAdmissionCheck {
+                    best_snapshot: path,
+                    best_eta_ms: 100.0,
+                    candidate_snapshot: path,
+                    candidate_eta_ms: 100.0,
+                    payload_bytes: quantum,
+                    mux_limits: mux,
+                    position,
+                    stream_ordering_debt_bytes: 0,
+                }
+                .product_resource_check(false),
+            );
+            assert_eq!(
+                admitted, None,
+                "exact RFC 15.1 headroom admits the completing quantum for {protocol:?} native={native}"
+            );
+        }
+    }
 }

@@ -19,10 +19,9 @@ use super::{
     server_output_confidence, server_output_confidence_at,
 };
 use crate::model::capacity::{
-    PATH_OPEN_SCORE_BYTES, RELIABLE_INITIAL_WINDOW_PACKETS,
-    reliable_bulk_carrier_feed_quantum_bytes, reliable_bulk_product_windows,
+    PATH_OPEN_SCORE_BYTES, RELIABLE_INITIAL_WINDOW_PACKETS, reliable_bulk_product_windows,
     reliable_bulk_unproven_exploration_limit_bytes, reliable_path_startup_sample_limit_bytes,
-    reliable_product_feedback_window_bytes,
+    reliable_product_feedback_window_bytes, reliable_relay_buffer_len,
 };
 use crate::model::carrier_rate_authority::CarrierRateAuthorityScope;
 use crate::model::path::{CarrierPathInstanceId, CarrierPathKey, PathPolicy};
@@ -1606,7 +1605,8 @@ fn unqualified_sidecar_without_same_epoch_pacing_grants_no_startup_rate() {
 }
 
 #[test]
-fn quic_app_limited_snapshot_retains_native_exploration_without_rewriting_product_authority() {
+fn quic_app_limited_snapshot_preserves_native_window_without_rewriting_product_or_exploration_limits()
+ {
     let key = CarrierPathKey {
         underlay: UnderlayProtocol::Udp,
         path_id: PathId(2),
@@ -1633,12 +1633,14 @@ fn quic_app_limited_snapshot_retains_native_exploration_without_rewriting_produc
         32 * 1024 * 1024,
         "an app-limited delivery sample must not erase Quinn's fresh exact native window",
     );
+    let expected_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
+        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .max(PATH_OPEN_SCORE_BYTES as u64)
+        .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
     assert_eq!(
         reliable_bulk_unproven_exploration_limit_bytes(snapshot, mux_limits),
-        32 * 1024 * 1024
-            + u64::try_from(reliable_bulk_carrier_feed_quantum_bytes(mux_limits))
-                .expect("feed quantum fits u64"),
-        "fresh C continues to bound unqualified additional-output exploration",
+        expected_exploration,
+        "native C remains preserved for writer admission without enlarging RFC 15.1 E_i",
     );
     assert_eq!(
         snapshot.data_level_limit_bytes,
@@ -1648,8 +1650,8 @@ fn quic_app_limited_snapshot_retains_native_exploration_without_rewriting_produc
 }
 
 #[test]
-fn sole_quic_output_retains_native_exploration_after_rate_expiry_without_shrinking_product_authority()
- {
+fn sole_quic_output_preserves_native_window_after_rate_expiry_without_shrinking_product_authority()
+{
     let key = CarrierPathKey {
         underlay: UnderlayProtocol::Udp,
         path_id: PathId(22),
@@ -1699,17 +1701,17 @@ fn sole_quic_output_retains_native_exploration_after_rate_expiry_without_shrinki
     let admission =
         outputs.source_admission(TrafficClass::Throughput, PATH_OPEN_SCORE_BYTES, mux_limits);
     let snapshot = admission.selected_path.expect("sole live QUIC output");
-    let expected_native_feed = usize::try_from(live_cwnd)
-        .expect("test cwnd fits usize")
-        .saturating_add(reliable_bulk_carrier_feed_quantum_bytes(mux_limits))
-        .min(mux_limits.max_path_flight_bytes);
+    let expected_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
+        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .max(PATH_OPEN_SCORE_BYTES as u64)
+        .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
     assert_eq!(snapshot.carrier_delivery_rate_bps, None);
     assert_eq!(snapshot.delivery_rate_bps, 2_000_000.0);
     assert_eq!(snapshot.carrier_inflight_limit_bytes, live_cwnd);
     assert_eq!(
         reliable_bulk_unproven_exploration_limit_bytes(snapshot, mux_limits),
-        expected_native_feed as u64,
-        "fresh C remains the additional-output exploration authority after native R expires",
+        expected_exploration,
+        "fresh C remains visible on the snapshot while RFC 15.1 E_i bounds Product exploration",
     );
     let product_windows = reliable_bulk_product_windows(mux_limits);
     assert_eq!(
@@ -1818,10 +1820,10 @@ fn partial_udp_product_epoch_survives_for_diagnostics_without_becoming_completio
     let admission =
         outputs.source_admission(TrafficClass::Throughput, PATH_OPEN_SCORE_BYTES, mux_limits);
     let after_expiry = admission.selected_path.expect("sole live QUIC output");
-    let expected_native_feed = usize::try_from(live_cwnd)
-        .expect("test cwnd fits usize")
-        .saturating_add(reliable_bulk_carrier_feed_quantum_bytes(mux_limits))
-        .min(mux_limits.max_path_flight_bytes);
+    let expected_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
+        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .max(PATH_OPEN_SCORE_BYTES as u64)
+        .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
     assert_eq!(after_expiry.carrier_delivery_rate_bps, None);
     assert_eq!(
         after_expiry.delivery_rate_bps,
@@ -1834,8 +1836,8 @@ fn partial_udp_product_epoch_survives_for_diagnostics_without_becoming_completio
     assert_eq!(after_expiry.carrier_inflight_limit_bytes, live_cwnd);
     assert_eq!(
         reliable_bulk_unproven_exploration_limit_bytes(after_expiry, mux_limits),
-        expected_native_feed as u64,
-        "fresh C remains the additional-output exploration authority while Product ACKs refresh R",
+        expected_exploration,
+        "fresh C remains visible while RFC 15.1 E_i bounds Product exploration",
     );
     let product_windows = reliable_bulk_product_windows(mux_limits);
     assert_eq!(

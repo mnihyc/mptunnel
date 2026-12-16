@@ -11,7 +11,6 @@ use crate::model::admission::{
     bulk_contiguous_frontier_can_accept_enqueue, bulk_product_candidate_resource_suppression,
     original_data_assignment_has_product_headroom,
 };
-use crate::model::capacity::reliable_unproven_path_startup_flight_limit_bytes;
 use crate::model::path::carrier_path_key_order;
 use crate::model::product_qualification::{
     FrontierCapPeerObservation, unqualified_frontier_flight_cap_bytes,
@@ -293,8 +292,9 @@ fn select_response_data_path_with_service(
                 // the direction has a qualified regular peer, an unqualified
                 // output takes neither the first-owner nor the frontier
                 // position, and its OriginalData flight is bounded by the cap
-                // instead of the startup flight. A sole live output cannot be
-                // capped, so the work-conserving gate below is unaffected.
+                // instead of the exploration envelope. A sole live output
+                // cannot be capped, so the work-conserving gate below is
+                // unaffected.
                 let unqualified_frontier_cap = unqualified_frontier_flight_cap_bytes(
                     lane,
                     target.observation.product_assignment_qualified,
@@ -314,26 +314,17 @@ fn select_response_data_path_with_service(
                 } else {
                     BulkCandidatePosition::AdditionalPath
                 };
-                // Every unproven additional path may own only one bounded
-                // startup flight until exact Data ACKs prove progress. A live
-                // contiguous owner may enter admission directly, but still
-                // requires Product and (for QUIC) native window headroom. A
-                // capped output is admitted on the cap alone: neither its
-                // position nor any other progress observation enlarges it.
+                // Unqualified outputs beside a qualified regular peer are
+                // capped at `unqualified_frontier_cap` (`F`); all other bulk
+                // placement enforces the exact RFC Section 15.1 `W/P/E_i`
+                // envelope via `bulk_product_candidate_resource_suppression`,
+                // matching `request/scheduling.rs`.
                 let original_flight_after_quantum = target
                     .observation
                     .original_data_in_flight_bytes
                     .saturating_add(target_payload_bytes as u64);
-                let may_attempt_product_admission = match unqualified_frontier_cap {
-                    Some(cap_bytes) => original_flight_after_quantum <= cap_bytes,
-                    None => {
-                        (owns_lower_frontier
-                            && frontier_state.owner_has_live_contiguous_frontier())
-                            || snapshot.has_durable_product_progress
-                            || original_flight_after_quantum
-                                <= reliable_unproven_path_startup_flight_limit_bytes(mux_limits)
-                    }
-                };
+                let exceeds_unqualified_frontier_cap = unqualified_frontier_cap
+                    .is_some_and(|cap_bytes| original_flight_after_quantum > cap_bytes);
                 // Exact Product resources govern admission; ETA is used only
                 // by the finite order below. A sole enqueueable contiguous
                 // output may use a work-conserving gate that still checks
@@ -367,13 +358,10 @@ fn select_response_data_path_with_service(
                         mux_limits,
                     ))
                     .then_some("carrier_enqueue_limit")
+                } else if exceeds_unqualified_frontier_cap {
+                    Some("unqualified_frontier_cap")
                 } else {
-                    may_attempt_product_admission
-                        .then(|| {
-                            bulk_product_candidate_resource_suppression(admission_check)
-                        })
-                    .flatten()
-                    .or((!may_attempt_product_admission).then_some("startup_flight_limit"))
+                    bulk_product_candidate_resource_suppression(admission_check)
                 };
                 #[cfg(feature = "lab-diagnostics")]
                 lab_diagnostic(

@@ -2,7 +2,7 @@ use super::*;
 use crate::model::admission::ReliableDataAckFrontierState;
 use crate::model::capacity::{
     PATH_OPEN_SCORE_BYTES, reliable_bulk_carrier_feed_quantum_bytes,
-    reliable_unproven_path_startup_flight_limit_bytes,
+    reliable_bulk_unproven_exploration_limit_bytes,
 };
 use crate::model::path::CarrierPathKey;
 use crate::model::response::{response_oldest_lower_flight_owner, response_ordering_debt_bytes};
@@ -468,15 +468,13 @@ fn authenticated_carrier_does_not_wait_for_redundant_stream_proof() {
 #[test]
 fn sole_tcp_path_is_not_double_limited_by_product_flight() {
     let mux_limits = MuxLimits::default();
-    let send_window = reliable_unproven_path_startup_flight_limit_bytes(mux_limits);
-    let mut target = response_target(
-        0,
-        UnderlayProtocol::Tcp,
-        20.0,
-        send_window,
-        send_window,
-        true,
-    );
+    let mut target = response_target(0, UnderlayProtocol::Tcp, 20.0, 0, 16 * 1024 * 1024, true);
+    let send_window =
+        reliable_bulk_unproven_exploration_limit_bytes(target.observation.snapshot, mux_limits);
+    target.observation.original_data_in_flight_bytes = send_window;
+    target.observation.snapshot.bytes_in_flight = send_window;
+    target.observation.snapshot.data_level_bytes_in_flight = send_window;
+    target.observation.snapshot.carrier_inflight_limit_bytes = send_window;
     target.observation.has_bulk_rate_evidence = true;
     target.observation.snapshot.has_durable_product_progress = false;
 
@@ -531,15 +529,12 @@ fn sole_tcp_path_with_a_latency_flow_defers_native_arbitration_to_its_writer() {
 #[test]
 fn sole_quic_path_is_not_double_limited_by_product_flight() {
     let mux_limits = MuxLimits::default();
-    let startup_flight = reliable_unproven_path_startup_flight_limit_bytes(mux_limits);
-    let mut target = response_target(
-        0,
-        UnderlayProtocol::Udp,
-        20.0,
-        startup_flight,
-        16 * 1024 * 1024,
-        true,
-    );
+    let mut target = response_target(0, UnderlayProtocol::Udp, 20.0, 0, 16 * 1024 * 1024, true);
+    let startup_flight =
+        reliable_bulk_unproven_exploration_limit_bytes(target.observation.snapshot, mux_limits);
+    target.observation.original_data_in_flight_bytes = startup_flight;
+    target.observation.snapshot.bytes_in_flight = startup_flight;
+    target.observation.snapshot.data_level_bytes_in_flight = startup_flight;
     target.observation.has_bulk_rate_evidence = true;
     target.observation.snapshot.has_durable_product_progress = false;
 
@@ -860,8 +855,7 @@ fn unproven_path_payload_is_not_hard_capped_by_sampled_native_window() {
 #[test]
 fn additional_unproven_path_owns_at_most_one_startup_flight() {
     let mux_limits = MuxLimits::default();
-    let startup_flight = reliable_unproven_path_startup_flight_limit_bytes(mux_limits);
-    let owner = response_target(
+    let mut owner = response_target(
         0,
         UnderlayProtocol::Tcp,
         80.0,
@@ -869,14 +863,14 @@ fn additional_unproven_path_owns_at_most_one_startup_flight() {
         16 * 1024 * 1024,
         true,
     );
-    let mut candidate = response_target(
-        1,
-        UnderlayProtocol::Tcp,
-        5.0,
-        startup_flight,
-        16 * 1024 * 1024,
-        false,
-    );
+    owner.observation.product_assignment_qualified = false;
+    let mut candidate = response_target(1, UnderlayProtocol::Tcp, 5.0, 0, 16 * 1024 * 1024, false);
+    let exploration_limit =
+        reliable_bulk_unproven_exploration_limit_bytes(candidate.observation.snapshot, mux_limits);
+    candidate.observation.original_data_in_flight_bytes = exploration_limit;
+    candidate.observation.snapshot.bytes_in_flight = exploration_limit;
+    candidate.observation.snapshot.data_level_bytes_in_flight = exploration_limit;
+    candidate.observation.product_assignment_qualified = false;
     candidate.observation.snapshot.has_durable_product_progress = false;
     let lower = [CarrierPathFlightDebt {
         key: owner.observation.key,
@@ -890,12 +884,14 @@ fn additional_unproven_path_owns_at_most_one_startup_flight() {
         64 * 1024,
         mux_limits,
         &lower,
-        (64 * 1024) + startup_flight as usize,
+        (64 * 1024) + exploration_limit as usize,
     )
     .expect("the frontier owner remains eligible");
     assert_eq!(selected.observation.key, owner.observation.key);
 
     candidate.observation.original_data_in_flight_bytes = 0;
+    candidate.observation.snapshot.bytes_in_flight = 0;
+    candidate.observation.snapshot.data_level_bytes_in_flight = 0;
     let selected = select_response_data_path(
         &[owner.clone(), candidate.clone()],
         TrafficClass::Throughput,
@@ -904,12 +900,16 @@ fn additional_unproven_path_owns_at_most_one_startup_flight() {
         &lower,
         64 * 1024,
     )
-    .expect("Data ACK release opens another bounded startup flight");
+    .expect("Data ACK release opens another bounded exploration flight");
     assert_eq!(
         selected.observation.key, candidate.observation.key,
         "connection acknowledgement must not become a permanent per-path send quota",
     );
 
+    candidate.observation.original_data_in_flight_bytes = exploration_limit;
+    candidate.observation.snapshot.bytes_in_flight = exploration_limit;
+    candidate.observation.snapshot.data_level_bytes_in_flight = exploration_limit;
+    candidate.observation.product_assignment_qualified = true;
     candidate.observation.snapshot.has_durable_product_progress = true;
     let selected = select_response_data_path(
         &[owner, candidate.clone()],
@@ -917,7 +917,7 @@ fn additional_unproven_path_owns_at_most_one_startup_flight() {
         64 * 1024,
         mux_limits,
         &lower,
-        (64 * 1024) + startup_flight as usize,
+        (64 * 1024) + exploration_limit as usize,
     )
     .expect("durable Data ACK progress unlocks additional-path placement");
     assert_eq!(selected.observation.key, candidate.observation.key);
@@ -994,7 +994,6 @@ fn recovered_quic_native_opportunity_receives_unique_product_before_product_rate
 #[test]
 fn mature_additional_tcp_output_keeps_fresh_product_completion_evidence() {
     let mux_limits = MuxLimits::default();
-    let startup_flight = reliable_unproven_path_startup_flight_limit_bytes(mux_limits);
     let owner = response_target(
         0,
         UnderlayProtocol::Tcp,
@@ -1003,14 +1002,12 @@ fn mature_additional_tcp_output_keeps_fresh_product_completion_evidence() {
         16 * 1024 * 1024,
         true,
     );
-    let mut candidate = response_target(
-        1,
-        UnderlayProtocol::Tcp,
-        20.0,
-        startup_flight,
-        16 * 1024 * 1024,
-        false,
-    );
+    let mut candidate = response_target(1, UnderlayProtocol::Tcp, 20.0, 0, 16 * 1024 * 1024, false);
+    let startup_flight =
+        reliable_bulk_unproven_exploration_limit_bytes(candidate.observation.snapshot, mux_limits);
+    candidate.observation.original_data_in_flight_bytes = startup_flight;
+    candidate.observation.snapshot.bytes_in_flight = startup_flight;
+    candidate.observation.snapshot.data_level_bytes_in_flight = startup_flight;
     let native_rate_bps = 1_000_000.0;
     let product_rate_bps = 500_000_000.0;
     candidate.observation.snapshot.carrier_delivery_rate_bps = Some(native_rate_bps);
@@ -1060,7 +1057,6 @@ fn mature_additional_tcp_output_keeps_fresh_product_completion_evidence() {
 #[test]
 fn product_only_completion_fallback_remains_eligible_on_an_additional_tcp_path() {
     let mux_limits = MuxLimits::default();
-    let startup_flight = reliable_unproven_path_startup_flight_limit_bytes(mux_limits);
     let owner = response_target(
         0,
         UnderlayProtocol::Tcp,
@@ -1069,14 +1065,12 @@ fn product_only_completion_fallback_remains_eligible_on_an_additional_tcp_path()
         16 * 1024 * 1024,
         true,
     );
-    let mut candidate = response_target(
-        1,
-        UnderlayProtocol::Tcp,
-        20.0,
-        startup_flight,
-        16 * 1024 * 1024,
-        false,
-    );
+    let mut candidate = response_target(1, UnderlayProtocol::Tcp, 20.0, 0, 16 * 1024 * 1024, false);
+    let startup_flight =
+        reliable_bulk_unproven_exploration_limit_bytes(candidate.observation.snapshot, mux_limits);
+    candidate.observation.original_data_in_flight_bytes = startup_flight;
+    candidate.observation.snapshot.bytes_in_flight = startup_flight;
+    candidate.observation.snapshot.data_level_bytes_in_flight = startup_flight;
     candidate.observation.snapshot.carrier_delivery_rate_bps = None;
     candidate.observation.snapshot.delivery_rate_bps = 500_000_000.0;
     candidate.observation.snapshot.rate_scope = PathRateScope::PerFlowGoodput;
@@ -1107,7 +1101,6 @@ fn product_only_completion_fallback_remains_eligible_on_an_additional_tcp_path()
 #[test]
 fn product_raised_tcp_floor_remains_effective_for_the_contiguous_frontier() {
     let mux_limits = MuxLimits::default();
-    let startup_flight = reliable_unproven_path_startup_flight_limit_bytes(mux_limits);
     let mut owner = response_target(
         0,
         UnderlayProtocol::Tcp,
@@ -1119,14 +1112,12 @@ fn product_raised_tcp_floor_remains_effective_for_the_contiguous_frontier() {
     owner.observation.snapshot.carrier_delivery_rate_bps = Some(1_000_000.0);
     owner.observation.snapshot.delivery_rate_bps = 500_000_000.0;
     owner.observation.snapshot.product_progress_rate_bps = Some(500_000_000.0);
-    let mut candidate = response_target(
-        1,
-        UnderlayProtocol::Tcp,
-        80.0,
-        startup_flight,
-        16 * 1024 * 1024,
-        false,
-    );
+    let mut candidate = response_target(1, UnderlayProtocol::Tcp, 80.0, 0, 16 * 1024 * 1024, false);
+    let startup_flight =
+        reliable_bulk_unproven_exploration_limit_bytes(candidate.observation.snapshot, mux_limits);
+    candidate.observation.original_data_in_flight_bytes = startup_flight;
+    candidate.observation.snapshot.bytes_in_flight = startup_flight;
+    candidate.observation.snapshot.data_level_bytes_in_flight = startup_flight;
     candidate.observation.snapshot.carrier_delivery_rate_bps = Some(100_000_000.0);
     candidate.observation.snapshot.delivery_rate_bps = 100_000_000.0;
     candidate.observation.snapshot.product_progress_rate_bps = None;
@@ -1188,12 +1179,14 @@ fn blocked_frontier_owner_allows_only_bounded_cold_path_startup() {
         16 * 1024 * 1024,
         true,
     );
+    owner.observation.product_assignment_qualified = false;
     block_data_queue(&mut owner);
     let mut cold = response_target(1, UnderlayProtocol::Tcp, 333.0, 0, 16 * 1024 * 1024, false);
     cold.observation.snapshot.delivery_rate_bps = 351_000.0;
     cold.observation.snapshot.pacing_rate_bps = 351_000.0;
     cold.observation.snapshot.confidence = 0.0;
     cold.observation.snapshot.app_limited = true;
+    cold.observation.product_assignment_qualified = false;
     cold.observation.snapshot.has_durable_product_progress = false;
     cold.observation.has_bulk_rate_evidence = false;
     let lower = [CarrierPathFlightDebt {
@@ -1205,15 +1198,18 @@ fn blocked_frontier_owner_allows_only_bounded_cold_path_startup() {
     assert_eq!(
         select(&[owner.clone(), cold.clone()], &lower, 2 * 1024 * 1024),
         Some(cold.observation.key),
-        "an unmeasured path can acquire a bounded startup service flight",
+        "an unmeasured path can acquire a bounded exploration service flight",
     );
-    let startup = reliable_unproven_path_startup_flight_limit_bytes(MuxLimits::default());
-    cold.observation.original_data_in_flight_bytes = startup;
-    cold.observation.snapshot.data_level_bytes_in_flight = startup;
+    let exploration = reliable_bulk_unproven_exploration_limit_bytes(
+        cold.observation.snapshot,
+        MuxLimits::default(),
+    );
+    cold.observation.original_data_in_flight_bytes = exploration;
+    cold.observation.snapshot.data_level_bytes_in_flight = exploration;
     assert_eq!(
         select(&[owner, cold], &lower, 2 * 1024 * 1024),
         None,
-        "cold-path exploration stops at its startup service limit",
+        "cold-path exploration stops at its RFC 15.1 E_i envelope",
     );
 }
 
@@ -2615,10 +2611,12 @@ fn sole_live_response_output_is_exempt_from_the_frontier_cap() {
 fn unqualified_additional_response_output_is_bounded_by_the_floor_not_the_startup_flight() {
     let limits = MuxLimits::default();
     let floor = response_qualification_floor_bytes();
+    let mut scenario = ResponseFrontierCapScenario::new(floor);
+    let exploration =
+        reliable_bulk_unproven_exploration_limit_bytes(scenario.owner.observation.snapshot, limits);
     assert!(
-        floor + FRONTIER_CAP_QUANTUM_BYTES as u64
-            <= reliable_unproven_path_startup_flight_limit_bytes(limits),
-        "the ordinary startup flight would admit this quantum"
+        floor + FRONTIER_CAP_QUANTUM_BYTES as u64 <= exploration,
+        "the ordinary RFC 15.1 exploration envelope E_i would admit this quantum"
     );
     // Here the qualified peer owns the lower range, so the unqualified output
     // is an additional output by position as well.
@@ -2638,7 +2636,6 @@ fn unqualified_additional_response_output_is_bounded_by_the_floor_not_the_startu
         )
         .map(|target| target.observation.key)
     };
-    let mut scenario = ResponseFrontierCapScenario::new(floor);
     scenario.peer.observation.original_data_in_flight_bytes = FRONTIER_CAP_QUANTUM_BYTES as u64;
 
     assert_eq!(
@@ -2693,4 +2690,108 @@ fn response_frontier_cap_does_not_apply_to_latency_sensitive_placement() {
         BulkCandidatePosition::ContiguousFrontier,
         "latency-sensitive placement keeps the frontier position"
     );
+}
+
+#[test]
+fn first_unqualified_response_path_admits_quantum_above_legacy_512k_under_custom_limits() {
+    let limits = MuxLimits {
+        max_reliable_relay_chunk_bytes: 1024 * 1024,
+        max_payload_bytes: 1024 * 1024,
+        ..Default::default()
+    };
+
+    let mut first = response_target(0, UnderlayProtocol::Tcp, 10.0, 0, 16 * 1024 * 1024, true);
+    first.observation.product_assignment_qualified = false;
+    first.observation.snapshot.has_durable_product_progress = false;
+    let mut second = response_target(1, UnderlayProtocol::Udp, 80.0, 0, 16 * 1024 * 1024, false);
+    second.observation.product_assignment_qualified = false;
+    second.observation.snapshot.has_durable_product_progress = false;
+
+    let selection = select_response_data_path_with_payload(
+        &[first.clone(), second],
+        TrafficClass::Throughput,
+        1024 * 1024,
+        limits,
+        &[],
+        0,
+        ReliableDataAckFrontierState::Live,
+    )
+    .expect("FirstPath must admit a full quantum within P (Invariant 33), not fail at 512 KiB");
+    assert_eq!(selection.target.observation.key, first.observation.key);
+    assert_eq!(selection.position, BulkCandidatePosition::FirstPath);
+}
+
+#[test]
+fn unqualified_additional_response_path_uses_rfc_exploration_envelope_without_qualified_peer() {
+    let limits = MuxLimits::default();
+    let mut owner = response_target(
+        0,
+        UnderlayProtocol::Tcp,
+        80.0,
+        64 * 1024,
+        16 * 1024 * 1024,
+        true,
+    );
+    owner.observation.product_assignment_qualified = false;
+    let mut candidate = response_target(1, UnderlayProtocol::Tcp, 5.0, 0, 16 * 1024 * 1024, false);
+    candidate.observation.product_assignment_qualified = false;
+    candidate.observation.snapshot.has_durable_product_progress = false;
+    let exploration =
+        reliable_bulk_unproven_exploration_limit_bytes(candidate.observation.snapshot, limits);
+    assert_eq!(
+        exploration, 786_432,
+        "default RFC 15.1 E_i is 786,432 B (F + max_chunk)"
+    );
+    let lower = [CarrierPathFlightDebt {
+        key: owner.observation.key,
+        output_incarnation: owner.observation.incarnation,
+        bytes: 64 * 1024,
+    }];
+
+    // Above legacy 512 KiB, up to E_i = 786,432 B, the unqualified additional
+    // response path MUST be admitted when no qualified regular peer exists.
+    let at_512k = 512 * 1024_u64;
+    candidate.observation.original_data_in_flight_bytes = at_512k;
+    candidate.observation.snapshot.bytes_in_flight = at_512k;
+    candidate.observation.snapshot.data_level_bytes_in_flight = at_512k;
+    let admitted = select_response_data_path(
+        &[owner.clone(), candidate.clone()],
+        TrafficClass::Throughput,
+        64 * 1024,
+        limits,
+        &lower,
+        (64 * 1024) + at_512k as usize,
+    )
+    .expect("unqualified additional response path must admit bytes between 512 KiB and E_i");
+    assert_eq!(admitted.observation.key, candidate.observation.key);
+
+    // At exactly E_i - 64 KiB, one more 64 KiB quantum fits; at E_i, it stops.
+    let one_quantum_left = exploration - 64 * 1024;
+    candidate.observation.original_data_in_flight_bytes = one_quantum_left;
+    candidate.observation.snapshot.bytes_in_flight = one_quantum_left;
+    candidate.observation.snapshot.data_level_bytes_in_flight = one_quantum_left;
+    let exact_fit = select_response_data_path(
+        &[owner.clone(), candidate.clone()],
+        TrafficClass::Throughput,
+        64 * 1024,
+        limits,
+        &lower,
+        (64 * 1024) + one_quantum_left as usize,
+    )
+    .expect("final quantum fitting exactly inside E_i must be admitted");
+    assert_eq!(exact_fit.observation.key, candidate.observation.key);
+
+    candidate.observation.original_data_in_flight_bytes = exploration;
+    candidate.observation.snapshot.bytes_in_flight = exploration;
+    candidate.observation.snapshot.data_level_bytes_in_flight = exploration;
+    let capped = select_response_data_path(
+        &[owner.clone(), candidate],
+        TrafficClass::Throughput,
+        64 * 1024,
+        limits,
+        &lower,
+        (64 * 1024) + exploration as usize,
+    )
+    .expect("frontier owner remains eligible once additional path reaches E_i");
+    assert_eq!(capped.observation.key, owner.observation.key);
 }

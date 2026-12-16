@@ -8,8 +8,8 @@ use super::super::test_support::{
 };
 use crate::model::admission::{BulkCandidatePosition, bulk_original_data_assignment_authority};
 use crate::model::capacity::{
-    RELIABLE_INITIAL_WINDOW_PACKETS, reliable_bulk_product_windows,
-    reliable_path_startup_sample_limit_bytes, reliable_unproven_path_startup_flight_limit_bytes,
+    PATH_OPEN_SCORE_BYTES, RELIABLE_INITIAL_WINDOW_PACKETS, reliable_bulk_product_windows,
+    reliable_path_startup_sample_limit_bytes, reliable_relay_buffer_len,
 };
 use crate::model::path::CarrierPathKey;
 use crate::mux::MuxLimits;
@@ -306,7 +306,7 @@ fn native_original_final_precommit_rejects_stale_activation_after_real_reservati
 }
 
 #[test]
-fn native_original_final_precommit_uses_current_same_stamp_window_shape() {
+fn native_original_final_precommit_enforces_rfc_exploration_cap_independently_of_quinn_window() {
     let mut fixture = native_response_binding_fixture(1, Some(120_000_000));
     let target: ResponseDispatchTarget = fixture
         .binding
@@ -318,7 +318,12 @@ fn native_original_final_precommit_uses_current_same_stamp_window_shape() {
     let expected_stamp = target
         .native_authority_stamp
         .expect("Native response target carries its exact stamp");
-    let already_assigned = reliable_unproven_path_startup_flight_limit_bytes(MuxLimits::default());
+    let mux_limits = MuxLimits::default();
+    let rfc_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
+        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .max(PATH_OPEN_SCORE_BYTES as u64)
+        .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
+    let already_assigned = rfc_exploration;
     {
         let mut outputs = fixture
             .binding
@@ -331,6 +336,8 @@ fn native_original_final_precommit_uses_current_same_stamp_window_shape() {
     let frame = stream_data_frame_at(already_assigned, 4_096);
     let generation = fixture.binding.response_model_generation();
 
+    // Even with a large native Quinn window, an unqualified AdditionalPath
+    // commit above RFC 15.1 E_i fails closed and rolls back its reservation.
     let result = fixture
         .binding
         .try_enqueue_data_frame_for_dispatch_target_with_apply_clock(
@@ -350,13 +357,13 @@ fn native_original_final_precommit_uses_current_same_stamp_window_shape() {
                         Some(120_000_000),
                         Duration::from_millis(80),
                         Duration::from_millis(12),
-                        1_400,
+                        4 * 1024 * 1024,
                         0,
                         1_400,
                         Some(100_000_000),
                         false,
                     )
-                    .expect("refresh only Quinn window shape after reservation");
+                    .expect("refresh Quinn window shape after reservation");
                 assert_eq!(refreshed.stamp(), expected_stamp);
                 assert_eq!(
                     fixture.authority.stamp().expect("unchanged central stamp"),
@@ -386,9 +393,55 @@ fn native_original_final_precommit_uses_current_same_stamp_window_shape() {
             .binding
             .original_flight_outputs_overlapping_frame(&frame)
             .is_empty(),
-        "the stale larger Quinn window cannot authorize Product ownership",
+        "a larger Quinn native window cannot enlarge RFC 15.1 Product E_i",
     );
     assert!(try_recv_reliable_path_command(&mut fixture.receivers).is_none());
+
+    // Conversely, a same-stamp Quinn cwnd shrink does not revoke Product E_i
+    // headroom when O_i + payload fits inside E_i; native admission remains
+    // enforced by the writer below Product.
+    let within_e = rfc_exploration - 4_096;
+    {
+        let mut outputs = fixture
+            .binding
+            .outputs
+            .lock()
+            .expect("test response outputs lock");
+        outputs.original_data_in_flight_bytes = within_e;
+        outputs.entries[0].original_data_in_flight_bytes = within_e;
+    }
+    let fitting_frame = stream_data_frame_at(within_e, 4_096);
+    fixture
+        .binding
+        .try_enqueue_data_frame_for_dispatch_target_with_apply_clock(
+            &target,
+            &fitting_frame,
+            TrafficClass::Throughput,
+            generation,
+            BulkCandidatePosition::AdditionalPath,
+            Instant::now,
+            || {
+                let refreshed = fixture
+                    .authority
+                    .refresh_scheduling_shape_for_test(
+                        fixture.scope,
+                        1,
+                        7,
+                        Some(120_000_000),
+                        Duration::from_millis(80),
+                        Duration::from_millis(12),
+                        1_400,
+                        0,
+                        1_400,
+                        Some(100_000_000),
+                        false,
+                    )
+                    .expect("shrink Quinn window shape under same stamp");
+                assert_eq!(refreshed.stamp(), expected_stamp);
+            },
+        )
+        .expect("same-stamp native cwnd shrink must not revoke Product E_i");
+    assert!(try_recv_reliable_path_command(&mut fixture.receivers).is_some());
 }
 
 #[test]

@@ -170,8 +170,10 @@ const DEFERRED_WAIT: u8 = 4;
 ///   single forward in `notify_selected`, a successor notice in `Drop`)
 ///   publishes the bit and the notice, enrols the registration in its
 ///   writer's `PreparedWriterMarks`, and only then re-reads the writer
-///   boundary. Not inside a ready epoch of this instance at that instant:
-///   release. `ReliableWriterBoundary` carries the ordering argument.
+///   (`writer_is_ready_for`). Not inside a ready epoch of this instance at
+///   that instant, or its loop suspended in other work: release.
+///   `ReliableWriterBoundary` and `ReliableWriterSuspension` carry the
+///   ordering arguments.
 /// * S2, turn loss (`ReliablePathCommandReceivers::withdraw_writer_ready`,
 ///   boundary invalidation). Real non-notice work, inbound routing, a refusal
 ///   or a drain occupies the writer: every `SOLE` enrolled on it is released.
@@ -188,9 +190,12 @@ const DEFERRED_WAIT: u8 = 4;
 ///   the `SOLE` notices of OTHER registrations still queued on it: each was
 ///   nominated for that turn. The writer still reaches them in FIFO order;
 ///   the siblings no longer wait for it to.
-/// * P, suspension (`ReliableWriterSuspension`). A writer task that returns
-///   `Pending` outside a ready epoch is waiting on other work: every `SOLE`
-///   and `WATCH` enrolled on it is released.
+/// * P, suspension (`ReliableWriterSuspension`). A writer loop may keep what
+///   it answers for alone across a `Pending` only while it is parked inside
+///   its own command receive with a ready epoch published. Every other
+///   `Pending`, and the end of the loop, releases every `SOLE` and `WATCH`
+///   enrolled on it. This is enforced where the loop is polled, not by
+///   auditing each await for a preceding withdrawal.
 ///
 /// Only the Product owner removes a registration, and that membership
 /// publication notifies all remaining registrations.
@@ -777,11 +782,12 @@ impl PreparedOriginalRegistration {
     }
 
     /// S1. The bit and the notice are published; enrol, and only then read
-    /// the boundary. A writer that left its ready epoch before this read
-    /// either sees the enrolment when it reads its mark set (it ends the
-    /// epoch first) or is seen here as not ready. Either way the siblings are
-    /// told. A publisher reaches the release while it holds the Product lock,
-    /// exactly as its broadcast branch notifies under that lock.
+    /// the writer. A writer that left its ready epoch, or suspended in other
+    /// work, before this read either sees the enrolment when it reads its
+    /// mark set (it ends the epoch, or marks itself suspended, first) or is
+    /// seen here as unable to answer. Either way the siblings are told. A
+    /// publisher reaches the release while it holds the Product lock, exactly
+    /// as its broadcast branch notifies under that lock.
     fn arm_sole(&self) {
         self.commands.prepared_marks().sync(self);
         if !self

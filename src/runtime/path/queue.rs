@@ -447,6 +447,8 @@ struct ReliablePathCommandQueueMetrics {
     /// Prepared-notice responsibilities resting on this writer alone. Kept
     /// beside its boundary: the writer reads both without any Product lock.
     prepared_marks: PreparedWriterMarks,
+    /// Where the loop that owns these receivers stands (rule P).
+    writer_loop: ReliableWriterLoopState,
     /// Exact capability for this exclusive FIFO, when supplied by its adapter.
     /// Absence means unavailable, never an empty native queue observation.
     has_native_commitment: AtomicBool,
@@ -474,21 +476,66 @@ impl ReliablePathCommandQueueMetrics {
     }
 }
 
+/// What rule P of `prepared::SOLE` knows about one physical writer loop.
+#[derive(Debug, Default)]
+struct ReliableWriterLoopState {
+    // The loop's task is inside `recv_reliable_path_command`: it waits for its
+    // own commands and dequeues a notice without waiting on anything else.
+    // Written and read on that task only.
+    receiving: AtomicBool,
+    // The loop returned `Pending` outside that receive, or it ended: it is not
+    // looking at its command queue. Raced against the mark set exactly as the
+    // boundary generation is (`ReliableWriterBoundary`): the writer stores
+    // this and THEN reads the set, an armer enrols and THEN reads this. Both
+    // stores and both loads are `SeqCst`.
+    suspended: AtomicBool,
+}
+
+/// Held by `recv_reliable_path_command` for as long as its future lives, so a
+/// receive cancelled by a sibling `select!` arm stops counting at once.
+struct ReliableWriterReceiving(Arc<ReliablePathCommandQueueMetrics>);
+
+impl ReliableWriterReceiving {
+    fn enter(receivers: &ReliablePathCommandReceivers) -> Self {
+        let metrics = receivers.metrics.clone();
+        metrics.writer_loop.receiving.store(true, Ordering::Relaxed);
+        Self(metrics)
+    }
+}
+
+impl Drop for ReliableWriterReceiving {
+    fn drop(&mut self) {
+        self.0.writer_loop.receiving.store(false, Ordering::Relaxed);
+    }
+}
+
 /// Rule P of `prepared::SOLE` for one physical writer loop.
 pub(in crate::runtime) struct ReliableWriterSuspension {
     metrics: Arc<ReliablePathCommandQueueMetrics>,
 }
 
 impl ReliableWriterSuspension {
-    /// Drives one writer loop. Whenever the loop returns `Pending` while its
-    /// boundary is outside a ready epoch it is waiting on other work, and
-    /// every responsibility resting on this writer alone is re-offered.
+    /// Drives one writer loop and decides, each time it returns `Pending`,
+    /// whether the responsibilities resting on this writer alone may stay.
     ///
-    /// This relies on the writer contract: a ready epoch stays published only
-    /// while the loop waits for its own commands and input, never across
-    /// occupying work or awaited input routing. A voluntary yield outside a
-    /// ready epoch counts as a suspension too. With nothing enrolled the cost
-    /// is one atomic load per `Pending`.
+    /// They stay only when the loop is parked inside its own command receive
+    /// with a ready epoch published: a queued notice is then dequeued and
+    /// claimed without waiting on anything else. Any other `Pending` is a
+    /// wait on other work (a socket, input routing, a timer, a cooperative
+    /// yield) and re-offers every `SOLE` and `WATCH` enrolled here, whether
+    /// or not an epoch is still published. The rule therefore does not depend
+    /// on every await in a writer loop having withdrawn its epoch first: an
+    /// await that did not is treated as what it is.
+    ///
+    /// A suspension outside the receive also marks the loop suspended until
+    /// its next poll, and `writer_is_ready_for` refuses to let a new `SOLE`
+    /// rest on it meanwhile. When the loop ends or is cancelled the mark
+    /// stays set and everything enrolled is re-offered, so teardown after
+    /// the loop needs no audit either.
+    ///
+    /// Cost: parked in the receive, one load, plus one more when something is
+    /// enrolled. Suspended elsewhere, one `SeqCst` store and one load, and
+    /// one store at the next poll.
     ///
     /// The loop is passed already pinned (`std::pin::pin!` at the call site,
     /// or a box), so guarding it adds one pointer and never a second copy of
@@ -505,17 +552,86 @@ impl ReliableWriterSuspension {
         }
     }
 
-    fn release_outside_ready_epoch(&self) {
-        // The turn ended earlier on this same task; read the mark set, then
-        // the boundary (`ReliableWriterBoundary` has the ordering argument).
-        let marks = &self.metrics.prepared_marks;
-        if marks.any_enrolled() && !self.metrics.writer_boundary.is_ready() {
-            marks.release_for_absent_writer();
+    /// One stretch of a writer loop that goes on afterwards: the same rule at
+    /// every `Pending`, and no release when `future` completes. Production
+    /// loops run whole under `guard`; a test harness that drives one writer
+    /// run at a time keeps the handle and guards each run with this.
+    #[cfg(test)]
+    pub(in crate::runtime) fn guard_stretch<'a, F>(
+        &'a self,
+        mut future: F,
+    ) -> impl std::future::Future<Output = F::Output> + 'a
+    where
+        F: std::future::Future + Unpin + 'a,
+    {
+        std::future::poll_fn(move |context| {
+            self.poll_stretch(std::pin::Pin::new(&mut future), context)
+        })
+    }
+
+    fn poll_stretch<F: std::future::Future>(
+        &self,
+        future: std::pin::Pin<&mut F>,
+        context: &mut Context<'_>,
+    ) -> Poll<F::Output> {
+        self.resume();
+        let poll = future.poll(context);
+        if poll.is_pending() {
+            self.release_at_suspension();
         }
+        poll
+    }
+
+    /// The loop runs again. Marks may rest on it until its next suspension;
+    /// the flag is only ever set by this same task.
+    fn resume(&self) {
+        let suspended = &self.metrics.writer_loop.suspended;
+        if suspended.load(Ordering::Relaxed) {
+            suspended.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn release_at_suspension(&self) {
+        let state = &self.metrics.writer_loop;
+        let marks = &self.metrics.prepared_marks;
+        if state.receiving.load(Ordering::Relaxed) {
+            // Parked for its own commands. Outside a ready epoch even that
+            // wait claims nothing. The epoch ended earlier on this same task;
+            // read the mark set, then the boundary.
+            if marks.any_enrolled() && !self.metrics.writer_boundary.is_ready() {
+                marks.release_for_absent_writer();
+            }
+            return;
+        }
+        // Waiting on other work: publish that first, read the mark set second.
+        state.suspended.store(true, Ordering::SeqCst);
+        marks.release_for_absent_writer();
+    }
+
+    /// The guarded loop ended or was cancelled: nothing polls these receivers
+    /// from here on, whatever its teardown still does with them.
+    fn end(&self) {
+        self.metrics
+            .writer_loop
+            .suspended
+            .store(true, Ordering::SeqCst);
+        self.metrics.prepared_marks.release_for_absent_writer();
+    }
+}
+
+impl Drop for ReliableWriterSuspension {
+    fn drop(&mut self) {
+        self.end();
     }
 }
 
 /// A writer loop running under rule P; see `ReliableWriterSuspension::guard`.
+///
+/// The loop ends when it completes, even if its caller keeps this value
+/// alive while it waits on something else, or when this value is dropped
+/// first. The handle is the first field, so it is dropped before the loop it
+/// owns or points to: while the loop's own drop glue runs, the writer is
+/// already marked suspended and refuses to let a new `SOLE` rest on it.
 pub(in crate::runtime) struct GuardedWriterLoop<F> {
     suspension: ReliableWriterSuspension,
     future: F,
@@ -526,9 +642,11 @@ impl<F: std::future::Future + Unpin> std::future::Future for GuardedWriterLoop<F
 
     fn poll(self: std::pin::Pin<&mut Self>, context: &mut Context<'_>) -> Poll<F::Output> {
         let this = self.get_mut();
-        let poll = std::pin::Pin::new(&mut this.future).poll(context);
-        if poll.is_pending() {
-            this.suspension.release_outside_ready_epoch();
+        let poll = this
+            .suspension
+            .poll_stretch(std::pin::Pin::new(&mut this.future), context);
+        if poll.is_ready() {
+            this.suspension.end();
         }
         poll
     }
@@ -1802,12 +1920,16 @@ impl ReliablePathCommandSender {
         &self.metrics.prepared_marks
     }
 
-    /// The armer's read of S1; see `ReliableWriterBoundary`.
+    /// The armer's read of S1, taken after it enrolled its mark: the writer
+    /// is inside a ready epoch of `instance` and its loop is not suspended in
+    /// other work. See `ReliableWriterBoundary` and `ReliableWriterSuspension`
+    /// for the two races this read is one half of.
     pub(in crate::runtime::path) fn writer_is_ready_for(
         &self,
         instance: CarrierPathInstanceId,
     ) -> bool {
         self.metrics.writer_boundary.is_ready_for(instance)
+            && !self.metrics.writer_loop.suspended.load(Ordering::SeqCst)
     }
 
     /// Attach the physical QUIC connection's one native rate authority before
@@ -3000,6 +3122,9 @@ pub(in crate::runtime) async fn recv_reliable_path_command(
         PreparedWake,
     }
 
+    // Rule P of `prepared::SOLE`: from here until this future completes or is
+    // dropped, the loop is waiting for its own commands.
+    let _receiving = ReliableWriterReceiving::enter(receivers);
     loop {
         // A ready priority lane must not bypass every cooperative checkpoint.
         // The existing executor budget also preserves multiple commands/turn.

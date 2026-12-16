@@ -2143,20 +2143,24 @@ async fn open_client_udp_stream_on_connection(
                 }
                 drop(retirement_commands);
                 let registration = ordinary.0.native_source_registration();
-                let retirement = super::driven::run_ordinary_source(
-                    registration,
-                    super::client_writer::retire_submitted_client_udp_stream(
-                        ordinary,
-                        stream_id,
-                        path_instance_id,
-                        stream_runtime.codec_limits,
-                        stream_runtime.mux_limits,
-                        receivers,
-                        frames_tx,
-                        #[cfg(test)]
-                        pending_open_events.clone(),
-                    ),
-                );
+                // This drain claims through the same writer as the stream
+                // actor, so it runs under the same rule P. The native driver
+                // takes an owned actor, so the drain is boxed rather than
+                // pinned here.
+                let suspension = receivers.writer_suspension();
+                let drain = Box::pin(super::client_writer::retire_submitted_client_udp_stream(
+                    ordinary,
+                    stream_id,
+                    path_instance_id,
+                    stream_runtime.codec_limits,
+                    stream_runtime.mux_limits,
+                    receivers,
+                    frames_tx,
+                    #[cfg(test)]
+                    pending_open_events.clone(),
+                ));
+                let retirement =
+                    super::driven::run_ordinary_source(registration, suspension.guard(drain));
                 tokio::pin!(retirement);
                 tokio::select! {
                     biased;

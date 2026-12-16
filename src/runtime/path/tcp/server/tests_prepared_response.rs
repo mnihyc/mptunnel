@@ -1092,10 +1092,11 @@ async fn prepared_response_sole_notice_watch_leaves_a_writer_blocked_in_unrelate
         .unwrap();
     let command = try_recv_reliable_path_command(&mut writer.0.commands_rx)
         .expect("control work for the watcher's writer");
+    // One writer run of a loop that goes on: the handle outlives the run.
     let suspension = writer.0.commands_rx.writer_suspension();
     assert!(matches!(
         suspension
-            .guard(Box::pin(writer.0.drain_commands(command)))
+            .guard_stretch(Box::pin(writer.0.drain_commands(command)))
             .await
             .expect("run actual protected writer"),
         ServerTcpSessionDisposition::Continue
@@ -1122,8 +1123,7 @@ async fn prepared_response_sole_notice_watch_leaves_a_writer_blocked_in_unrelate
         .unwrap();
     let command = try_recv_reliable_path_command(&mut writer.0.commands_rx)
         .expect("control work for the watcher's writer");
-    let suspension = writer.0.commands_rx.writer_suspension();
-    let blocked = suspension.guard(Box::pin(writer.0.drain_commands(command)));
+    let blocked = suspension.guard_stretch(Box::pin(writer.0.drain_commands(command)));
     tokio::pin!(blocked);
     assert!(
         futures::poll!(&mut blocked).is_pending(),

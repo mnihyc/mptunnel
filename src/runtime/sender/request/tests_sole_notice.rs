@@ -7,7 +7,9 @@
 use super::*;
 use crate::model::path::RelayPathInstance;
 use crate::runtime::path::ClientPathContext;
-use crate::runtime::path::commands::{ReliablePathCommandReceivers, ReliablePathCommandSender};
+use crate::runtime::path::commands::{
+    ReliablePathCommandReceivers, ReliablePathCommandSender, recv_reliable_path_command,
+};
 use crate::runtime::path::prepared::{
     PreparedOriginalWork, notices_published_on_this_thread, sole_reoffers_on_this_thread,
 };
@@ -820,6 +822,186 @@ async fn request_sole_notice_armed_after_its_writer_lost_the_turn_is_released_at
     siblings_commit_the_quiet_source(&shared, &mut writers[1..], &instances[1..]);
 }
 
+/// Rule P does not rest on the writer having withdrawn its epoch. The
+/// nominated writer awaits other work with its ready epoch still published,
+/// an await no loop is supposed to contain. The suspension itself returns
+/// the notice to the siblings, and S1 reads the same fact: a publisher that
+/// still sees the published epoch and nominates again does not leave a mark.
+#[tokio::test]
+async fn request_sole_notice_leaves_a_writer_suspended_with_its_epoch_still_published() {
+    let (_context, shared, mut writers, instances, _guards) = last_winner_alone_is_told().await;
+    let nominee = shared.lock().prepared.registrations[0].clone();
+    let reoffers = sole_reoffers_on_this_thread();
+    let (suspended, siblings) = writers.split_at_mut(1);
+    let (sender, receivers) = &mut suspended[0];
+    assert_eq!(sender.prepared_marks().enrolled_for_test(), (1, 0));
+
+    let socket = tokio::sync::Notify::new();
+    let suspension = receivers.writer_suspension();
+    let mut unrelated = std::pin::pin!(suspension.guard(Box::pin(async {
+        // No withdrawal: the epoch stays published across this wait.
+        socket.notified().await;
+    })));
+    assert!(futures::poll!(&mut unrelated).is_pending());
+    assert!(
+        nominee.is_writer_ready(),
+        "the epoch is still published while the loop waits elsewhere"
+    );
+    assert!(!nominee.sole_notice_pending());
+    assert_eq!(sole_reoffers_on_this_thread(), reoffers + 1);
+    assert_eq!(sender.prepared_marks().enrolled_for_test(), (0, 0));
+
+    nominee.notify_sole();
+    assert!(
+        !nominee.sole_notice_pending(),
+        "a writer suspended in other work cannot answer alone"
+    );
+    assert_eq!(sole_reoffers_on_this_thread(), reoffers + 2);
+    assert_eq!(sender.prepared_marks().enrolled_for_test(), (0, 0));
+
+    // Both releases coalesced into each sibling's one outstanding notice.
+    siblings_commit_the_quiet_source(&shared, siblings, &instances[1..]);
+}
+
+/// The other half of rule P. Parked in its own command receive with a ready
+/// epoch published, a writer keeps what it answers for across `Pending`: the
+/// watch it took, and a quiet notice nominated while it is parked. Nothing
+/// is re-offered and no sibling is told.
+#[tokio::test]
+async fn request_marks_rest_on_a_writer_parked_in_its_own_receive() {
+    let (context, shared, mut writers, instances, _guards) = last_winner_alone_is_told().await;
+    let reoffers = sole_reoffers_on_this_thread();
+    let (parked, siblings) = writers.split_at_mut(1);
+    let (sender, receivers) = &mut parked[0];
+    let ran = std::cell::RefCell::new(Vec::new());
+    // Only the nominated writer is ready, so its claim is also the selection.
+    for (_, receivers) in siblings.iter_mut() {
+        receivers.withdraw_writer_ready();
+    }
+
+    // The loop every production writer runs: publish, receive, claim.
+    let suspension = receivers.writer_suspension();
+    let mut run = std::pin::pin!(suspension.guard(Box::pin(async {
+        loop {
+            receivers
+                .writer_ready_boundary(instances[0].path_instance_id)
+                .unwrap();
+            let Some(ReliablePathCommand::PreparedOriginal(notice)) =
+                recv_reliable_path_command(receivers).await
+            else {
+                panic!("a request source publishes only weak notices");
+            };
+            let outcome = run_notice(receivers, instances[0], notice);
+            ran.borrow_mut().push(outcome);
+        }
+    })));
+
+    // The nominated writer commits the quantum, takes the watch and parks.
+    assert!(futures::poll!(&mut run).is_pending());
+    assert!(
+        matches!(ran.borrow()[..], [Ran::Claimed { .. }, Ran::Parked]),
+        "{:?}",
+        ran.borrow()
+    );
+    assert_eq!(sender.prepared_marks().enrolled_for_test(), (0, 1));
+    assert_eq!(recovery_watch(&shared), (vec![0], Some(0)));
+    assert_eq!(sole_reoffers_on_this_thread(), reoffers);
+
+    // A quiet update arrives while it is parked: one notice, to the watcher.
+    let published = notices_published_on_this_thread();
+    acknowledge(
+        &shared,
+        &context,
+        SOURCE_BYTES as u64,
+        SOURCE_BYTES as u64 + 512,
+    );
+    assert_eq!(notices_published_on_this_thread(), published + 1);
+    assert_eq!(sole_notices(&shared), [0], "the nomination rests");
+    assert_eq!(sender.prepared_marks().enrolled_for_test(), (1, 1));
+    assert_eq!(sole_reoffers_on_this_thread(), reoffers);
+
+    // Its own receive returns the notice; the claim keeps the watch.
+    assert!(futures::poll!(&mut run).is_pending());
+    assert_eq!(ran.borrow().len(), 3, "{:?}", ran.borrow());
+    assert_eq!(ran.borrow()[2], Ran::Parked);
+    assert_eq!(sole_notices(&shared), [] as [usize; 0]);
+    assert_eq!(sender.prepared_marks().enrolled_for_test(), (0, 1));
+    assert_eq!(recovery_watch(&shared), (vec![0], Some(0)));
+    assert_eq!(sole_reoffers_on_this_thread(), reoffers);
+    assert_eq!(notices_published_on_this_thread(), published + 1);
+    for (_, receivers) in siblings.iter_mut() {
+        assert!(next_notice(receivers).is_none(), "nobody else is told");
+    }
+}
+
+/// Rule P at the end of a loop. The guarded loop returns with its ready epoch
+/// still published and a sole notice queued. Nothing polls that queue any
+/// more, whatever teardown follows, so the notice returns to the siblings
+/// and a later nomination cannot rest there either.
+#[tokio::test]
+async fn request_sole_notice_leaves_a_writer_whose_loop_ended() {
+    let (_context, shared, mut writers, instances, _guards) = last_winner_alone_is_told().await;
+    let nominee = shared.lock().prepared.registrations[0].clone();
+    let reoffers = sole_reoffers_on_this_thread();
+    {
+        let (sender, receivers) = &mut writers[0];
+        let suspension = receivers.writer_suspension();
+        // The loop ends without touching its queue or its epoch.
+        suspension.guard(Box::pin(async {})).await;
+        assert!(nominee.is_writer_ready(), "the epoch is still published");
+        assert_eq!(sender.prepared_marks().enrolled_for_test(), (0, 0));
+    }
+    assert!(!nominee.sole_notice_pending());
+    assert_eq!(sole_reoffers_on_this_thread(), reoffers + 1);
+
+    nominee.notify_sole();
+    assert!(
+        !nominee.sole_notice_pending(),
+        "no loop is left to answer alone"
+    );
+    assert_eq!(sole_reoffers_on_this_thread(), reoffers + 2);
+    assert_eq!(writers[0].0.prepared_marks().enrolled_for_test(), (0, 0));
+
+    // Both releases coalesced into each sibling's one outstanding notice.
+    siblings_commit_the_quiet_source(&shared, &mut writers[1..], &instances[1..]);
+}
+
+/// The same at cancellation, for the watch. The watcher's loop is parked in
+/// its own receive, where a watch may rest, and its session then drops it.
+/// Its recovery timer is no longer polled, so the watch moves to a sibling.
+#[tokio::test]
+async fn request_recovery_watch_leaves_a_writer_whose_loop_was_cancelled() {
+    let (_context, shared, mut writers, instances, _guards) = last_winner_alone_watches().await;
+    let reoffers = sole_reoffers_on_this_thread();
+    let (cancelled, siblings) = writers.split_at_mut(1);
+    {
+        let (sender, receivers) = &mut cancelled[0];
+        let suspension = receivers.writer_suspension();
+        let mut parked = std::pin::pin!(suspension.guard(Box::pin(async {
+            receivers
+                .writer_ready_boundary(instances[0].path_instance_id)
+                .unwrap();
+            recv_reliable_path_command(receivers).await
+        })));
+        assert!(futures::poll!(&mut parked).is_pending());
+        assert_eq!(sender.prepared_marks().enrolled_for_test(), (0, 1));
+        assert_eq!(sole_reoffers_on_this_thread(), reoffers);
+    }
+    assert_eq!(sole_reoffers_on_this_thread(), reoffers + 1);
+    assert_eq!(recovery_watch(&shared).0, [] as [usize; 0]);
+    assert_eq!(cancelled[0].0.prepared_marks().enrolled_for_test(), (0, 0));
+
+    assert_eq!(
+        first_sibling_takes_the_watch(&shared, siblings, &instances[1..]),
+        1
+    );
+    let served = notice_at_recovery_deadline(&mut siblings[0].1).await;
+    let ran = run_notice(&mut siblings[0].1, instances[1], served);
+    assert!(matches!(ran, Ran::Parked | Ran::RecoveryQueued), "{ran:?}");
+    assert_eq!(recovery_watch(&shared), (vec![1], Some(1)));
+    assert_eq!(sole_reoffers_on_this_thread(), reoffers + 1);
+}
+
 /// Rule S1 on real threads: one thread arms the mark while the writer's own
 /// thread ends its turn. Whatever the interleaving, the siblings are told
 /// exactly once and no mark is left on a writer outside its ready epoch.
@@ -1093,11 +1275,11 @@ async fn request_recovery_watch_stays_through_synchronous_unrelated_work() {
     let (_context, shared, mut writers, instances, _guards) = last_winner_alone_watches().await;
     let reoffers = sole_reoffers_on_this_thread();
     let published = notices_published_on_this_thread();
+    // One stretch of a loop that goes on: the handle outlives it.
+    let suspension = writers[0].1.writer_suspension();
     {
         let (sender, receivers) = &mut writers[0];
-        let idle = tokio::sync::Notify::new();
-        let suspension = receivers.writer_suspension();
-        let mut run = std::pin::pin!(suspension.guard(Box::pin(async {
+        let mut run = std::pin::pin!(suspension.guard_stretch(Box::pin(async {
             for _ in 0..4 {
                 // Other lanes' commands and inbound routing, never awaiting.
                 receivers.withdraw_writer_ready();
@@ -1106,7 +1288,7 @@ async fn request_recovery_watch_stays_through_synchronous_unrelated_work() {
             receivers
                 .writer_ready_boundary(instances[0].path_instance_id)
                 .unwrap();
-            idle.notified().await;
+            recv_reliable_path_command(receivers).await
         })));
         assert!(futures::poll!(&mut run).is_pending());
         assert_eq!(sender.prepared_marks().enrolled_for_test(), (0, 1));

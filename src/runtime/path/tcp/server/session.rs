@@ -212,8 +212,8 @@ impl ServerTcpPathSession {
             };
             tokio::pin!(native_result);
             // Rule P of the prepared sole notice: a writer loop that
-            // suspends outside a ready epoch hands back what it answered
-            // for alone.
+            // suspends anywhere but in its own command receive, or ends,
+            // hands back what it answered for alone.
             let active = std::pin::pin!(self.run_active());
             let active = suspension.guard(active);
             tokio::select! {

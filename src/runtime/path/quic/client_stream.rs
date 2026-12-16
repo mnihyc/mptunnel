@@ -20,7 +20,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 /// One QUIC stream writer under rule P of the prepared sole notice: a loop
-/// that suspends outside a ready epoch hands back what it answered for alone.
+/// that suspends anywhere but in its own command receive, or ends, hands back
+/// what it answered for alone.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_client_udp_stream(
     send: UdpPathSendStream,

@@ -40,6 +40,11 @@ pub(super) async fn drain_one_server_udp_command_while_input_deferred(
     retirement: &ServerUdpOutputRetirement,
     path_proofs: &mut PathProofTracker,
 ) -> Result<bool, RuntimeError> {
+    if let ReliablePathCommand::PreparedOriginal(work) = &command {
+        // Refused below. Hand back what it answered for alone before the
+        // writer's own turn-loss release, so one refusal re-offers once.
+        work.release_for_refusal();
+    }
     commands.withdraw_writer_ready();
     let pending_bytes = reliable_path_command_pending_bytes(&command);
     match command {
@@ -496,7 +501,9 @@ async fn flush_server_udp_frame_batch(
     deferred_input: &mut Option<Result<Frame, RuntimeError>>,
 ) -> Result<(), RuntimeError> {
     if !pending_frames.is_empty() {
-        commands.withdraw_writer_ready();
+        // As on the client: an epoch a claim already spent releases no other
+        // sole notice; one a refused claim left published ends here.
+        commands.end_writer_turn_before_own_work();
     }
     let result = flush_udp_frame_batch_with_path_proofs_interlocked(
         send,

@@ -3,7 +3,9 @@ use super::commands::ReliablePathCommand;
 #[cfg(test)]
 use super::commands::{RequestTcpCapacityProbeRequest, TcpCapacityProbeCommand};
 use super::native_commitment::NativeOperationCommitment;
-use super::prepared::{PreparedOriginalWait, PreparedOriginalWork, VersionedNotify};
+use super::prepared::{
+    PreparedOriginalWait, PreparedOriginalWork, PreparedWriterMarks, VersionedNotify,
+};
 use super::writer_boundary::{ReliableWriterBoundary, ReliableWriterReadyGuard};
 #[cfg(feature = "lab-diagnostics")]
 use crate::lab_diagnostics::{lab_diagnostic, lab_perf_record};
@@ -442,6 +444,9 @@ struct ReliablePathCommandQueueMetrics {
     pending_bytes: AtomicU64,
     writer_pending_bytes: AtomicU64,
     writer_boundary: Arc<ReliableWriterBoundary>,
+    /// Prepared-notice responsibilities resting on this writer alone. Kept
+    /// beside its boundary: the writer reads both without any Product lock.
+    prepared_marks: PreparedWriterMarks,
     /// Exact capability for this exclusive FIFO, when supplied by its adapter.
     /// Absence means unavailable, never an empty native queue observation.
     has_native_commitment: AtomicBool,
@@ -456,6 +461,77 @@ struct ReliablePathCommandQueueMetrics {
     datagram_retirements: Mutex<HashMap<DatagramFlowId, Weak<ReliablePathDatagramRetirementFence>>>,
     #[cfg(test)]
     last_accepted_open_stream: AtomicU64,
+}
+
+impl ReliablePathCommandQueueMetrics {
+    /// The published epoch ends for good: drain, failure or retirement. This
+    /// writer will not return to what it answered for alone, so queued source
+    /// and recovery watch both go back to the siblings (`prepared::SOLE`, S2
+    /// and W). End the epoch first, read the mark set second.
+    fn invalidate_writer_boundary(&self) {
+        self.writer_boundary.invalidate();
+        self.prepared_marks.release_for_absent_writer();
+    }
+}
+
+/// Rule P of `prepared::SOLE` for one physical writer loop.
+pub(in crate::runtime) struct ReliableWriterSuspension {
+    metrics: Arc<ReliablePathCommandQueueMetrics>,
+}
+
+impl ReliableWriterSuspension {
+    /// Drives one writer loop. Whenever the loop returns `Pending` while its
+    /// boundary is outside a ready epoch it is waiting on other work, and
+    /// every responsibility resting on this writer alone is re-offered.
+    ///
+    /// This relies on the writer contract: a ready epoch stays published only
+    /// while the loop waits for its own commands and input, never across
+    /// occupying work or awaited input routing. A voluntary yield outside a
+    /// ready epoch counts as a suspension too. With nothing enrolled the cost
+    /// is one atomic load per `Pending`.
+    ///
+    /// The loop is passed already pinned (`std::pin::pin!` at the call site,
+    /// or a box), so guarding it adds one pointer and never a second copy of
+    /// the loop's state. An `async fn` wrapper would store its argument and
+    /// the future it awaits side by side, and these loops are the largest
+    /// futures in the runtime.
+    pub(in crate::runtime) fn guard<F: std::future::Future + Unpin>(
+        self,
+        future: F,
+    ) -> GuardedWriterLoop<F> {
+        GuardedWriterLoop {
+            suspension: self,
+            future,
+        }
+    }
+
+    fn release_outside_ready_epoch(&self) {
+        // The turn ended earlier on this same task; read the mark set, then
+        // the boundary (`ReliableWriterBoundary` has the ordering argument).
+        let marks = &self.metrics.prepared_marks;
+        if marks.any_enrolled() && !self.metrics.writer_boundary.is_ready() {
+            marks.release_for_absent_writer();
+        }
+    }
+}
+
+/// A writer loop running under rule P; see `ReliableWriterSuspension::guard`.
+pub(in crate::runtime) struct GuardedWriterLoop<F> {
+    suspension: ReliableWriterSuspension,
+    future: F,
+}
+
+impl<F: std::future::Future + Unpin> std::future::Future for GuardedWriterLoop<F> {
+    type Output = F::Output;
+
+    fn poll(self: std::pin::Pin<&mut Self>, context: &mut Context<'_>) -> Poll<F::Output> {
+        let this = self.get_mut();
+        let poll = std::pin::Pin::new(&mut this.future).poll(context);
+        if poll.is_pending() {
+            this.suspension.release_outside_ready_epoch();
+        }
+        poll
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1211,6 +1287,10 @@ impl ReliablePathCommandReceivers {
         }
         self.metrics.lifecycle.begin_drain();
         self.withdraw_writer_ready();
+        // This writer serves no further claim. A recovery watch held by a
+        // notice still queued here goes back too; the parked ones below
+        // re-offer through their own drop.
+        self.metrics.prepared_marks.release_for_absent_writer();
         self.prepared_waits.close();
         self.deferred_prepared.clear();
         while self.prepared_waits.try_recv().is_ok() {}
@@ -1228,7 +1308,7 @@ impl ReliablePathCommandReceivers {
     /// completed. A later receiver drop cannot overwrite planned retirement
     /// with generic carrier failure.
     pub(in crate::runtime) fn finish_planned_path_retirement(&self) -> bool {
-        self.metrics.writer_boundary.invalidate();
+        self.metrics.invalidate_writer_boundary();
         self.metrics.lifecycle.finish_planned_retirement()
     }
 
@@ -1252,7 +1332,17 @@ impl ReliablePathCommandReceivers {
             receipt.instance() == instance && receipt.is_current()
         });
         if !current {
-            self.withdraw_writer_ready();
+            if self.metrics.writer_boundary.replaces_instance(instance) {
+                // A new carrier incarnation takes over this queue. The old
+                // one will not return to anything it answered for alone.
+                drop(self.writer_ready.take());
+                self.metrics.prepared_marks.release_for_absent_writer();
+            } else {
+                // A claim spent the previous epoch and its successor is
+                // published here for the next queued notice: nothing is
+                // released for that (S4).
+                self.end_writer_turn_before_own_work();
+            }
             self.writer_ready = self.metrics.writer_boundary.publish(instance);
         }
         if !self.metrics.lifecycle.is_active() {
@@ -1264,8 +1354,42 @@ impl ReliablePathCommandReceivers {
 
     /// Real work occupies the physical writer. Logical cancellation alone
     /// does not: another stream may still claim at this same idle boundary.
+    ///
+    /// S2 of `prepared::SOLE`: whatever this writer does next is not the
+    /// notices queued on it, so every sole notice enrolled here goes back to
+    /// its siblings. The epoch ends first and the mark set is read second;
+    /// with nothing enrolled that read is one atomic load.
     pub(in crate::runtime) fn withdraw_writer_ready(&mut self) {
         drop(self.writer_ready.take());
+        self.metrics.prepared_marks.release_for_turn_loss();
+    }
+
+    /// The writer turns to frames its own claims produced, or republishes
+    /// after such a claim. A claim that spent the epoch has already released
+    /// every sole notice queued here (S4 of `prepared::SOLE`). An epoch that
+    /// is still published (a refused or busy claim left it current) ends
+    /// here, and that is an ordinary turn loss.
+    pub(in crate::runtime) fn end_writer_turn_before_own_work(&mut self) {
+        let ended_published_epoch = self
+            .writer_ready
+            .take()
+            .is_some_and(|guard| guard.try_consume());
+        if ended_published_epoch {
+            self.metrics.prepared_marks.release_for_turn_loss();
+        }
+    }
+
+    /// Rule P handle for the loop that owns these receivers.
+    pub(in crate::runtime) fn writer_suspension(&self) -> ReliableWriterSuspension {
+        ReliableWriterSuspension {
+            metrics: self.metrics.clone(),
+        }
+    }
+
+    /// (`SOLE` entries, `WATCH` entries) enrolled on this writer.
+    #[cfg(test)]
+    pub(in crate::runtime) fn prepared_marks_for_test(&self) -> (usize, usize) {
+        self.metrics.prepared_marks.enrolled_for_test()
     }
 
     fn take_queued_command(&self, command: QueuedReliablePathCommand) -> ReliablePathCommand {
@@ -1375,6 +1499,9 @@ impl ReliablePathCommandReceivers {
         work: PreparedOriginalWork,
         still_refused: impl FnOnce() -> Result<bool, E>,
     ) -> Result<Option<PreparedOriginalWork>, E> {
+        // The refused notice hands back what it answered for alone before
+        // the writer's own turn-loss release, so one refusal re-offers once.
+        work.release_for_refusal();
         // Withdraw before arming: our own boundary change must not
         // immediately wake this unchanged weak source notice.
         self.withdraw_writer_ready();
@@ -1483,7 +1610,7 @@ impl ReliablePathRepairReceiver {
 impl Drop for ReliablePathCommandReceivers {
     fn drop(&mut self) {
         self.metrics.lifecycle.finish_failed();
-        self.metrics.writer_boundary.invalidate();
+        self.metrics.invalidate_writer_boundary();
         // Retired sender handles must not retain the old native stream through
         // this capability. Readiness is invalidated before removing the binding.
         self.metrics
@@ -1670,6 +1797,19 @@ impl ReliablePathCommandSender {
         self.metrics.writer_boundary.clone()
     }
 
+    /// Prepared-notice responsibilities resting on this sender's writer.
+    pub(in crate::runtime) fn prepared_marks(&self) -> &PreparedWriterMarks {
+        &self.metrics.prepared_marks
+    }
+
+    /// The armer's read of S1; see `ReliableWriterBoundary`.
+    pub(in crate::runtime::path) fn writer_is_ready_for(
+        &self,
+        instance: CarrierPathInstanceId,
+    ) -> bool {
+        self.metrics.writer_boundary.is_ready_for(instance)
+    }
+
     /// Attach the physical QUIC connection's one native rate authority before
     /// this sender is cloned into Product scheduling state.
     pub(in crate::runtime) fn with_native_rate_authority(
@@ -1691,7 +1831,7 @@ impl ReliablePathCommandSender {
     /// preventing ordered control needed to settle work already admitted.
     pub(in crate::runtime) fn begin_path_drain(&self) {
         self.metrics.lifecycle.begin_drain();
-        self.metrics.writer_boundary.invalidate();
+        self.metrics.invalidate_writer_boundary();
         self.metrics.capacity_released.notify_waiters();
     }
 
@@ -1706,7 +1846,7 @@ impl ReliablePathCommandSender {
     /// retained to exchange ordered retirement frames.
     pub(in crate::runtime) fn terminate_failed_path(&self) {
         self.metrics.lifecycle.finish_failed();
-        self.metrics.writer_boundary.invalidate();
+        self.metrics.invalidate_writer_boundary();
         self.metrics.capacity_released.notify_waiters();
     }
 

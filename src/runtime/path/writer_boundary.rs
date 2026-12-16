@@ -9,6 +9,15 @@ use tokio::sync::Notify;
 
 /// One ordered writer owns publication. Cloned command senders share only an
 /// observation handle; they cannot manufacture a ready guard.
+///
+/// A prepared-notice mark (`prepared::SOLE`) may rest on this writer only
+/// while it is inside a ready epoch. Two parties race over that: the party
+/// arming a mark enrols it in the writer's mark set and THEN reads this
+/// boundary (`is_ready_for`); the writer ends its epoch (`try_consume`,
+/// `invalidate`) and THEN reads the mark set. Each side stores to one atomic
+/// and loads the other, so at least one of them must see the other's store.
+/// That holds only under one total order: these two stores and two loads are
+/// `SeqCst`. Everything else here keeps its weaker ordering.
 #[derive(Debug, Default)]
 pub(in crate::runtime) struct ReliableWriterBoundary {
     // Even generations are occupied; odd generations name one ready epoch.
@@ -81,6 +90,32 @@ impl ReliableWriterBoundary {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// The armer's half of the race described on this type: called only after
+    /// the mark was enrolled. `SeqCst` loads.
+    pub(in crate::runtime::path) fn is_ready_for(&self, instance: CarrierPathInstanceId) -> bool {
+        let generation = self.generation.load(Ordering::SeqCst);
+        generation & 1 != 0
+            && self.instance.load(Ordering::Acquire) == instance.as_u64()
+            && self.generation.load(Ordering::SeqCst) == generation
+    }
+
+    /// Whether an epoch was ever published here for another carrier instance:
+    /// publishing for `instance` then means a new incarnation took over this
+    /// writer's queue, and the previous one will not return.
+    pub(in crate::runtime::path) fn replaces_instance(
+        &self,
+        instance: CarrierPathInstanceId,
+    ) -> bool {
+        self.generation.load(Ordering::Acquire) != 0
+            && self.instance.load(Ordering::Acquire) != instance.as_u64()
+    }
+
+    /// Whether any ready epoch is published. The writer's own question when
+    /// it suspends; `SeqCst` for the same reason as `is_ready_for`.
+    pub(in crate::runtime::path) fn is_ready(&self) -> bool {
+        self.generation.load(Ordering::SeqCst) & 1 != 0
+    }
+
     pub(in crate::runtime) fn change_notify(&self) -> Arc<Notify> {
         self.changed.clone()
     }
@@ -89,10 +124,12 @@ impl ReliableWriterBoundary {
         self.occupied.clone()
     }
 
+    /// Ends a published epoch for good. `SeqCst`: one of the two stores of the
+    /// race described on this type. The caller reads the mark set afterwards.
     pub(in crate::runtime::path) fn invalidate(&self) {
         if self
             .generation
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .fetch_update(Ordering::SeqCst, Ordering::Acquire, |current| {
                 (current & 1 != 0).then(|| current + 1)
             })
             .is_ok()
@@ -131,6 +168,7 @@ impl ReliableWriterReadyGuard {
 
     /// Only the actual writer consumes its epoch, immediately before the
     /// synchronous claim transaction. This grants no Product/Native authority.
+    /// `SeqCst`: this store ends the ready turn; see `ReliableWriterBoundary`.
     pub(in crate::runtime) fn try_consume(&self) -> bool {
         let consumed = self
             .receipt
@@ -139,7 +177,7 @@ impl ReliableWriterReadyGuard {
             .compare_exchange(
                 self.receipt.generation,
                 self.receipt.generation + 1,
-                Ordering::AcqRel,
+                Ordering::SeqCst,
                 Ordering::Acquire,
             )
             .is_ok();

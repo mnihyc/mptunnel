@@ -538,7 +538,10 @@ async fn commit_client_tcp_command_frame_transaction(
     if frames.is_empty() {
         return ensure_client_tcp_transaction_closed(frames, *writer_pending_bytes);
     }
-    commands.withdraw_writer_ready();
+    // Ordinary commands withdrew before producing these frames. A claimed
+    // frame arrives with its epoch already spent by the claim, which does not
+    // release the sole notices of other streams queued on this writer.
+    commands.end_writer_turn_before_own_work();
     commit_client_tcp_frame_transaction_interlocked(
         connection,
         frames,

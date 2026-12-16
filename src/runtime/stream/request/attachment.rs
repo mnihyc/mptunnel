@@ -307,6 +307,17 @@ impl OpenedRemoteStream {
         }
     }
 
+    /// Streams opened on one carrier share its instance, as
+    /// `from_opened_carrier` gives them; `pending` draws a fresh one.
+    #[cfg(test)]
+    pub(in crate::runtime) fn on_carrier_for_test(
+        mut self,
+        path_instance_id: CarrierPathInstanceId,
+    ) -> Self {
+        self.path_instance_id = path_instance_id;
+        self
+    }
+
     pub(in crate::runtime) fn terminal_scope(
         &self,
     ) -> Option<crate::runtime::path::ClientStreamTerminalScope> {

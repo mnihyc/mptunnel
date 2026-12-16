@@ -434,8 +434,11 @@ fn other_active_request_recovery_watcher(
     if watcher == instance {
         return false;
     }
+    // A recorded watcher that gave the watch up (its writer suspended in
+    // other work, or refused) is not active: this claimant must retake it.
     state.prepared.registrations.iter().any(|reg| {
         reg.request_instance() == Some(watcher)
+            && reg.holds_recovery_watch()
             && reg.is_deferred_waiting()
             && reg.is_writer_ready()
     })
@@ -766,11 +769,25 @@ fn commit_current_original(
             if data_bytes > 0 || credit_exhausted || had_no_inflight_before {
                 state.prepared.work_changed.notify_waiters();
             }
-            let requeue_needed = data_bytes > 0
-                || !state.last_send_ack.gaps().is_empty()
-                || credit_exhausted
-                || lane != TrafficClass::Throughput
-                || !other_active_request_recovery_watcher(state, instance);
+            let quiet = data_bytes == 0
+                && state.last_send_ack.gaps().is_empty()
+                && !credit_exhausted
+                && lane == TrafficClass::Throughput;
+            let watched = quiet && other_active_request_recovery_watcher(state, instance);
+            if quiet && !watched {
+                // Nobody watches this quiet stream: the committer's requeued
+                // notice is the only party that will take the recovery watch,
+                // and the write it sits behind may suspend. Mark it now.
+                if let Some(committer) = state
+                    .prepared
+                    .registrations
+                    .iter()
+                    .find(|registration| registration.request_instance() == Some(instance))
+                {
+                    committer.take_recovery_watch(&state.prepared.registrations, true);
+                }
+            }
+            let requeue_needed = !quiet || !watched;
             Some(PreparedOriginalClaim::Claimed {
                 frame: frame.clone(),
                 source_backlogged: data_bytes > 0,
@@ -841,6 +858,8 @@ pub(in crate::runtime) fn claim_prepared_request_data(
         && state.sender_queue.front().is_none()
         && state.send_stream.reinjection_bytes() == 0
     {
+        // Nothing queued and nothing retained: nothing to answer for.
+        registration.discharge_idle_source();
         return PreparedOriginalClaim::Empty;
     }
     let quiet_steady_state = frame.is_none()
@@ -852,6 +871,8 @@ pub(in crate::runtime) fn claim_prepared_request_data(
         && state.prepared.last_original_winner.is_some()
         && other_active_request_recovery_watcher(&state, instance)
     {
+        // Nothing is queued and an active watcher answers for the rest.
+        registration.discharge_sole_notice();
         return PreparedOriginalClaim::Empty;
     }
     // Original preparation may publish proofs before Native sampling, but its
@@ -965,6 +986,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
         && state.prepared.last_original_winner.is_some()
         && other_active_request_recovery_watcher(&state, instance)
     {
+        registration.discharge_sole_notice();
         return PreparedOriginalClaim::Empty;
     }
     let recovery = current_recovery(&mut state, context, lane, &inputs);
@@ -973,6 +995,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
     {
         if quiet_steady_state && state.prepared.last_original_winner.is_some() {
             state.prepared.recovery_watcher = Some(instance);
+            registration.take_recovery_watch(&state.prepared.registrations, true);
         }
         // Arm before releasing Product. Keep the original deadline and
         // invoking Native failure independent of the assignment owner.
@@ -1119,13 +1142,16 @@ pub(in crate::runtime) fn claim_prepared_request_data(
     let Some(frame) = frame else {
         return if state.sender_queue.front().is_none() && state.send_stream.reinjection_bytes() == 0
         {
+            registration.discharge_idle_source();
             PreparedOriginalClaim::Empty
         } else {
             if quiet_steady_state && state.prepared.last_original_winner.is_some() {
                 if other_active_request_recovery_watcher(&state, instance) {
+                    registration.discharge_sole_notice();
                     return PreparedOriginalClaim::Empty;
                 }
                 state.prepared.recovery_watcher = Some(instance);
+                registration.take_recovery_watch(&state.prepared.registrations, true);
             }
             let tcp_service_scope = if quiet_steady_state {
                 RequestTcpServiceWakeScope::None

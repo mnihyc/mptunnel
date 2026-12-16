@@ -313,7 +313,9 @@ pub(in crate::runtime) fn publish_prepared_request_work(
         {
             // Quiet steady-state ACK/MAX_DATA update with no fresh data and no
             // ACK gap: wake only the active recovery watcher (or a single ready
-            // candidate) instead of waking all N idle client writers.
+            // candidate) instead of waking all N idle client writers. That one
+            // notice answers alone for the update, so it is a sole notice: its
+            // claim takes the recovery watch, or the siblings are told.
             prepared.work_changed.notify_waiters();
             let single = prepared
                 .recovery_watcher
@@ -337,7 +339,7 @@ pub(in crate::runtime) fn publish_prepared_request_work(
                 })
                 .cloned();
             if let Some(registration) = single {
-                registration.notify();
+                registration.notify_sole();
             } else {
                 for registration in &prepared.registrations {
                     registration.notify();

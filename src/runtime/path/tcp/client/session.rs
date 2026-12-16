@@ -357,15 +357,19 @@ async fn run_client_tcp_path_session_inner(
         }
     };
     let heartbeat_failure = wait_for_published_heartbeat_failure(published_heartbeat);
+    // Rule P of the prepared sole notice: a writer loop that suspends outside
+    // a ready epoch hands back what it answered for alone.
+    let suspension = commands.writer_suspension();
     let (terminal_reason, lifecycle_failed, heartbeat_failure) = {
-        let active = run_client_tcp_path_session_active(
+        let active = std::pin::pin!(run_client_tcp_path_session_active(
             &runtime,
             &mut commands,
             &mut actor_terminal,
             &mut carrier_readiness,
             &mut state,
             &mut pending_frames,
-        );
+        ));
+        let active = suspension.guard(active);
         let bounded_active = run_client_tcp_path_session_until_lifecycle_boundary(
             active,
             carrier_failure,

@@ -443,7 +443,8 @@ async fn flush_client_udp_frame_batch(
     if !pending_frames.is_empty() {
         // A refused metadata claim may leave the idle epoch current. The
         // already-claimed batch must withdraw it before entering native I/O.
-        commands.withdraw_writer_ready();
+        // An epoch a claim already spent releases no other sole notice.
+        commands.end_writer_turn_before_own_work();
     }
     let result = if carrier_input_open {
         flush_udp_frame_batch_with_path_proofs_interlocked(

@@ -50,6 +50,37 @@ impl SharedRequestProduct {
         }
     }
 
+    /// A live Product with one idle remote and nothing queued, a context for
+    /// it, and what keeps that remote attached. For tests outside this module
+    /// that need a real Product to hold or to claim from.
+    #[cfg(test)]
+    pub(in crate::runtime) fn idle_for_test(
+        stream_id: crate::protocol::StreamId,
+    ) -> (Self, crate::runtime::path::ClientPathContext, impl Sized) {
+        use crate::runtime::sender::request::test_support::{
+            client_test_context, opened_test_relay_stream,
+        };
+        let (commands, receivers) =
+            crate::runtime::path::commands::reliable_path_command_channels(8);
+        let opened = opened_test_relay_stream(stream_id, 0, commands);
+        let (remotes, input) = crate::runtime::stream::ReliableRelayRemoteSet::new(opened, 8);
+        let product = Self::new(RequestProductState {
+            sender_queue: Default::default(),
+            sender: crate::runtime::sender::request::RequestSenderService::new(stream_id),
+            send_stream: crate::mux::stream::ReliableSendStream::new(
+                stream_id,
+                crate::mux::MuxLimits::default(),
+            ),
+            last_send_ack: Default::default(),
+            remotes,
+            prepared: crate::runtime::sender::request::RequestPreparedSource::new(
+                crate::scheduler::TrafficClass::Throughput,
+                65_536,
+            ),
+        });
+        (product, client_test_context(), (receivers, input))
+    }
+
     pub(in crate::runtime) fn new(state: RequestProductState) -> Self {
         Self {
             inner: Arc::new(SharedRequestProductInner {

@@ -2268,6 +2268,156 @@ async fn client_quic_idle_writer_routes_both_requalification_frames() {
     assert!(!fixture._client_connection.is_closed());
 }
 
+/// Rule S2 of the sole notice at a real request-direction writer. The
+/// producer still owns the Product, so the real client QUIC writer's claim
+/// can only wait for it and the notice keeps answering alone. Unrelated
+/// control work then takes that writer's turn: serving it is itself the wake
+/// for the sibling registration, with no Product lock and no later event.
+#[tokio::test]
+async fn client_quic_sole_notice_of_a_preempted_writer_reaches_its_sibling() {
+    use crate::model::path::{RelayPathInstance, RelayPathKey};
+    use crate::runtime::path::commands::try_recv_reliable_path_command;
+    use crate::runtime::path::prepared::{PreparedOriginalPeers, PreparedOriginalRegistration};
+    use crate::runtime::sender::SharedRequestProduct;
+
+    let stream_id = StreamId(411);
+    let mut fixture = ServerUdpTerminalWriterFixture::open(stream_id).await;
+    let client_send = fixture.client_send.take().expect("client QUIC sender");
+    let client_recv = fixture.client_recv.take().expect("client QUIC receiver");
+    let _server_send = fixture.server_send.take().expect("server QUIC sender");
+    let mut server_recv = fixture.server_recv.take().expect("server QUIC receiver");
+    let (commands_tx, commands_rx) = reliable_path_command_channels(8);
+    let (frames_tx, _frames_rx) = mpsc::channel(8);
+    let state = ClientPathState::new(ClientPathHealth::new(
+        Vec::new(),
+        vec![ClientPathHealthRecord::default()],
+    ));
+    let codec_limits = fixture.context.codec_limits;
+    let path_instance_id = next_carrier_path_instance_id();
+    let actor = tokio::spawn(run_client_udp_stream(
+        client_send,
+        client_recv,
+        stream_id,
+        0,
+        PathId(0),
+        path_instance_id,
+        codec_limits,
+        fixture.context.mux_limits,
+        8,
+        state,
+        commands_rx,
+        frames_tx,
+        None,
+    ));
+    assert_eq!(
+        udp_path_read_frame(&mut server_recv, codec_limits)
+            .await
+            .expect("read client opener"),
+        Frame::Ping { nonce: 1 },
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !commands_tx.writer_is_ready_for(path_instance_id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the real writer publishes its idle epoch");
+
+    // Two registrations of one request source: the real writer's, and a
+    // sibling's on its own command queue.
+    let (product, context, _attached) = SharedRequestProduct::idle_for_test(stream_id);
+    let peers = Arc::<PreparedOriginalPeers>::default();
+    let instance = |index, path_instance_id| RelayPathInstance {
+        key: RelayPathKey {
+            underlay: UnderlayProtocol::Udp,
+            index,
+        },
+        path_instance_id,
+        attachment_id: 1,
+    };
+    let nominee = PreparedOriginalRegistration::new(
+        product.downgrade(),
+        context.clone(),
+        stream_id,
+        instance(0, path_instance_id),
+        commands_tx.clone(),
+        TrafficClass::Throughput,
+        &peers,
+    );
+    let (sibling_tx, mut sibling_rx) = reliable_path_command_channels(8);
+    let _sibling = PreparedOriginalRegistration::new(
+        product.downgrade(),
+        context,
+        stream_id,
+        instance(1, next_carrier_path_instance_id()),
+        sibling_tx,
+        TrafficClass::Throughput,
+        &peers,
+    );
+
+    // The producer owns the Product from its publication on. The real writer
+    // runs the notice: its claim waits for the Product, the turn is not
+    // spent, and the notice still answers alone.
+    let producer = product.lock();
+    nominee.notify_sole();
+    assert!(
+        nominee.sole_notice_pending(),
+        "the idle writer is told alone"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !nominee.is_deferred_waiting() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the real writer runs the notice against the busy Product");
+    assert!(nominee.sole_notice_pending());
+    assert_eq!(nominee.reoffers_for_test(), 0);
+    assert!(try_recv_reliable_path_command(&mut sibling_rx).is_none());
+
+    // Unrelated control work takes the real writer's turn.
+    let ack = Frame::StreamAck {
+        stream_id,
+        scope_start: None,
+        ranges: Vec::new(),
+    };
+    commands_tx
+        .try_enqueue_admitted_frame(ack.clone(), TrafficClass::Control)
+        .expect("queue control work on the real writer");
+    assert_eq!(
+        udp_path_read_frame(&mut server_recv, codec_limits)
+            .await
+            .expect("the real writer serves the control frame"),
+        ack,
+    );
+    assert!(!nominee.sole_notice_pending());
+    assert_eq!(nominee.reoffers_for_test(), 1);
+    assert!(matches!(
+        try_recv_reliable_path_command(&mut sibling_rx),
+        Some(ReliablePathCommand::PreparedOriginal(_))
+    ));
+    assert!(
+        try_recv_reliable_path_command(&mut sibling_rx).is_none(),
+        "exactly one notice for the sibling"
+    );
+    drop(producer);
+
+    commands_tx
+        .send_stream_ordered_close(stream_id, TrafficClass::Throughput)
+        .await
+        .expect("close retained client writer");
+    tokio::time::timeout(Duration::from_secs(5), actor)
+        .await
+        .expect("client actor close timeout")
+        .expect("client actor join");
+    assert_eq!(
+        nominee.reoffers_for_test(),
+        1,
+        "a release is never repeated"
+    );
+    assert!(try_recv_reliable_path_command(&mut sibling_rx).is_none());
+}
+
 #[tokio::test]
 async fn client_quic_clean_eof_reports_attachment_failure_then_allows_detach() {
     let stream_id = StreamId(407);

@@ -920,3 +920,569 @@ async fn sole_notice_is_forwarded_once_to_the_selected_output_then_reoffered() {
         assert!(exercised >= 1);
     }
 }
+
+/// What a writer does with one notice it dequeued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ran {
+    /// Committed `len` Original bytes at `offset` and requeued behind the write.
+    Claimed {
+        offset: u64,
+        len: usize,
+    },
+    RecoveryQueued,
+    /// Deferred on the wait its claim returned.
+    Parked,
+    Empty,
+}
+
+fn next_notice(
+    rx: &mut ReliablePathCommandReceivers,
+) -> Option<crate::runtime::path::prepared::PreparedOriginalWork> {
+    use crate::runtime::path::commands::{ReliablePathCommand, try_recv_reliable_path_command};
+    match try_recv_reliable_path_command(rx)? {
+        ReliablePathCommand::PreparedOriginal(work) => Some(work),
+        _ => panic!("a response source publishes only weak notices"),
+    }
+}
+
+fn run_notice(
+    rx: &mut ReliablePathCommandReceivers,
+    id: ResponseAcquisitionOutputId,
+    notice: crate::runtime::path::prepared::PreparedOriginalWork,
+) -> Ran {
+    let ready = rx.writer_ready_boundary(id.path_instance_id).unwrap();
+    match notice.try_claim(ready) {
+        PreparedOriginalClaim::Claimed { frame, .. } => {
+            notice.requeue();
+            let Frame::StreamData {
+                offset, payload, ..
+            } = frame
+            else {
+                panic!("an Original claim yields stream data");
+            };
+            Ran::Claimed {
+                offset,
+                len: payload.len(),
+            }
+        }
+        PreparedOriginalClaim::RecoveryQueued => {
+            notice.requeue();
+            Ran::RecoveryQueued
+        }
+        PreparedOriginalClaim::Busy(wait) | PreparedOriginalClaim::Blocked(wait) => {
+            rx.defer_prepared_work(notice, wait);
+            Ran::Parked
+        }
+        PreparedOriginalClaim::Empty => Ran::Empty,
+        PreparedOriginalClaim::CarrierFailed(error) => panic!("fixture carrier failed: {error}"),
+    }
+}
+
+/// Runs every notice queued on this writer, including a requeued successor.
+fn run_queued(rx: &mut ReliablePathCommandReceivers, id: ResponseAcquisitionOutputId) -> Vec<Ran> {
+    let mut ran = Vec::new();
+    while let Some(notice) = next_notice(rx) {
+        ran.push(run_notice(rx, id, notice));
+        assert!(ran.len() <= 8, "a notice must not keep requeueing itself");
+    }
+    ran
+}
+
+struct SoleNoticeFixture {
+    f: Fixture,
+    regs: Vec<Arc<PreparedOriginalRegistration>>,
+    ids: Vec<ResponseAcquisitionOutputId>,
+    rx: Vec<ReliablePathCommandReceivers>,
+}
+
+impl SoleNoticeFixture {
+    /// `count` ready TCP outputs of one response stream, nothing queued.
+    fn ready(count: usize) -> Self {
+        let mut f = fixture(count, false, 0, TrafficClass::Throughput, false);
+        let regs: Vec<_> = (0..count)
+            .map(|index| registration(&f.owner, index))
+            .collect();
+        let ids: Vec<_> = regs
+            .iter()
+            .map(|reg| reg.response_instance().unwrap())
+            .collect();
+        let mut rx: Vec<_> = f
+            .receivers
+            .iter_mut()
+            .map(|receiver| receiver.take().unwrap())
+            .collect();
+        for (id, rx) in ids.iter().zip(&mut rx) {
+            rx.writer_ready_boundary(id.path_instance_id).unwrap();
+        }
+        Self { f, regs, ids, rx }
+    }
+
+    /// One small write. With `last_winner` the publisher is told who won the
+    /// previous quantum, as after a real commit.
+    fn write(&self, fill: u8, last_winner: Option<usize>) {
+        let mut state = self.f.owner.lock();
+        if let Some(winner) = last_winner {
+            state.prepared.last_original_winner = Some(self.ids[winner]);
+        }
+        state
+            .sender
+            .enqueue_data_for_lane(Bytes::from(vec![fill; 1024]), TrafficClass::Throughput);
+        publish_prepared_response_work(
+            &mut state,
+            &self.f.owner,
+            TrafficClass::Throughput,
+            4096,
+            true,
+        );
+    }
+
+    fn acknowledge(&self, start: u64, end: u64) {
+        let ranges = [OffsetRange { start, end }];
+        let mut state = self.f.owner.lock();
+        state.send_stream.apply_ack(&ranges).unwrap();
+        self.f
+            .owner
+            .binding()
+            .release_normalized_acked_ranges(&ranges);
+        publish_prepared_response_work(
+            &mut state,
+            &self.f.owner,
+            TrafficClass::Throughput,
+            4096,
+            true,
+        );
+    }
+
+    fn sole(&self) -> Vec<usize> {
+        (0..self.regs.len())
+            .filter(|index| self.regs[*index].sole_notice_pending())
+            .collect()
+    }
+
+    /// Indices that answer for the recovery watch, and the recorded watcher.
+    fn watch(&self) -> (Vec<usize>, Option<usize>) {
+        let holders = (0..self.regs.len())
+            .filter(|index| self.regs[*index].holds_recovery_watch())
+            .collect();
+        let recorded = self.f.owner.lock().prepared.recovery_watcher;
+        (
+            holders,
+            recorded.and_then(|watcher| self.ids.iter().position(|id| *id == watcher)),
+        )
+    }
+
+    fn run(&mut self, index: usize) -> Vec<Ran> {
+        run_queued(&mut self.rx[index], self.ids[index])
+    }
+
+    fn queued_bytes(&self) -> usize {
+        self.f.owner.lock().sender.data_bytes()
+    }
+
+    fn committed(&self) -> u64 {
+        self.f.owner.lock().send_stream.next_offset()
+    }
+
+    /// A write published while every output is ready, with `nominee` as the
+    /// last winner, driven until one writer committed it and parked on the
+    /// recovery deadline. Returns that writer.
+    fn commit_one_write(&mut self, fill: u8, nominee: usize) -> usize {
+        let before = self.committed();
+        self.write(fill, Some(nominee));
+        let mut winner = None;
+        for _ in 0..3 {
+            for index in 0..self.rx.len() {
+                for ran in self.run(index) {
+                    if matches!(ran, Ran::Claimed { .. }) {
+                        assert!(winner.replace(index).is_none(), "one writer commits");
+                    }
+                }
+            }
+        }
+        assert_eq!(self.queued_bytes(), 0);
+        assert_eq!(self.committed(), before + 1024);
+        winner.expect("the write was committed")
+    }
+}
+
+/// Test 3 of the sole-notice contract. One publication under writers that
+/// keep losing and regaining their turn: the nominee forwards once, then the
+/// responsible writer goes busy and ready again K times, and so do its
+/// siblings. The publication costs its own notice, the forward and one notice
+/// per sibling, never more; the release happens once; the releasing writer is
+/// not told about its own release; and the system settles.
+#[tokio::test]
+async fn sole_notice_forwarding_stays_bounded_while_the_responsible_writer_toggles() {
+    use crate::runtime::path::prepared::{
+        notices_published_on_this_thread, sole_reoffers_on_this_thread,
+    };
+    const WRITERS: usize = 3;
+    const TOGGLES: usize = 8;
+    let mut s = SoleNoticeFixture::ready(WRITERS);
+    // The scheduler's stable choice among ready outputs.
+    let chosen = s.commit_one_write(0x11, 0);
+    s.acknowledge(0, 1024);
+    for index in 0..WRITERS {
+        for ran in s.run(index) {
+            assert_eq!(ran, Ran::Empty);
+        }
+    }
+    let nominee = (chosen + 1) % WRITERS;
+    let mut offset = 1024;
+
+    for round in 0..4u8 {
+        let published = notices_published_on_this_thread();
+        let reoffers = sole_reoffers_on_this_thread();
+        let released: Vec<_> = s.regs.iter().map(|reg| reg.reoffers_for_test()).collect();
+        s.write(0x20 + round, Some(nominee));
+        assert_eq!(s.sole(), [nominee], "round {round}");
+
+        // The nominee is not the scheduler's choice: one forward.
+        assert_eq!(s.run(nominee), [Ran::Parked], "round {round}");
+        assert_eq!(s.sole(), [chosen], "round {round}: forwarded once");
+        assert_eq!(notices_published_on_this_thread(), published + 2);
+
+        // Ready -> busy -> ready, on the responsible writer and its siblings.
+        for toggle in 0..TOGGLES {
+            for index in (0..WRITERS).rev() {
+                s.rx[index].withdraw_writer_ready();
+                s.rx[index]
+                    .writer_ready_boundary(s.ids[index].path_instance_id)
+                    .unwrap();
+            }
+            assert_eq!(s.sole(), [] as [usize; 0], "round {round} toggle {toggle}");
+            assert_eq!(
+                sole_reoffers_on_this_thread(),
+                reoffers + 1,
+                "round {round} toggle {toggle}: a release is never repeated"
+            );
+            assert_eq!(
+                notices_published_on_this_thread(),
+                published + 1 + 1 + (WRITERS - 1),
+                "round {round} toggle {toggle}"
+            );
+        }
+        for (index, reg) in s.regs.iter().enumerate() {
+            assert_eq!(
+                reg.reoffers_for_test() - released[index],
+                usize::from(index == chosen),
+                "round {round}: only the responsible writer released"
+            );
+        }
+
+        // No notice to self: the responsible writer holds its one forwarded
+        // notice and nothing else. It commits the source; its siblings each
+        // run the one notice they were told and find nothing queued.
+        let ran = s.run(chosen);
+        assert!(
+            matches!(
+                ran[..],
+                [Ran::Claimed { offset: at, len: 1024 }, Ran::Parked] if at == offset
+            ),
+            "round {round}: {ran:?}"
+        );
+        for index in (0..WRITERS).filter(|index| *index != chosen) {
+            assert_eq!(s.run(index), [Ran::Empty], "round {round} writer {index}");
+        }
+        assert_eq!(s.queued_bytes(), 0);
+        assert_eq!(s.committed(), offset + 1024);
+        assert_eq!(s.watch(), (vec![chosen], Some(chosen)));
+        assert_eq!(
+            notices_published_on_this_thread(),
+            published + 1 + 1 + (WRITERS - 1),
+            "round {round}: one publication, one forward, one notice per sibling"
+        );
+
+        // Quiescence: nothing queued, nobody spinning, however often the
+        // writers lose and regain their turns.
+        for _ in 0..TOGGLES {
+            for index in 0..WRITERS {
+                s.rx[index].withdraw_writer_ready();
+                s.rx[index]
+                    .writer_ready_boundary(s.ids[index].path_instance_id)
+                    .unwrap();
+                assert!(next_notice(&mut s.rx[index]).is_none(), "round {round}");
+            }
+        }
+        assert_eq!(sole_reoffers_on_this_thread(), reoffers + 1);
+        assert_eq!(
+            notices_published_on_this_thread(),
+            published + 1 + 1 + (WRITERS - 1)
+        );
+
+        s.acknowledge(offset, offset + 1024);
+        offset += 1024;
+        for index in 0..WRITERS {
+            for ran in s.run(index) {
+                assert_eq!(ran, Ran::Empty, "round {round}");
+            }
+            assert!(!s.regs[index].sole_notice_pending());
+        }
+        assert_eq!(s.watch().0, [] as [usize; 0]);
+    }
+}
+
+/// The single quiet-recovery notice of a response stream carries the same
+/// responsibility: refused by its writer, it hands the update and the
+/// recovery watch to the siblings with one re-offer.
+#[tokio::test]
+async fn sole_notice_for_quiet_recovery_refused_by_its_writer_hands_the_watch_to_a_sibling() {
+    use crate::runtime::path::prepared::{
+        notices_published_on_this_thread, sole_reoffers_on_this_thread,
+    };
+    let mut s = SoleNoticeFixture::ready(3);
+    let watcher = s.commit_one_write(0x31, 0);
+    assert_eq!(s.watch(), (vec![watcher], Some(watcher)));
+    for index in 0..3 {
+        assert!(next_notice(&mut s.rx[index]).is_none());
+    }
+
+    // Half of the retained quantum is acknowledged: a quiet update with data
+    // still retained wakes one writer, the watcher.
+    let published = notices_published_on_this_thread();
+    s.acknowledge(0, 512);
+    assert_eq!(notices_published_on_this_thread(), published + 1);
+    assert_eq!(s.sole(), [watcher], "the quiet notice is a sole notice");
+
+    // Its writer refuses the notice before any claim.
+    let wake = next_notice(&mut s.rx[watcher]).expect("the watcher holds the quiet notice");
+    let reoffers = sole_reoffers_on_this_thread();
+    assert!(matches!(
+        s.rx[watcher].park_refused_prepared_work(wake, || Ok::<bool, RuntimeError>(true)),
+        Ok(None)
+    ));
+    assert_eq!(
+        sole_reoffers_on_this_thread(),
+        reoffers + 1,
+        "update and watch go back together, once"
+    );
+    assert_eq!(s.sole(), [] as [usize; 0]);
+    assert_eq!(s.watch().0, [] as [usize; 0]);
+
+    // Every sibling is told once. The first to look becomes the recorded
+    // watcher of the remaining bytes; the next finds it watching.
+    let siblings: Vec<_> = (0..3).filter(|index| *index != watcher).collect();
+    let mut told = Vec::new();
+    for index in &siblings {
+        told.push(next_notice(&mut s.rx[*index]).expect("every sibling is told"));
+        assert!(
+            next_notice(&mut s.rx[*index]).is_none(),
+            "one notice per sibling"
+        );
+    }
+    let mut told = told.into_iter();
+    assert_eq!(
+        run_notice(
+            &mut s.rx[siblings[0]],
+            s.ids[siblings[0]],
+            told.next().unwrap()
+        ),
+        Ran::Parked
+    );
+    assert_eq!(s.watch(), (vec![siblings[0]], Some(siblings[0])));
+    assert_eq!(
+        run_notice(
+            &mut s.rx[siblings[1]],
+            s.ids[siblings[1]],
+            told.next().unwrap()
+        ),
+        Ran::Empty
+    );
+    assert_eq!(s.watch(), (vec![siblings[0]], Some(siblings[0])));
+    assert_eq!(sole_reoffers_on_this_thread(), reoffers + 1);
+    for index in 0..3 {
+        assert!(
+            next_notice(&mut s.rx[index]).is_none(),
+            "nothing is left polling"
+        );
+    }
+}
+
+/// Rule S1 in the response direction: the turn ended between the publisher's
+/// observation and arming. Arming re-reads the boundary and tells everyone.
+#[tokio::test]
+async fn sole_notice_armed_after_its_writer_lost_the_turn_is_released_at_once() {
+    use crate::runtime::path::prepared::sole_reoffers_on_this_thread;
+    let mut s = SoleNoticeFixture::ready(3);
+    {
+        let mut state = s.f.owner.lock();
+        state
+            .sender
+            .enqueue_data_for_lane(Bytes::from(vec![0x41; 1024]), TrafficClass::Throughput);
+    }
+    s.rx[0].withdraw_writer_ready();
+    let reoffers = sole_reoffers_on_this_thread();
+
+    // A publisher that observed the earlier ready epoch nominates now.
+    s.regs[0].notify_sole();
+    assert!(
+        !s.regs[0].sole_notice_pending(),
+        "a writer outside its ready epoch cannot answer alone"
+    );
+    assert_eq!(sole_reoffers_on_this_thread(), reoffers + 1);
+    assert_eq!(s.rx[0].prepared_marks_for_test(), (0, 0));
+
+    // Every sibling holds one notice; the source is committed exactly once.
+    let mut claims = 0;
+    for _ in 0..2 {
+        for index in [1, 2, 0] {
+            claims += s
+                .run(index)
+                .iter()
+                .filter(|ran| matches!(ran, Ran::Claimed { .. }))
+                .count();
+        }
+    }
+    assert_eq!(claims, 1);
+    assert_eq!(s.queued_bytes(), 0);
+    assert_eq!(s.committed(), 1024);
+    assert_eq!(sole_reoffers_on_this_thread(), reoffers + 1);
+}
+
+/// The direct path stays one wake in the response direction. Twelve ready
+/// outputs, the last winner is the scheduler's choice: a small write and a
+/// partial acknowledgement each tell exactly one writer, the final
+/// acknowledgement tells nobody, and nothing is ever re-offered.
+#[tokio::test]
+async fn sole_notice_steady_state_tells_one_of_twelve_outputs_per_write_and_per_ack() {
+    use crate::runtime::path::prepared::{
+        notices_published_on_this_thread, sole_reoffers_on_this_thread,
+    };
+    let mut s = SoleNoticeFixture::ready(12);
+    // The scheduler's stable choice among twelve ready outputs.
+    let chosen = s.commit_one_write(0x51, 0);
+    s.acknowledge(0, 1024);
+    for index in 0..12 {
+        for ran in s.run(index) {
+            assert_eq!(ran, Ran::Empty);
+        }
+    }
+    let reoffers = sole_reoffers_on_this_thread();
+    let mut published = notices_published_on_this_thread();
+    let mut offset = 1024;
+
+    for round in 0..4u8 {
+        s.write(0x60 + round, None);
+        assert_eq!(
+            notices_published_on_this_thread(),
+            published + 1,
+            "round {round}: one small write tells one writer"
+        );
+        published += 1;
+        assert_eq!(s.sole(), [chosen]);
+        let ran = s.run(chosen);
+        assert!(
+            matches!(ran[..], [Ran::Claimed { .. }, Ran::Parked]),
+            "round {round}: {ran:?}"
+        );
+        assert_eq!(s.watch(), (vec![chosen], Some(chosen)));
+
+        s.acknowledge(offset, offset + 512);
+        assert_eq!(
+            notices_published_on_this_thread(),
+            published + 1,
+            "round {round}: one quiet acknowledgement tells one writer"
+        );
+        published += 1;
+        assert_eq!(s.run(chosen), [Ran::Parked], "round {round}");
+        assert_eq!(s.watch(), (vec![chosen], Some(chosen)));
+
+        s.acknowledge(offset + 512, offset + 1024);
+        assert_eq!(notices_published_on_this_thread(), published);
+        assert_eq!(s.run(chosen), [Ran::Empty], "round {round}");
+        assert_eq!(s.watch().0, [] as [usize; 0]);
+        offset += 1024;
+
+        for index in 0..12 {
+            assert!(next_notice(&mut s.rx[index]).is_none(), "round {round}");
+            assert_eq!(s.rx[index].prepared_marks_for_test(), (0, 0));
+        }
+        assert_eq!(sole_reoffers_on_this_thread(), reoffers, "round {round}");
+    }
+    assert_eq!(s.committed(), offset);
+}
+
+/// Releases race claims on real threads, response direction. Every writer
+/// runs as a task of a multi-threaded runtime under the production suspension
+/// guard, loses turns and suspends at arbitrary points while the producer
+/// publishes. Every published byte is committed exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sole_notice_source_is_committed_exactly_once_while_releases_race_claims() {
+    use crate::runtime::path::prepared::test_support::{Commits, run_racing_writer};
+    const CHUNKS: usize = 48;
+    const CHUNK: usize = 512;
+    let SoleNoticeFixture { f, regs, ids, rx } = SoleNoticeFixture::ready(3);
+    f.owner.lock().prepared.last_original_winner = Some(ids[0]);
+    let commits = Commits::default();
+    let mut expected = Vec::new();
+    let mut tasks = Vec::new();
+    for (index, (receivers, id)) in rx.into_iter().zip(&ids).enumerate() {
+        tasks.push(tokio::spawn(run_racing_writer(
+            receivers,
+            id.path_instance_id,
+            commits.clone(),
+            0x2545_f491_4f6c_dd1d ^ index as u64,
+        )));
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    for chunk in 0..CHUNKS {
+        {
+            let mut state = f.owner.lock();
+            let fill = 0x80 | chunk as u8;
+            state
+                .sender
+                .enqueue_data_for_lane(Bytes::from(vec![fill; CHUNK]), TrafficClass::Throughput);
+            expected.extend(std::iter::repeat_n(fill, CHUNK));
+            publish_prepared_response_work(
+                &mut state,
+                &f.owner,
+                TrafficClass::Throughput,
+                4096,
+                true,
+            );
+        }
+        if chunk % 4 != 3 {
+            // Mostly one small quantum at a time: the targeted wake.
+            while f.owner.lock().sender.data_bytes() != 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "published source is claimed without a later publication"
+                );
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+    let end = expected.len() as u64;
+    while f.owner.lock().send_stream.next_offset() != end {
+        assert!(std::time::Instant::now() < deadline, "the source drains");
+        tokio::task::yield_now().await;
+    }
+    for task in &tasks {
+        task.abort();
+    }
+    for task in tasks {
+        if let Err(error) = task.await {
+            assert!(error.is_cancelled(), "a writer task failed: {error}");
+        }
+    }
+
+    let mut commits = commits.lock().unwrap().clone();
+    commits.sort_by_key(|(offset, _)| *offset);
+    let mut next = 0u64;
+    for (offset, payload) in &commits {
+        assert_eq!(*offset, next, "every byte is committed exactly once");
+        let from = *offset as usize;
+        assert_eq!(payload[..], expected[from..from + payload.len()]);
+        next += payload.len() as u64;
+    }
+    assert_eq!(next, end, "bytes committed equal bytes published");
+    let state = f.owner.lock();
+    let queued = state.sender.data_bytes();
+    let committed = state.send_stream.next_offset();
+    drop(state);
+    assert_eq!(queued, 0);
+    assert_eq!(committed, end);
+    let released: usize = regs.iter().map(|reg| reg.reoffers_for_test()).sum();
+    assert!(released > 0, "the run exercised releases against claims");
+}

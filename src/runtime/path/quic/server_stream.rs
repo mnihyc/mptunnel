@@ -416,7 +416,10 @@ async fn run_server_udp_reliable_stream_loop(
     let owner_closed = context
         .reliable_streams
         .input_closed(&path_registration, stream_id)?;
-    let result = async {
+    // Rule P of the prepared sole notice: a writer loop that suspends outside
+    // a ready epoch hands back what it answered for alone.
+    let suspension = commands_rx.writer_suspension();
+    let result = suspension.guard(std::pin::pin!(async {
         let commitment = send.bind_native_commitment()?;
         commands_rx.bind_native_commitment(commitment)?;
         if accept_existing {
@@ -753,7 +756,7 @@ async fn run_server_udp_reliable_stream_loop(
             }
         }
     }
-    }.await;
+    })).await;
     if result
         .as_ref()
         .err()

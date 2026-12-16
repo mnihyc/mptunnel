@@ -196,6 +196,7 @@ impl ServerTcpPathSession {
         let heartbeat_failure = heartbeat_owner.clone().failure_future();
         tokio::pin!(heartbeat_failure);
         let mut native_terminal = self.native_terminal.take();
+        let suspension = self.commands_rx.writer_suspension();
         let (mut result, reconcile_native, mut retirement_reason) = {
             let native_result = async {
                 match native_terminal.as_mut() {
@@ -210,6 +211,11 @@ impl ServerTcpPathSession {
                 }
             };
             tokio::pin!(native_result);
+            // Rule P of the prepared sole notice: a writer loop that
+            // suspends outside a ready epoch hands back what it answered
+            // for alone.
+            let active = std::pin::pin!(self.run_active());
+            let active = suspension.guard(active);
             tokio::select! {
                 biased;
                 reason = &mut session_retirement => (Err(RuntimeError::RemoteClosed(reason)), false, "session_retired"),
@@ -227,7 +233,7 @@ impl ServerTcpPathSession {
                     false,
                     failure.reason(),
                 ),
-                result = self.run_active() => {
+                result = active => {
                     // Native readiness can observe a carrier close before a
                     // framed write or the reader does. It has the same terminal
                     // scope; unrelated application I/O is never normalized here.
@@ -1598,6 +1604,9 @@ impl ServerTcpPathSession {
         if self.deferred_input.is_none()
             && let Some(completion) = self.datagrams.take_ready_work().await?
         {
+            // A refused prepared notice leaves the idle epoch published. This
+            // completion and its reply occupy the writer like any command.
+            self.commands_rx.withdraw_writer_ready();
             let effect = self
                 .datagrams
                 .finish_work(&self.context, completion)

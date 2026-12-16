@@ -149,37 +149,83 @@ pub(in crate::runtime) async fn await_any_watch<T: Send + Sync + 'static>(
 const OUTSTANDING: u8 = 1;
 const NOTIFIED_AGAIN: u8 = 2;
 const DEFERRED_WAIT: u8 = 4;
-/// Sole-notice responsibility of a targeted single-writer wake.
+/// Sole-notice responsibility: the publisher told ONLY this registration.
 ///
-/// A publisher may wake ONE registration for queued source instead of every
-/// registration of its Product. It then marks that notice `SOLE`. While the
-/// bit is set exactly one party answers for the queued source: the single
-/// outstanding notice of this registration. The bit is only ever set together
-/// with `OUTSTANDING`, so that notice exists: queued in its writer's lane,
-/// waiting for lane capacity, deferred behind a busy Product, or held by the
-/// writer for a claim. Responsibility leaves the notice only by
-///   * discharge: an Original commit drained the queued source, under the
-///     Product lock (`discharge_sole_notice`);
-///   * forward: its claim found another registration selected and moved the
-///     bit to that registration's notice, once (`notify_selected`);
-///   * re-offer (`release_sole_notice`): every other end of the notice. The
-///     writer cannot take it now (`writer_change_wait`), its claim was
-///     refused, empty or failed (`try_claim`), or the notice was dropped
-///     unclaimed (closed or draining queue, retired path, replaced
-///     incarnation). Re-offer notifies every sibling registration through
-///     `PreparedOriginalPeers`, which needs no Product lock, so a contended
-///     Product owner cannot lose it.
+/// A publisher may wake one registration instead of every registration of its
+/// Product: for fresh queued source (the targeted wake) and for a quiet
+/// ACK/credit update that only a recovery watcher needs (the single
+/// quiet-recovery notice). It marks that notice `SOLE`. The bit is only ever
+/// set together with `OUTSTANDING`, so the notice exists: queued in its
+/// writer's lane, waiting for lane capacity, deferred, or held by the writer.
 ///
-/// The bit stays while the same notice is certain to attempt again: `Busy`
-/// (the Product was not observed; the notice retries on its unlock) and a
-/// commit that left source queued (the writer requeues the notice). Only the
-/// Product owner removes a registration, and that membership publication
-/// notifies all remaining registrations.
+/// Principle: a sole responsibility may rest only with a party that will act
+/// without waiting on other work. Otherwise every sibling is told, which is
+/// the behaviour without this optimisation. Telling them is a re-offer
+/// (`release_marks`): one ordinary notice to every sibling registration
+/// through `PreparedOriginalPeers`, taken once by `fetch_and`, never sent to
+/// the releasing registration, and needing no Product lock, so a contended
+/// Product owner cannot lose it. The rules, by name:
+///
+/// * S1, arm then revalidate (`arm_sole`). Every arming (`notify_sole`, the
+///   single forward in `notify_selected`, a successor notice in `Drop`)
+///   publishes the bit and the notice, enrols the registration in its
+///   writer's `PreparedWriterMarks`, and only then re-reads the writer
+///   boundary. Not inside a ready epoch of this instance at that instant:
+///   release. `ReliableWriterBoundary` carries the ordering argument.
+/// * S2, turn loss (`ReliablePathCommandReceivers::withdraw_writer_ready`,
+///   boundary invalidation). Real non-notice work, inbound routing, a refusal
+///   or a drain occupies the writer: every `SOLE` enrolled on it is released.
+/// * S3, own claim (`PreparedOriginalWork::try_claim`). `Busy` keeps the bit:
+///   the Product was not observed and the turn was not spent, so S2 and P
+///   still cover it. A claim discharges under the Product lock when nothing
+///   is left to answer for: the queued source is drained and, for a quiet
+///   notice, this registration took the recovery watch, or an active watcher
+///   exists, or nothing is retained. A selection mismatch forwards once
+///   (`FORWARDED`), re-armed on the selected writer under S1. Every other
+///   outcome that still holds the bit releases it, including a commit that
+///   left source queued: that turn is spent, so the rest goes to everyone.
+/// * S4, foreign claims. A claim that spends the writer's turn also releases
+///   the `SOLE` notices of OTHER registrations still queued on it: each was
+///   nominated for that turn. The writer still reaches them in FIFO order;
+///   the siblings no longer wait for it to.
+/// * P, suspension (`ReliableWriterSuspension`). A writer task that returns
+///   `Pending` outside a ready epoch is waiting on other work: every `SOLE`
+///   and `WATCH` enrolled on it is released.
+///
+/// Only the Product owner removes a registration, and that membership
+/// publication notifies all remaining registrations.
 const SOLE: u8 = 8;
 /// Qualifies `SOLE`: this notice already used the single forward, so a second
 /// selection mismatch re-offers to every sibling. Bounds one publication to
 /// 1 (nominee) + 1 (forward) + N-1 (re-offer) notices.
 const FORWARDED: u8 = 16;
+/// This registration answers for its Product's recovery watch.
+///
+/// A quiet stream (nothing queued, no ACK gap, credit left) keeps one writer's
+/// notice parked on the recovery deadline, and every other writer's claim
+/// returns `Empty` on seeing that active watcher. The watch is a sole
+/// responsibility like `SOLE`, so it is marked: under the Product lock where
+/// a claim records the watcher, and where an Original commit leaves the
+/// stream quiet with no other active watcher, because the committer's
+/// requeued notice is then the only party that will take the watch
+/// (`take_recovery_watch`). Like `SOLE` it exists only with `OUTSTANDING`.
+/// At most one registration of a Product holds it: taking it clears every
+/// other holder under the Product lock. A recorded watcher counts as active
+/// only while it holds the mark, so a released watch is retaken by the next
+/// claimant instead of being left with a writer that already gave it up.
+///
+/// W: unlike `SOLE`, plain turn loss (S2) does not release it. Nothing is
+/// queued for the lost turn, the watch is a timer, and inbound traffic on the
+/// watcher's own path would hand it off on every frame. It is released, each
+/// time with one re-offer, by P (the watcher's writer suspends in other
+/// work), by a refusal (`writer_change_wait`), by boundary invalidation, and
+/// when its notice is dropped (`Drop for PreparedOriginalWork`: cancelled,
+/// replaced, queue closed). It is discharged silently under the Product lock
+/// when another registration takes the watch or when nothing is retained.
+/// A bare reset of the Product's record does not clear it: the holder's
+/// parked notice is still the only party, and stays covered by these rules
+/// until another registration takes the watch.
+const WATCH: u8 = 32;
 
 pub(in crate::runtime) type PreparedOriginalWait =
     Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -389,6 +435,154 @@ impl PreparedOriginalPeers {
     }
 }
 
+/// What a writer's mark set needs from a registration. The set lives in the
+/// command queue's shared state; a trait object keeps that type from
+/// structurally containing every Product type a registration refers to.
+trait MarkedRegistration: Send + Sync {
+    fn release_marks(&self, marks: u8);
+}
+
+type MarkedRegistrationHandle = Weak<dyn MarkedRegistration>;
+
+/// The `SOLE` and `WATCH` marks resting on one physical writer, kept with its
+/// boundary so the writer reaches them without any Product lock.
+///
+/// The registration's state bits are the truth and are taken once by
+/// `fetch_and`. This list is their index: every change of a mark is followed
+/// by `sync` from the same thread, so the last `sync` leaves the entry equal
+/// to the bits. A stale entry costs one slow path and releases nothing.
+#[derive(Debug, Default)]
+pub(in crate::runtime) struct PreparedWriterMarks {
+    // Entries holding `SOLE` in the low half, `WATCH` in the high half.
+    // Written under `members` with `SeqCst` (see `ReliableWriterBoundary`);
+    // zero is the common case and costs the writer one load.
+    enrolled: AtomicU64,
+    // Leaf lock: held only to copy or edit this handle list, never across a
+    // notice, a claim or another lock acquisition.
+    members: Mutex<SmallVec<[(MarkedRegistrationHandle, u8); 4]>>,
+}
+
+impl PreparedWriterMarks {
+    const WATCH_SHIFT: u32 = 32;
+
+    fn count_mask(marks: u8) -> u64 {
+        let sole = if marks & SOLE != 0 {
+            u64::from(u32::MAX)
+        } else {
+            0
+        };
+        let watch = if marks & WATCH != 0 {
+            u64::from(u32::MAX) << Self::WATCH_SHIFT
+        } else {
+            0
+        };
+        sole | watch
+    }
+
+    /// The writer's half of the race: called only after it ended its turn.
+    fn holds(&self, marks: u8) -> bool {
+        self.enrolled.load(Ordering::SeqCst) & Self::count_mask(marks) != 0
+    }
+
+    fn publish_counts(&self, members: &[(MarkedRegistrationHandle, u8)]) {
+        let mut enrolled = 0u64;
+        for (_, held) in members {
+            enrolled += u64::from(held & SOLE != 0);
+            enrolled += u64::from(held & WATCH != 0) << Self::WATCH_SHIFT;
+        }
+        if self.enrolled.load(Ordering::Relaxed) != enrolled {
+            self.enrolled.store(enrolled, Ordering::SeqCst);
+        }
+    }
+
+    /// Make `registration`'s entry equal to the marks it holds now.
+    fn sync(&self, registration: &PreparedOriginalRegistration) {
+        let mut members = self.members.lock().expect("prepared writer marks");
+        let held = registration.state.load(Ordering::Acquire) & (SOLE | WATCH);
+        let position = members
+            .iter()
+            .position(|(member, _)| std::ptr::addr_eq(member.as_ptr(), registration));
+        match position {
+            Some(position) if held == 0 => {
+                members.swap_remove(position);
+            }
+            Some(position) => members[position].1 = held,
+            None if held == 0 => return,
+            None => {
+                // Replaced registrations leave dead handles; prune them here
+                // so the list stays bounded by the live marks on this writer.
+                members.retain(|(member, _)| member.strong_count() > 0);
+                members.push((registration.this.clone(), held));
+            }
+        }
+        self.publish_counts(&members);
+    }
+
+    fn forget(&self, registration: &PreparedOriginalRegistration) {
+        let mut members = self.members.lock().expect("prepared writer marks");
+        members.retain(|(member, _)| !std::ptr::addr_eq(member.as_ptr(), registration));
+        self.publish_counts(&members);
+    }
+
+    /// Every registration enrolled for any of `marks`, with those marks
+    /// removed from its entry. The caller releases each outside this lock.
+    fn take(&self, marks: u8) -> SmallVec<[Arc<dyn MarkedRegistration>; 4]> {
+        let mut taken = SmallVec::new();
+        let mut members = self.members.lock().expect("prepared writer marks");
+        members.retain(|(member, held)| {
+            if *held & marks == 0 {
+                return true;
+            }
+            let Some(registration) = member.upgrade() else {
+                return false;
+            };
+            taken.push(registration);
+            *held &= !marks;
+            *held != 0
+        });
+        self.publish_counts(&members);
+        taken
+    }
+
+    /// Re-offer every `marks` responsibility resting on this writer. The
+    /// caller is the writer after ending its turn, or whoever invalidated its
+    /// boundary. No Product lock; one load when nothing is enrolled.
+    fn release(&self, marks: u8) {
+        if !self.holds(marks) {
+            return;
+        }
+        for registration in self.take(marks) {
+            registration.release_marks(marks);
+        }
+    }
+
+    /// S2: real work, a refusal or a drain took the writer's turn.
+    pub(in crate::runtime::path) fn release_for_turn_loss(&self) {
+        self.release(SOLE);
+    }
+
+    /// P and boundary invalidation: the writer waits on other work, or will
+    /// never return. `WATCH` goes too (W).
+    pub(in crate::runtime::path) fn release_for_absent_writer(&self) {
+        self.release(SOLE | WATCH);
+    }
+
+    /// P's question before it reads the boundary.
+    pub(in crate::runtime::path) fn any_enrolled(&self) -> bool {
+        self.holds(SOLE | WATCH)
+    }
+
+    /// (`SOLE` entries, `WATCH` entries) enrolled on this writer.
+    #[cfg(test)]
+    pub(in crate::runtime) fn enrolled_for_test(&self) -> (usize, usize) {
+        let enrolled = self.enrolled.load(Ordering::SeqCst);
+        (
+            (enrolled & u64::from(u32::MAX)) as usize,
+            (enrolled >> Self::WATCH_SHIFT) as usize,
+        )
+    }
+}
+
 /// Product alone retains this registration. A queued or waiting notice holds
 /// only Weak, so carrier work cannot keep cancelled logical source alive.
 pub(in crate::runtime) struct PreparedOriginalRegistration {
@@ -401,6 +595,10 @@ pub(in crate::runtime) struct PreparedOriginalRegistration {
     notified: Arc<Notify>,
     dropped: Arc<Notify>,
     peers: Arc<PreparedOriginalPeers>,
+    // The handle a writer's mark set keeps for this registration.
+    this: MarkedRegistrationHandle,
+    #[cfg(test)]
+    reoffers: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for PreparedOriginalRegistration {
@@ -424,7 +622,7 @@ impl PreparedOriginalRegistration {
         lane: TrafficClass,
         peers: &Arc<PreparedOriginalPeers>,
     ) -> Arc<Self> {
-        let registration = Arc::new(Self {
+        let registration = Arc::new_cyclic(|this| Self {
             source: PreparedOriginalSource::Request {
                 product,
                 context,
@@ -438,6 +636,9 @@ impl PreparedOriginalRegistration {
             notified: Arc::new(Notify::new()),
             dropped: Arc::new(Notify::new()),
             peers: peers.clone(),
+            this: Weak::<Self>::clone(this),
+            #[cfg(test)]
+            reoffers: std::sync::atomic::AtomicUsize::new(0),
         });
         peers.enroll(&registration);
         registration
@@ -451,7 +652,7 @@ impl PreparedOriginalRegistration {
         lane: TrafficClass,
         peers: &Arc<PreparedOriginalPeers>,
     ) -> Arc<Self> {
-        let registration = Arc::new(Self {
+        let registration = Arc::new_cyclic(|this| Self {
             source: PreparedOriginalSource::Response { product, instance },
             stream_id,
             instance: PreparedOriginalInstance::Response(instance),
@@ -461,6 +662,9 @@ impl PreparedOriginalRegistration {
             notified: Arc::new(Notify::new()),
             dropped: Arc::new(Notify::new()),
             peers: peers.clone(),
+            this: Weak::<Self>::clone(this),
+            #[cfg(test)]
+            reoffers: std::sync::atomic::AtomicUsize::new(0),
         });
         peers.enroll(&registration);
         registration
@@ -518,12 +722,19 @@ impl PreparedOriginalRegistration {
         self.state.load(Ordering::Acquire) & DEFERRED_WAIT != 0
     }
 
+    /// Under the Product lock: whether this registration answers for the
+    /// recovery watch. A recorded watcher without the mark gave the watch up.
+    pub(in crate::runtime) fn holds_recovery_watch(&self) -> bool {
+        self.state.load(Ordering::Acquire) & WATCH != 0
+    }
+
     pub(in crate::runtime) fn notify(self: &Arc<Self>) {
         self.publish_notice(0);
     }
 
     /// Publisher only, under the Product lock: this registration alone is told
-    /// about the queued source. Its notice answers for that source; see `SOLE`.
+    /// about the queued source or the quiet update. Its notice answers for
+    /// that; see `SOLE`.
     pub(in crate::runtime) fn notify_sole(self: &Arc<Self>) {
         self.publish_notice(SOLE);
     }
@@ -532,6 +743,8 @@ impl PreparedOriginalRegistration {
     /// and the notice are one atomic update, so `SOLE` never exists without an
     /// outstanding notice to carry it.
     fn publish_notice(self: &Arc<Self>, mark: u8) {
+        #[cfg(test)]
+        PUBLISHED_NOTICES.with(|count| count.set(count.get() + 1));
         let previous = self
             .state
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
@@ -542,7 +755,7 @@ impl PreparedOriginalRegistration {
                     state
                 };
                 Some(if state & OUTSTANDING == 0 {
-                    (state & (SOLE | FORWARDED)) | OUTSTANDING | mark
+                    (state & (SOLE | FORWARDED | WATCH)) | OUTSTANDING | mark
                 } else {
                     state | NOTIFIED_AGAIN | mark
                 })
@@ -550,27 +763,51 @@ impl PreparedOriginalRegistration {
             .expect("prepared notice state update always succeeds");
         if previous & OUTSTANDING != 0 {
             self.notified.notify_waiters();
-            return;
+        } else {
+            self.commands.enqueue_prepared_work(PreparedOriginalWork {
+                registration: Arc::downgrade(self),
+                stream_id: self.stream_id,
+                instance: self.instance,
+                lane: self.lane,
+            });
         }
-        self.commands.enqueue_prepared_work(PreparedOriginalWork {
-            registration: Arc::downgrade(self),
-            stream_id: self.stream_id,
-            instance: self.instance,
-            lane: self.lane,
-        });
+        if mark & SOLE != 0 {
+            self.arm_sole();
+        }
+    }
+
+    /// S1. The bit and the notice are published; enrol, and only then read
+    /// the boundary. A writer that left its ready epoch before this read
+    /// either sees the enrolment when it reads its mark set (it ends the
+    /// epoch first) or is seen here as not ready. Either way the siblings are
+    /// told. A publisher reaches the release while it holds the Product lock,
+    /// exactly as its broadcast branch notifies under that lock.
+    fn arm_sole(&self) {
+        self.commands.prepared_marks().sync(self);
+        if !self
+            .commands
+            .writer_is_ready_for(self.instance.path_instance_id())
+        {
+            self.release_marks(SOLE);
+        }
     }
 
     /// Claimant, after releasing the Product: the scheduler selected another
     /// registration for the source this notice was woken for. A sole
-    /// responsibility moves with the notice once; a second mismatch tells
-    /// every sibling. Without a registration for the selected output the bit
-    /// stays here and `try_claim` re-offers it.
+    /// responsibility moves with the notice once, re-armed on the selected
+    /// writer under S1; a second mismatch tells every sibling. Without a
+    /// registration for the selected output the bit stays here and
+    /// `try_claim` re-offers it.
     pub(in crate::runtime) fn notify_selected(&self, selected: Option<&Arc<Self>>) {
         let Some(selected) = selected else {
             return;
         };
         let previous = if self.state.load(Ordering::Acquire) & SOLE != 0 {
-            self.state.fetch_and(!(SOLE | FORWARDED), Ordering::AcqRel)
+            let previous = self.state.fetch_and(!(SOLE | FORWARDED), Ordering::AcqRel);
+            if previous & SOLE != 0 {
+                self.commands.prepared_marks().sync(self);
+            }
+            previous
         } else {
             0
         };
@@ -586,26 +823,81 @@ impl PreparedOriginalRegistration {
 
     /// Under the Product lock, after an Original commit left no queued source:
     /// nothing remains for a sole notice to answer for. A silent clear is only
-    /// legal here, ordered by the Product lock before any later nomination.
+    /// legal under that lock, which orders it before any later nomination.
     pub(in crate::runtime) fn discharge_sole_notice(&self) {
-        if self.state.load(Ordering::Acquire) & SOLE != 0 {
-            self.state.fetch_and(!(SOLE | FORWARDED), Ordering::AcqRel);
+        self.discharge_marks(SOLE);
+    }
+
+    /// Under the Product lock: neither queued source nor retained data is
+    /// left, so there is nothing to answer for and nothing to watch.
+    pub(in crate::runtime) fn discharge_idle_source(&self) {
+        self.discharge_marks(SOLE | WATCH);
+    }
+
+    /// Under the Product lock: this registration answers for the recovery
+    /// watch from here on, and every other registration of the Product is
+    /// silently relieved of it. `source_drained` (nothing is queued) also
+    /// discharges this notice's `SOLE`: the watch is all that was left to
+    /// answer for. The caller is the claimant inside its own claim, so its
+    /// writer reads the mark set only afterwards; no revalidation is needed.
+    pub(in crate::runtime) fn take_recovery_watch(
+        &self,
+        registrations: &[Arc<Self>],
+        source_drained: bool,
+    ) {
+        let discharged = if source_drained { SOLE | FORWARDED } else { 0 };
+        let state = self.state.load(Ordering::Acquire);
+        if state & WATCH != 0 && state & discharged & SOLE == 0 {
+            // Already the one holder; see `WATCH`.
+            return;
+        }
+        if state & WATCH == 0 {
+            for other in registrations {
+                if !std::ptr::eq(other.as_ref(), self) {
+                    other.discharge_marks(WATCH);
+                }
+            }
+        }
+        let previous = self
+            .state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                let state = state & !discharged;
+                Some(if state & OUTSTANDING != 0 {
+                    state | WATCH
+                } else {
+                    state
+                })
+            })
+            .expect("prepared watch state update always succeeds");
+        let current = self.state.load(Ordering::Acquire);
+        if (previous ^ current) & (SOLE | WATCH) != 0 {
+            self.commands.prepared_marks().sync(self);
         }
     }
 
-    /// This notice can no longer answer alone for the queued source. Exactly
-    /// one caller observes the bit and tells every sibling; no Product lock.
-    fn release_sole_notice(&self) {
-        if self.state.load(Ordering::Acquire) & SOLE != 0
-            && self.state.fetch_and(!(SOLE | FORWARDED), Ordering::AcqRel) & SOLE != 0
-        {
-            self.reoffer_to_peers();
+    /// Silent clear. Only legal under the Product lock, when another party
+    /// answers or nothing is left to answer for.
+    fn discharge_marks(&self, marks: u8) {
+        if self.state.load(Ordering::Acquire) & marks == 0 {
+            return;
+        }
+        let cleared = if marks & SOLE != 0 {
+            marks | FORWARDED
+        } else {
+            marks
+        };
+        if self.state.fetch_and(!cleared, Ordering::AcqRel) & marks != 0 {
+            self.commands.prepared_marks().sync(self);
         }
     }
 
     fn reoffer_to_peers(&self) {
         #[cfg(test)]
-        SOLE_REOFFERS.with(|count| count.set(count.get() + 1));
+        {
+            SOLE_REOFFERS.with(|count| count.set(count.get() + 1));
+            self.reoffers
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         for peer in self.peers.others(self) {
             peer.notify();
         }
@@ -615,11 +907,25 @@ impl PreparedOriginalRegistration {
     pub(in crate::runtime) fn sole_notice_pending(&self) -> bool {
         self.state.load(Ordering::Acquire) & SOLE != 0
     }
+
+    /// Re-offers this registration performed so far, on any thread.
+    #[cfg(test)]
+    pub(in crate::runtime) fn reoffers_for_test(&self) -> usize {
+        self.reoffers.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 #[cfg(test)]
 thread_local! {
     static SOLE_REOFFERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PUBLISHED_NOTICES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Notices told to any registration so far on the calling test thread, by a
+/// publisher, a forward or a re-offer, whether queued or coalesced.
+#[cfg(test)]
+pub(in crate::runtime) fn notices_published_on_this_thread() -> usize {
+    PUBLISHED_NOTICES.with(std::cell::Cell::get)
 }
 
 /// Sole-notice re-offers performed so far on the calling test thread.
@@ -628,8 +934,33 @@ pub(in crate::runtime) fn sole_reoffers_on_this_thread() -> usize {
     SOLE_REOFFERS.with(std::cell::Cell::get)
 }
 
+impl MarkedRegistration for PreparedOriginalRegistration {
+    /// This registration can no longer answer alone. Exactly one caller takes
+    /// the bits and tells every sibling once, even when both marks go; no
+    /// Product lock.
+    fn release_marks(&self, marks: u8) {
+        if self.state.load(Ordering::Acquire) & marks == 0 {
+            return;
+        }
+        let cleared = if marks & SOLE != 0 {
+            marks | FORWARDED
+        } else {
+            marks
+        };
+        if self.state.fetch_and(!cleared, Ordering::AcqRel) & marks != 0 {
+            self.commands.prepared_marks().sync(self);
+            self.reoffer_to_peers();
+        }
+    }
+}
+
 impl Drop for PreparedOriginalRegistration {
     fn drop(&mut self) {
+        if *self.state.get_mut() & (SOLE | WATCH) != 0 {
+            // Removed by the Product owner with a notice still outstanding;
+            // that membership publication tells the remaining registrations.
+            self.commands.prepared_marks().forget(self);
+        }
         self.dropped.notify_waiters();
     }
 }
@@ -696,19 +1027,23 @@ impl PreparedOriginalWork {
                 None => PreparedOriginalClaim::Empty,
             },
         };
-        match &claim {
-            // The Product was not observed; this same notice retries on unlock
-            // and keeps answering for the queued source.
-            PreparedOriginalClaim::Busy(_) => {}
-            // A drained source was discharged by the commit under the Product
-            // lock. Otherwise every writer requeues this same notice behind
-            // its one-frame transaction, so it keeps answering for the rest.
-            PreparedOriginalClaim::Claimed { .. } | PreparedOriginalClaim::RecoveryQueued => {}
-            // Refused, empty or failed: the notice parks on a wait that need
-            // not cover its siblings, or ends. They must learn of the source.
-            PreparedOriginalClaim::Blocked(_)
-            | PreparedOriginalClaim::Empty
-            | PreparedOriginalClaim::CarrierFailed(_) => registration.release_sole_notice(),
+        // S3. `Busy`: the Product was not observed and this writer's turn was
+        // not spent; the same notice retries on unlock and keeps answering.
+        // Every other outcome either discharged the bit under the Product
+        // lock, forwarded it, or leaves this notice unable to answer alone:
+        // blocked, empty or failed, and also committed with source left,
+        // because the commit spent the turn this notice was nominated for.
+        if !matches!(claim, PreparedOriginalClaim::Busy(_)) {
+            registration.release_marks(SOLE);
+        }
+        // S4. This writer's turn is spent, normally by the commit above, and
+        // every other `SOLE` notice still queued on it was nominated for that
+        // turn.
+        if !ready.receipt().is_current() {
+            registration
+                .commands
+                .prepared_marks()
+                .release_for_turn_loss();
         }
         claim
     }
@@ -719,16 +1054,27 @@ impl PreparedOriginalWork {
         }
     }
 
+    /// The writer refuses this notice before any claim. Whatever it answered
+    /// for alone, queued source and recovery watch, returns to every sibling
+    /// with one re-offer. Call this before the writer's own turn-loss release
+    /// so one refusal tells the siblings once.
+    pub(in crate::runtime::path) fn release_for_refusal(&self) {
+        if let Some(registration) = self.registration.upgrade() {
+            registration.release_marks(SOLE | WATCH);
+        }
+    }
+
     /// An occupied writer has observed this notice without claiming source.
     /// Wait for its next physical boundary; retain no source or registration.
-    /// Only this writer can move that boundary, so a sole notice first returns
-    /// its source to every sibling: this is the one way to obtain the wait.
+    /// Only this writer can move that boundary, so the notice first returns
+    /// what it answered for alone to every sibling: this is the one way to
+    /// obtain the wait.
     pub(in crate::runtime::path) fn writer_change_wait(&self) -> Option<PreparedOriginalWait> {
         let registration = self.registration.upgrade()?;
         registration
             .state
             .fetch_and(!NOTIFIED_AGAIN, Ordering::AcqRel);
-        registration.release_sole_notice();
+        registration.release_marks(SOLE | WATCH);
         let mut wait = Box::pin(
             registration
                 .commands
@@ -800,19 +1146,112 @@ impl Drop for PreparedOriginalWork {
     fn drop(&mut self) {
         if let Some(registration) = self.registration.upgrade() {
             let previous = registration.state.swap(0, Ordering::AcqRel);
-            if previous & NOTIFIED_AGAIN != 0 {
+            if previous & (SOLE | WATCH) != 0 {
+                registration.commands.prepared_marks().sync(&registration);
+            }
+            let succeeded = previous & NOTIFIED_AGAIN != 0;
+            // A dropped watch always goes to the siblings (W). They are then
+            // all told, so a successor has no sole responsibility to inherit.
+            let reoffer = previous & WATCH != 0 || (previous & SOLE != 0 && !succeeded);
+            if succeeded {
                 // The successor notice inherits a sole responsibility that
-                // arrived while this one was held.
-                registration.publish_notice(if previous & SOLE != 0 {
+                // arrived while this one was held, re-armed under S1.
+                registration.publish_notice(if previous & SOLE != 0 && !reoffer {
                     previous & (SOLE | FORWARDED)
                 } else {
                     0
                 });
-            } else if previous & SOLE != 0 {
-                // Dropped unclaimed with nothing to succeed it.
+            }
+            if reoffer {
+                // Dropped unclaimed: cancelled, replaced or queue closed.
                 registration.reoffer_to_peers();
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub(in crate::runtime) mod test_support {
+    use super::*;
+    use crate::runtime::path::commands::{
+        ReliablePathCommand, ReliablePathCommandReceivers, recv_reliable_path_command,
+        reliable_path_command_pending_bytes,
+    };
+
+    /// Committed Originals: stream offset and payload, in commit order per writer.
+    pub(in crate::runtime) type Commits = Arc<Mutex<Vec<(u64, bytes::Bytes)>>>;
+
+    /// A writer task for race tests. It runs under the production suspension
+    /// guard and treats each notice the way the real loops do, while a fixed
+    /// pseudo-random sequence makes it lose its turn (S2) or suspend outside
+    /// its ready epoch (P) before some claims and after some commits.
+    pub(in crate::runtime) async fn run_racing_writer(
+        mut receivers: ReliablePathCommandReceivers,
+        instance: CarrierPathInstanceId,
+        commits: Commits,
+        mut seed: u64,
+    ) {
+        let suspension = receivers.writer_suspension();
+        suspension
+            .guard(Box::pin(async move {
+                loop {
+                    if receivers.writer_ready_boundary(instance).is_none() {
+                        return;
+                    }
+                    let Some(command) = recv_reliable_path_command(&mut receivers).await else {
+                        return;
+                    };
+                    seed = seed
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    let choice = (seed >> 60) as u8;
+                    let ReliablePathCommand::PreparedOriginal(notice) = command else {
+                        // Unrelated work takes the turn.
+                        receivers.withdraw_writer_ready();
+                        receivers.release_pending_command_bytes(
+                            reliable_path_command_pending_bytes(&command),
+                        );
+                        continue;
+                    };
+                    match choice % 4 {
+                        0 => receivers.withdraw_writer_ready(),
+                        1 => {
+                            receivers.withdraw_writer_ready();
+                            tokio::task::yield_now().await;
+                        }
+                        _ => {}
+                    }
+                    let Some(ready) = receivers.writer_ready_boundary(instance) else {
+                        return;
+                    };
+                    match notice.try_claim(ready) {
+                        PreparedOriginalClaim::Claimed { frame, .. } => {
+                            let Frame::StreamData {
+                                offset, payload, ..
+                            } = frame
+                            else {
+                                panic!("an Original claim yields stream data");
+                            };
+                            commits.lock().expect("commit log").push((offset, payload));
+                            notice.requeue();
+                            if choice >= 8 {
+                                // The claimed write waits on its socket.
+                                tokio::task::yield_now().await;
+                            }
+                        }
+                        PreparedOriginalClaim::RecoveryQueued => notice.requeue(),
+                        PreparedOriginalClaim::Busy(wait)
+                        | PreparedOriginalClaim::Blocked(wait) => {
+                            receivers.defer_prepared_work(notice, wait);
+                        }
+                        PreparedOriginalClaim::Empty => {}
+                        PreparedOriginalClaim::CarrierFailed(error) => {
+                            panic!("test carrier failed: {error}")
+                        }
+                    }
+                }
+            }))
+            .await;
     }
 }
 

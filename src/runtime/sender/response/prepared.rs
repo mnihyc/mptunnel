@@ -112,6 +112,14 @@ impl PreparedResponseSource {
             peers: Arc::default(),
         }
     }
+
+    /// The output this Product currently records as its recovery watcher.
+    #[cfg(test)]
+    pub(in crate::runtime) fn recovery_watcher_for_test(
+        &self,
+    ) -> Option<ResponseAcquisitionOutputId> {
+        self.recovery_watcher
+    }
 }
 
 pub(in crate::runtime) fn publish_prepared_response_work(
@@ -246,7 +254,9 @@ pub(in crate::runtime) fn publish_prepared_response_work(
             // ACK gap: wake only the active recovery watcher (or a single ready
             // candidate) instead of waking all N idle writers. If a real
             // recovery candidate targets a different path, its discovery path
-            // immediately notifies that winner directly.
+            // immediately notifies that winner directly. That one notice
+            // answers alone for the update, so it is a sole notice: its claim
+            // takes the recovery watch, or the siblings are told.
             state.prepared.work_changed.notify_waiters();
             let single = state
                 .prepared
@@ -272,7 +282,7 @@ pub(in crate::runtime) fn publish_prepared_response_work(
                 })
                 .cloned();
             if let Some(registration) = single {
-                registration.notify();
+                registration.notify_sole();
             } else {
                 for registration in &state.prepared.registrations {
                     registration.notify();
@@ -685,11 +695,39 @@ fn other_active_recovery_watcher(
     if watcher == identity {
         return false;
     }
+    // A recorded watcher that gave the watch up (its writer suspended in
+    // other work, or refused) is not active: this claimant must retake it.
     state.prepared.registrations.iter().any(|reg| {
         reg.response_instance() == Some(watcher)
+            && reg.holds_recovery_watch()
             && reg.is_deferred_waiting()
             && reg.is_writer_ready()
     })
+}
+
+/// After an Original commit, under the Product lock. Returns whether another
+/// active watcher already answers for the stream this commit left quiet, so
+/// the committer need not requeue. Without one, the committer's requeued
+/// notice is the only party that will take the recovery watch, and the write
+/// it sits behind may suspend: it is marked now (`take_recovery_watch`).
+fn watch_after_original_commit(
+    state: &ResponseProductState,
+    identity: ResponseAcquisitionOutputId,
+    lane: TrafficClass,
+    registration: &PreparedOriginalRegistration,
+) -> bool {
+    let quiet = state.sender.data_bytes() == 0
+        && state.last_send_ack.gaps().is_empty()
+        && state.send_stream.next_offset() < state.send_stream.peer_max_offset()
+        && lane == TrafficClass::Throughput;
+    if !quiet {
+        return false;
+    }
+    if other_active_recovery_watcher(state, identity) {
+        return true;
+    }
+    registration.take_recovery_watch(&state.prepared.registrations, true);
+    false
 }
 
 fn source_error(state: &mut ResponseProductState, error: RuntimeError) {
@@ -965,10 +1003,21 @@ fn claim_prepared_response_data_inner(
                 && state.prepared.last_original_winner.is_some()
             {
                 if other_active_recovery_watcher(&state, identity) {
+                    // Nothing is queued and an active watcher answers.
+                    registration.discharge_sole_notice();
                     return PreparedOriginalClaim::Empty;
                 }
                 state.prepared.recovery_watcher = Some(identity);
+                registration.take_recovery_watch(&state.prepared.registrations, true);
             }
+            // The reuse was just validated against this recovery revision.
+            // When the proof's assignment clock could not be armed, the wake
+            // is still a lazy snapshot that has not observed the revision and
+            // would report it as an immediate change: the claimant would
+            // retry at once for as long as the proof matches. A sibling
+            // reaches this exit after a watch hand-off, so observe the
+            // revision here exactly as the scoped wait does.
+            wake.refresh_observed_recovery_revision(Some(proof.recovery_revision()));
             return PreparedOriginalClaim::Blocked(wake.into_wait(
                 owner.binding(),
                 &outputs,
@@ -1028,6 +1077,8 @@ fn claim_prepared_response_data_inner(
     };
     let recovery_targets = if original_observation.is_none() {
         if state.sender.data_bytes() == 0 && state.send_stream.reinjection_bytes() == 0 {
+            // Nothing queued and nothing retained: nothing to answer for.
+            registration.discharge_idle_source();
             return PreparedOriginalClaim::Empty;
         }
         if owner.binding().matches_prepared_membership(&inputs)
@@ -1041,10 +1092,17 @@ fn claim_prepared_response_data_inner(
         {
             state.publish_response_refusal(fast_recovery.refusal);
             if state.prepared.last_original_winner.is_some() {
+                // Source may still be queued behind this recovery (blocked
+                // Original); a sole notice then keeps answering for it.
+                let source_drained = state.sender.data_bytes() == 0;
                 if other_active_recovery_watcher(&state, identity) {
+                    if source_drained {
+                        registration.discharge_sole_notice();
+                    }
                     return PreparedOriginalClaim::Empty;
                 }
                 state.prepared.recovery_watcher = Some(identity);
+                registration.take_recovery_watch(&state.prepared.registrations, source_drained);
             }
             wake.ensure_captured(&state, owner.binding(), identity, &outputs);
             wake.refresh_observed_recovery_revision(owner.binding().response_recovery_revision());
@@ -1311,6 +1369,7 @@ fn claim_prepared_response_data_inner(
     }
     let Some(source) = source else {
         return if state.sender.data_bytes() == 0 && state.send_stream.reinjection_bytes() == 0 {
+            registration.discharge_idle_source();
             PreparedOriginalClaim::Empty
         } else {
             let quiet_recovery = state.sender.data_bytes() == 0
@@ -1318,9 +1377,11 @@ fn claim_prepared_response_data_inner(
                 && state.send_stream.next_offset() < state.send_stream.peer_max_offset();
             if quiet_recovery && state.prepared.last_original_winner.is_some() {
                 if other_active_recovery_watcher(&state, identity) {
+                    registration.discharge_sole_notice();
                     return PreparedOriginalClaim::Empty;
                 }
                 state.prepared.recovery_watcher = Some(identity);
+                registration.take_recovery_watch(&state.prepared.registrations, true);
             }
             wake.ensure_captured(&state, owner.binding(), identity, &outputs);
             let tcp_service_scope = if quiet_recovery {
@@ -1493,11 +1554,8 @@ fn claim_prepared_response_data_inner(
                 state.prepared.last_original_winner = Some(identity);
                 notify_after_original_commit(&mut state, identity, had_no_uncovered_before);
                 let data_bytes = state.sender.data_bytes();
-                let requeue_needed = data_bytes > 0
-                    || !state.last_send_ack.gaps().is_empty()
-                    || state.send_stream.next_offset() == state.send_stream.peer_max_offset()
-                    || lane != TrafficClass::Throughput
-                    || !other_active_recovery_watcher(&state, identity);
+                let requeue_needed =
+                    !watch_after_original_commit(&state, identity, lane, registration);
                 #[cfg(feature = "lab-diagnostics")]
                 if let Frame::StreamData {
                     offset, payload, ..
@@ -1692,6 +1750,8 @@ fn claim_prepared_response_data_inner(
                 state.prepared.last_original_winner = Some(identity);
                 notify_after_original_commit(&mut state, identity, had_no_uncovered_before);
                 let data_bytes = state.sender.data_bytes();
+                // This writer always requeues; only the watch mark matters.
+                let _ = watch_after_original_commit(&state, identity, lane, registration);
                 #[cfg(feature = "lab-diagnostics")]
                 if let Frame::StreamData {
                     offset, payload, ..

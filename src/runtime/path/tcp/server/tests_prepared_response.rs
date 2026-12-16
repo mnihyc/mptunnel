@@ -51,34 +51,49 @@ impl PreparedResponseFixture {
         Self::new_with_lane(TrafficClass::Throughput).await
     }
 
-    async fn new_with_lane(lane: TrafficClass) -> Self {
+    const SESSION: SessionId = SessionId(321);
+
+    fn quantum(lane: TrafficClass) -> usize {
         let limits = MuxLimits::default();
-        let session_id = SessionId(321);
-        let stream_id = StreamId(321);
-        let quantum = adaptive_reliable_relay_chunk_bytes_with_frame_limit(
+        adaptive_reliable_relay_chunk_bytes_with_frame_limit(
             None,
             lane,
             limits,
             limits.max_payload_bytes,
         )
-        .min(usize::try_from(reliable_path_startup_sample_limit_bytes(limits)).unwrap());
-        assert!(quantum > 0);
-        assert!(2 * quantum <= limits.max_repair_bytes);
-        let capacity = reliable_path_command_queue(limits);
-        let mut a = server_tcp_test_session_with_mode(
-            session_id,
+        .min(usize::try_from(reliable_path_startup_sample_limit_bytes(limits)).unwrap())
+    }
+
+    async fn new_with_lane(lane: TrafficClass) -> Self {
+        let capacity = reliable_path_command_queue(MuxLimits::default());
+        let a = server_tcp_test_session_with_mode(
+            Self::SESSION,
             PathId(0),
             crate::config::ForwardingMode::L4,
             Some(capacity),
         )
         .await;
-        let mut b = server_tcp_test_session_with_mode(
-            session_id,
+        let b = server_tcp_test_session_with_mode(
+            Self::SESSION,
             PathId(1),
             crate::config::ForwardingMode::L4,
             Some(capacity),
         )
         .await;
+        Self::new_with_carriers(lane, a, b).await
+    }
+
+    async fn new_with_carriers(
+        lane: TrafficClass,
+        mut a: ProtectedCarrier,
+        mut b: ProtectedCarrier,
+    ) -> Self {
+        let limits = MuxLimits::default();
+        let session_id = Self::SESSION;
+        let stream_id = StreamId(321);
+        let quantum = Self::quantum(lane);
+        assert!(quantum > 0);
+        assert!(2 * quantum <= limits.max_repair_bytes);
 
         // Enroll both already-protected endpoints in one real stream registry
         // before opening Product source. Unlike the old dispatcher-only test
@@ -638,21 +653,20 @@ async fn run_queued_notices(carrier: &mut ProtectedCarrier) -> usize {
     handled
 }
 
-/// The publication wakes one writer. Unrelated work takes that writer's
-/// physical turn, and when it reaches the notice its native admission refuses
-/// a hand-off while the publisher still owns Product. The real writer must
-/// hand the source to its ready sibling without the Product lock and without
-/// a later event.
-#[tokio::test]
-#[allow(
-    clippy::await_holding_lock,
-    reason = "the held Product guard is the contended producer under test"
-)]
-async fn prepared_response_sole_notice_refused_under_product_contention_reaches_ready_sibling() {
-    use crate::runtime::path::prepared::sole_reoffers_on_this_thread;
-    let mut fixture = PreparedResponseFixture::new().await;
-    // Two Regular carriers: either may carry an Original while the other is
-    // occupied, so the scheduler's preference cannot hide a stranded source.
+/// Two Regular carriers in the steady state: one of them won a quantum through
+/// its real writer, the peer acknowledged it, and every older notice has
+/// drained. A second small quantum is then published and wakes exactly one
+/// writer. Returns that payload, the nominated registration and whether it
+/// belongs to carrier A.
+async fn second_quantum_wakes_one_writer(
+    fixture: &mut PreparedResponseFixture,
+) -> (
+    Bytes,
+    Arc<crate::runtime::path::prepared::PreparedOriginalRegistration>,
+    bool,
+) {
+    // Either carrier may carry an Original while the other is occupied, so
+    // the scheduler's preference cannot hide a stranded source.
     fixture.registry.path_port().record_peer_path_usage(
         &fixture.a.0.path_registration,
         2,
@@ -664,8 +678,6 @@ async fn prepared_response_sole_notice_refused_under_product_contention_reaches_
     publish_ready(&mut fixture.a);
     publish_ready(&mut fixture.b);
 
-    // Steady state: one carrier won a quantum through its real writer, the
-    // peer acknowledged it, and every older notice has drained.
     let first = Bytes::from(vec![0x51; quantum]);
     fixture.publish(first.clone());
     for _ in 0..2 {
@@ -675,7 +687,7 @@ async fn prepared_response_sole_notice_refused_under_product_contention_reaches_
     fixture.assert_source(quantum, quantum, 0);
     let a_won = fixture.original_bytes(PathId(0)) > 0;
     assert_eq!(
-        receive_product_frame(carrier(&mut fixture, a_won)).await,
+        receive_product_frame(carrier(fixture, a_won)).await,
         Frame::StreamData {
             stream_id,
             offset: 0,
@@ -708,35 +720,28 @@ async fn prepared_response_sole_notice_refused_under_product_contention_reaches_
     let nominee_is_a = nominee.response_instance().unwrap().path_instance_id
         == fixture.a.0.path_registration.path_instance_id();
     assert!(
-        try_recv_reliable_path_command(&mut carrier(&mut fixture, !nominee_is_a).0.commands_rx)
+        try_recv_reliable_path_command(&mut carrier(fixture, !nominee_is_a).0.commands_rx)
             .is_none(),
         "the sibling is not woken by the publication"
     );
+    (second, nominee, nominee_is_a)
+}
 
-    // Unrelated control work takes the nominated writer's physical turn: its
-    // real writer serves that ahead of the queued source notice.
-    let ping = Frame::Ping { nonce: 324 };
-    carrier(&mut fixture, nominee_is_a)
-        .2
-        .try_enqueue_admitted_frame(ping.clone(), TrafficClass::Control)
-        .unwrap();
-    let unrelated =
-        try_recv_reliable_path_command(&mut carrier(&mut fixture, nominee_is_a).0.commands_rx)
-            .expect("control work precedes the source notice");
-    assert!(matches!(&unrelated, ReliablePathCommand::SendFrame(frame) if frame == &ping));
-    carrier(&mut fixture, nominee_is_a)
-        .0
-        .drain_commands(unrelated)
-        .await
-        .expect("run actual protected writer");
-    assert_eq!(
-        receive_product_frame(carrier(&mut fixture, nominee_is_a)).await,
-        ping
-    );
-    assert!(
-        nominee.sole_notice_pending(),
-        "the queued notice still answers for the source"
-    );
+/// The publication wakes one writer. When it reaches the notice its native
+/// admission refuses a hand-off while the publisher still owns Product. The
+/// real writer must hand the source to its ready sibling without the Product
+/// lock and without a later event.
+#[tokio::test]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "the held Product guard is the contended producer under test"
+)]
+async fn prepared_response_sole_notice_refused_under_product_contention_reaches_ready_sibling() {
+    use crate::runtime::path::prepared::sole_reoffers_on_this_thread;
+    let mut fixture = PreparedResponseFixture::new().await;
+    let (second, nominee, nominee_is_a) = second_quantum_wakes_one_writer(&mut fixture).await;
+    let quantum = fixture.quantum;
+    let stream_id = fixture.path_stream.stream_id;
 
     // By the time the writer reaches the notice, native admission refuses.
     carrier(&mut fixture, nominee_is_a)
@@ -830,4 +835,321 @@ async fn receive_product_frame(carrier: &mut ProtectedCarrier) -> Frame {
     })
     .await
     .expect("existing protected peer completion guard")
+}
+
+/// Rule S2 of the sole notice at a real writer. Unrelated control work takes
+/// the nominated writer's physical turn before it dequeues the source notice.
+/// Ending that turn is itself the wake for the ready sibling: no Product lock
+/// is held and no later event follows.
+#[tokio::test]
+async fn prepared_response_sole_notice_of_a_preempted_writer_reaches_ready_sibling() {
+    use crate::runtime::path::prepared::sole_reoffers_on_this_thread;
+    let mut fixture = PreparedResponseFixture::new().await;
+    let (second, nominee, nominee_is_a) = second_quantum_wakes_one_writer(&mut fixture).await;
+    let quantum = fixture.quantum;
+    let stream_id = fixture.path_stream.stream_id;
+    let reoffers = sole_reoffers_on_this_thread();
+
+    let ping = Frame::Ping { nonce: 324 };
+    carrier(&mut fixture, nominee_is_a)
+        .2
+        .try_enqueue_admitted_frame(ping.clone(), TrafficClass::Control)
+        .unwrap();
+    let unrelated =
+        try_recv_reliable_path_command(&mut carrier(&mut fixture, nominee_is_a).0.commands_rx)
+            .expect("control work precedes the source notice");
+    assert!(matches!(&unrelated, ReliablePathCommand::SendFrame(frame) if frame == &ping));
+    carrier(&mut fixture, nominee_is_a)
+        .0
+        .drain_commands(unrelated)
+        .await
+        .expect("run actual protected writer");
+    assert_eq!(
+        receive_product_frame(carrier(&mut fixture, nominee_is_a)).await,
+        ping
+    );
+
+    // The nominated turn is spent on the ping, so the queued notice no longer
+    // answers alone. The sibling was told once; the nominee dequeued nothing.
+    assert!(!nominee.sole_notice_pending());
+    assert_eq!(sole_reoffers_on_this_thread(), reoffers + 1);
+    assert_eq!(fixture.owner.lock().sender.data_bytes(), quantum);
+    let offered =
+        try_recv_reliable_path_command(&mut carrier(&mut fixture, !nominee_is_a).0.commands_rx)
+            .expect("the ready sibling is told when the nominated turn is lost");
+    assert!(matches!(&offered, ReliablePathCommand::PreparedOriginal(_)));
+    assert!(
+        try_recv_reliable_path_command(&mut carrier(&mut fixture, !nominee_is_a).0.commands_rx)
+            .is_none(),
+        "exactly one notice per sibling"
+    );
+
+    // The sibling's real writer claims and writes the whole quantum while the
+    // nominee's own notice is still queued.
+    assert!(matches!(
+        carrier(&mut fixture, !nominee_is_a)
+            .0
+            .drain_commands(offered)
+            .await
+            .expect("run actual protected writer"),
+        ServerTcpSessionDisposition::Continue
+    ));
+    assert_eq!(
+        receive_product_frame(carrier(&mut fixture, !nominee_is_a)).await,
+        Frame::StreamData {
+            stream_id,
+            offset: quantum as u64,
+            payload: second,
+        }
+    );
+    fixture.assert_source(2 * quantum, 2 * quantum, quantum);
+
+    // Bounded: the nominee's own notice finds nothing queued, one writer is
+    // left watching the retained quantum, and nothing polls.
+    for _ in 0..2 {
+        run_queued_notices(&mut fixture.a).await;
+        run_queued_notices(&mut fixture.b).await;
+    }
+    assert!(try_recv_reliable_path_command(&mut fixture.a.0.commands_rx).is_none());
+    assert!(try_recv_reliable_path_command(&mut fixture.b.0.commands_rx).is_none());
+    assert_eq!(sole_reoffers_on_this_thread(), reoffers + 1);
+    let state = fixture.owner.lock();
+    let watching = state
+        .prepared
+        .registrations
+        .iter()
+        .filter(|registration| registration.holds_recovery_watch())
+        .count();
+    drop(state);
+    assert_eq!(watching, 1);
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+async fn carrier_with_bounded_socket(
+    path_id: PathId,
+    send_bytes: libc::c_int,
+) -> (ProtectedCarrier, std::os::fd::OwnedFd) {
+    use std::os::fd::AsFd;
+
+    let mut writer_socket = None;
+    let (session, client, commands, frames, relay, _reader) =
+        server_tcp_test_session_with_socket_setup(
+            PreparedResponseFixture::SESSION,
+            path_id,
+            crate::config::ForwardingMode::L4,
+            Some(reliable_path_command_queue(MuxLimits::default())),
+            |socket, client_socket| {
+                set_test_tcp_socket_buffer(client_socket, libc::SO_RCVBUF, send_bytes / 8);
+                set_test_tcp_socket_buffer(socket, libc::SO_SNDBUF, send_bytes);
+                writer_socket = Some(
+                    socket
+                        .as_fd()
+                        .try_clone_to_owned()
+                        .expect("duplicate the exact server socket for bounded saturation"),
+                );
+                None
+            },
+        )
+        .await;
+    (
+        (session, client, commands, frames, relay),
+        writer_socket.expect("captured the exact server socket"),
+    )
+}
+
+/// Rule P of the sole notice at a real blocked socket. The nominated writer
+/// commits the quantum and its protected write then waits on a full socket.
+/// The commit left the stream quiet, so until that write returns the requeued
+/// notice is the only party that would take the recovery watch. The suspended
+/// writer hands the watch back and the ready sibling takes it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn prepared_response_sole_notice_watch_leaves_a_writer_blocked_in_its_own_write() {
+    let quantum = PreparedResponseFixture::quantum(TrafficClass::Throughput);
+    // Room for the steady-state quantum while the peer is not reading yet,
+    // and little enough that an unread peer saturates the socket quickly.
+    let send_bytes = libc::c_int::try_from(4 * quantum).unwrap();
+    let (a, a_socket) = carrier_with_bounded_socket(PathId(0), send_bytes).await;
+    let (b, b_socket) = carrier_with_bounded_socket(PathId(1), send_bytes).await;
+    let mut fixture =
+        PreparedResponseFixture::new_with_carriers(TrafficClass::Throughput, a, b).await;
+    let (_second, nominee, nominee_is_a) = second_quantum_wakes_one_writer(&mut fixture).await;
+
+    // The peer stops reading and the nominee's socket fills up.
+    let accepted = fill_server_tcp_send_queue_until_stably_blocked(if nominee_is_a {
+        &a_socket
+    } else {
+        &b_socket
+    })
+    .await;
+    assert!(accepted > 0, "saturation used actual native send bytes");
+
+    let owner = fixture.owner.clone();
+    let (writer, sibling) = if nominee_is_a {
+        (&mut fixture.a, &mut fixture.b)
+    } else {
+        (&mut fixture.b, &mut fixture.a)
+    };
+    let command = try_recv_reliable_path_command(&mut writer.0.commands_rx)
+        .expect("the nominated writer holds the only notice");
+    assert!(matches!(&command, ReliablePathCommand::PreparedOriginal(_)));
+    let reoffers = nominee.reoffers_for_test();
+    // The production loop runs under this same guard.
+    let suspension = writer.0.commands_rx.writer_suspension();
+    let write = suspension.guard(Box::pin(writer.0.drain_commands(command)));
+    tokio::pin!(write);
+    assert!(
+        futures::poll!(&mut write).is_pending(),
+        "the claimed write waits on the full socket"
+    );
+
+    // The claim committed the whole quantum before the write suspended, and
+    // the suspended writer no longer answers for the watch.
+    {
+        let state = owner.lock();
+        let queued = state.sender.data_bytes();
+        let claimed = state.send_stream.next_offset();
+        drop(state);
+        assert_eq!(queued, 0);
+        assert_eq!(claimed, 2 * quantum as u64);
+    }
+    assert!(!nominee.sole_notice_pending());
+    assert!(!nominee.holds_recovery_watch());
+    assert_eq!(nominee.reoffers_for_test(), reoffers + 1);
+
+    // The sibling was told and its real writer becomes the recorded watcher.
+    assert_eq!(run_queued_notices(sibling).await, 1);
+    let state = owner.lock();
+    let recorded = state.prepared.recovery_watcher_for_test();
+    let holders: Vec<_> = state
+        .prepared
+        .registrations
+        .iter()
+        .filter(|registration| registration.holds_recovery_watch())
+        .map(|registration| registration.response_instance())
+        .collect();
+    drop(state);
+    assert_eq!(holders.len(), 1);
+    assert_ne!(holders[0], nominee.response_instance());
+    assert_eq!(recorded, holders[0]);
+
+    // Still blocked: polling the same suspended write releases nothing more.
+    assert!(futures::poll!(&mut write).is_pending());
+    assert_eq!(nominee.reoffers_for_test(), reoffers + 1);
+    assert!(try_recv_reliable_path_command(&mut sibling.0.commands_rx).is_none());
+}
+
+/// Rules W and P for the watch at real writers. The watcher's real writer
+/// serves unrelated control work on a writable socket: it never suspends
+/// outside its ready epoch, so the watch stays where it is. Then the peer
+/// stops reading and the same control work blocks on the full socket: the
+/// watch goes to the ready sibling, whose real writer becomes the recorded
+/// watcher.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn prepared_response_sole_notice_watch_leaves_a_writer_blocked_in_unrelated_work() {
+    let quantum = PreparedResponseFixture::quantum(TrafficClass::Throughput);
+    let send_bytes = libc::c_int::try_from(4 * quantum).unwrap();
+    let (a, a_socket) = carrier_with_bounded_socket(PathId(0), send_bytes).await;
+    let (b, b_socket) = carrier_with_bounded_socket(PathId(1), send_bytes).await;
+    let mut fixture =
+        PreparedResponseFixture::new_with_carriers(TrafficClass::Throughput, a, b).await;
+    let (second, watcher, watcher_is_a) = second_quantum_wakes_one_writer(&mut fixture).await;
+    let stream_id = fixture.path_stream.stream_id;
+
+    // The nominated writer writes the quantum and parks on the recovery
+    // deadline: it is the recorded watcher.
+    assert!(run_queued_notices(carrier(&mut fixture, watcher_is_a)).await >= 1);
+    assert_eq!(
+        receive_product_frame(carrier(&mut fixture, watcher_is_a)).await,
+        Frame::StreamData {
+            stream_id,
+            offset: quantum as u64,
+            payload: second,
+        }
+    );
+    fixture.assert_source(2 * quantum, 2 * quantum, quantum);
+    assert!(watcher.holds_recovery_watch());
+    assert_eq!(
+        fixture.owner.lock().prepared.recovery_watcher_for_test(),
+        watcher.response_instance()
+    );
+    let reoffers = watcher.reoffers_for_test();
+    let owner = fixture.owner.clone();
+    let (writer, sibling) = if watcher_is_a {
+        (&mut fixture.a, &mut fixture.b)
+    } else {
+        (&mut fixture.b, &mut fixture.a)
+    };
+    assert!(try_recv_reliable_path_command(&mut sibling.0.commands_rx).is_none());
+
+    // Served on a writable socket, under the guard the production loop runs
+    // in: no hand-off.
+    let ping = Frame::Ping { nonce: 325 };
+    writer
+        .2
+        .try_enqueue_admitted_frame(ping.clone(), TrafficClass::Control)
+        .unwrap();
+    let command = try_recv_reliable_path_command(&mut writer.0.commands_rx)
+        .expect("control work for the watcher's writer");
+    let suspension = writer.0.commands_rx.writer_suspension();
+    assert!(matches!(
+        suspension
+            .guard(Box::pin(writer.0.drain_commands(command)))
+            .await
+            .expect("run actual protected writer"),
+        ServerTcpSessionDisposition::Continue
+    ));
+    assert_eq!(receive_product_frame(writer).await, ping);
+    assert!(
+        watcher.holds_recovery_watch(),
+        "work served without suspending keeps the watch"
+    );
+    assert_eq!(watcher.reoffers_for_test(), reoffers);
+    assert!(try_recv_reliable_path_command(&mut sibling.0.commands_rx).is_none());
+
+    // The peer stops reading and the socket fills up: the same work blocks.
+    let accepted = fill_server_tcp_send_queue_until_stably_blocked(if watcher_is_a {
+        &a_socket
+    } else {
+        &b_socket
+    })
+    .await;
+    assert!(accepted > 0, "saturation used actual native send bytes");
+    writer
+        .2
+        .try_enqueue_admitted_frame(Frame::Ping { nonce: 326 }, TrafficClass::Control)
+        .unwrap();
+    let command = try_recv_reliable_path_command(&mut writer.0.commands_rx)
+        .expect("control work for the watcher's writer");
+    let suspension = writer.0.commands_rx.writer_suspension();
+    let blocked = suspension.guard(Box::pin(writer.0.drain_commands(command)));
+    tokio::pin!(blocked);
+    assert!(
+        futures::poll!(&mut blocked).is_pending(),
+        "the control write waits on the full socket"
+    );
+    assert!(!watcher.holds_recovery_watch());
+    assert_eq!(watcher.reoffers_for_test(), reoffers + 1);
+
+    // The sibling was told and its real writer becomes the recorded watcher.
+    assert_eq!(run_queued_notices(sibling).await, 1);
+    let state = owner.lock();
+    let recorded = state.prepared.recovery_watcher_for_test();
+    let holders: Vec<_> = state
+        .prepared
+        .registrations
+        .iter()
+        .filter(|registration| registration.holds_recovery_watch())
+        .map(|registration| registration.response_instance())
+        .collect();
+    drop(state);
+    assert_eq!(holders.len(), 1);
+    assert_ne!(holders[0], watcher.response_instance());
+    assert_eq!(recorded, holders[0]);
+
+    // Still blocked: polling the same suspended write releases nothing more.
+    assert!(futures::poll!(&mut blocked).is_pending());
+    assert_eq!(watcher.reoffers_for_test(), reoffers + 1);
+    assert!(try_recv_reliable_path_command(&mut sibling.0.commands_rx).is_none());
 }

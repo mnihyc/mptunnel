@@ -19,8 +19,46 @@ use crate::runtime::path::state::ClientPathState;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
+/// One QUIC stream writer under rule P of the prepared sole notice: a loop
+/// that suspends outside a ready epoch hands back what it answered for alone.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_client_udp_stream(
+    send: UdpPathSendStream,
+    recv: UdpPathRecvStream,
+    stream_id: StreamId,
+    path_index: usize,
+    path_id: PathId,
+    path_instance_id: CarrierPathInstanceId,
+    codec_limits: CodecLimits,
+    mux_limits: MuxLimits,
+    reader_queue_size: usize,
+    state: Arc<ClientPathState>,
+    commands: ReliablePathCommandReceivers,
+    frames: mpsc::Sender<Result<Frame, RuntimeError>>,
+    terminal: Option<crate::runtime::path::PendingStreamTerminal>,
+) {
+    let suspension = commands.writer_suspension();
+    suspension
+        .guard(std::pin::pin!(run_client_udp_stream_unguarded(
+            send,
+            recv,
+            stream_id,
+            path_index,
+            path_id,
+            path_instance_id,
+            codec_limits,
+            mux_limits,
+            reader_queue_size,
+            state,
+            commands,
+            frames,
+            terminal,
+        )))
+        .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_client_udp_stream_unguarded(
     mut send: UdpPathSendStream,
     recv: UdpPathRecvStream,
     stream_id: StreamId,

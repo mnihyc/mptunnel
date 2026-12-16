@@ -2173,3 +2173,41 @@ fn request_frontier_cap_also_bounds_placement_without_an_attached_lower_owner() 
         ObservedOrdinaryPathChoice::Selected(no_qualified_peer.owner)
     );
 }
+
+#[test]
+fn qualified_regular_tcp_peer_can_serve_after_loss_of_its_attachment_proof() {
+    // A filled its exploratory window. B has one full floor of unambiguous
+    // OriginalData ACKs, with no second observation from which to time a rate.
+    let a = instance(UnderlayProtocol::Tcp, 0, 170);
+    let b = instance(UnderlayProtocol::Tcp, 1, 171);
+    let mut source = observed_path(a, 10.0, 500_000_000.0);
+    source
+        .shared_snapshot
+        .as_mut()
+        .unwrap()
+        .data_level_bytes_in_flight = qualification_floor_bytes();
+    let mut peer = observed_path(b, 20.0, 40_000_000.0);
+    peer.has_bulk_model_evidence = false;
+    peer.fresh_proof = None;
+    let flights = original_flights(a);
+    let mut evidence = RequestEvidence::default();
+    let select = |p, e: &RequestEvidence| {
+        choose_bulk(&scheduling_observation([source, p]), &flights, Some(e))
+    };
+    assert_eq!(select(peer, &evidence), BulkRelayPathChoice::Selected(a));
+    evidence.path_states.qualify_product_assignment_for_test(b);
+    let mut full = peer;
+    full.output.can_enqueue_frame = false;
+    full.output.can_enqueue_stream_lane = false;
+    assert_eq!(select(full, &evidence), BulkRelayPathChoice::Blocked);
+    let mut replacement = peer;
+    replacement.instance = instance(UnderlayProtocol::Tcp, 1, 172);
+    assert_eq!(
+        select(replacement, &evidence),
+        BulkRelayPathChoice::Selected(a)
+    );
+    assert_eq!(select(peer, &evidence), BulkRelayPathChoice::Selected(b));
+    let state = evidence.path_states.get(b).unwrap();
+    assert!(!state.capacity_admitted() && !state.ack_clock_proven());
+    assert!(state.product_rate_epoch().is_none());
+}

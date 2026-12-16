@@ -469,14 +469,22 @@ fn request_path_has_exact_flow_local_delivery_evidence(
     };
     match instance.key.underlay {
         UnderlayProtocol::Tcp => {
-            state.capacity_admitted()
-                && state.product_rate_epoch().is_some()
-                && state.ack_clock_proven()
+            // A whole floor of uniquely ACKed bytes proves use of this exact
+            // output, even when one ACK supplied no interval for a rate.
+            // That peer can cap a sibling, so it must also reach arbitration
+            // after its attachment proof leaves the cache. Neither this test
+            // nor the cap installs a rate or waives the final resource checks.
+            state.product_assignment_qualified()
+                || (state.capacity_admitted()
+                    && state.product_rate_epoch().is_some()
+                    && state.ack_clock_proven())
         }
         // One exact unique Data ACK proves path use, but not a rate. It only
         // opens the existing native-flight/reorder-bounded acquisition path;
         // the rate-qualified admission flag remains false until a full sample.
-        UnderlayProtocol::Udp => state.product_path_use_proven(),
+        UnderlayProtocol::Udp => {
+            state.product_assignment_qualified() || state.product_path_use_proven()
+        }
     }
 }
 

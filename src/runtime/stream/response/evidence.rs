@@ -570,7 +570,7 @@ pub(super) fn install_path_metrics_entry(
 /// most a factor of 5/3. Measured from the previous sample instead, a drift
 /// in steps of under a quarter never advanced the generation at all.
 fn srtt_moved_structurally(baseline_us: u32, srtt_us: u32) -> bool {
-    baseline_us.abs_diff(srtt_us).saturating_mul(4) > baseline_us.max(1)
+    baseline_us.abs_diff(srtt_us) > baseline_us / 4
 }
 
 pub(in crate::runtime::stream) fn server_path_metrics_entries_scheduling_equivalent(

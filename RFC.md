@@ -4011,22 +4011,25 @@ output that can currently enqueue. A refused quantum is not consumed: it
 remains for the peer or for a later decision. Latency-sensitive placement is
 not changed.
 
-F is the bound because a generation holds at most F_i - V_i outstanding
-tagged bytes. OriginalData outstanding on i beyond F cannot raise V_i, so it
-cannot bring qualification forward; it only adds unique bytes whose delivery
-depends on an output without proven delivery. The bound is the fixed F rather
-than the remaining deficit so that the quantum completing the floor fits once
-earlier flight on i is acknowledged. It omits the maximum-quantum allowance
-of E_i for the first reason: a quantum that would cross F waits for Data ACK
-release, and a quantum longer than min(P_i, F) is not placed on i while the
-premise holds. The peer must be qualified because otherwise no output has more
-proven delivery than i and the bound would only slow startup. It must be
-Regular and not `expensive` because the bound moves demand onto the peer, and
-configured usage asks that a Backup or expensive output not be loaded while a
-Regular cheap output is usable. It must be admission-active, non-stale, and
-schedulable because an output that cannot accept new OriginalData cannot take
-the withheld bytes. The premise names an output other than i, so a sole live
-output is never bounded by this rule.
+F bounds new placement to one qualification window on an unqualified output
+while the premise holds. Earlier debt above F remains outstanding. The rule
+uses the full F so that a complete quantum may fit after earlier debt drains
+even when very few tagged bytes remain to be verified. It admits no extra
+quantum across the ceiling.
+
+Outstanding OriginalData and outstanding qualification tags measure different
+things. An accepted competing copy removes tag weight while the original
+debt remains. Thus even at O_i = F the deficit F_i - V_i - M_i can be
+positive. In that case this rule can defer a fresh quantum that would have
+contributed evidence, delaying qualification.
+
+Qualification establishes sufficient unique delivery in the current epoch.
+It does not establish a current rate or guarantee that the peer can accept
+this quantum. A peer can satisfy the structural predicate and fail a separate
+capacity, writer, or credit check. Both outputs may then have to wait for
+feedback, recovery, or a change of eligibility. The policy trades this risk
+for a bound on new unqualified flight when there is a regular peer with
+demonstrated delivery. A sole live output has no such peer.
 
 This rule is admission only and is not part of the attachment lifecycle. A
 placement decision evaluates it from q_i and the observation that decision

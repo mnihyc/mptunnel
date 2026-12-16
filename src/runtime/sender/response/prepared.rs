@@ -114,7 +114,7 @@ impl PreparedResponseSource {
     }
 
     /// The output this Product currently records as its recovery watcher.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
     pub(in crate::runtime) fn recovery_watcher_for_test(
         &self,
     ) -> Option<ResponseAcquisitionOutputId> {

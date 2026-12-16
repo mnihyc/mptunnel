@@ -809,6 +809,8 @@ impl ResponseStreamBinding {
                 entry.pending_feedback_receipt = None;
                 entry.local_path_metrics = None;
                 entry.peer_path_metrics = None;
+                entry.local_structural_srtt_us = None;
+                entry.peer_structural_srtt_us = None;
                 entry.native_scheduling_shape = None;
                 entry.peer_usage = None;
                 entry.peer_usage_sequence = None;

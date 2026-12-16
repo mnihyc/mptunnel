@@ -1233,6 +1233,8 @@ fn closed_output_replacement_resets_evidence_and_cannot_credit_old_flights() {
             .find(|entry| entry.key == key)
             .expect("attached response output");
         qualify_product_assignment(entry, MuxLimits::default());
+        entry.local_structural_srtt_us = Some(20_000);
+        entry.peer_structural_srtt_us = Some(60_000);
     }
     let frame = stream_data_frame(4096);
     binding.record_original_flight(key, &frame);
@@ -1277,6 +1279,8 @@ fn closed_output_replacement_resets_evidence_and_cannot_credit_old_flights() {
         assert!(replacement.tcp_product_rate_evidence.is_none());
         assert!(replacement.local_path_metrics.is_none());
         assert!(replacement.peer_path_metrics.is_none());
+        assert!(replacement.local_structural_srtt_us.is_none());
+        assert!(replacement.peer_structural_srtt_us.is_none());
         assert!(replacement.peer_usage.is_none());
         assert_eq!(replacement.product_qualification.deficit_bytes(), None);
         assert!(!replacement.product_qualification.qualified());

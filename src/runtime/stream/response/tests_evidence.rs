@@ -719,3 +719,25 @@ fn gradual_srtt_drift_advances_structural_evidence_within_a_quarter() {
     update(140_000);
     assert_eq!(binding.evidence_generation(), settled + 1);
 }
+
+#[test]
+fn structural_srtt_quarter_is_exact_at_the_metric_limits() {
+    for base in [0_u32, 1, 3, 4, 20_000, u32::MAX - 1, u32::MAX] {
+        let quarter = base / 4;
+        for value in [
+            0,
+            base.saturating_sub(quarter + 1),
+            base - quarter,
+            base,
+            base.saturating_add(quarter),
+            base.saturating_add(quarter + 1),
+            u32::MAX,
+        ] {
+            assert_eq!(
+                super::srtt_moved_structurally(base, value),
+                u64::from(base.abs_diff(value)) * 4 > u64::from(base),
+                "base={base}, value={value}"
+            );
+        }
+    }
+}

@@ -518,18 +518,9 @@ pub(crate) struct FrontierCapPeerObservation {
 }
 
 impl FrontierCapPeerObservation {
-    /// True for an output that can carry the stream with proven Product
-    /// delivery and without overriding configured placement preference.
-    ///
-    /// Each conjunct excludes an output that could not take the bytes the cap
-    /// withholds from an unqualified candidate. An attachment that is not
-    /// admission-active, or a stale or requalifying one, accepts no new
-    /// OriginalData. An unqualified one has no more proven delivery than the
-    /// candidate. A backup or expensive one is an output the configuration
-    /// asks not to load while a regular output works. One that is not
-    /// schedulable for the lane cannot be selected at all. Momentary queue or
-    /// window capacity is deliberately absent: the premise is structural, like
-    /// the placement-persistence alternative.
+    /// This checks the peer's structural eligibility. Qualification records
+    /// unique volume. Separate rate, queue, and writer checks can still
+    /// refuse this peer while the cap holds on another output.
     pub(crate) fn is_qualified_regular_peer(self) -> bool {
         self.admission_active
             && !self.stale_for_original_data
@@ -551,13 +542,12 @@ impl FrontierCapPeerObservation {
 /// an additional output even when it would otherwise be the first owner or the
 /// live contiguous-frontier owner.
 ///
-/// `F` is the qualification floor, the same value the ledger freezes. A
-/// generation holds at most `F - V` outstanding tagged bytes, so OriginalData
-/// beyond `F` outstanding on an unqualified output can add no qualification
-/// evidence. It only adds bytes whose delivery is unproven while an output
-/// with proven delivery is available. The bound is the fixed `F` and not the
-/// remaining deficit `F - V`, so that the quantum completing the floor fits
-/// once earlier flight is acknowledged.
+/// `F` bounds prospective exposure to one qualification window. Use the
+/// full floor so that a complete quantum may fit once earlier debt drains.
+/// A competing copy can remove tags while that debt remains outstanding.
+/// Even at `O_i = F`, a later unique suffix could then supply new evidence.
+/// The bound can delay qualification and can leave the stream waiting for
+/// feedback if the structurally eligible peer cannot take the quantum.
 ///
 /// `F` is at most the exploration envelope `E_i`, which is at most `P_i`, so
 /// under the cap this bound is the binding Product limit. It omits the

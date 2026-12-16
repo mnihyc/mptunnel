@@ -20,7 +20,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{
     Arc, Mutex, Weak,
-    atomic::{AtomicU8, AtomicU64, Ordering},
+    atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
 };
 use tokio::sync::Notify;
 
@@ -440,31 +440,79 @@ impl PreparedOriginalPeers {
     }
 }
 
+const UNENROLLED_MARK_SLOT: usize = usize::MAX;
+
 /// What a writer's mark set needs from a registration. The set lives in the
 /// command queue's shared state; a trait object keeps that type from
 /// structurally containing every Product type a registration refers to.
 trait MarkedRegistration: Send + Sync {
-    fn release_marks(&self, marks: u8);
+    /// Current `SOLE | WATCH` mark bits held by this registration.
+    fn held_marks(&self) -> u8;
+    /// Only take the atomic bits. The caller may hold the writer index.
+    fn take_marks(&self, marks: u8) -> bool;
+    /// Intrusive slot index inside the single owning writer's `SOLE` list.
+    /// Read and written only under that writer's `PreparedWriterMarks::state`
+    /// lock (and read in `Drop`).
+    fn sole_mark_slot(&self) -> usize;
+    fn set_sole_mark_slot(&self, slot: usize);
+    /// Intrusive slot index inside the single owning writer's `WATCH` list.
+    /// Read and written only under that writer's `PreparedWriterMarks::state`
+    /// lock (and read in `Drop`).
+    fn watch_mark_slot(&self) -> usize;
+    fn set_watch_mark_slot(&self, slot: usize);
+    /// Weak handle used when enrolling this registration in the writer index.
+    fn weak_handle(&self) -> MarkedRegistrationHandle;
+    /// Called only after leaving the writer index.
+    fn reoffer_to_peers(&self);
 }
 
 type MarkedRegistrationHandle = Weak<dyn MarkedRegistration>;
+
+#[derive(Debug, Clone, Copy)]
+enum MarkSlotKind {
+    Sole,
+    Watch,
+}
+
+impl MarkSlotKind {
+    fn slot(self, registration: &dyn MarkedRegistration) -> usize {
+        match self {
+            Self::Sole => registration.sole_mark_slot(),
+            Self::Watch => registration.watch_mark_slot(),
+        }
+    }
+
+    fn set_slot(self, registration: &dyn MarkedRegistration, slot: usize) {
+        match self {
+            Self::Sole => registration.set_sole_mark_slot(slot),
+            Self::Watch => registration.set_watch_mark_slot(slot),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct PreparedWriterMarksState {
+    sole: SmallVec<[MarkedRegistrationHandle; 4]>,
+    watch: SmallVec<[MarkedRegistrationHandle; 4]>,
+}
 
 /// The `SOLE` and `WATCH` marks resting on one physical writer, kept with its
 /// boundary so the writer reaches them without any Product lock.
 ///
 /// The registration's state bits are the truth and are taken once by
-/// `fetch_and`. This list is their index: every change of a mark is followed
-/// by `sync` from the same thread, so the last `sync` leaves the entry equal
-/// to the bits. A stale entry costs one slow path and releases nothing.
+/// `fetch_and`. Separate intrusive `sole` and `watch` lists make `sync` and
+/// `forget` O(1), turn-loss release (`SOLE` only) O(S) without touching
+/// enrolled `WATCH` entries, and absent-writer release O(S + W) via flat
+/// drains whose lengths directly define the published mark counts.
 #[derive(Debug, Default)]
 pub(in crate::runtime) struct PreparedWriterMarks {
     // Entries holding `SOLE` in the low half, `WATCH` in the high half.
-    // Written under `members` with `SeqCst` (see `ReliableWriterBoundary`);
+    // Written under `state` with `SeqCst` (see `ReliableWriterBoundary`);
     // zero is the common case and costs the writer one load.
     enrolled: AtomicU64,
-    // Leaf lock: held only to copy or edit this handle list, never across a
-    // notice, a claim or another lock acquisition.
-    members: Mutex<SmallVec<[(MarkedRegistrationHandle, u8); 4]>>,
+    // Leaf lock: held only to copy or edit these handle lists, never across a
+    // notice, a claim, a strong-reference drop, or another lock acquisition.
+    state: Mutex<PreparedWriterMarksState>,
 }
 
 impl PreparedWriterMarks {
@@ -489,63 +537,182 @@ impl PreparedWriterMarks {
         self.enrolled.load(Ordering::SeqCst) & Self::count_mask(marks) != 0
     }
 
-    fn publish_counts(&self, members: &[(MarkedRegistrationHandle, u8)]) {
-        let mut enrolled = 0u64;
-        for (_, held) in members {
-            enrolled += u64::from(held & SOLE != 0);
-            enrolled += u64::from(held & WATCH != 0) << Self::WATCH_SHIFT;
-        }
+    fn publish_counts(&self, state: &PreparedWriterMarksState) {
+        let sole = u32::try_from(state.sole.len()).unwrap_or(u32::MAX);
+        let watch = u32::try_from(state.watch.len()).unwrap_or(u32::MAX);
+        let enrolled = u64::from(sole) | (u64::from(watch) << Self::WATCH_SHIFT);
         if self.enrolled.load(Ordering::Relaxed) != enrolled {
             self.enrolled.store(enrolled, Ordering::SeqCst);
         }
     }
 
-    /// Make `registration`'s entry equal to the marks it holds now.
-    fn sync(&self, registration: &PreparedOriginalRegistration) {
-        let mut members = self.members.lock().expect("prepared writer marks");
-        let held = registration.state.load(Ordering::Acquire) & (SOLE | WATCH);
-        let position = members
-            .iter()
-            .position(|(member, _)| std::ptr::addr_eq(member.as_ptr(), registration));
-        match position {
-            Some(position) if held == 0 => {
-                members.swap_remove(position);
+    /// Remove `slot` via O(1) swap-remove, keeping the intrusive slot index of
+    /// every live member exact. Any dead `Weak` swapped into `slot` is evicted
+    /// immediately so a dead entry can never sit at a stale index or leak mark
+    /// counts, and upgraded live handles are deferred for drop after unlock so
+    /// dropping the last strong reference cannot re-enter `forget` under lock.
+    fn remove_slot_in(
+        list: &mut SmallVec<[MarkedRegistrationHandle; 4]>,
+        slot: usize,
+        kind: MarkSlotKind,
+        deferred_drops: &mut SmallVec<[Arc<dyn MarkedRegistration>; 4]>,
+    ) {
+        list.swap_remove(slot);
+        while slot < list.len() {
+            if let Some(moved) = list[slot].upgrade() {
+                kind.set_slot(moved.as_ref(), slot);
+                deferred_drops.push(moved);
+                break;
             }
-            Some(position) => members[position].1 = held,
-            None if held == 0 => return,
-            None => {
-                // Replaced registrations leave dead handles; prune them here
-                // so the list stays bounded by the live marks on this writer.
-                members.retain(|(member, _)| member.strong_count() > 0);
-                members.push((registration.this.clone(), held));
+            list.swap_remove(slot);
+        }
+    }
+
+    fn sync_list(
+        list: &mut SmallVec<[MarkedRegistrationHandle; 4]>,
+        kind: MarkSlotKind,
+        registration: &dyn MarkedRegistration,
+        present: bool,
+        deferred_drops: &mut SmallVec<[Arc<dyn MarkedRegistration>; 4]>,
+    ) -> bool {
+        let slot = kind.slot(registration);
+        let enrolled_slot = (slot < list.len()
+            && std::ptr::addr_eq(list[slot].as_ptr(), registration))
+        .then_some(slot);
+        debug_assert!(enrolled_slot.is_some() || slot == UNENROLLED_MARK_SLOT);
+        match (enrolled_slot, present) {
+            (Some(slot), false) => {
+                kind.set_slot(registration, UNENROLLED_MARK_SLOT);
+                Self::remove_slot_in(list, slot, kind, deferred_drops);
+                true
+            }
+            (None, true) => {
+                let slot = list.len();
+                list.push(registration.weak_handle());
+                kind.set_slot(registration, slot);
+                true
+            }
+            (Some(_), true) | (None, false) => false,
+        }
+    }
+
+    fn forget_list(
+        list: &mut SmallVec<[MarkedRegistrationHandle; 4]>,
+        kind: MarkSlotKind,
+        registration: &dyn MarkedRegistration,
+        deferred_drops: &mut SmallVec<[Arc<dyn MarkedRegistration>; 4]>,
+    ) -> bool {
+        let slot = kind.slot(registration);
+        kind.set_slot(registration, UNENROLLED_MARK_SLOT);
+        if slot < list.len() && std::ptr::addr_eq(list[slot].as_ptr(), registration) {
+            Self::remove_slot_in(list, slot, kind, deferred_drops);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn drain_list(
+        list: &mut SmallVec<[MarkedRegistrationHandle; 4]>,
+        kind: MarkSlotKind,
+        marks: u8,
+        taken: &mut SmallVec<[Arc<dyn MarkedRegistration>; 4]>,
+        deferred_drops: &mut SmallVec<[Arc<dyn MarkedRegistration>; 4]>,
+    ) {
+        for weak in list.drain(..) {
+            let Some(registration) = weak.upgrade() else {
+                continue;
+            };
+            kind.set_slot(registration.as_ref(), UNENROLLED_MARK_SLOT);
+            if registration.take_marks(marks) {
+                taken.push(registration);
+            } else {
+                deferred_drops.push(registration);
             }
         }
-        self.publish_counts(&members);
     }
 
-    fn forget(&self, registration: &PreparedOriginalRegistration) {
-        let mut members = self.members.lock().expect("prepared writer marks");
-        members.retain(|(member, _)| !std::ptr::addr_eq(member.as_ptr(), registration));
-        self.publish_counts(&members);
+    /// Make `registration`'s entries equal to the marks it holds now in O(1).
+    fn sync(&self, registration: &dyn MarkedRegistration) {
+        let mut deferred_drops = SmallVec::<[Arc<dyn MarkedRegistration>; 4]>::new();
+        {
+            let mut state = self.state.lock().expect("prepared writer marks");
+            let held = registration.held_marks();
+            let sole_changed = Self::sync_list(
+                &mut state.sole,
+                MarkSlotKind::Sole,
+                registration,
+                held & SOLE != 0,
+                &mut deferred_drops,
+            );
+            let watch_changed = Self::sync_list(
+                &mut state.watch,
+                MarkSlotKind::Watch,
+                registration,
+                held & WATCH != 0,
+                &mut deferred_drops,
+            );
+            if sole_changed || watch_changed {
+                self.publish_counts(&state);
+            }
+        }
+        drop(deferred_drops);
     }
 
-    /// Every registration enrolled for any of `marks`, with those marks
-    /// removed from its entry. The caller releases each outside this lock.
+    /// Remove a dropping registration from its exact intrusive slots in O(1).
+    fn forget(&self, registration: &dyn MarkedRegistration) {
+        let mut deferred_drops = SmallVec::<[Arc<dyn MarkedRegistration>; 4]>::new();
+        {
+            let mut state = self.state.lock().expect("prepared writer marks");
+            let sole_changed = Self::forget_list(
+                &mut state.sole,
+                MarkSlotKind::Sole,
+                registration,
+                &mut deferred_drops,
+            );
+            let watch_changed = Self::forget_list(
+                &mut state.watch,
+                MarkSlotKind::Watch,
+                registration,
+                &mut deferred_drops,
+            );
+            if sole_changed || watch_changed {
+                self.publish_counts(&state);
+            }
+        }
+        drop(deferred_drops);
+    }
+
+    /// Take the indexed bits by draining only the affected mark lists.
+    /// Keep all upgraded handles until after unlock, including lost races or
+    /// registrations enrolled in both lists, because dropping the last handle
+    /// can call `forget` on this same index.
     fn take(&self, marks: u8) -> SmallVec<[Arc<dyn MarkedRegistration>; 4]> {
         let mut taken = SmallVec::new();
-        let mut members = self.members.lock().expect("prepared writer marks");
-        members.retain(|(member, held)| {
-            if *held & marks == 0 {
-                return true;
+        let mut deferred_drops = SmallVec::<[Arc<dyn MarkedRegistration>; 4]>::new();
+        {
+            let mut state = self.state.lock().expect("prepared writer marks");
+            if marks & SOLE != 0 {
+                Self::drain_list(
+                    &mut state.sole,
+                    MarkSlotKind::Sole,
+                    marks,
+                    &mut taken,
+                    &mut deferred_drops,
+                );
             }
-            let Some(registration) = member.upgrade() else {
-                return false;
-            };
-            taken.push(registration);
-            *held &= !marks;
-            *held != 0
-        });
-        self.publish_counts(&members);
+            if marks & WATCH != 0 {
+                Self::drain_list(
+                    &mut state.watch,
+                    MarkSlotKind::Watch,
+                    marks,
+                    &mut taken,
+                    &mut deferred_drops,
+                );
+            }
+            self.publish_counts(&state);
+        }
+        drop(deferred_drops);
         taken
     }
 
@@ -557,7 +724,7 @@ impl PreparedWriterMarks {
             return;
         }
         for registration in self.take(marks) {
-            registration.release_marks(marks);
+            registration.reoffer_to_peers();
         }
     }
 
@@ -602,6 +769,9 @@ pub(in crate::runtime) struct PreparedOriginalRegistration {
     peers: Arc<PreparedOriginalPeers>,
     // The handle a writer's mark set keeps for this registration.
     this: MarkedRegistrationHandle,
+    // Intrusive slot indices inside `self.commands.prepared_marks()`.
+    sole_mark_slot: AtomicUsize,
+    watch_mark_slot: AtomicUsize,
     #[cfg(test)]
     reoffers: std::sync::atomic::AtomicUsize,
 }
@@ -642,6 +812,8 @@ impl PreparedOriginalRegistration {
             dropped: Arc::new(Notify::new()),
             peers: peers.clone(),
             this: Weak::<Self>::clone(this),
+            sole_mark_slot: AtomicUsize::new(UNENROLLED_MARK_SLOT),
+            watch_mark_slot: AtomicUsize::new(UNENROLLED_MARK_SLOT),
             #[cfg(test)]
             reoffers: std::sync::atomic::AtomicUsize::new(0),
         });
@@ -668,6 +840,8 @@ impl PreparedOriginalRegistration {
             dropped: Arc::new(Notify::new()),
             peers: peers.clone(),
             this: Weak::<Self>::clone(this),
+            sole_mark_slot: AtomicUsize::new(UNENROLLED_MARK_SLOT),
+            watch_mark_slot: AtomicUsize::new(UNENROLLED_MARK_SLOT),
             #[cfg(test)]
             reoffers: std::sync::atomic::AtomicUsize::new(0),
         });
@@ -881,31 +1055,19 @@ impl PreparedOriginalRegistration {
         }
     }
 
-    /// Silent clear. Only legal under the Product lock, when another party
-    /// answers or nothing is left to answer for.
-    fn discharge_marks(&self, marks: u8) {
-        if self.state.load(Ordering::Acquire) & marks == 0 {
-            return;
+    /// An individual release must update the index after taking the bits.
+    /// Only the Product owner may use this silently.
+    fn discharge_marks(&self, marks: u8) -> bool {
+        if !self.take_marks(marks) {
+            return false;
         }
-        let cleared = if marks & SOLE != 0 {
-            marks | FORWARDED
-        } else {
-            marks
-        };
-        if self.state.fetch_and(!cleared, Ordering::AcqRel) & marks != 0 {
-            self.commands.prepared_marks().sync(self);
-        }
+        self.commands.prepared_marks().sync(self);
+        true
     }
 
-    fn reoffer_to_peers(&self) {
-        #[cfg(test)]
-        {
-            SOLE_REOFFERS.with(|count| count.set(count.get() + 1));
-            self.reoffers
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        for peer in self.peers.others(self) {
-            peer.notify();
+    fn release_marks(&self, marks: u8) {
+        if self.discharge_marks(marks) {
+            self.reoffer_to_peers();
         }
     }
 
@@ -941,30 +1103,63 @@ pub(in crate::runtime) fn sole_reoffers_on_this_thread() -> usize {
 }
 
 impl MarkedRegistration for PreparedOriginalRegistration {
-    /// This registration can no longer answer alone. Exactly one caller takes
-    /// the bits and tells every sibling once, even when both marks go; no
-    /// Product lock.
-    fn release_marks(&self, marks: u8) {
+    fn held_marks(&self) -> u8 {
+        self.state.load(Ordering::Acquire) & (SOLE | WATCH)
+    }
+
+    fn take_marks(&self, marks: u8) -> bool {
         if self.state.load(Ordering::Acquire) & marks == 0 {
-            return;
+            return false;
         }
         let cleared = if marks & SOLE != 0 {
             marks | FORWARDED
         } else {
             marks
         };
-        if self.state.fetch_and(!cleared, Ordering::AcqRel) & marks != 0 {
-            self.commands.prepared_marks().sync(self);
-            self.reoffer_to_peers();
+        self.state.fetch_and(!cleared, Ordering::AcqRel) & marks != 0
+    }
+
+    fn sole_mark_slot(&self) -> usize {
+        self.sole_mark_slot.load(Ordering::Relaxed)
+    }
+
+    fn set_sole_mark_slot(&self, slot: usize) {
+        self.sole_mark_slot.store(slot, Ordering::Relaxed);
+    }
+
+    fn watch_mark_slot(&self) -> usize {
+        self.watch_mark_slot.load(Ordering::Relaxed)
+    }
+
+    fn set_watch_mark_slot(&self, slot: usize) {
+        self.watch_mark_slot.store(slot, Ordering::Relaxed);
+    }
+
+    fn weak_handle(&self) -> MarkedRegistrationHandle {
+        self.this.clone()
+    }
+
+    fn reoffer_to_peers(&self) {
+        #[cfg(test)]
+        {
+            SOLE_REOFFERS.with(|count| count.set(count.get() + 1));
+            self.reoffers
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        for peer in self.peers.others(self) {
+            peer.notify();
         }
     }
 }
 
 impl Drop for PreparedOriginalRegistration {
     fn drop(&mut self) {
-        if *self.state.get_mut() & (SOLE | WATCH) != 0 {
-            // Removed by the Product owner with a notice still outstanding;
-            // that membership publication tells the remaining registrations.
+        if *self.state.get_mut() & (SOLE | WATCH) != 0
+            || *self.sole_mark_slot.get_mut() != UNENROLLED_MARK_SLOT
+            || *self.watch_mark_slot.get_mut() != UNENROLLED_MARK_SLOT
+        {
+            // Removed by the Product owner with a mark or slot still enrolled;
+            // clean up in O(1) via the intrusive slot indices.
             self.commands.prepared_marks().forget(self);
         }
         self.dropped.notify_waiters();
@@ -1153,7 +1348,10 @@ impl Drop for PreparedOriginalWork {
         if let Some(registration) = self.registration.upgrade() {
             let previous = registration.state.swap(0, Ordering::AcqRel);
             if previous & (SOLE | WATCH) != 0 {
-                registration.commands.prepared_marks().sync(&registration);
+                registration
+                    .commands
+                    .prepared_marks()
+                    .sync(registration.as_ref());
             }
             let succeeded = previous & NOTIFIED_AGAIN != 0;
             // A dropped watch always goes to the siblings (W). They are then
@@ -1275,5 +1473,339 @@ mod deadline_tests {
         tokio::time::timeout(std::time::Duration::from_secs(1), wait)
             .await
             .expect("crossed immutable deadline must retry without unrelated input");
+    }
+}
+
+#[cfg(test)]
+mod writer_marks_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    struct SyntheticMarked {
+        marks: Arc<PreparedWriterMarks>,
+        state: AtomicU8,
+        sole_slot: AtomicUsize,
+        watch_slot: AtomicUsize,
+        this: Weak<Self>,
+        reoffers: AtomicUsize,
+        take_calls: AtomicUsize,
+        lock_free_during_reoffer: AtomicBool,
+        forget_on_drop: AtomicBool,
+        drop_external_on_take: Mutex<Option<Arc<Self>>>,
+        dropped_flag: Option<Arc<AtomicBool>>,
+        lock_free_on_drop: Option<Arc<AtomicBool>>,
+    }
+
+    impl SyntheticMarked {
+        fn new(marks: &Arc<PreparedWriterMarks>, initial: u8, forget_on_drop: bool) -> Arc<Self> {
+            Arc::new_cyclic(|this| Self {
+                marks: marks.clone(),
+                state: AtomicU8::new(initial),
+                sole_slot: AtomicUsize::new(UNENROLLED_MARK_SLOT),
+                watch_slot: AtomicUsize::new(UNENROLLED_MARK_SLOT),
+                this: Weak::clone(this),
+                reoffers: AtomicUsize::new(0),
+                take_calls: AtomicUsize::new(0),
+                lock_free_during_reoffer: AtomicBool::new(true),
+                forget_on_drop: AtomicBool::new(forget_on_drop),
+                drop_external_on_take: Mutex::new(None),
+                dropped_flag: None,
+                lock_free_on_drop: None,
+            })
+        }
+
+        fn new_with_drop_probe(
+            marks: &Arc<PreparedWriterMarks>,
+            initial: u8,
+            dropped_flag: Arc<AtomicBool>,
+            lock_free_on_drop: Arc<AtomicBool>,
+        ) -> Arc<Self> {
+            Arc::new_cyclic(|this| Self {
+                marks: marks.clone(),
+                state: AtomicU8::new(initial),
+                sole_slot: AtomicUsize::new(UNENROLLED_MARK_SLOT),
+                watch_slot: AtomicUsize::new(UNENROLLED_MARK_SLOT),
+                this: Weak::clone(this),
+                reoffers: AtomicUsize::new(0),
+                take_calls: AtomicUsize::new(0),
+                lock_free_during_reoffer: AtomicBool::new(true),
+                forget_on_drop: AtomicBool::new(true),
+                drop_external_on_take: Mutex::new(None),
+                dropped_flag: Some(dropped_flag),
+                lock_free_on_drop: Some(lock_free_on_drop),
+            })
+        }
+
+        fn set_bits(&self, bits: u8) {
+            self.state.store(bits, Ordering::Release);
+            self.marks.sync(self);
+        }
+    }
+
+    impl MarkedRegistration for SyntheticMarked {
+        fn held_marks(&self) -> u8 {
+            self.state.load(Ordering::Acquire) & (SOLE | WATCH)
+        }
+
+        fn take_marks(&self, marks: u8) -> bool {
+            self.take_calls.fetch_add(1, Ordering::Relaxed);
+            // Drop any stored external handle while `marks.state` is locked so
+            // the test proves `take` defers final strong-reference drops until
+            // after unlock.
+            let external = self
+                .drop_external_on_take
+                .lock()
+                .expect("drop probe")
+                .take();
+            drop(external);
+            self.state.fetch_and(!marks, Ordering::AcqRel) & marks != 0
+        }
+
+        fn sole_mark_slot(&self) -> usize {
+            self.sole_slot.load(Ordering::Relaxed)
+        }
+
+        fn set_sole_mark_slot(&self, slot: usize) {
+            self.sole_slot.store(slot, Ordering::Relaxed);
+        }
+
+        fn watch_mark_slot(&self) -> usize {
+            self.watch_slot.load(Ordering::Relaxed)
+        }
+
+        fn set_watch_mark_slot(&self, slot: usize) {
+            self.watch_slot.store(slot, Ordering::Relaxed);
+        }
+
+        fn weak_handle(&self) -> MarkedRegistrationHandle {
+            self.this.clone()
+        }
+
+        fn reoffer_to_peers(&self) {
+            if self.marks.state.try_lock().is_err() {
+                self.lock_free_during_reoffer
+                    .store(false, Ordering::Relaxed);
+            }
+            self.reoffers.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl Drop for SyntheticMarked {
+        fn drop(&mut self) {
+            if let Some(flag) = &self.dropped_flag {
+                flag.store(true, Ordering::Release);
+            }
+            if let Some(lock_free) = &self.lock_free_on_drop {
+                lock_free.store(self.marks.state.try_lock().is_ok(), Ordering::Release);
+            }
+            if *self.forget_on_drop.get_mut()
+                && (*self.state.get_mut() & (SOLE | WATCH) != 0
+                    || *self.sole_slot.get_mut() != UNENROLLED_MARK_SLOT
+                    || *self.watch_slot.get_mut() != UNENROLLED_MARK_SLOT)
+            {
+                self.marks.forget(self);
+            }
+        }
+    }
+
+    fn assert_marks_invariants(marks: &PreparedWriterMarks) {
+        let state = marks.state.lock().expect("prepared writer marks");
+        let mut live_refs = Vec::new();
+        for (idx, weak) in state.sole.iter().enumerate() {
+            if let Some(live) = weak.upgrade() {
+                assert_eq!(
+                    live.sole_mark_slot(),
+                    idx,
+                    "intrusive sole slot index mismatch at {idx}"
+                );
+                live_refs.push(live);
+            }
+        }
+        for (idx, weak) in state.watch.iter().enumerate() {
+            if let Some(live) = weak.upgrade() {
+                assert_eq!(
+                    live.watch_mark_slot(),
+                    idx,
+                    "intrusive watch slot index mismatch at {idx}"
+                );
+                live_refs.push(live);
+            }
+        }
+        let sole = state.sole.len() as u32;
+        let watch = state.watch.len() as u32;
+        let packed = marks.enrolled.load(Ordering::SeqCst);
+        assert_eq!((packed & u64::from(u32::MAX)) as u32, sole);
+        assert_eq!((packed >> PreparedWriterMarks::WATCH_SHIFT) as u32, watch);
+        drop(state);
+        drop(live_refs);
+    }
+
+    #[test]
+    fn writer_marks_4096_enroll_turn_loss_and_drop_preserve_invariants() {
+        const N: usize = 4_096;
+        let marks = Arc::new(PreparedWriterMarks::default());
+        let mut regs: Vec<Arc<SyntheticMarked>> = (0..N)
+            .map(|_| SyntheticMarked::new(&marks, SOLE | WATCH, true))
+            .collect();
+        for reg in &regs {
+            marks.sync(reg.as_ref());
+        }
+        assert_eq!(marks.enrolled_for_test(), (N, N));
+        assert_marks_invariants(&marks);
+
+        // Turn loss releases SOLE while leaving all 4,096 WATCH entries untouched.
+        marks.release_for_turn_loss();
+        assert_eq!(marks.enrolled_for_test(), (0, N));
+        assert_marks_invariants(&marks);
+        for reg in &regs {
+            assert_eq!(reg.reoffers.load(Ordering::Relaxed), 1);
+            assert!(reg.lock_free_during_reoffer.load(Ordering::Relaxed));
+            assert_eq!(reg.sole_mark_slot(), UNENROLLED_MARK_SLOT);
+            assert_ne!(reg.watch_mark_slot(), UNENROLLED_MARK_SLOT);
+        }
+
+        // Repeating turn loss is a no-op.
+        marks.release_for_turn_loss();
+        assert_eq!(marks.enrolled_for_test(), (0, N));
+        for reg in &regs {
+            assert_eq!(reg.reoffers.load(Ordering::Relaxed), 1);
+        }
+
+        // Absent writer releases all remaining WATCH entries in one pass.
+        marks.release_for_absent_writer();
+        assert_eq!(marks.enrolled_for_test(), (0, 0));
+        assert_marks_invariants(&marks);
+        for reg in &regs {
+            assert_eq!(reg.reoffers.load(Ordering::Relaxed), 2);
+            assert_eq!(reg.sole_mark_slot(), UNENROLLED_MARK_SLOT);
+            assert_eq!(reg.watch_mark_slot(), UNENROLLED_MARK_SLOT);
+        }
+
+        // Re-enroll all N with BOTH marks, verify absent-writer release reoffers
+        // each registration exactly once even when present in both lists.
+        for reg in &regs {
+            reg.set_bits(SOLE | WATCH);
+        }
+        assert_eq!(marks.enrolled_for_test(), (N, N));
+        marks.release_for_absent_writer();
+        assert_eq!(marks.enrolled_for_test(), (0, 0));
+        assert_marks_invariants(&marks);
+        for reg in &regs {
+            assert_eq!(reg.reoffers.load(Ordering::Relaxed), 3);
+        }
+
+        // Re-enroll all N, clear every even index via O(1) sync, and drop the odd
+        // indices via O(1) forget.
+        for reg in &regs {
+            reg.set_bits(SOLE | WATCH);
+        }
+        assert_eq!(marks.enrolled_for_test(), (N, N));
+        for (idx, reg) in regs.iter().enumerate() {
+            if idx % 2 == 0 {
+                reg.set_bits(0);
+            }
+        }
+        assert_eq!(marks.enrolled_for_test(), (N / 2, N / 2));
+        assert_marks_invariants(&marks);
+        regs.clear();
+        assert_eq!(marks.enrolled_for_test(), (0, 0));
+        assert_marks_invariants(&marks);
+    }
+
+    #[test]
+    fn writer_marks_turn_loss_is_o_sole_with_4096_watches() {
+        const WATCHES: usize = 4_096;
+        let marks = Arc::new(PreparedWriterMarks::default());
+        let watches: Vec<Arc<SyntheticMarked>> = (0..WATCHES)
+            .map(|_| SyntheticMarked::new(&marks, WATCH, true))
+            .collect();
+        for reg in &watches {
+            marks.sync(reg.as_ref());
+        }
+        let sole = SyntheticMarked::new(&marks, SOLE, true);
+        marks.sync(sole.as_ref());
+        assert_eq!(marks.enrolled_for_test(), (1, WATCHES));
+
+        marks.release_for_turn_loss();
+        assert_eq!(marks.enrolled_for_test(), (0, WATCHES));
+        assert_eq!(sole.reoffers.load(Ordering::Relaxed), 1);
+        assert_eq!(sole.take_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            watches
+                .iter()
+                .map(|w| w.take_calls.load(Ordering::Relaxed))
+                .sum::<usize>(),
+            0,
+            "turn-loss SOLE release must not scan enrolled WATCH registrations",
+        );
+        assert_marks_invariants(&marks);
+    }
+
+    #[test]
+    fn writer_marks_dead_weak_eviction_and_drop_never_deadlock_or_leak() {
+        let marks = Arc::new(PreparedWriterMarks::default());
+        let a = SyntheticMarked::new(&marks, SOLE, true);
+        let b = SyntheticMarked::new(&marks, SOLE, true);
+        // Simulate a dropping registration whose strong count reached 0 before
+        // its Drop::drop acquires `marks.state` (so remove_slot_in sees a dead Weak).
+        let c = SyntheticMarked::new(&marks, SOLE | WATCH, false);
+        marks.sync(a.as_ref());
+        marks.sync(b.as_ref());
+        marks.sync(c.as_ref());
+        assert_eq!(marks.enrolled_for_test(), (3, 1));
+        assert_marks_invariants(&marks);
+
+        // Drop C without calling forget yet; C is now a dead Weak at sole slot 2.
+        drop(c);
+        // Removing A at slot 0 swaps dead C into slot 0, evicts C immediately,
+        // then swaps live B into slot 0 and updates B's intrusive slot to 0.
+        a.set_bits(0);
+        assert_eq!(marks.enrolled_for_test(), (1, 1));
+        assert_eq!(b.sole_mark_slot(), 0);
+        assert_marks_invariants(&marks);
+
+        // Now verify `take` with a lost atomic race drops the LAST strong Arc
+        // strictly AFTER unlocking `marks.state` (proving `Drop -> forget` runs
+        // and never deadlocks).
+        let dropped = Arc::new(AtomicBool::new(false));
+        let lock_free_on_drop = Arc::new(AtomicBool::new(false));
+        let d = SyntheticMarked::new_with_drop_probe(
+            &marks,
+            SOLE | WATCH,
+            dropped.clone(),
+            lock_free_on_drop.clone(),
+        );
+        marks.sync(d.as_ref());
+        // Clear D's SOLE bit without syncing so `take(SOLE)` loses the atomic
+        // race (`changed == false`), while D's `take_marks` drops the ONLY
+        // remaining external Arc while `marks.state` is locked! Because D is
+        // still enrolled in `watch`, its `Drop::drop` WILL call `marks.forget`.
+        d.state.store(WATCH, Ordering::Release);
+        {
+            let mut slot = d.drop_external_on_take.lock().expect("drop probe");
+            *slot = Some(Arc::clone(&d));
+        }
+        drop(d);
+        marks.release_for_turn_loss();
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "last strong Arc must actually drop during deferred_drops cleanup"
+        );
+        assert!(
+            lock_free_on_drop.load(Ordering::Acquire),
+            "deferred drop must execute after unlocking marks.state"
+        );
+        assert_eq!(marks.enrolled_for_test(), (0, 1));
+        assert_marks_invariants(&marks);
+
+        // Releasing absent writer cleans out the remaining dead WATCH weak for C.
+        marks.release_for_absent_writer();
+        assert_eq!(marks.enrolled_for_test(), (0, 0));
+        assert_marks_invariants(&marks);
+
+        drop(b);
+        drop(a);
+        assert_eq!(marks.enrolled_for_test(), (0, 0));
+        assert_marks_invariants(&marks);
     }
 }

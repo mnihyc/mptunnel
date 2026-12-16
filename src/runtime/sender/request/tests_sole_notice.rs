@@ -1621,3 +1621,33 @@ async fn request_source_is_committed_exactly_once_while_releases_race_claims() {
     assert!(released > 0, "the run exercised releases against claims");
     drop(senders);
 }
+
+#[tokio::test]
+async fn request_quiet_notice_turn_loss_keeps_one_watch_and_releases_only_once() {
+    let (context, shared, mut writers, instances, _guards) = last_winner_alone_watches().await;
+    acknowledge(
+        &shared,
+        &context,
+        SOURCE_BYTES as u64,
+        SOURCE_BYTES as u64 + 512,
+    );
+    let reoffers = sole_reoffers_on_this_thread();
+    assert_eq!(writers[0].0.prepared_marks().enrolled_for_test(), (1, 1));
+    writers[0].1.withdraw_writer_ready();
+    assert_eq!(writers[0].0.prepared_marks().enrolled_for_test(), (0, 1));
+    assert!(sole_notices(&shared).is_empty());
+    assert_eq!(recovery_watch(&shared), (vec![0], Some(0)));
+    assert_eq!(sole_reoffers_on_this_thread(), reoffers + 1);
+    // Taking the same turn again has no effect. A sibling now owns recovery.
+    writers[0].1.withdraw_writer_ready();
+    assert_eq!(sole_reoffers_on_this_thread(), reoffers + 1);
+    let work = next_notice(&mut writers[1].1).expect("quiet reoffer to ready peer");
+    assert_eq!(
+        run_notice(&mut writers[1].1, instances[1], work),
+        Ran::Parked
+    );
+    assert_eq!(writers[0].0.prepared_marks().enrolled_for_test(), (0, 0));
+    assert_eq!(writers[1].0.prepared_marks().enrolled_for_test(), (0, 1));
+    assert_eq!(recovery_watch(&shared), (vec![1], Some(1)));
+    assert_eq!(shared.lock().send_stream.reinjection_bytes(), 512);
+}

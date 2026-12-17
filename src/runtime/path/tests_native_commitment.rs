@@ -78,8 +78,15 @@ impl ControlledObserver {
     }
 
     pub(in crate::runtime) fn publish_custody(&self, custody: quinn::SendStreamCustody) {
-        *self.custody.lock().unwrap() = custody;
-        self.custody_revision.fetch_add(1, Ordering::Release);
+        let mut current = self.custody.lock().unwrap();
+        let new_loss = custody.delivery.lost_at.is_some()
+            && custody.delivery.lost_at != current.delivery.lost_at;
+        *current = custody;
+        // Match the native stream. ACK-only progress changes the observed
+        // prefix without invalidating the cached loss generation.
+        if new_loss {
+            self.custody_revision.fetch_add(1, Ordering::Release);
+        }
     }
 
     pub(in crate::runtime) fn snapshot_count(&self) -> usize {

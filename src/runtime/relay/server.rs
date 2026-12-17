@@ -3175,9 +3175,9 @@ where
                     // Cache an unmature owner-fallback deadline or live QUIC
                     // custody hold keyed on the coherent admission/timing
                     // stamp, per-stream native custody revision (when
-                    // custody-held), source-data presence, and TTL so native
-                    // loss (`lost_at`), source drain (`actor_urgent`), or
-                    // carrier replacement invalidates immediately.
+                    // custody-held), source-data presence, and TTL. Source
+                    // drain wakes the actor. A native loss invalidates reuse
+                    // on its next visit without scheduling a new actor poll.
                     cached_retained_frontier = if outcome.queued == 0
                         && !outcome.pending
                         && !outcome.blocked_for_carrier_capacity

@@ -8265,7 +8265,7 @@ fn persistent_tail_reinjection_preserves_original_flight_attribution() {
 }
 
 #[test]
-fn retained_frontier_custody_hold_marks_outcome_uncacheable_and_releases_on_loss_or_drain() {
+fn retained_frontier_custody_hold_survives_partial_ack_and_releases_on_native_loss() {
     use crate::model::timing::OrderedCarrierCustodyMark;
     use crate::runtime::path::native_commitment::tests::fixture as native_fixture;
     use quinn::{SendStreamCustody, SendStreamDelivery, SendStreamProgress};
@@ -8399,18 +8399,30 @@ fn retained_frontier_custody_hold_marks_outcome_uncacheable_and_releases_on_loss
         .admission_and_custody_stamp()
         .expect("stamp while custody is live");
 
-    // Once QUIC observes native packet loss, the per-stream native custody
-    // revision in `admission_and_custody_stamp()` advances immediately so any
-    // cached custody hold misses on the next loop turn and the alternate TCP
-    // path rescues at once, while `admission_state_stamp()` stays untouched.
-    native.publish_custody(SendStreamCustody {
+    // A partial receipt in the next transaction changes the native ACK
+    // position but leaves the loss revision and the admission stamp alone.
+    let partial = SendStreamCustody {
         delivery: SendStreamDelivery {
             accepted_end: native_end,
-            acked_end: 4096 + 64,
-            acked_at: Some(now - Duration::from_millis(1)),
-            lost_at: Some(now),
+            acked_end: 4096 + 64 + 1,
+            acked_at: Some(now),
+            lost_at: None,
         },
         min_rtt: Duration::from_millis(10),
+    };
+    native.publish_custody(partial);
+    assert_eq!(
+        binding.admission_and_custody_stamp(),
+        Some(stamp_while_held)
+    );
+
+    // The next visit must reject the cached hold after this stream's loss.
+    native.publish_custody(SendStreamCustody {
+        delivery: SendStreamDelivery {
+            lost_at: Some(now),
+            ..partial.delivery
+        },
+        ..partial
     });
     let stamp_after_loss = binding
         .admission_and_custody_stamp()

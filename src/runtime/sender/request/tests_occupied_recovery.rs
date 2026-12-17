@@ -625,17 +625,31 @@ async fn future_recovery_dominated_deadline_keeps_service_and_complete_clocks() 
             .attach_candidate(opened_test_relay_stream(f.remotes.stream_id(), 2, commands));
         consume_client_path_proof_for_test(&mut receiver);
         let target = f.remotes.paths.last().unwrap().instance();
-        seed_client_bulk_evidence_for_test(&f.context, target);
-        // A high-RTT owner makes the future-clock state explicit, independent
-        // of the tiny storage fragments. This is fixture timing, not a policy
-        // constant or permission to postpone an already observed clock.
-        f.context.health().lock().unwrap().tcp[f.owner.key.index]
-            .set_peer_timing_for_test(5_000.0, 625.0);
+        // A sample takes its lifetime from the peer timing at publication.
+        // Model a faster alternate whose three-PTO horizon still covers the
+        // owner's first recovery deadline, including the slow reference walk.
+        let owner_rtt = 5_000.0;
+        let target_rtt = owner_rtt / 2.0;
+        f.context.install_relay_path_instance_for_test(target);
+        {
+            let mut health = f.context.health().lock().unwrap();
+            health.tcp[f.owner.key.index].set_peer_timing_for_test(owner_rtt, owner_rtt / 8.0);
+            health.tcp[target.key.index].set_peer_timing_for_test(target_rtt, target_rtt / 8.0);
+        }
+        f.context.mark_relay_path_rate_sample(
+            target,
+            PathRateSample::new(4 * 1024 * 1024, Duration::from_millis(20)).unwrap(),
+        );
         let at = Instant::now();
         let (future, fast_visits, canonical_visits, fast, canonical) =
             compare_discovery(&mut f, at);
         assert!(future.has_measured_target && !future.ready);
-        assert!(future.next_deadline.is_some_and(|deadline| deadline > at));
+        let deadline = future.next_deadline.expect("future owner deadline");
+        assert!(deadline > at);
+        let target_expiry = f.context.health().lock().unwrap().tcp[target.key.index]
+            .product_delivery_rate_expires_at
+            .expect("exact target rate evidence");
+        assert!(target_expiry > deadline);
         assert!(future.range.is_none());
         assert!(
             fast.0 <= 2,
@@ -650,18 +664,26 @@ async fn future_recovery_dominated_deadline_keeps_service_and_complete_clocks() 
             "future_recovery_cost fragments={fragments} models={} geometry_visits={fast_visits} canonical_geometry_visits={canonical_visits}",
             fast.0,
         );
-        let (due, _, _, _, _) = compare_discovery(&mut f, at + Duration::from_secs(30));
+        let before_due = f.sender.multipath.request.flights.clone();
+        let due_at = at + Duration::from_secs(30);
+        let (due, _, _, _, _) = compare_discovery(&mut f, due_at);
         assert!(due.ready && due.has_measured_target);
         assert_eq!(
             due.observation.reinjection_target.unwrap().0.instance(),
             target
         );
         assert_eq!(due.range.unwrap().start, 0);
+        if fragments == 1024 {
+            // Moving the evaluation clock cannot renew expired rate evidence.
+            f.sender.multipath.request.flights = before_due;
+            f.context.health().lock().unwrap().tcp[target.key.index]
+                .product_delivery_rate_expires_at = Some(Instant::now());
+            let (expired, _, _, _, _) = compare_discovery(&mut f, due_at);
+            assert!(expired.due_recovery_work);
+            assert!(!expired.ready && !expired.has_measured_target);
+        }
         if fragments == 4 {
-            tokio::time::sleep_until(tokio::time::Instant::from_std(
-                future.next_deadline.unwrap(),
-            ))
-            .await;
+            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
             // A new physical incarnation must obtain fresh evidence and Apply
             // permission; the preceding negative summary retains neither.
             drop(f.remotes.remove_path_instance(target));

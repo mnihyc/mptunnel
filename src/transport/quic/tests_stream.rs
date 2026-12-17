@@ -2847,3 +2847,32 @@ async fn response_source_distinguishes_actual_h3_siblings_and_keeps_only_weak_re
     .await
     .expect("bounded exact response source fixture");
 }
+
+#[tokio::test]
+async fn native_observer_registration_lasts_until_the_final_wait_or_handle_drops() {
+    use std::sync::Arc;
+    let f = native_source_h3_fixture().await;
+    let first = f.send.native_progress_observer().unwrap();
+    let revision = first.custody_revision_handle();
+    let wait = first.wait_until_terminated();
+    drop(first);
+    // The pending future owns a complete observer even before its first poll.
+    let a = f.send.native_progress_observer().unwrap();
+    assert!(Arc::ptr_eq(&revision, &a.custody_revision_handle()));
+    drop(wait);
+    let b = a.clone();
+    std::thread::scope(|scope| {
+        let start = Arc::new(std::sync::Barrier::new(2));
+        for observer in [a, b] {
+            let start = start.clone();
+            scope.spawn(move || {
+                start.wait();
+                drop(observer);
+            });
+        }
+    });
+    let next = f.send.native_progress_observer().unwrap();
+    // A read-only revision handle alone cannot retain the registration.
+    assert!(!Arc::ptr_eq(&revision, &next.custody_revision_handle()));
+    assert!(next.snapshot().is_ok());
+}

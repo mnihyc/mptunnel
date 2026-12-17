@@ -20,7 +20,9 @@ use crate::connection::{ConnectionRef, PacketizationObserverCell, State};
 pub struct SendStreamObserver {
     conn: ConnectionRef,
     stream: StreamId,
-    cell: Arc<PacketizationObserverCell>,
+    // Taken only on drop, so retirement and the last handle's reference
+    // release happen under the same connection lock.
+    cell: Option<Arc<PacketizationObserverCell>>,
 }
 
 impl SendStreamObserver {
@@ -42,7 +44,15 @@ impl SendStreamObserver {
                 .set_custody_revision(Some(Arc::clone(&cell.custody_revision)));
             cell
         };
-        Ok(Self { conn, stream, cell })
+        Ok(Self {
+            conn,
+            stream,
+            cell: Some(cell),
+        })
+    }
+
+    fn cell(&self) -> &PacketizationObserverCell {
+        self.cell.as_deref().expect("live observer holds a cell")
     }
 
     /// Return one coherent native-stream snapshot, including adapter headers.
@@ -75,7 +85,7 @@ impl SendStreamObserver {
     /// termination. Losses on other streams of the same connection never bump
     /// this counter.
     pub fn custody_revision_handle(&self) -> Arc<std::sync::atomic::AtomicU64> {
-        Arc::clone(&self.cell.custody_revision)
+        Arc::clone(&self.cell().custody_revision)
     }
 
     /// Wait for this send half to stop, reset, finish, or lose its connection.
@@ -92,7 +102,7 @@ impl SendStreamObserver {
             loop {
                 // Register before checking under the same connection lock used
                 // to publish terminal events. A stop cannot fall between them.
-                let mut changed = pin!(observer.cell.notify.notified());
+                let mut changed = pin!(observer.cell().notify.notified());
                 changed.as_mut().enable();
                 if let Err(error) = observer.snapshot() {
                     return error;
@@ -120,7 +130,7 @@ impl SendStreamObserver {
                 // Register before examining/arming under the connection lock.
                 // The packetizer and event forwarding use that same lock, so a
                 // crossing cannot disappear between the check and this wait.
-                let mut changed = pin!(observer.cell.notify.notified());
+                let mut changed = pin!(observer.cell().notify.notified());
                 changed.as_mut().enable();
                 {
                     let mut state = observer.conn.state.lock("wait_stream_packetized");
@@ -147,13 +157,16 @@ impl SendStreamObserver {
 impl Drop for SendStreamObserver {
     fn drop(&mut self) {
         let mut state = self.conn.state.lock("drop_send_stream_observer");
+        let Some(cell) = self.cell.take() else {
+            return;
+        };
         // Only this handle and the map retain the cell. Pending wait futures
         // each own a cloned observer and therefore prevent this last-drop path.
-        if Arc::strong_count(&self.cell) == 2
+        if Arc::strong_count(&cell) == 2
             && state
                 .packetization_observers
                 .get(&self.stream)
-                .is_some_and(|cell| Arc::ptr_eq(cell, &self.cell))
+                .is_some_and(|live| Arc::ptr_eq(live, &cell))
         {
             state.packetization_observers.remove(&self.stream);
             state
@@ -161,6 +174,9 @@ impl Drop for SendStreamObserver {
                 .send_stream(self.stream)
                 .cancel_packetization_notification();
         }
+        // Rust drops fields after this method returns. Waiting for that
+        // would let two concurrent final drops each count the other.
+        drop(cell);
     }
 }
 

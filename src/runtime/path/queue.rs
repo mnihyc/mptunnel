@@ -26,9 +26,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 use std::task::{Context, Poll};
-use std::time::Duration;
-#[cfg(feature = "lab-diagnostics")]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 #[cfg(test)]
 use tokio::sync::watch;
 use tokio::sync::{Notify, mpsc};
@@ -1828,10 +1826,10 @@ impl ReliablePathCommandSender {
             .map(|timing| timing.timing_at(now))
     }
 
-    pub(in crate::runtime) fn peer_timing_revision(&self) -> u64 {
+    pub(in crate::runtime) fn peer_timing_revision_at(&self, now: Instant) -> Option<u64> {
         self.peer_timing
             .as_ref()
-            .map_or(0, |timing| timing.revision())
+            .map_or(Some(0), |timing| timing.revision_at(now))
     }
 
     pub(in crate::runtime) fn native_custody_revision(&self) -> u64 {

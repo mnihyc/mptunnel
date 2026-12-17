@@ -1124,8 +1124,8 @@ impl ReliablePathStreamHandle {
         self.output.product_admission_active()
     }
 
-    pub(in crate::runtime) fn peer_timing_revision(&self) -> u64 {
-        self.output.peer_timing_revision()
+    pub(in crate::runtime) fn peer_timing_revision_at(&self, now: Instant) -> Option<u64> {
+        self.output.peer_timing_revision_at(now)
     }
 
     pub(in crate::runtime) fn native_custody_revision(&self) -> u64 {
@@ -1958,12 +1958,12 @@ impl ReliablePathStreamOutput {
         }
     }
 
-    fn peer_timing_revision(&self) -> u64 {
+    fn peer_timing_revision_at(&self, now: Instant) -> Option<u64> {
         match self {
-            Self::Fixed(fixed) => fixed.commands().peer_timing_revision(),
+            Self::Fixed(fixed) => fixed.commands().peer_timing_revision_at(now),
             Self::Switchable(binding) => binding
                 .admission_state_stamp()
-                .map_or(0, |(_, _, timing_rev)| timing_rev),
+                .map(|(_, _, timing_rev)| timing_rev),
         }
     }
 

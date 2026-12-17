@@ -392,6 +392,28 @@ pub(in crate::runtime) fn request_retained_frontier_candidate(
         && remotes.path_keys().len() > 1
 }
 
+/// Capture admission, peer timing and native loss in the same pass. If any
+/// reader lacks a stable timestamp, this turn must bypass both caches.
+fn request_admission_stamp(
+    remotes: &ReliableRelayRemoteSet,
+    now: Instant,
+) -> Option<(u64, u64, u64)> {
+    if remotes.paths.len() > u64::BITS as usize {
+        return None;
+    }
+    let mut mask = 0u64;
+    let mut timing = 0u64;
+    let mut custody = 0u64;
+    for (idx, path) in remotes.paths.iter().enumerate() {
+        if path.stream.product_admission_active() {
+            mask |= 1u64 << idx;
+        }
+        timing = timing.wrapping_add(path.stream.peer_timing_revision_at(now)?);
+        custody = custody.wrapping_add(path.stream.native_custody_revision());
+    }
+    Some((mask, timing, custody))
+}
+
 fn request_live_owner_tail_wake(
     retained_live_tail: bool,
     owner_fallback_deadline: Option<Instant>,
@@ -1922,25 +1944,9 @@ where
                 }
                 let admission_now = Instant::now();
                 let admission_structural_gen = context.path_structural_generation();
-                let mut admission_peer_timing_rev = 0u64;
-                let mut admission_custody_rev = 0u64;
-                let admission_mask = if remotes.paths.len() <= 64 {
-                    let mut mask = 0u64;
-                    for (idx, path) in remotes.paths.iter().enumerate() {
-                        if path.stream.product_admission_active() {
-                            mask |= 1u64 << idx;
-                        }
-                        admission_peer_timing_rev = admission_peer_timing_rev
-                            .wrapping_add(path.stream.peer_timing_revision());
-                        admission_custody_rev = admission_custody_rev
-                            .wrapping_add(path.stream.native_custody_revision());
-                    }
-                    Some(mask)
-                } else {
-                    None
-                };
+                let admission_stamp = request_admission_stamp(remotes, admission_now);
                 let source_admission = if !rebalance_requested
-                    && let Some(mask) = admission_mask
+                    && let Some((mask, admission_peer_timing_rev, _)) = admission_stamp
                     && let Some((
                         cached_structural_gen,
                         cached_member_gen,
@@ -1967,7 +1973,7 @@ where
                         PATH_OPEN_SCORE_BYTES,
                     );
                     if admission.selected_path.is_some()
-                        && let Some(mask) = admission_mask
+                        && let Some((mask, admission_peer_timing_rev, _)) = admission_stamp
                     {
                         cached_source_admission = Some((
                             admission_structural_gen,
@@ -2102,7 +2108,8 @@ where
                 let retained_frontier_now = Instant::now();
                 let retained_frontier_has_data = sender_queue.data_bytes() > 0;
                 let retained_frontier_outcome = if retained_request_live_tail
-                    && let Some(mask) = admission_mask
+                    && let Some((mask, admission_peer_timing_rev, admission_custody_rev)) =
+                        admission_stamp
                     && let Some((
                         cached_ack_frontier,
                         cached_next_offset,
@@ -2153,7 +2160,8 @@ where
                     cached_retained_frontier = if !outcome.queued
                         && !outcome.blocked_for_carrier_capacity
                         && !outcome.waiting_for_path_model_publication
-                        && let Some(mask) = admission_mask
+                        && let Some((mask, admission_peer_timing_rev, admission_custody_rev)) =
+                            admission_stamp
                         && let Some(deadline) =
                             outcome.owner_fallback_deadline.or(outcome.retry_after)
                         && retained_frontier_now < deadline

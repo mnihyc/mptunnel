@@ -145,7 +145,7 @@ impl ResponseStreamBinding {
     /// Coherent stamp of `(evidence_generation, product_admission_active_mask,
     /// peer_timing_revision)` for short-lived relay-loop advisory snapshot
     /// caches. Any carrier drain, close, metric update, authenticated TCP
-    /// peer-timing sample, staleness change, or qualification transition
+    /// peer-timing sample or expiry, staleness change, or qualification transition
     /// invalidates the stamp immediately.
     pub(in crate::runtime) fn admission_state_stamp(&self) -> Option<(u64, u64, u64)> {
         self.admission_and_custody_stamp().map(|(stamp, _)| stamp)
@@ -164,13 +164,14 @@ impl ResponseStreamBinding {
             return None;
         }
         let mut mask = 0u64;
+        let now = Instant::now();
         let mut timing_rev = 0u64;
         let mut custody_rev = 0u64;
         for (idx, entry) in outputs.entries.iter().enumerate() {
             if entry.commands.product_admission_active() {
                 mask |= 1u64 << idx;
             }
-            timing_rev = timing_rev.wrapping_add(entry.commands.peer_timing_revision());
+            timing_rev = timing_rev.wrapping_add(entry.commands.peer_timing_revision_at(now)?);
             custody_rev = custody_rev.wrapping_add(entry.commands.native_custody_revision());
         }
         let evidence_gen = self

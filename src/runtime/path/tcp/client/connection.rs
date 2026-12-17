@@ -190,6 +190,18 @@ pub(in crate::runtime) async fn connect_client_tcp_carrier(
         )?
         .into_parts();
 
+        // The lock-free timing snapshot stores offsets from creation. Create
+        // the clock before the exchange so the first sample is representable.
+        let peer_timing = Arc::new(PeerRoundTrip::new(
+            mux_limits.tcp_path_heartbeat_interval,
+            mux_limits.tcp_path_heartbeat_timeout,
+            crate::model::timing::PeerTiming::prior(
+                path.metadata
+                    .initial_srtt_ms
+                    .map_or_else(crate::runtime::path::model::default_path_srtt_ms, f64::from),
+                f64::from(path.metadata.initial_jitter_ms.unwrap_or(0)),
+            ),
+        ));
         let readiness_started_at = Instant::now();
         framed
             .write_tcp_admission(
@@ -235,16 +247,6 @@ pub(in crate::runtime) async fn connect_client_tcp_carrier(
         }
         let readiness_observed_at = Instant::now();
         let readiness_rtt = readiness_observed_at.saturating_duration_since(readiness_started_at);
-        let peer_timing = Arc::new(PeerRoundTrip::new(
-            mux_limits.tcp_path_heartbeat_interval,
-            mux_limits.tcp_path_heartbeat_timeout,
-            crate::model::timing::PeerTiming::prior(
-                path.metadata
-                    .initial_srtt_ms
-                    .map_or_else(crate::runtime::path::model::default_path_srtt_ms, f64::from),
-                f64::from(path.metadata.initial_jitter_ms.unwrap_or(0)),
-            ),
-        ));
         peer_timing.record(
             readiness_rtt,
             readiness_observed_at,

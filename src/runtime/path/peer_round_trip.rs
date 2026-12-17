@@ -83,13 +83,33 @@ impl PeerRoundTripReader {
         self.0.timing_or_prior_at(now)
     }
 
-    /// Monotonic revision covering both carrier-timing replacement and every
-    /// accepted authenticated `PeerRoundTrip::record` update.
-    pub(in crate::runtime) fn revision(&self) -> u64 {
-        self.0
-            .instance_id
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .wrapping_add(self.0.fast_seq.load(Ordering::Acquire))
+    /// One cache key for the timing that `timing_at` can actually return.
+    /// A sample can age back to its prior without another publication. Avoid
+    /// caching when the lock-free mirror cannot supply a stable observation.
+    pub(in crate::runtime) fn revision_at(&self, now: Instant) -> Option<u64> {
+        let clock = &self.0;
+        let seq = clock.fast_seq.load(Ordering::Acquire);
+        let id = clock.instance_id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        if seq == 0 {
+            return Some(id);
+        }
+        if seq & 1 != 0 || !clock.fast_valid.load(Ordering::Relaxed) {
+            return None;
+        }
+        let offset = clock.fast_observed_offset_ns.load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
+        if clock.fast_seq.load(Ordering::Relaxed) != seq {
+            return None;
+        }
+        let observed_at = clock.origin.checked_add(Duration::from_nanos(offset))?;
+        // Completed publications are even. Doubling leaves two low bits
+        // for the phases before, within and after the inclusive horizon.
+        let phase = match now.checked_duration_since(observed_at) {
+            None => 0,
+            Some(age) if age <= clock.max_age => 1,
+            Some(_) => 2,
+        };
+        Some(id.wrapping_add(seq.wrapping_mul(2)).wrapping_add(phase))
     }
 
     /// Arm before inspecting the current sample. The consumer revalidates
@@ -286,6 +306,34 @@ impl PeerRoundTrip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timing_revision_tracks_the_inclusive_age_boundary_without_a_new_sample() {
+        let timing = std::sync::Arc::new(PeerRoundTrip::new(
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            PeerTiming::prior(333.0, 0.0),
+        ));
+        let reader = timing.reader();
+        let now = Instant::now();
+        let empty = reader.revision_at(now).unwrap();
+        let at = now + Duration::from_secs(1);
+        timing.record(
+            Duration::from_millis(80),
+            at,
+            PeerRoundTripSource::Heartbeat,
+        );
+        let before = reader.revision_at(now).unwrap();
+        let live = reader.revision_at(at).unwrap();
+        assert_ne!(before, empty);
+        assert_ne!(live, before);
+        let last = at + timing.max_age;
+        assert_eq!(reader.revision_at(last), Some(live));
+        assert_eq!(reader.timing_at(last).srtt_ms(), 80.0);
+        let expired = last + Duration::from_nanos(1);
+        assert_ne!(reader.revision_at(expired).unwrap(), live);
+        assert_eq!(reader.timing_at(expired).srtt_ms(), 333.0);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn temporal_wait_observes_valid_updates_and_the_inclusive_sample_horizon() {

@@ -259,3 +259,39 @@ fn live_owner_gap_recovery_wake_preserves_candidate_then_fallback() {
         "past cause and epoch clocks remain durable due state",
     );
 }
+
+#[test]
+fn live_owner_hold_preserves_the_mature_cause_after_a_slower_sample() {
+    let epoch_at = Instant::now();
+    let at = |ms| epoch_at + Duration::from_millis(ms);
+    let timing = |ms| crate::model::timing::ReliableDataAckGapTiming {
+        assignment_at: epoch_at,
+        loss_at: None,
+        fallback_at: at(ms),
+    };
+    let mut owner = LiveOwnerFallbackEpoch::default();
+    let range = crate::protocol::OffsetRange { start: 10, end: 42 };
+    assert_eq!(owner.observe(range, &[7u8], timing(80)), at(80));
+    owner.hold_until(at(155));
+    assert_eq!(owner.deadline(), Some(at(155)));
+    let after = owner.observe(range, &[7], timing(400));
+    assert_eq!(owner.deadline(), Some(at(80)));
+    assert_eq!(
+        after,
+        at(80),
+        "a later RTT may not re-arm a mature original when temporary custody ends"
+    );
+
+    // A surviving hold may be reissued. A genuinely new assignment starts
+    // a fresh cause and inherits neither the old hold nor the old deadline.
+    owner.hold_until(at(190));
+    assert_eq!(owner.deadline(), Some(at(190)));
+    assert_eq!(owner.observe(range, &[7], timing(40)), at(40));
+    owner.hold_until(at(390));
+    let next = crate::model::timing::ReliableDataAckGapTiming {
+        assignment_at: at(15),
+        ..timing(210)
+    };
+    assert_eq!(owner.observe(range, &[7], next), at(210));
+    assert_eq!(owner.deadline(), Some(at(210)));
+}

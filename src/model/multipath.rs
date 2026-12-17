@@ -8,6 +8,34 @@
 use crate::performance::MppPerformanceConfig;
 use std::time::{Duration, Instant};
 
+/// A carrier can temporarily defer a recovery wake, even past an already
+/// mature fallback. The hold lasts only until the next observation. Keep
+/// the earliest owner deadline intact across holds and later RTT increases.
+#[derive(Debug, Default)]
+pub(crate) struct OwnerFallbackClock {
+    earliest: Option<Instant>,
+    custody_until: Option<Instant>,
+}
+
+impl OwnerFallbackClock {
+    pub(crate) fn observe(&mut self, observed: Option<Instant>) -> Option<Instant> {
+        self.custody_until = None;
+        if let Some(at) = observed {
+            self.earliest = Some(self.earliest.map_or(at, |prior| prior.min(at)));
+        }
+        self.earliest
+    }
+
+    pub(crate) fn hold_until(&mut self, until: Instant) {
+        self.custody_until = self.custody_until.max(Some(until));
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.earliest
+            .map(|at| self.custody_until.map_or(at, |until| at.max(until)))
+    }
+}
+
 /// Monotonic absolute owner fallback for one exact ranked live-owner prefix.
 ///
 /// A metric refresh may reveal that the original assignment should mature
@@ -20,7 +48,7 @@ pub(crate) struct LiveOwnerFallbackEpoch<I> {
     frontier: Option<u64>,
     owners: Vec<I>,
     assignment_at: Option<Instant>,
-    deadline: Option<Instant>,
+    clock: OwnerFallbackClock,
 }
 
 impl<I> Default for LiveOwnerFallbackEpoch<I> {
@@ -29,7 +57,7 @@ impl<I> Default for LiveOwnerFallbackEpoch<I> {
             frontier: None,
             owners: Vec::new(),
             assignment_at: None,
-            deadline: None,
+            clock: OwnerFallbackClock::default(),
         }
     }
 }
@@ -50,25 +78,19 @@ impl<I: Copy + Eq> LiveOwnerFallbackEpoch<I> {
             self.owners.clear();
             self.owners.extend_from_slice(owners);
             self.assignment_at = Some(timing.assignment_at);
-            self.deadline = Some(timing.fallback_at);
-            return timing.fallback_at;
+            self.clock = OwnerFallbackClock::default();
         }
-        let deadline = self.deadline.map_or(timing.fallback_at, |current| {
-            current.min(timing.fallback_at)
-        });
-        self.deadline = Some(deadline);
-        deadline
+        self.clock
+            .observe(Some(timing.fallback_at))
+            .expect("an observed owner has a fallback")
     }
 
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.deadline
+        self.clock.deadline()
     }
 
-    /// The owner's carrier custody holds this frontier until `until` (RFC
-    /// 15.2.4): the wake follows the hold. The next observation of the same
-    /// transaction restores the immutable fallback and asks custody again.
     pub(crate) fn hold_until(&mut self, until: Instant) {
-        self.deadline = self.deadline.map(|deadline| deadline.max(until));
+        self.clock.hold_until(until);
     }
 }
 

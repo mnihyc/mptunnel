@@ -1,3 +1,4 @@
+use crate::model::multipath::OwnerFallbackClock;
 use crate::model::path::RelayPathInstance;
 use crate::model::timing::{ReliableDataAckGapTiming, reliable_path_stale_interval};
 use crate::mux::stream::{
@@ -342,7 +343,7 @@ pub(in crate::runtime) struct ReliableAckGapReinjectionProgress {
     first_gap_start: Option<u64>,
     original_assignment_at: Option<Instant>,
     loss_at: Option<Instant>,
-    fallback_at: Option<Instant>,
+    fallback: OwnerFallbackClock,
     candidate_deadline: Option<Instant>,
 }
 
@@ -529,24 +530,21 @@ impl ReliableAckGapReinjectionProgress {
             if self.original_assignment_at != Some(observed_timing.assignment_at) {
                 self.original_assignment_at = Some(observed_timing.assignment_at);
                 self.loss_at = None;
-                self.fallback_at = None;
+                self.fallback = OwnerFallbackClock::default();
                 self.candidate_deadline = None;
             }
             if let Some(loss_at) = observed_timing.loss_at {
                 self.loss_at = Some(self.loss_at.map_or(loss_at, |current| current.min(loss_at)));
             }
-            self.fallback_at = Some(
-                self.fallback_at
-                    .map_or(observed_timing.fallback_at, |current| {
-                        current.min(observed_timing.fallback_at)
-                    }),
-            );
         }
+        let fallback = self
+            .fallback
+            .observe(observed_timing.map(|timing| timing.fallback_at));
 
         // Owner clocks remain monotonic for the exact assignment, but target
         // eligibility is current. A slower replacement must not inherit an
         // early target's completion claim.
-        self.candidate_deadline = self.fallback_at.and_then(|fallback_at| {
+        self.candidate_deadline = fallback.and_then(|fallback_at| {
             ReliableDataAckGapTiming {
                 assignment_at: self.original_assignment_at?,
                 loss_at: self.loss_at,
@@ -593,22 +591,18 @@ impl ReliableAckGapReinjectionProgress {
 
     /// The owner's carrier custody holds the gap until `until` (RFC 15.2.4):
     /// no repair is due before then, and the retained wake follows the hold.
-    /// The next observation re-derives both clocks from the assignment.
+    /// Only this wake is deferred. The next observation rechecks custody.
     pub(in crate::runtime) fn hold_until(&mut self, until: Instant) {
         self.candidate_deadline = Some(self.candidate_deadline.map_or(until, |at| at.max(until)));
-        self.fallback_at = self.fallback_at.map(|at| at.max(until));
+        self.fallback.hold_until(until);
     }
 
     pub(in crate::runtime) fn original_owner_recovery_deadline(&self) -> Option<Instant> {
-        self.fallback_at
+        self.fallback.deadline()
     }
 
     fn clear(&mut self) {
-        self.first_gap_start = None;
-        self.original_assignment_at = None;
-        self.loss_at = None;
-        self.fallback_at = None;
-        self.candidate_deadline = None;
+        *self = Self::default();
     }
 
     fn retain_gap_identity(
@@ -621,11 +615,8 @@ impl ReliableAckGapReinjectionProgress {
             return false;
         };
         if self.first_gap_start != Some(first_gap.0) {
+            self.clear();
             self.first_gap_start = Some(first_gap.0);
-            self.original_assignment_at = None;
-            self.loss_at = None;
-            self.fallback_at = None;
-            self.candidate_deadline = None;
         }
         has_multipath_reinjection_alternative
     }

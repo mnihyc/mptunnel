@@ -2395,3 +2395,45 @@ fn partial_data_ack_does_not_erase_request_path_staleness_evidence() {
         "an ACK that does not prove progress on this attachment cannot restart it"
     );
 }
+
+#[test]
+fn ack_gap_hold_does_not_replace_the_original_epoch() {
+    let mut progress = ReliableAckGapReinjectionProgress::default();
+    let ranges = [OffsetRange {
+        start: 1024,
+        end: 4096,
+    }];
+    let assigned = Instant::now();
+    let at = |ms| assigned + Duration::from_millis(ms);
+    let timing = |ms| crate::model::timing::ReliableDataAckGapTiming {
+        assignment_at: assigned,
+        loss_at: None,
+        fallback_at: at(ms),
+    };
+    let target = Some(Duration::from_millis(30));
+    assert_eq!(
+        progress.observe_recovery_timing(&ranges, true, Some(timing(80)), target, None, at(81)),
+        Some(at(80))
+    );
+    progress.hold_until(at(155));
+    assert_eq!(progress.next_reinjection_deadline(), Some(at(155)));
+    assert_eq!(progress.original_owner_recovery_deadline(), Some(at(155)));
+    let resumed =
+        progress.observe_recovery_timing(&ranges, true, Some(timing(400)), target, None, at(82));
+    assert_eq!(
+        resumed,
+        Some(at(80)),
+        "custody can hold a wake but cannot restart a mature clock on unchanged ownership"
+    );
+
+    progress.hold_until(at(170));
+    let moved = [OffsetRange {
+        start: 2048,
+        end: 4096,
+    }];
+    assert_eq!(
+        progress.observe_recovery_timing(&moved, true, Some(timing(400)), target, None, at(83)),
+        Some(at(400))
+    );
+    assert_eq!(progress.original_owner_recovery_deadline(), Some(at(400)));
+}

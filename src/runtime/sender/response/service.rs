@@ -287,31 +287,117 @@ fn repair_completion(
     lane: TrafficClass,
     bytes: usize,
 ) -> Option<Duration> {
-    let score = scheduler::score_path(response_completion_snapshot(target), lane, bytes)?;
-    if !score.eta_ms.is_finite() {
+    let snapshot = response_completion_snapshot(target);
+    let score = scheduler::score_path(snapshot, lane, bytes)?;
+    let extra_loss_ms = scheduler::ordered_quantum_loss_reinjection_penalty_ms(snapshot, bytes);
+    let eta_ms = score.eta_ms + extra_loss_ms;
+    if !eta_ms.is_finite() {
         return None;
     }
-    Duration::try_from_secs_f64(score.eta_ms.max(0.0) / 1_000.0).ok()
+    Duration::try_from_secs_f64(eta_ms.max(0.0) / 1_000.0).ok()
+}
+
+fn alternate_repair_completion(
+    binding: &ResponseStreamBinding,
+    owner_underlay: crate::protocol::UnderlayProtocol,
+    owner_custody: Option<OrderedCarrierCustody>,
+    target: &ResponseSenderPathTarget,
+    lane: TrafficClass,
+    bytes: usize,
+    use_cached_custody: bool,
+) -> Option<Duration> {
+    let completion = repair_completion(target, lane, bytes);
+    match owner_custody {
+        Some(OrderedCarrierCustody::Progressing { .. })
+            if ordered_custody_owns_repair(owner_underlay) =>
+        {
+            let target_id = ServerReinjectionOutputIdentity {
+                key: target.observation.key,
+                incarnation: target.observation.incarnation,
+            };
+            let fifo = if use_cached_custody {
+                binding.output_cached_fifo_custody(target_id)
+            } else {
+                binding.output_fifo_custody(target_id)
+            };
+            fifo.and_then(|fifo| fifo.append_completion(bytes as u64))
+                .zip(completion)
+                .map(|(fifo, eta)| fifo.max(eta))
+                .or(completion)
+        }
+        _ => completion,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportedHeadRace {
+    Ready { expires_at: Instant },
+    Pending { ready_at: Instant },
 }
 
 /// The receiver is blocked now. Give the Original at least one comparable
 /// service interval and race only if the alternate can finish before ordinary
-/// repair permission. This leaves the transport loss clock intact.
+/// repair permission. When `effective_custody` holds an active `Progressing`
+/// ordered-carrier projection, race only if the owner is genuinely delayed
+/// beyond normal single-RTT propagation (silent past `min_rtt + min(rttvar, min_rtt)`
+/// or FIFO backlog exceeding `2 * min_rtt`), comparing against that silence-adjusted
+/// FIFO projection; never race `Delivered` bytes.
 fn reported_head_window(
     timing: ReliableDataAckGapTiming,
     owner_completion: Option<Duration>,
+    effective_custody: Option<OrderedCarrierCustody>,
+    owner_custody: Option<OrderedCarrierCustody>,
+    owner_rttvar: Duration,
     alternate_completion: Duration,
     now: Instant,
-) -> Option<Instant> {
-    let owner = owner_completion?;
-    if alternate_completion >= owner
-        || now.saturating_duration_since(timing.assignment_at) < alternate_completion
-    {
+) -> Option<ReportedHeadRace> {
+    if matches!(owner_custody, Some(OrderedCarrierCustody::Delivered)) {
         return None;
     }
-    let ordinary_due = timing.target_deadline(Some(alternate_completion), Some(owner), now)?;
+    let (owner, silence_gate) = match effective_custody {
+        Some(OrderedCarrierCustody::Delivered) => return None,
+        Some(OrderedCarrierCustody::Progressing {
+            base,
+            progress_at,
+            grace,
+            ..
+        }) => {
+            let silence = now
+                .saturating_duration_since(progress_at)
+                .saturating_sub(grace);
+            // Do not race a clean high-RTT owner within its normal single-RTT
+            // propagation plus observed RTT jitter window; only race once the
+            // owner has gone silent past `min_rtt + min(rttvar, min_rtt)` or
+            // carries a congested FIFO backlog (> 2 * min_rtt). Folding that
+            // gate into `ready_at` schedules a `Pending` wake even if no
+            // further ACKs arrive.
+            let gate = if base <= grace.saturating_mul(2) {
+                let gate_grace = grace.saturating_add(owner_rttvar.min(grace));
+                Some(progress_at.checked_add(gate_grace)?)
+            } else {
+                None
+            };
+            (base.saturating_add(silence), gate)
+        }
+        Some(OrderedCarrierCustody::Stalled) | None => (owner_completion?, None),
+    };
+    if alternate_completion >= owner {
+        return None;
+    }
+    let ordinary_due = match effective_custody {
+        Some(custody) => timing.custody_deadline(Some(alternate_completion), custody, true, now),
+        None => timing.target_deadline(Some(alternate_completion), Some(owner), now)?,
+    };
     let expires_at = ordinary_due.checked_sub(alternate_completion)?;
-    (now < expires_at).then_some(expires_at)
+    if now >= expires_at {
+        return None;
+    }
+    let ready_at = timing.assignment_at.checked_add(alternate_completion)?;
+    let ready_at = silence_gate.map_or(ready_at, |gate| ready_at.max(gate));
+    if now < ready_at {
+        return (ready_at < expires_at).then_some(ReportedHeadRace::Pending { ready_at });
+    }
+    Some(ReportedHeadRace::Ready { expires_at })
 }
 
 impl ServerResponseSenderService {
@@ -364,7 +450,7 @@ impl ServerResponseSenderService {
             return None;
         }
         if flight_interval_bytes(range.start, range.end)
-            > crate::model::capacity::PATH_OPEN_SCORE_BYTES
+            > crate::model::capacity::reliable_bulk_carrier_feed_quantum_bytes(mux_limits)
         {
             return None;
         }
@@ -639,6 +725,7 @@ impl ServerResponseSenderService {
         {
             range.end = range.end.min(gap.end);
         }
+        let full_gap_end = range.end;
         let range_bytes = flight_interval_bytes(range.start, range.end);
         let mut selection_quantum = 0usize;
         for target in targets {
@@ -705,15 +792,18 @@ impl ServerResponseSenderService {
             // completing transfer keeps the time-threshold race unless the
             // owner has delivered or stalled. Credit-frontier repair keeps
             // its own fallback authority.
-            let owner_custody = custody_mark.filter(|_| !credit_frontier).and_then(|mark| {
+            let owner_fifo = custody_mark.filter(|_| !credit_frontier).and_then(|mark| {
                 let custody = if use_cached_custody {
                     binding.output_cached_carrier_custody(owner, mark)?
                 } else {
                     binding.output_carrier_custody(owner, mark)?
                 };
+                Some((custody, mark.fifo_end))
+            });
+            let owner_custody = owner_fifo.and_then(|(custody, fifo_end)| {
                 custody.project(
                     timing.assignment_at,
-                    mark.fifo_end,
+                    fifo_end,
                     reliable_data_retransmission_interval(Some(owner.key.underlay), owner_snapshot),
                     observed_at,
                 )
@@ -860,53 +950,64 @@ impl ServerResponseSenderService {
                 flight_interval_bytes(scored.start, scored.end),
             );
             let scored_bytes = flight_interval_bytes(scored.start, scored.end);
-            let completion =
-                target.and_then(|target| repair_completion(target, lane, scored_bytes));
+            let completion = target.and_then(|target| {
+                alternate_repair_completion(
+                    binding,
+                    owner.key.underlay,
+                    effective_custody,
+                    target,
+                    lane,
+                    scored_bytes,
+                    use_cached_custody,
+                )
+            });
             let deadline = match effective_custody {
-                Some(custody) => {
-                    // An ordered alternate queues the copy behind its own FIFO,
-                    // as an exact owner's projection does: compare like with
-                    // like. A TCP owner keeps the scheduler's estimate.
-                    let completion = match (custody, target) {
-                        (OrderedCarrierCustody::Progressing { .. }, Some(target))
-                            if ordered_custody_owns_repair(owner.key.underlay) =>
-                        {
-                            let target_id = ServerReinjectionOutputIdentity {
-                                key: target.observation.key,
-                                incarnation: target.observation.incarnation,
-                            };
-                            let fifo = if use_cached_custody {
-                                binding.output_cached_fifo_custody(target_id)
-                            } else {
-                                binding.output_fifo_custody(target_id)
-                            };
-                            fifo.and_then(|fifo| {
-                                fifo.append_completion(flight_interval_bytes(
-                                    scored.start,
-                                    scored.end,
-                                ) as u64)
-                            })
-                            .zip(completion)
-                            .map(|(fifo, eta)| fifo.max(eta))
-                            .or(completion)
-                        }
-                        _ => completion,
-                    };
-                    timing.custody_deadline(completion, custody, proven, observed_at)
-                }
+                Some(custody) => timing.custody_deadline(completion, custody, proven, observed_at),
                 None if proven && !credit_frontier => timing
                     .target_deadline(completion, owner_completion, observed_at)
                     .unwrap_or(timing.fallback_at),
                 None => timing.fallback_at,
             };
+            // A scoped ACK need not describe the unacknowledged prefix.
+            // Only defer behind a head that the receiver actually reported
+            // missing. A copy covering an unknown prefix proves no such gap.
+            let deadline = if deadline <= observed_at
+                && observed_at < timing.fallback_at
+                && proven
+                && lane.is_bulk()
+                && authoritative_ack.reports_frontier(send_stream)
+                && scored.start > send_stream.data_ack_frontier()
+                && owner.key.underlay == crate::protocol::UnderlayProtocol::Tcp
+                && effective_custody.is_none()
+                && owner_target.is_some_and(|t| {
+                    t.product_admission_active && !t.observation.stale_for_original_data
+                })
+                && let Some(((custody, end), alternate)) = owner_fifo.zip(completion)
+            {
+                custody
+                    .tcp_prefix_recheck(
+                        end,
+                        timing,
+                        reliable_data_retransmission_interval(
+                            Some(owner.key.underlay),
+                            owner_snapshot,
+                        ),
+                        alternate,
+                        observed_at,
+                    )
+                    .unwrap_or(deadline)
+            } else {
+                deadline
+            };
             // Only a not-yet-due completion needs speculative authority.
             // Raw historical copy debt cannot grant traversal past a spent head.
+            let mut head_race_ready_at = None;
             let head_race = if deadline > observed_at
                 && !credit_frontier
                 && lane == TrafficClass::Throughput
                 && proven
                 && scored.start == send_stream.data_ack_frontier()
-                && owner_custody.is_none()
+                && !matches!(owner_custody, Some(OrderedCarrierCustody::Delivered))
                 && owner_target.is_some_and(|t| {
                     t.product_admission_active
                         && !t.observation.stale_for_original_data
@@ -925,9 +1026,41 @@ impl ServerResponseSenderService {
                     scored_bytes,
                 )
                 .and_then(|alternate| {
-                    let eta = repair_completion(alternate, lane, scored_bytes)?;
-                    let expiry = reported_head_window(timing, owner_completion, eta, observed_at)?;
-                    Some((alternate, expiry))
+                    let eta = alternate_repair_completion(
+                        binding,
+                        owner.key.underlay,
+                        effective_custody,
+                        alternate,
+                        lane,
+                        scored_bytes,
+                        use_cached_custody,
+                    )?;
+                    let owner_rttvar = owner_snapshot
+                        .map(|snapshot| snapshot.peer_timing())
+                        .filter(|timing| timing.is_observed())
+                        .map_or(Duration::ZERO, |timing| {
+                            let ms = timing.rttvar_ms();
+                            if ms.is_finite() && ms > 0.0 {
+                                Duration::from_secs_f64(ms / 1_000.0)
+                            } else {
+                                Duration::ZERO
+                            }
+                        });
+                    match reported_head_window(
+                        timing,
+                        owner_completion,
+                        effective_custody,
+                        owner_custody,
+                        owner_rttvar,
+                        eta,
+                        observed_at,
+                    )? {
+                        ReportedHeadRace::Ready { expires_at } => Some((alternate, expires_at)),
+                        ReportedHeadRace::Pending { ready_at } => {
+                            head_race_ready_at = Some(ready_at);
+                            None
+                        }
+                    }
                 })
             } else {
                 None
@@ -965,10 +1098,11 @@ impl ServerResponseSenderService {
                 );
             }
             if deadline > observed_at {
+                let next_wake = head_race_ready_at.map_or(deadline, |at| deadline.min(at));
                 result.next_deadline = Some(
                     result
                         .next_deadline
-                        .map_or(deadline, |old| old.min(deadline)),
+                        .map_or(next_wake, |old| old.min(next_wake)),
                 );
                 if early_prefix.is_none() {
                     if boundary < scored.end {
@@ -995,6 +1129,123 @@ impl ServerResponseSenderService {
             let Some(target) = target else {
                 return result;
             };
+            // Do not dump a bulk repair onto a massively slower ready alternate
+            // (e.g. an 8%-loss 200 ms QUIC link or slow TCP sibling) when a
+            // strictly faster non-ready regular peer with an active, non-stalled
+            // carrier custody liveness clock is merely busy draining a frame.
+            // Aging the non-ready peer's silence linearly against its custody
+            // clock and PTO lapse deadline preserves deadlock-free failover.
+            if !early_completion_copy
+                && head_race.is_none()
+                && lane.is_bulk()
+                && owner_target.is_some()
+                && !matches!(owner_custody, Some(OrderedCarrierCustody::Stalled))
+                && let Some(selected_eta) = completion
+            {
+                let mut faster_wait_deadline: Option<Instant> = None;
+                for peer in targets {
+                    if (peer.observation.key == target.observation.key
+                        && peer.observation.incarnation == target.observation.incarnation)
+                        || ready.contains(&ResponseAcquisitionOutputId::from(peer))
+                        || avoid.contains(&(peer.observation.key, peer.observation.incarnation))
+                        || !peer.product_admission_active
+                        || peer.observation.stale_for_original_data
+                    {
+                        continue;
+                    }
+                    let peer_snap = response_completion_snapshot(peer);
+                    if scheduler::path_is_backup(peer_snap)
+                        || peer_snap.policy.expensive
+                        || !scheduler::path_is_schedulable(peer_snap, lane)
+                    {
+                        continue;
+                    }
+                    let custody = peer.observation.custody;
+                    let Some(progress_at) = custody
+                        .progress_at
+                        .filter(|_| custody.outstanding_bytes > 0)
+                    else {
+                        continue;
+                    };
+                    let recovery_interval =
+                        crate::model::timing::peer_pto_from_snapshot(Some(peer_snap));
+                    let lapses_at = progress_at.checked_add(recovery_interval);
+                    if lapses_at.is_some_and(|d| observed_at >= d) {
+                        continue;
+                    }
+                    let peer_grace = custody
+                        .min_rtt
+                        .or_else(|| {
+                            Duration::try_from_secs_f64(
+                                peer_snap.peer_timing().srtt_ms().max(1.0) / 1_000.0,
+                            )
+                            .ok()
+                        })
+                        .unwrap_or(Duration::from_millis(1))
+                        .max(Duration::from_millis(1));
+                    let peer_silence = observed_at
+                        .saturating_duration_since(progress_at)
+                        .saturating_sub(peer_grace);
+                    let Some(peer_eta) = alternate_repair_completion(
+                        binding,
+                        owner.key.underlay,
+                        effective_custody,
+                        peer,
+                        lane,
+                        scored_bytes,
+                        use_cached_custody,
+                    ) else {
+                        continue;
+                    };
+                    let projected_peer = peer_eta
+                        .saturating_add(peer_silence)
+                        .saturating_add(peer_grace);
+                    if projected_peer >= selected_eta {
+                        continue;
+                    }
+                    let peer_id = ServerReinjectionOutputIdentity {
+                        key: peer.observation.key,
+                        incarnation: peer.observation.incarnation,
+                    };
+                    let peer_debt = copy_work
+                        .accepted_debts(&[peer_id])
+                        .first()
+                        .copied()
+                        .unwrap_or(0);
+                    if reliable_reinjection_service_limit_bytes(
+                        ReliableReinjectionTargetWork::new(
+                            Some(peer_snap),
+                            self.queue
+                                .response_target_queued_reinjection_bytes(peer_id, false),
+                            peer_debt,
+                        ),
+                        send_stream.reinjection_bytes(),
+                        mux_limits,
+                    ) == 0
+                    {
+                        continue;
+                    }
+                    let gap = selected_eta.saturating_sub(peer_eta.saturating_add(peer_grace));
+                    let min_wake = observed_at
+                        .checked_add(Duration::from_millis(1))
+                        .unwrap_or(observed_at);
+                    let crossing = progress_at.checked_add(peer_grace.saturating_add(gap));
+                    let wake = match (crossing, lapses_at) {
+                        (Some(c), Some(l)) => c.min(l),
+                        (Some(c), None) => c,
+                        (None, Some(l)) => l,
+                        (None, None) => min_wake,
+                    }
+                    .max(min_wake);
+                    faster_wait_deadline =
+                        Some(faster_wait_deadline.map_or(wake, |old| old.min(wake)));
+                }
+                if let Some(wake) = faster_wait_deadline {
+                    result.next_deadline =
+                        Some(result.next_deadline.map_or(wake, |old| old.min(wake)));
+                    return result;
+                }
+            }
             let identity = ServerReinjectionOutputIdentity {
                 key: target.observation.key,
                 incarnation: target.observation.incarnation,
@@ -1018,10 +1269,125 @@ impl ServerResponseSenderService {
                 send_stream.reinjection_bytes(),
                 mux_limits,
             );
+            let mut head_race = head_race;
+            let (repair_base_bytes, repair_selection_quantum, repair_scored_end) =
+                if let Some((hr_target, _)) = head_race {
+                    // When speculative `head_race` rescues the exact blocked
+                    // head-of-line Original chunk of an unqualified slow owner
+                    // onto a qualified faster target, rescue the full uniform
+                    // uncopied single-assignment chunk (up to one bulk quantum)
+                    // in one RTT rather than slicing a 64 KiB blocked frame
+                    // into 4-5 sequential 14.6 KiB RTT staircases. Ordinary
+                    // `persistent_ack_gap` / `tail_reinjection` repairs keep
+                    // the IW10 bound.
+                    let bulk_quantum =
+                        crate::model::capacity::reliable_bulk_carrier_feed_quantum_bytes(
+                            mux_limits,
+                        );
+                    let widened_cap =
+                        full_gap_end.min(scored.start.saturating_add(bulk_quantum as u64));
+                    let widened = if widened_cap > scored.end {
+                        binding
+                            .uncopied_completion_prefix(OffsetRange {
+                                start: scored.start,
+                                end: widened_cap,
+                            })
+                            .filter(|prefix| prefix.end > scored.end)
+                            .and_then(|prefix| {
+                                let (widened_timing, widened_boundary, _) = binding
+                                    .observe_prepared_recovery_clock(prefix, |id| {
+                                        targets
+                                            .iter()
+                                            .find(|t| {
+                                                t.observation.key == id.key
+                                                    && t.observation.incarnation == id.incarnation
+                                            })
+                                            .map(response_completion_snapshot)
+                                    })?;
+                                (widened_boundary > scored.end
+                                    && widened_timing.assignment_at == timing.assignment_at)
+                                    .then_some(widened_boundary)
+                            })
+                            .and_then(|widened_boundary| {
+                                binding
+                                    .live_owner_uniform_frontier(OffsetRange {
+                                        start: scored.start,
+                                        end: widened_boundary,
+                                    })
+                                    .filter(|full_frontier| {
+                                        full_frontier.range.end > scored.end
+                                            && full_frontier.owners == [owner]
+                                            && full_frontier.owner_assignments.as_slice()
+                                                == [(owner, timing.assignment_at)]
+                                            && !full_frontier.avoid.contains(&identity)
+                                    })
+                            })
+                            .and_then(|full_frontier| {
+                                let full_bytes =
+                                    flight_interval_bytes(scored.start, full_frontier.range.end);
+                                let full_eta = alternate_repair_completion(
+                                    binding,
+                                    owner.key.underlay,
+                                    effective_custody,
+                                    hr_target,
+                                    lane,
+                                    full_bytes,
+                                    use_cached_custody,
+                                )?;
+                                let owner_rttvar = owner_snapshot
+                                    .map(|snapshot| snapshot.peer_timing())
+                                    .filter(|timing| timing.is_observed())
+                                    .map_or(Duration::ZERO, |timing| {
+                                        let ms = timing.rttvar_ms();
+                                        if ms.is_finite() && ms > 0.0 {
+                                            Duration::from_secs_f64(ms / 1_000.0)
+                                        } else {
+                                            Duration::ZERO
+                                        }
+                                    });
+                                match reported_head_window(
+                                    timing,
+                                    owner_completion,
+                                    effective_custody,
+                                    owner_custody,
+                                    owner_rttvar,
+                                    full_eta,
+                                    observed_at,
+                                )? {
+                                    ReportedHeadRace::Ready { expires_at } => {
+                                        Some((full_frontier.range.end, expires_at))
+                                    }
+                                    ReportedHeadRace::Pending { .. } => None,
+                                }
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some((widened_end, widened_expires_at)) = widened {
+                        head_race = Some((hr_target, widened_expires_at));
+                        (bulk_quantum, bulk_quantum, widened_end)
+                    } else {
+                        (
+                            adaptive_reliable_relay_reinjection_bytes(
+                                Some(snapshot),
+                                lane,
+                                mux_limits,
+                            ),
+                            selection_quantum,
+                            scored.end,
+                        )
+                    }
+                } else {
+                    (
+                        adaptive_reliable_relay_reinjection_bytes(Some(snapshot), lane, mux_limits),
+                        selection_quantum,
+                        scored.end,
+                    )
+                };
             let extent = reliable_live_frontier_reinjection_limit_bytes(
-                adaptive_reliable_relay_reinjection_bytes(Some(snapshot), lane, mux_limits),
-                selection_quantum,
-                flight_interval_bytes(scored.start, scored.end),
+                repair_base_bytes,
+                repair_selection_quantum,
+                flight_interval_bytes(scored.start, repair_scored_end),
                 send_stream.reinjection_bytes(),
                 mux_limits,
             )
@@ -1361,14 +1727,16 @@ impl ServerResponseSenderService {
             }
             let snapshot = response_completion_snapshot(&target);
             let score = scheduler::score_path(snapshot, lane, scoring_payload_bytes)?;
-            score
-                .eta_ms
-                .is_finite()
-                .then_some(ServerAckGapReinjectionTarget {
-                    identity,
-                    snapshot,
-                    completion: Duration::from_secs_f64(score.eta_ms.max(0.0) / 1000.0),
-                })
+            let extra_loss_ms = scheduler::ordered_quantum_loss_reinjection_penalty_ms(
+                snapshot,
+                scoring_payload_bytes,
+            );
+            let eta_ms = score.eta_ms + extra_loss_ms;
+            eta_ms.is_finite().then_some(ServerAckGapReinjectionTarget {
+                identity,
+                snapshot,
+                completion: Duration::from_secs_f64(eta_ms.max(0.0) / 1000.0),
+            })
         });
         Some(ServerAckGapReinjectionObservation {
             uniform_frontier_extent_bytes,

@@ -4465,6 +4465,25 @@ optional opportunity is local policy and grants no additional traffic
 authority. Without a current measured alternate there is no pre-fallback
 target-bound candidate; the independent owner fallback remains retained.
 
+The prepared response writer may decline a pre-fallback Throughput race for
+a proven gap strictly beyond the current cumulative ACK frontier only if the
+peer also reports the frontier byte missing. An unacknowledged lower byte
+outside the reported scope cannot establish an earlier obstruction. A prior
+copy covering that lower byte grants no evidence of receipt or loss.
+This exception uses the exact live TCP owner's ordered marker. It applies
+only when normal custody abstains from deciding
+the race, newer bytes have been written behind that marker, and the peer has
+confirmed progress since assignment within one measured minimum RTT. The
+current busy period must have a timed receipt, positive pace and no recent
+native repair. Estimate confirmation time as the greater of the unconfirmed
+bytes through that marker divided by the current receipt pace and the remaining
+time to one minimum RTT after assignment. If this estimate is no greater than
+the alternate's arrival estimate, reconsider by the earlier of the original
+fallback and one minimum RTT after that receipt. The sender does not restart
+the recovery clock or skip that retained range. A newly exposed head, credit
+exception, stale or failed owner, or missing evidence retains ordinary
+recovery. Queued work and request-side decisions retain their own authority.
+
 At or after `fallback_at`, an eligible measured distinct alternate may perform
 bounded repair without an owner-completion comparison, except where an ordered
 carrier's custody (Section 15.2.4) owns the decision. Crossing `fallback_at`
@@ -4518,7 +4537,19 @@ retained-data hole, ambiguous owner, non-live owner, or exact identity-set
 change does. Let `H_s` be the byte length of the uncovered portion of the
 current query's retained frontier, let `Q_s^r` be the direction's common
 immutable repair quantum captured for target ranking, and let
-`M_s = min(Q_s^r, H_s, I_s)`.
+`M_s = min(Q_s^r, H_s, I_s)`. Ordinary optional repair in both
+`Throughput` and `Latency` uses at most the initial-window scoring quantum
+(`PATH_OPEN_SCORE_BYTES`, 14,600 bytes with the reference constants). This
+limits speculative duplicate traffic. A `head_race` on a uniformly owned
+prefix of an unqualified owner may cover up to one bulk service quantum
+(64 KiB by default) on a qualified strictly faster target. This permits one
+rescue of a larger prefix, subject to retained coverage and credit. For non-speculative bulk
+repairs, if the only currently ready alternate is materially slower than a
+non-ready regular peer holding an active, non-stalled carrier custody liveness
+clock and positive repair headroom (`peer_eta + peer_silence + peer_grace <
+selected_eta`), prepared recovery withholds the slower ready target and arms a
+finite crossing or lapse wakeup deadline. At that deadline the sender
+re-evaluates the alternatives using current ownership and service evidence.
 
 For a retained candidate range `r` and target `t`, define:
 
@@ -5236,12 +5267,26 @@ bounds continue to apply.
 A prepared response writer MAY race one previously uncopied Throughput
 quantum at the current contiguous frontier when an applied scoped peer report
 covers that exact missing range. This requires a sole live, currently
-unqualified Original owner without a positive carrier custody projection and
-a distinct, currently Product-qualified Ready output with ordinary repair
-space. The alternate must have a faster current completion projection than
-the owner. One alternate service interval must already have elapsed since the
-Original assignment, and starting the copy now must still project arrival
-before ordinary repair on that alternate would become due.
+unqualified Original owner whose carrier custody has not confirmed peer
+delivery (`Delivered`), and a distinct, currently Product-qualified Ready
+output with ordinary repair space. When the owner (TCP or QUIC) holds an active
+bulk-regime `Progressing` ordered-carrier custody projection, racing is
+permitted only once the owner is delayed beyond healthy single-RTT progress
+(silent for at least `min_rtt + min(rttvar, min_rtt)`, deferring via a `Pending`
+wake at `progress_at + min_rtt + min(rttvar, min_rtt)` if earlier, or FIFO
+backlog exceeding `2 * min_rtt`), comparing the alternate's completion
+projection (FIFO-adjusted for QUIC owners per Section 15.2.4, and including
+ordered-quantum expected UDP/QUIC carrier loss recovery delay across both
+response and request repair target scoring so lossy QUIC paths never steal
+speculative repairs from clean carriers) against the
+owner's silence-adjusted custody projection and ordinary custody repair deadline; when custody is `Stalled`, it compares
+scheduler completion projections and the ordinary custody repair deadline; when
+custody is absent (or `Progressing` outside the bulk regime), it compares
+scheduler completion projections and the ordinary target deadline. The alternate
+must have a faster current completion projection than the owner. One alternate
+service interval must already have elapsed since the Original assignment, and
+starting the copy now must still project arrival before ordinary repair on that
+alternate would become due.
 
 The final selected Native/Product transaction re-proves the head and the
 current target. Apply checks the retained frame, exact assignment, output

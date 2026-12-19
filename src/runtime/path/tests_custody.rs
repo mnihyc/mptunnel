@@ -197,3 +197,80 @@ fn an_appended_copy_completes_behind_its_fifo() {
     );
     assert_eq!(CarrierCustody::default().append_completion(1), None);
 }
+
+#[test]
+fn tcp_prefix_projects_only_measured_progress_and_never_extends_the_owner_clock() {
+    use crate::model::timing::ReliableDataAckGapTiming;
+
+    let start = Instant::now();
+    let now = start + ms(150);
+    let timing = ReliableDataAckGapTiming {
+        assignment_at: start,
+        loss_at: Some(start + ms(125)),
+        fallback_at: start + ms(200),
+    };
+    let live = CarrierCustody {
+        sent_bytes: 4096,
+        delivered_bytes: 1024,
+        pace_bps: 1_024_000.0,
+        progress_at: Some(now - ms(10)),
+        confirmed_marker_at: Some(start),
+        min_rtt: Some(ms(100)),
+        ..Default::default()
+    };
+    let check = |carrier: CarrierCustody, end, eta| {
+        carrier.tcp_prefix_recheck(end, timing, ms(200), ms(eta), now)
+    };
+    // 1,024 B before the marker take 8 ms. Bytes appended behind
+    // this range cannot delay the marker. Faster alternatives still race.
+    assert_eq!(check(live, 2048, 8), Some(timing.fallback_at));
+    assert_eq!(check(live, 2048, 7), None);
+    assert_eq!(check(live, 3072, 8), None);
+    assert_eq!(check(live, 4096, 100), None);
+    assert_eq!(check(live, 1024, 100), None);
+    let aging = CarrierCustody {
+        progress_at: Some(start + ms(60)),
+        ..live
+    };
+    assert_eq!(check(aging, 2048, 30), Some(start + ms(160)));
+    assert_eq!(
+        aging.tcp_prefix_recheck(2048, timing, ms(200), ms(30), start + ms(160)),
+        None
+    );
+    assert_eq!(
+        live.tcp_prefix_recheck(2048, timing, ms(200), ms(30), timing.fallback_at),
+        None
+    );
+    for unavailable in [
+        CarrierCustody {
+            pace_bps: f64::NAN,
+            ..live
+        },
+        CarrierCustody {
+            pace_bps: 0.0,
+            ..live
+        },
+        CarrierCustody {
+            confirmed_marker_at: None,
+            ..live
+        },
+        CarrierCustody {
+            progress_at: Some(start),
+            ..live
+        },
+        CarrierCustody {
+            progress_at: Some(now + ms(1)),
+            ..live
+        },
+        CarrierCustody {
+            min_rtt: None,
+            ..live
+        },
+        CarrierCustody {
+            native_repair_at: Some(now),
+            ..live
+        },
+    ] {
+        assert_eq!(check(unavailable, 2048, 100), None);
+    }
+}

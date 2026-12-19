@@ -60,6 +60,45 @@ impl CarrierCustody {
         )
     }
 
+    /// A later TCP receipt ahead of this exact range discounts the suffix
+    /// already queued *behind* it. Estimate time to confirm the range, which
+    /// includes the return path. Never extrapolate this receipt across more
+    /// than one measured round or beyond the original fallback.
+    pub(in crate::runtime) fn tcp_prefix_recheck(
+        self,
+        fifo_end: u64,
+        timing: crate::model::timing::ReliableDataAckGapTiming,
+        interval: Duration,
+        alternate: Duration,
+        now: Instant,
+    ) -> Option<Instant> {
+        let progress = self.progress_at?;
+        let rtt = self.min_rtt?;
+        if self.confirmed_marker_at.is_none()
+            || self.delivered_bytes == 0
+            || self.delivered_bytes >= fifo_end
+            || fifo_end >= self.sent_bytes
+            || !self.pace_bps.is_finite()
+            || self.pace_bps <= 0.0
+            || now >= timing.fallback_at
+            || progress <= timing.assignment_at
+            || progress > now
+            || self
+                .native_repair_at
+                .is_some_and(|at| now.saturating_duration_since(at) < interval)
+        {
+            return None;
+        }
+        let recheck = progress.checked_add(rtt)?.min(timing.fallback_at);
+        if now >= recheck {
+            return None;
+        }
+        let ahead = fifo_end - self.delivered_bytes;
+        let drain = Duration::try_from_secs_f64(ahead as f64 * 8.0 / self.pace_bps).ok()?;
+        let floor = rtt.saturating_sub(now.saturating_duration_since(timing.assignment_at));
+        (drain.max(floor) <= alternate).then_some(recheck)
+    }
+
     /// Projects an Original claimed at `claimed_at` whose bytes end at FIFO
     /// position `fifo_end`. `interval` is the carrier's recovery interval
     /// (RFC 6298 RTO over its peer-prefix timing, or the QUIC PTO): silence

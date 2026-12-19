@@ -1,7 +1,8 @@
 use super::{
     MAX_RELIABLE_SERVICE_QUANTUM_BYTES, PATH_OPEN_SCORE_BYTES, RELIABLE_INITIAL_RTT,
     ReliableOriginalDataOutput, TcpCapacityProofCandidate, adaptive_reliable_relay_chunk_bytes,
-    adaptive_reliable_relay_chunk_bytes_with_frame_limit, reliable_bulk_carrier_feed_quantum_bytes,
+    adaptive_reliable_relay_chunk_bytes_with_frame_limit,
+    adaptive_reliable_relay_reinjection_bytes, reliable_bulk_carrier_feed_quantum_bytes,
     reliable_bulk_product_windows, reliable_bulk_unproven_exploration_limit_bytes,
     reliable_path_startup_sample_limit_bytes, reliable_product_feedback_window_bytes,
     reliable_product_measurement_session_envelope_bytes, reliable_product_recovery_window_bytes,
@@ -828,4 +829,43 @@ fn tcp_capacity_proof_requires_exact_fresh_receipt() {
         proof,
         proof.expires_at
     ));
+}
+
+#[test]
+fn throughput_and_latency_reinjection_quantum_stay_bounded_to_iw10_band() {
+    let mux_limits = MuxLimits::default();
+    let unmeasured = PathSnapshot::new(PathId(1), UnderlayProtocol::Tcp, 40.0, 200_000_000.0);
+    assert_eq!(
+        adaptive_reliable_relay_reinjection_bytes(
+            Some(unmeasured),
+            TrafficClass::Throughput,
+            mux_limits,
+        ),
+        PATH_OPEN_SCORE_BYTES,
+        "optional Throughput repair stays bounded to one IW10 band so non-custody TCP reordering never amplifies into 64 KiB duplicate cascades",
+    );
+    assert_eq!(
+        adaptive_reliable_relay_reinjection_bytes(None, TrafficClass::Throughput, mux_limits),
+        PATH_OPEN_SCORE_BYTES,
+    );
+
+    let mut measured = unmeasured;
+    measured.has_durable_product_progress = true;
+    measured.product_progress_rate_bps = Some(200_000_000.0);
+    assert_eq!(
+        adaptive_reliable_relay_reinjection_bytes(
+            Some(measured),
+            TrafficClass::Throughput,
+            mux_limits,
+        ),
+        PATH_OPEN_SCORE_BYTES,
+    );
+    assert_eq!(
+        adaptive_reliable_relay_reinjection_bytes(
+            Some(measured),
+            TrafficClass::Latency,
+            mux_limits,
+        ),
+        PATH_OPEN_SCORE_BYTES,
+    );
 }

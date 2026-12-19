@@ -19,17 +19,11 @@ pub(in crate::runtime) struct TcpPeerServiceSnapshot {
     /// exchanges (e.g. a small handshake or request header) rather than
     /// backlogged bulk service.
     pub(in crate::runtime) app_limited: bool,
-    /// True once backlogged non-app-limited bulk service has exited slow-start
-    /// growth — either via BBR's `full_bw` plateau (3 consecutive
-    /// non-app-limited rounds without >= 25% bandwidth growth) or via RFC 9406
-    /// HyStart++ round-minimum delay inflation (`round_min_rtt >= min_rtt +
-    /// max(min_rtt / 4, 10 ms)` after at least one completed non-app-limited
-    /// round) — so `rate_bps` reflects settled carrier capacity rather than an
-    /// exponentially ramping IW10 slow-start sample.
+    /// A backlogged round plateau or persistent round-minimum delay
+    /// inflation has provided evidence of sustained service. Consumers
+    /// must also check receipt freshness.
     pub(in crate::runtime) sustained: bool,
-    /// Monotonic instant when `rate_bps` was last updated by a valid receipt.
-    /// Consumers enforce `TCP_PEER_SERVICE_RATE_FRESHNESS_HORIZON` (10 s) so a
-    /// recovered carrier can never remain blackholed by a stale low-rate sample.
+    /// Local time of the rate observation, used for the freshness limit.
     pub(in crate::runtime) rate_observed_at: Instant,
 }
 
@@ -79,16 +73,14 @@ const MIN_RTT_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 pub(in crate::runtime) const TCP_PEER_SERVICE_RATE_FRESHNESS_HORIZON: Duration =
     MIN_RTT_REFRESH_INTERVAL;
 
-// BBR startup full-bandwidth plateau detector (draft-ietf-ccwg-bbr §4.3.1.2)
-// paired with RFC 9406 HyStart++ round-minimum delay exit (§4.2): while
-// non-app-limited delivery rate grows by >= 25% per round without standing
-// queue inflation, TCP is still ramping through slow start; three consecutive
-// non-app-limited rounds without 25% growth, or a subsequent backlogged round
-// whose minimum RTT stays >= max(min_rtt / 4, 10 ms) above `min_rtt`, confirms
-// that the bottleneck pipe is saturated.
+// Combine a BBR-style plateau with a local delay test. A completed
+// backlogged round whose minimum stays above the path baseline by at least
+// a quarter and 10 ms is evidence of a standing queue. RFC 9406 motivates
+// using a round minimum. This estimator has its own cutoff and changes no
+// native congestion controller.
 const FULL_BW_GROWTH_FACTOR: f64 = 1.25;
 const FULL_BW_PLATEAU_ROUNDS: u64 = 3;
-const HYSTART_MIN_DELAY_INFLATION: Duration = Duration::from_millis(10);
+const MIN_PEER_DELAY_INFLATION: Duration = Duration::from_millis(10);
 
 // Supply above one measured pipe (rate x min RTT). A burst after idleness
 // keeps BBR's cwnd gain of 2: the burst finishes on the carriers it started
@@ -251,7 +243,7 @@ impl TcpPeerService {
         let Some(min_rtt) = self.min_rtt else {
             return false;
         };
-        let threshold = (min_rtt / 4).max(HYSTART_MIN_DELAY_INFLATION);
+        let threshold = (min_rtt / 4).max(MIN_PEER_DELAY_INFLATION);
         rtt >= min_rtt.saturating_add(threshold)
     }
 
@@ -305,6 +297,9 @@ impl TcpPeerService {
                     self.full_bw_round_has_non_app_limited = false;
                     self.full_bw_grew_this_round = false;
                 }
+                // Every prior mark is covered by the byte counter. The
+                // new busy origin below is not itself a timed receipt.
+                self.confirmed_marker_at = None;
                 self.unloaded_start = Some(self.sent);
                 self.first_sent_at = Some(now);
                 self.delivered_at = Some(now);
@@ -350,11 +345,8 @@ impl TcpPeerService {
             delivered: self.delivered,
             delivered_at: self.delivered_at.unwrap_or(now),
             first_sent_at: self.first_sent_at.unwrap_or(now),
-            // A sub-quantum paced write on a non-full pipe (`outstanding < quantum`)
-            // cannot saturate a carrier bottleneck and must stay `app_limited` so
-            // low-rate paced streams (e.g., 1 KiB interactive/media flows) never
-            // trigger BBR `full_bw` plateaus or HyStart++ delay exit at sub-Mbps
-            // rates on clean high-bandwidth links.
+            // A paced write can be small even on a full pipe. On a
+            // non-full pipe require both backlog and one quantum in flight.
             app_limited: self.rtt_refresh.is_some()
                 || (self.allows_handoff()
                     && !(self.source_backlogged

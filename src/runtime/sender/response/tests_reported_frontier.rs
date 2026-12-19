@@ -338,6 +338,113 @@ fn later_reported_gap_can_use_faster_alternate_at_loss_boundary_before_fallback(
 }
 
 #[test]
+fn a_tcp_prefix_wait_needs_a_reported_lower_hole_and_ends_on_head_advance() {
+    use crate::model::timing::OrderedCarrierCustodyMark;
+    use crate::runtime::path::custody::CarrierCustody;
+
+    let mut fixture = credit_frontier_fixture(8193, Duration::ZERO);
+    qualify_reported_target(&mut fixture);
+    let owner = credit_frontier_target(&fixture.binding, 0);
+    let target = credit_frontier_target(&fixture.binding, 2);
+    // The lower range already has copies on both alternatives. It cannot
+    // use an exceptional third opportunity. The second range remains free.
+    fixture
+        .binding
+        .record_reinjected_flight(target.key, &fixture.frames[0]);
+    let lane = TrafficClass::Throughput;
+    let mut ack = AuthoritativeStreamAckSnapshot::default();
+    let end = fixture.stream.next_offset();
+    report_response_ack(
+        &mut fixture,
+        &mut ack,
+        Some(0),
+        OffsetRange { start: 8192, end },
+    );
+    assert!(ack.reports_frontier(&fixture.stream));
+    let targets = fixture.binding.sender_path_targets(lane, 4096);
+    let range = OffsetRange {
+        start: 4096,
+        end: 8192,
+    };
+    fixture
+        .binding
+        .mark_original_custody_for_test(OrderedCarrierCustodyMark {
+            instance: owner.path_instance_id,
+            fifo_end: range.end,
+        });
+    let (timing, _) = fixture
+        .binding
+        .observe_prepared_recovery_timing(range, |identity| {
+            targets
+                .iter()
+                .find(|t| {
+                    t.observation.key == identity.key
+                        && t.observation.incarnation == identity.incarnation
+                })
+                .map(response_completion_snapshot)
+        })
+        .unwrap();
+    let now = timing.loss_at.unwrap();
+    let progress = now - Duration::from_millis(1);
+    let rtt = Duration::from_millis(10);
+    fixture.receivers[0].publish_tcp_peer_service(
+        owner.path_instance_id,
+        None,
+        CarrierCustody {
+            sent_bytes: 16_384,
+            delivered_bytes: 4096,
+            progress_at: Some(progress),
+            confirmed_marker_at: timing.assignment_at.checked_sub(Duration::from_millis(1)),
+            pace_bps: 100_000_000.0,
+            min_rtt: Some(rtt),
+            native_repair_at: None,
+            sustained: true,
+        },
+    );
+    let held = fixture.sender.next_prepared_recovery(
+        &fixture.binding,
+        &fixture.stream,
+        &ack,
+        lane,
+        &targets,
+        &[target],
+        now,
+    );
+    assert!(held.candidate.is_none());
+    assert_eq!(
+        held.next_deadline,
+        Some((progress + rtt).min(timing.fallback_at))
+    );
+    // No new timing, capacity, or timer tick is necessary when the peer
+    // exposes the second range as the first missing byte.
+    report_response_ack(
+        &mut fixture,
+        &mut ack,
+        None,
+        OffsetRange {
+            start: 0,
+            end: 4096,
+        },
+    );
+    assert_eq!(fixture.stream.data_ack_frontier(), 4096);
+    let targets = fixture.binding.sender_path_targets(lane, 4096);
+    let due = fixture
+        .sender
+        .next_prepared_recovery(
+            &fixture.binding,
+            &fixture.stream,
+            &ack,
+            lane,
+            &targets,
+            &[target],
+            now,
+        )
+        .candidate
+        .expect("an exposed head keeps its original loss opportunity");
+    assert_eq!(due.frame, fixture.frames[1]);
+}
+
+#[test]
 fn bulk_ordered_owner_custody_replaces_reorder_and_age_repair() {
     use crate::model::timing::OrderedCarrierCustodyMark;
     use crate::runtime::path::custody::CarrierCustody;
@@ -1070,4 +1177,733 @@ fn model_trial_reported_frontier_response_uses_scoped_gap_not_spare_credit() {
         );
         assert!(next_ready.receipt().is_current());
     }
+}
+
+#[test]
+fn reported_unqualified_quic_head_races_slow_progressing_custody_but_not_fast_or_delivered() {
+    use crate::model::timing::OrderedCarrierCustodyMark;
+    use crate::runtime::path::native_commitment::tests::fixture as native_fixture;
+    use quinn::{SendStreamCustody, SendStreamDelivery, SendStreamProgress};
+
+    let mut fixture =
+        credit_frontier_fixture_with_owner(UnderlayProtocol::Udp, 8193, Duration::ZERO);
+    let (commitment, native) = native_fixture();
+    fixture.receivers[0]
+        .bind_native_commitment(commitment.clone())
+        .unwrap();
+    qualify_reported_target(&mut fixture);
+    let mut ack = AuthoritativeStreamAckSnapshot::default();
+    report_response_ack(
+        &mut fixture,
+        &mut ack,
+        None,
+        OffsetRange {
+            start: 0,
+            end: 4096,
+        },
+    );
+    let end = fixture.stream.next_offset();
+    report_response_ack(
+        &mut fixture,
+        &mut ack,
+        Some(4096),
+        OffsetRange { start: 8192, end },
+    );
+    assert_eq!(fixture.stream.data_ack_frontier(), 4096);
+    assert!(ack.reports_frontier(&fixture.stream));
+    let lane = TrafficClass::Throughput;
+    let target = credit_frontier_target(&fixture.binding, 2);
+    let owner_key = CarrierPathKey {
+        underlay: UnderlayProtocol::Udp,
+        path_id: PathId(0),
+    };
+    let owner_instance = fixture
+        .binding
+        .output_path_instance_for_test(owner_key)
+        .expect("QUIC owner output");
+    // Give the slow QUIC owner 1.0 s local RTT (`loss_at = 1125 ms`) so the
+    // speculative ReportedHead window `[ready_at ~ 219 ms, loss_at - alt ~ 906 ms]`
+    // is wide open around `slow_now = now + 305 ms` while staying well before `loss_at`.
+    let slow_owner_metrics = crate::protocol::PathMetrics {
+        path_id: PathId(0),
+        underlay: UnderlayProtocol::Udp,
+        direction: crate::protocol::PathMetricDirection::ServerToClient,
+        metric_epoch: 1,
+        metric_age_us: 0,
+        rate_valid_for_us: 5_000_000,
+        rate_observed: true,
+        srtt_us: 1_000_000,
+        rttvar_us: 50_000,
+        jitter_us: 25_000,
+        delivery_rate_bps: 5_000_000,
+        pacing_rate_bps: 5_000_000,
+        pacing_rate_observed: true,
+        loss_ppm: 0,
+        ecn_ppm: 0,
+        loss_observed: false,
+        ecn_observed: false,
+        bytes_in_flight_observed: true,
+        queue_observed: true,
+        bytes_in_flight: 0,
+        queue_bytes: 0,
+        inflight_limit_bytes: 256 * 1024,
+        inflight_hi_bytes: 256 * 1024,
+        confidence_ppm: 1_000_000,
+        app_limited: false,
+        has_ack_derived_data_sample: true,
+        data_sample_count: 10,
+        data_sample_bytes: 65_536,
+        approximate_metrics: 0,
+    };
+    fixture.binding.update_path_metrics_for_instance(
+        owner_key,
+        owner_instance,
+        slow_owner_metrics,
+        crate::runtime::stream::response::ServerPathMetricsSource::LocalSender,
+    );
+    // Seed a small initial probe frame so its ACK establishes a live `pace_bps`
+    // in `NativeFifoCustody` (producing real `OrderedCarrierCustody::Progressing`),
+    // followed by a 512 KiB backlog ahead of the reported head.
+    let seed_probe = Frame::StreamData {
+        stream_id: StreamId(55),
+        offset: 0,
+        payload: Bytes::from(vec![0; 4 * 1024]),
+    };
+    let backlog_chunk = || Frame::StreamData {
+        stream_id: StreamId(55),
+        offset: 0,
+        payload: Bytes::from(vec![0; 256 * 1024]),
+    };
+    let mut native_end = 0u64;
+    let mut seed_native_end = 0u64;
+    for (idx, frame) in [
+        seed_probe,
+        backlog_chunk(),
+        backlog_chunk(),
+        fixture.frames[0].clone(),
+        fixture.frames[1].clone(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let Frame::StreamData { payload, .. } = &frame else {
+            unreachable!()
+        };
+        native_end += payload.len() as u64 + 64;
+        if idx == 0 {
+            seed_native_end = native_end;
+        }
+        native.publish(Ok(SendStreamProgress {
+            accepted_end: native_end,
+            first_unpacketized: native_end,
+        }));
+        commitment.record_written(std::slice::from_ref(&frame));
+    }
+    let fifo_end = (4 * 1024) + (512 * 1024) + 8192;
+    fixture
+        .binding
+        .mark_original_custody_for_test(OrderedCarrierCustodyMark {
+            instance: owner_instance,
+            fifo_end,
+        });
+    fixture
+        .sender
+        .enqueue_data_for_lane(Bytes::from(vec![7; 4096]), lane);
+    let targets = fixture.binding.sender_path_targets(lane, 4096);
+    let now = Instant::now();
+    // Acknowledge `seed_probe` (4 KiB) over 300 ms (>= `min_rtt = 250 ms`) -> ~109 kbps
+    // `pace_bps`, giving ~39 s FIFO backlog (`base >> 2 * min_rtt = 500 ms`) with
+    // fresh `progress_at`, while `slow_now = now + 305 ms` sits cleanly inside the
+    // speculative `[ready_at ~ 219 ms, loss_at - alt ~ 906 ms]` ReportedHead window.
+    let min_rtt = Duration::from_millis(250);
+    native.publish_custody(SendStreamCustody {
+        delivery: SendStreamDelivery {
+            accepted_end: native_end,
+            acked_end: seed_native_end,
+            acked_at: Some(now + Duration::from_millis(300)),
+            lost_at: None,
+        },
+        min_rtt,
+    });
+    let slow_now = now + Duration::from_millis(305);
+    let candidate = fixture
+        .sender
+        .next_prepared_recovery(
+            &fixture.binding,
+            &fixture.stream,
+            &ack,
+            lane,
+            &targets,
+            &[target],
+            slow_now,
+        )
+        .candidate
+        .expect("slow progressing unqualified QUIC head must race on faster qualified alternate");
+    assert!(matches!(
+        candidate.authority,
+        ResponseCopyAuthority::ReportedHead { .. }
+    ));
+    assert_eq!(candidate.frame, fixture.frames[1]);
+
+    // A healthy fast-progressing clean high-RTT QUIC owner (`base <= 2 * min_rtt`,
+    // `silence == 0`) must NOT be speculatively raced during its normal 1-RTT
+    // propagation window (avoiding qualification starvation on asymmetric RTTs).
+    let mut fast_fixture =
+        credit_frontier_fixture_with_owner(UnderlayProtocol::Udp, 8193, Duration::ZERO);
+    let (fast_commitment, fast_native) = native_fixture();
+    fast_fixture.receivers[0]
+        .bind_native_commitment(fast_commitment.clone())
+        .unwrap();
+    qualify_reported_target(&mut fast_fixture);
+    let mut fast_ack = AuthoritativeStreamAckSnapshot::default();
+    report_response_ack(
+        &mut fast_fixture,
+        &mut fast_ack,
+        None,
+        OffsetRange {
+            start: 0,
+            end: 4096,
+        },
+    );
+    let fast_end = fast_fixture.stream.next_offset();
+    report_response_ack(
+        &mut fast_fixture,
+        &mut fast_ack,
+        Some(4096),
+        OffsetRange {
+            start: 8192,
+            end: fast_end,
+        },
+    );
+    let fast_target = credit_frontier_target(&fast_fixture.binding, 2);
+    let fast_owner_instance = fast_fixture
+        .binding
+        .output_path_instance_for_test(CarrierPathKey {
+            underlay: UnderlayProtocol::Udp,
+            path_id: PathId(0),
+        })
+        .expect("QUIC owner output");
+    // Seed a 1 MiB frame ACKed in 300 ms (~28 Mbps) followed by only 8 KiB
+    // (`base = min_rtt = 250 ms <= 2 * min_rtt = 500 ms`, `silence = 0`).
+    let fast_seed = Frame::StreamData {
+        stream_id: StreamId(56),
+        offset: 0,
+        payload: Bytes::from(vec![0; 1024 * 1024]),
+    };
+    let mut fast_native_end = 0u64;
+    let mut fast_seed_end = 0u64;
+    for (idx, frame) in [
+        fast_seed,
+        fast_fixture.frames[0].clone(),
+        fast_fixture.frames[1].clone(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let Frame::StreamData { payload, .. } = &frame else {
+            unreachable!()
+        };
+        fast_native_end += payload.len() as u64 + 64;
+        if idx == 0 {
+            fast_seed_end = fast_native_end;
+        }
+        fast_native.publish(Ok(SendStreamProgress {
+            accepted_end: fast_native_end,
+            first_unpacketized: fast_native_end,
+        }));
+        fast_commitment.record_written(std::slice::from_ref(&frame));
+    }
+    fast_fixture
+        .binding
+        .mark_original_custody_for_test(OrderedCarrierCustodyMark {
+            instance: fast_owner_instance,
+            fifo_end: (1024 * 1024) + 8192,
+        });
+    fast_fixture
+        .sender
+        .enqueue_data_for_lane(Bytes::from(vec![7; 4096]), lane);
+    fast_fixture.binding.update_path_metrics_for_instance(
+        owner_key,
+        fast_owner_instance,
+        slow_owner_metrics,
+        crate::runtime::stream::response::ServerPathMetricsSource::LocalSender,
+    );
+    let fast_targets = fast_fixture.binding.sender_path_targets(lane, 4096);
+    let fast_now = Instant::now();
+    fast_native.publish_custody(SendStreamCustody {
+        delivery: SendStreamDelivery {
+            accepted_end: fast_native_end,
+            acked_end: fast_seed_end,
+            acked_at: Some(fast_now + Duration::from_millis(300)),
+            lost_at: None,
+        },
+        min_rtt,
+    });
+    assert!(
+        fast_fixture
+            .sender
+            .next_prepared_recovery(
+                &fast_fixture.binding,
+                &fast_fixture.stream,
+                &fast_ack,
+                lane,
+                &fast_targets,
+                &[fast_target],
+                fast_now + Duration::from_millis(305),
+            )
+            .candidate
+            .is_none(),
+        "healthy fast-progressing high-RTT QUIC within 1-RTT propagation must not be head-raced"
+    );
+
+    // Once native peer delivery is confirmed (`Delivered`), head_race must stop immediately.
+    native.publish_custody(SendStreamCustody {
+        delivery: SendStreamDelivery {
+            accepted_end: native_end,
+            acked_end: native_end,
+            acked_at: Some(slow_now),
+            lost_at: None,
+        },
+        min_rtt,
+    });
+    assert!(
+        fixture
+            .sender
+            .next_prepared_recovery(
+                &fixture.binding,
+                &fixture.stream,
+                &ack,
+                lane,
+                &targets,
+                &[target],
+                slow_now,
+            )
+            .candidate
+            .is_none(),
+        "Delivered custody must never trigger speculative ReportedHead racing",
+    );
+}
+
+#[test]
+fn reported_head_window_enforces_pending_wake_healthy_progress_and_draining_regime() {
+    use super::super::{ReportedHeadRace, reported_head_window};
+    use crate::model::timing::{OrderedCarrierCustody, ReliableDataAckGapTiming};
+
+    let now = Instant::now();
+    let alt = Duration::from_millis(20);
+    let timing = ReliableDataAckGapTiming {
+        assignment_at: now - Duration::from_millis(5),
+        loss_at: Some(now + Duration::from_millis(200)),
+        fallback_at: now + Duration::from_millis(600),
+    };
+
+    // 1. Slow progressing custody (`base = 500ms > 2 * 100ms`) BEFORE
+    //    `assignment_at + alt` returns `Pending { ready_at }`.
+    let slow_progressing = OrderedCarrierCustody::Progressing {
+        base: Duration::from_millis(500),
+        progress_at: now,
+        grace: Duration::from_millis(100),
+        lapses_at: now + Duration::from_millis(400),
+    };
+    let pending = reported_head_window(
+        timing,
+        Some(Duration::from_millis(500)),
+        Some(slow_progressing),
+        Some(slow_progressing),
+        Duration::from_millis(10),
+        alt,
+        now,
+    );
+    assert_eq!(
+        pending,
+        Some(ReportedHeadRace::Pending {
+            ready_at: timing.assignment_at + alt,
+        })
+    );
+
+    // 2. Healthy fast-progressing high-RTT owner (`base = 120ms <= 2 * 120ms`,
+    //    `silence == 0`) must NOT race during normal 1-RTT propagation plus
+    //    bounded RTT jitter (`min_rtt + min(rttvar, min_rtt)`), yet must return
+    //    `Pending { ready_at: progress_at + grace + min(rttvar, grace) }` so a silent
+    //    owner wakes cleanly without needing another ACK, and become `Ready`
+    //    once `grace + min(rttvar, grace)` elapses.
+    let healthy_high_rtt = OrderedCarrierCustody::Progressing {
+        base: Duration::from_millis(120),
+        progress_at: now,
+        grace: Duration::from_millis(120),
+        lapses_at: now + Duration::from_millis(400),
+    };
+    let owner_rttvar = Duration::from_millis(10);
+    let aged_timing = ReliableDataAckGapTiming {
+        assignment_at: now - Duration::from_millis(30),
+        ..timing
+    };
+    assert_eq!(
+        reported_head_window(
+            aged_timing,
+            Some(Duration::from_millis(120)),
+            Some(healthy_high_rtt),
+            Some(healthy_high_rtt),
+            owner_rttvar,
+            alt,
+            now,
+        ),
+        Some(ReportedHeadRace::Pending {
+            ready_at: now + Duration::from_millis(130),
+        }),
+        "healthy progressing owner within 1-RTT + rttvar propagation must defer via Pending"
+    );
+    assert_eq!(
+        reported_head_window(
+            aged_timing,
+            Some(Duration::from_millis(120)),
+            Some(healthy_high_rtt),
+            Some(healthy_high_rtt),
+            owner_rttvar,
+            alt,
+            now + Duration::from_millis(120),
+        ),
+        Some(ReportedHeadRace::Pending {
+            ready_at: now + Duration::from_millis(130),
+        }),
+        "normal jitter at bare min_rtt must still remain Pending until min_rtt + rttvar"
+    );
+    assert!(
+        matches!(
+            reported_head_window(
+                aged_timing,
+                Some(Duration::from_millis(120)),
+                Some(healthy_high_rtt),
+                Some(healthy_high_rtt),
+                owner_rttvar,
+                alt,
+                now + Duration::from_millis(130),
+            ),
+            Some(ReportedHeadRace::Ready { .. })
+        ),
+        "once min_rtt + rttvar silence elapses with no further ACKs, reported_head_window must transition to Ready"
+    );
+
+    // 3. Draining regime (`effective_custody = None`, `owner_custody = Some(Progressing)`):
+    //    uses consistent non-custody `owner_completion` and `target_deadline`,
+    //    never mixing `owner_custody` (`loss_at`) with `effective_custody = None`.
+    let draining_timing = ReliableDataAckGapTiming {
+        assignment_at: now - Duration::from_millis(30),
+        loss_at: Some(now + Duration::from_millis(120)),
+        fallback_at: now + Duration::from_millis(400),
+    };
+    // With optimistic scheduler `owner_completion = 50 ms`, `loss_at + alt`
+    // (now + 140 ms) does NOT beat `now + 50 ms`, so `target_deadline` returns
+    // `fallback_at` (not `loss_at`, which `custody_deadline` on `slow_progressing`
+    // would have returned). Draining race therefore fires with `fallback_at - alt`.
+    let draining = reported_head_window(
+        draining_timing,
+        Some(Duration::from_millis(50)),
+        None,
+        Some(slow_progressing),
+        Duration::ZERO,
+        alt,
+        now,
+    );
+    assert_eq!(
+        draining,
+        Some(ReportedHeadRace::Ready {
+            expires_at: draining_timing.fallback_at - alt,
+        })
+    );
+    // Even in draining regime (`effective_custody = None`), `Delivered` owner
+    // custody must never be speculatively raced.
+    assert_eq!(
+        reported_head_window(
+            draining_timing,
+            Some(Duration::from_millis(50)),
+            None,
+            Some(OrderedCarrierCustody::Delivered),
+            Duration::ZERO,
+            alt,
+            now,
+        ),
+        None
+    );
+}
+
+#[test]
+fn reported_head_race_widens_to_full_uniform_bulk_chunk_in_one_rtt() {
+    use crate::model::capacity::reliable_bulk_carrier_feed_quantum_bytes;
+
+    let mut fixture = credit_frontier_fixture(256 * 1024, Duration::ZERO);
+    qualify_reported_target(&mut fixture);
+    // Clear the two initial 4 KiB fixture frames so the frontier starts at a
+    // full 64 KiB Original chunk owned by unqualified slow PathId(0).
+    let initial_end = fixture.stream.next_offset();
+    let mut ack = AuthoritativeStreamAckSnapshot::default();
+    report_response_ack(
+        &mut fixture,
+        &mut ack,
+        None,
+        OffsetRange {
+            start: 0,
+            end: initial_end,
+        },
+    );
+
+    let bulk_quantum = reliable_bulk_carrier_feed_quantum_bytes(fixture.binding.mux_limits());
+    assert!(bulk_quantum > 14_600);
+    let head_start = fixture.stream.next_offset();
+    fixture
+        .stream
+        .update_max_offset(head_start + bulk_quantum as u64 + 8192);
+    let owner = CarrierPathKey {
+        underlay: UnderlayProtocol::Tcp,
+        path_id: PathId(0),
+    };
+    let target = credit_frontier_target(&fixture.binding, 2);
+    let make_metrics =
+        |path_id: PathId, srtt_us: u32, rate_bps: u64| crate::protocol::PathMetrics {
+            path_id,
+            underlay: UnderlayProtocol::Tcp,
+            direction: crate::protocol::PathMetricDirection::ServerToClient,
+            metric_epoch: 1,
+            metric_age_us: 0,
+            rate_valid_for_us: 5_000_000,
+            rate_observed: true,
+            srtt_us,
+            rttvar_us: srtt_us / 20,
+            jitter_us: srtt_us / 40,
+            delivery_rate_bps: rate_bps,
+            pacing_rate_bps: rate_bps,
+            pacing_rate_observed: true,
+            loss_ppm: 0,
+            ecn_ppm: 0,
+            loss_observed: false,
+            ecn_observed: false,
+            bytes_in_flight_observed: true,
+            queue_observed: true,
+            bytes_in_flight: 0,
+            queue_bytes: 0,
+            inflight_limit_bytes: 2 * 1024 * 1024,
+            inflight_hi_bytes: 2 * 1024 * 1024,
+            confidence_ppm: 1_000_000,
+            app_limited: false,
+            has_ack_derived_data_sample: true,
+            data_sample_count: 10,
+            data_sample_bytes: 65_536,
+            approximate_metrics: 0,
+        };
+    let owner_instance = fixture
+        .binding
+        .output_path_instance_for_test(owner)
+        .expect("slow owner output");
+    fixture.binding.update_path_metrics_for_instance(
+        owner,
+        owner_instance,
+        make_metrics(PathId(0), 200_000, 5_000_000),
+        crate::runtime::stream::response::ServerPathMetricsSource::LocalSender,
+    );
+    fixture.binding.update_path_metrics_for_instance(
+        target.key,
+        target.path_instance_id,
+        make_metrics(PathId(2), 40_000, 150_000_000),
+        crate::runtime::stream::response::ServerPathMetricsSource::LocalSender,
+    );
+    let blocked_frame = fixture
+        .stream
+        .send_data(Bytes::from(vec![0x5a; bulk_quantum]))
+        .unwrap();
+    fixture
+        .binding
+        .record_original_flight(owner, &blocked_frame);
+    let tail_frame = fixture
+        .stream
+        .send_data(Bytes::from(vec![0x6b; 4096]))
+        .unwrap();
+    fixture
+        .binding
+        .record_original_flight(target.key, &tail_frame);
+    // Report the tail beyond the blocked 64 KiB chunk as delivered so the peer
+    // proves the full [head_start .. head_start + bulk_quantum] head gap.
+    let tail_end = fixture.stream.next_offset();
+    report_response_ack(
+        &mut fixture,
+        &mut ack,
+        Some(head_start),
+        OffsetRange {
+            start: head_start + bulk_quantum as u64,
+            end: tail_end,
+        },
+    );
+    assert_eq!(fixture.stream.data_ack_frontier(), head_start);
+    assert!(ack.reports_frontier(&fixture.stream));
+
+    let lane = TrafficClass::Throughput;
+    let targets = fixture.binding.sender_path_targets(lane, bulk_quantum);
+    let alternative = targets
+        .iter()
+        .find(|t| t.observation.key.path_id == PathId(2))
+        .unwrap();
+    let full_service = repair_completion(alternative, lane, bulk_quantum).unwrap();
+    fixture.binding.age_original_flights_for_test(full_service);
+    let candidate = fixture
+        .sender
+        .next_prepared_recovery(
+            &fixture.binding,
+            &fixture.stream,
+            &ack,
+            lane,
+            &targets,
+            &[target],
+            Instant::now(),
+        )
+        .candidate
+        .expect("head_race must rescue full uniform 64 KiB blocked chunk");
+    assert!(matches!(
+        candidate.authority,
+        ResponseCopyAuthority::ReportedHead { .. }
+    ));
+    assert_eq!(
+        candidate.frame, blocked_frame,
+        "widened head_race must carry the full 64 KiB uniform chunk instead of slicing at 14.6 KiB"
+    );
+    let ready = fixture.receivers[2]
+        .writer_ready_boundary(target.path_instance_id)
+        .unwrap();
+    fixture
+        .sender
+        .commit_prepared_recovery(&fixture.binding, &fixture.stream, &candidate, ready, None)
+        .expect("widened head_race candidate must commit cleanly without refusal");
+}
+
+#[test]
+fn bulk_repair_withholds_slow_ready_target_while_faster_active_peer_is_busy_then_fails_over_on_lapse()
+ {
+    let fixture = credit_frontier_fixture(256 * 1024, Duration::ZERO);
+    let owner = CarrierPathKey {
+        underlay: UnderlayProtocol::Tcp,
+        path_id: PathId(0),
+    };
+    let fast_peer = credit_frontier_target(&fixture.binding, 1);
+    let slow_ready = credit_frontier_target(&fixture.binding, 2);
+
+    let make_metrics = |path_id: PathId, srtt_us: u32, rate_bps: u64, loss_ppm: u32| {
+        crate::protocol::PathMetrics {
+            path_id,
+            underlay: UnderlayProtocol::Tcp,
+            direction: crate::protocol::PathMetricDirection::ServerToClient,
+            metric_epoch: 1,
+            metric_age_us: 0,
+            rate_valid_for_us: 5_000_000,
+            rate_observed: true,
+            srtt_us,
+            rttvar_us: srtt_us / 20,
+            jitter_us: srtt_us / 40,
+            delivery_rate_bps: rate_bps,
+            pacing_rate_bps: rate_bps,
+            pacing_rate_observed: true,
+            loss_ppm,
+            ecn_ppm: 0,
+            loss_observed: loss_ppm > 0,
+            ecn_observed: false,
+            bytes_in_flight_observed: true,
+            queue_observed: true,
+            bytes_in_flight: 0,
+            queue_bytes: 0,
+            inflight_limit_bytes: 2 * 1024 * 1024,
+            inflight_hi_bytes: 2 * 1024 * 1024,
+            confidence_ppm: 1_000_000,
+            app_limited: false,
+            has_ack_derived_data_sample: true,
+            data_sample_count: 10,
+            data_sample_bytes: 65_536,
+            approximate_metrics: 0,
+        }
+    };
+    let owner_inst = fixture
+        .binding
+        .output_path_instance_for_test(owner)
+        .expect("owner instance");
+    // Owner: slow 200 ms / 5 Mbps TCP; fast_peer: 40 ms / 150 Mbps TCP;
+    // slow_ready: degraded 250 ms / 2 Mbps / 8% loss alternate.
+    fixture.binding.update_path_metrics_for_instance(
+        owner,
+        owner_inst,
+        make_metrics(PathId(0), 200_000, 5_000_000, 0),
+        crate::runtime::stream::response::ServerPathMetricsSource::LocalSender,
+    );
+    fixture.binding.update_path_metrics_for_instance(
+        fast_peer.key,
+        fast_peer.path_instance_id,
+        make_metrics(PathId(1), 40_000, 150_000_000, 0),
+        crate::runtime::stream::response::ServerPathMetricsSource::LocalSender,
+    );
+    fixture.binding.update_path_metrics_for_instance(
+        slow_ready.key,
+        slow_ready.path_instance_id,
+        make_metrics(PathId(2), 250_000, 2_000_000, 80_000),
+        crate::runtime::stream::response::ServerPathMetricsSource::LocalSender,
+    );
+
+    // Age owner's existing original flight past fast_peer's service time, and
+    // age past slow_ready's repair threshold so a non-head-race bulk repair
+    // would be eligible onto slow_ready if fast_peer were ignored.
+    fixture
+        .binding
+        .age_original_flights_for_test(Duration::from_secs(5));
+    let ack = AuthoritativeStreamAckSnapshot::default();
+    let lane = TrafficClass::Throughput;
+    let mut targets = fixture.binding.sender_path_targets(lane, 14_600);
+    let now = Instant::now();
+    // Give owner active non-stalled custody (progress_at = now) AND give
+    // fast_peer active non-stalled custody (merely busy draining a frame, not
+    // in `ready`).
+    for t in &mut targets {
+        if t.observation.key == owner {
+            t.observation.custody.outstanding_bytes = 14_600;
+            t.observation.custody.progress_at = Some(now);
+            t.observation.custody.min_rtt = Some(Duration::from_millis(200));
+        } else if t.observation.key == fast_peer.key {
+            t.observation.custody.outstanding_bytes = 65_536;
+            t.observation.custody.progress_at = Some(now);
+            t.observation.custody.min_rtt = Some(Duration::from_millis(40));
+        }
+    }
+
+    // 1. Only slow_ready is in `ready`; fast_peer is strictly faster and has an
+    //    active non-stalled custody clock -> repair must withhold slow_ready
+    //    and arm a finite next_deadline.
+    let withheld = fixture.sender.next_prepared_recovery(
+        &fixture.binding,
+        &fixture.stream,
+        &ack,
+        lane,
+        &targets,
+        &[slow_ready],
+        now,
+    );
+    assert!(
+        withheld.candidate.is_none(),
+        "bulk repair must not dump onto massively slower ready alternate while a strictly faster active peer is busy draining"
+    );
+    assert!(
+        withheld.next_deadline.is_some(),
+        "withholding slow repair target must arm a finite crossing/lapse wakeup deadline"
+    );
+
+    // 2. Once fast_peer's custody lapses (now >= progress_at + peer_pto),
+    //    deadlock-free failover releases the repair onto slow_ready.
+    let lapsed_at = now + Duration::from_secs(5);
+    let failover = fixture.sender.next_prepared_recovery(
+        &fixture.binding,
+        &fixture.stream,
+        &ack,
+        lane,
+        &targets,
+        &[slow_ready],
+        lapsed_at,
+    );
+    assert!(
+        failover
+            .candidate
+            .is_some_and(|c| c.target.key == slow_ready.key),
+        "once faster non-ready peer lapses, bulk repair must fail over cleanly to slow_ready"
+    );
 }

@@ -204,11 +204,17 @@ may extend that state but cannot infer omitted ranges. Fragmented request
 feedback waits until one owner RTO/PTO from the exact OriginalData assignment
 epoch. Response feedback may use a later-ACK TCP 5/4-SRTT or QUIC 9/8-SRTT
 time threshold, while ACK silence waits the owner RTO/PTO. For a bulk stream
-whose Original sits on a progressing TCP carrier, that carrier's ordered
-custody (its confirmed peer prefix, pace and silence) decides instead: a later
-ACK behind its FIFO is reordering, and repair waits until the carrier stalls,
-is repairing native loss, or an alternate would demonstrably finish first. A
-burst that has not yet become sustained keeps the time thresholds. Accepted recovery
+whose Original sits on a progressing ordered carrier (TCP or QUIC, RFC 15.2.4),
+that carrier's ordered custody (its confirmed peer prefix, pace and silence)
+decides instead: a later ACK behind its FIFO is reordering, and repair waits
+until the carrier stalls, is repairing native loss, or an alternate would
+demonstrably finish first (including unqualified-owner `head_race` gated past
+`min_rtt + min(rttvar, min_rtt)` or FIFO backlog exceeding `2 * min_rtt`, widened
+up to one `64 KiB` bulk service quantum over a uniform uncopied prefix, while
+non-speculative bulk repairs wait with linear custody-silence aging rather than
+dumping onto a massively slower ready alternate while a strictly faster regular
+peer is actively draining). A burst that has not yet become sustained keeps the time
+thresholds. Accepted recovery
 retains immutable cause clocks. Acceptance of eligible live-owner work into the
 Product queue may record a directional frontier-floor successor epoch `G_s`;
 `G_s` is a non-gating observation and wake, so an otherwise due cause remains

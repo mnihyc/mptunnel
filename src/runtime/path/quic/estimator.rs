@@ -9,7 +9,7 @@
 use super::io::UdpPathConnection;
 #[cfg(feature = "lab-diagnostics")]
 use super::metrics::QuicAckPollDiagnostics;
-use super::metrics::UdpPathMetrics;
+use super::metrics::{QuicFeedbackTotals, UdpPathMetrics};
 use crate::model::capacity::{
     PATH_OPEN_SCORE_BYTES, QUIC_INITIAL_WINDOW_PACKETS, QUIC_TIMER_GRANULARITY,
     RELIABLE_PIPE_WINDOW_BDPS, RELIABLE_STREAM_STARTUP_PRODUCT_WINDOW_BYTES,
@@ -463,6 +463,10 @@ impl QuicPathMetricTracker {
             .min(newly_acked_bytes);
 
         UdpPathMetrics {
+            feedback_totals: QuicFeedbackTotals {
+                acked_bytes: congestion.total_acked_bytes,
+                lost_bytes: congestion.lost_bytes,
+            },
             native_delivery,
             controller_path_epoch: congestion.path_epoch,
             direction,

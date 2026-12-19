@@ -3676,6 +3676,22 @@ Break ties by latency-sensitive load, total load and stable path order. A
 single minimum per class makes this comparison transitive. A pairwise
 percentage comparison would allow chains of overlapping groups.
 
+For a Latency stream opening on a joined QUIC member, include current
+native packet loss in the comparison. The initial exchange uses one
+packet. The payload-based rank uses the same byte count for serialization
+and ordered loss, using the packet model defined below. Keep the
+larger of the existing single-packet loss price and this native cost.
+The native fraction counts lost bytes over sent bytes in the controller
+path epoch. It is an estimate of ordered loss risk. The freshness clock
+starts with observed native feedback. A new cumulative ACK or lost-byte
+total can establish a new observation even if rounding leaves the fraction
+unchanged. A send or repeated poll with both totals unchanged cannot
+extend the observation. Freeze its three-PTO horizon on publication and
+discard its opening price on expiry or controller path epoch change.
+This is advisory ordering. It neither changes carrier status nor supplies
+datagram feedback or capacity. TCP retransmissions can cover only an
+adjacent relay, so no additional QUIC loss price applies to TCP.
+
 For Throughput OriginalData with multiple live regular options, the sender
 additionally applies two placement guards. Neither changes `W`, `P_i`, `E_i`
 or receive credit. The guards estimate completion from local observations.

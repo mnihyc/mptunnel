@@ -347,3 +347,26 @@ fn ordered_quantum_additional_loss_penalty_eliminates_single_packet_double_count
         0.0
     );
 }
+
+#[test]
+fn quic_open_loss_preserves_the_scoring_unit_and_pays_each_cost_once() {
+    let mut path = PathSnapshot::new(PathId(0), UnderlayProtocol::Udp, 90., mbps(20.));
+    let bytes = crate::model::capacity::PATH_OPEN_SCORE_BYTES;
+    for no_loss in [None, Some(0.), Some(f64::NAN)] {
+        path.carrier_loss_rate = no_loss;
+        assert_eq!(quic_open_loss_increment_ms(path, bytes), 0.);
+    }
+    path.carrier_loss_rate = Some(0.2);
+    let one = quic_open_loss_increment_ms(path, 0);
+    let full = quic_open_loss_increment_ms(path, bytes);
+    assert!(full > one && one > 0.);
+    assert_eq!(one, quic_open_loss_increment_ms(path, 1));
+    path.loss_rate = 0.1;
+    let paid = policy::adaptive_loss_reinjection_penalty_ms(path.completion());
+    assert!((quic_open_loss_increment_ms(path, bytes) + paid - full).abs() < 1e-8);
+    path.carrier_loss_rate = None;
+    assert_eq!(quic_open_loss_increment_ms(path, bytes), 0.);
+    let mut tcp = PathSnapshot::new(PathId(0), UnderlayProtocol::Tcp, 90., mbps(20.));
+    tcp.carrier_loss_rate = Some(0.2);
+    assert_eq!(quic_open_loss_increment_ms(tcp, bytes), 0.);
+}

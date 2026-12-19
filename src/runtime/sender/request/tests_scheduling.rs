@@ -2308,6 +2308,7 @@ fn ul_native_quic_fresh_completion_rate_requires_operational_basis() {
         pending_bytes: 0,
         inflight_hi: 20_000,
         app_limited: true,
+        feedback_totals: Default::default(),
         native_delivery: Default::default(),
         latest_delivery_sample_bytes: 0,
         latest_delivery_sample_count: 0,

@@ -8,7 +8,7 @@ use super::model::{
 };
 use super::peer_round_trip::{PeerRoundTripObservation, PeerRoundTripSource};
 use super::proof::PathProofObservation;
-use super::quic::metrics::UdpPathMetrics;
+use super::quic::metrics::{QuicFeedbackTotals, UdpPathMetrics};
 use super::tcp::capacity::RequestTcpCapacityRecord;
 use super::tcp::metrics::TcpNativeObservation;
 use crate::model::advisory_score::{
@@ -48,6 +48,13 @@ pub(in crate::runtime) struct ClientPathHealth {
 pub(super) enum RelayPathLoadOwner {
     ProspectiveOpen,
     ExactInstance(CarrierPathInstanceId),
+}
+
+#[derive(Debug)]
+struct QuicOpenLossValidity {
+    epoch: u64,
+    feedback: QuicFeedbackTotals,
+    expires_at: Instant,
 }
 
 #[derive(Debug)]
@@ -121,6 +128,9 @@ pub(in crate::runtime) struct ClientPathHealthRecord {
     /// An unavailable same-instance poll retains the prior value and age;
     /// a physical/native epoch reset clears both.
     carrier_loss_observed_at: Option<Instant>,
+    /// A loss sample can price a reliable QUIC opening only within the
+    /// native epoch and freshness horizon observed at publication.
+    quic_open_loss_validity: Option<QuicOpenLossValidity>,
     carrier_ecn_observed_at: Option<Instant>,
     pub(in crate::runtime) carrier_delivery_rate_bps: Option<f64>,
     pub(in crate::runtime) carrier_pacing_rate_bps: Option<f64>,
@@ -279,6 +289,7 @@ impl Default for ClientPathHealthRecord {
             carrier_loss_rate: None,
             carrier_ecn_rate: None,
             carrier_loss_observed_at: None,
+            quic_open_loss_validity: None,
             carrier_ecn_observed_at: None,
             carrier_delivery_rate_bps: None,
             carrier_pacing_rate_bps: None,
@@ -581,6 +592,52 @@ impl ClientPathHealthRecord {
 
     pub(in crate::runtime) fn path_instance_id(&self) -> Option<CarrierPathInstanceId> {
         self.path_instance_id
+    }
+
+    fn record_quic_loss(&mut self, loss_ppm: u32, feedback: QuicFeedbackTotals, at: Instant) {
+        self.carrier_loss_rate = Some(f64::from(loss_ppm) / 1_000_000.0);
+        self.carrier_loss_observed_at = Some(at);
+        // Keep reporting the current cumulative ratio. A scheduled poll,
+        // new send or RTT change cannot by itself renew an opening price.
+        // Retain the previous watermark even when its deadline has passed.
+        let epoch = self.native_capacity_epoch;
+        if self
+            .quic_open_loss_validity
+            .as_ref()
+            .is_some_and(|last| last.epoch == epoch && last.feedback == feedback)
+        {
+            return;
+        }
+        self.quic_open_loss_validity =
+            at.checked_add(self.rate_sample_freshness_horizon())
+                .map(|expires_at| QuicOpenLossValidity {
+                    epoch,
+                    feedback,
+                    expires_at,
+                });
+    }
+
+    pub(super) fn quic_open_loss_is_current(&self, now: Instant) -> bool {
+        self.carrier_loss_observed_at.is_some_and(|at| at <= now)
+            && self.quic_open_loss_validity.as_ref().is_some_and(|sample| {
+                sample.epoch == self.native_capacity_epoch && now < sample.expires_at
+            })
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_quic_loss_for_test(&mut self, loss_ppm: u32, at: Instant) {
+        let acked_bytes = self
+            .quic_open_loss_validity
+            .as_ref()
+            .map_or(1, |s| s.feedback.acked_bytes + 1);
+        self.record_quic_loss(
+            loss_ppm,
+            QuicFeedbackTotals {
+                acked_bytes,
+                lost_bytes: u64::from(loss_ppm),
+            },
+            at,
+        );
     }
 
     pub(in crate::runtime) fn carrier_loss_observed_at(&self) -> Option<Instant> {
@@ -957,10 +1014,12 @@ impl ClientPathHealthRecord {
             Some(loss_ppm) => {
                 self.carrier_loss_rate = Some(f64::from(loss_ppm) / 1_000_000.0);
                 self.carrier_loss_observed_at = Some(now);
+                self.quic_open_loss_validity = None;
             }
             None => {
                 self.carrier_loss_rate = None;
                 self.carrier_loss_observed_at = None;
+                self.quic_open_loss_validity = None;
             }
         }
         if observation.has_approximate_sample() {
@@ -1810,8 +1869,7 @@ impl ClientPathHealthRecord {
         if let Some(loss_ppm) = metrics.loss_ppm {
             // `Some(0)` is an observed zero. `None` is an unavailable partial
             // capability and must not erase an earlier same-instance sample.
-            self.carrier_loss_rate = Some(f64::from(loss_ppm) / 1_000_000.0);
-            self.carrier_loss_observed_at = Some(observed_at);
+            self.record_quic_loss(loss_ppm, metrics.feedback_totals, observed_at);
         }
         if let Some(ecn_ppm) = metrics.ecn_ppm {
             // ECN has the same partial-capability semantics as native loss:
@@ -1920,8 +1978,7 @@ impl ClientPathHealthRecord {
             self.carrier_timing = Some(timing);
         }
         if let Some(loss_ppm) = metrics.loss_ppm {
-            self.carrier_loss_rate = Some(f64::from(loss_ppm) / 1_000_000.0);
-            self.carrier_loss_observed_at = Some(observed_at);
+            self.record_quic_loss(loss_ppm, metrics.feedback_totals, observed_at);
         }
         if let Some(ecn_ppm) = metrics.ecn_ppm {
             self.carrier_ecn_rate = Some(f64::from(ecn_ppm) / 1_000_000.0);
@@ -2014,6 +2071,7 @@ impl ClientPathHealthRecord {
         self.carrier_loss_rate = None;
         self.carrier_ecn_rate = None;
         self.carrier_loss_observed_at = None;
+        self.quic_open_loss_validity = None;
         self.carrier_ecn_observed_at = None;
         self.carrier_approximate_delivery_rate_bps = None;
         self.carrier_approximate_pacing_rate_bps = None;

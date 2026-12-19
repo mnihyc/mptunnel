@@ -354,7 +354,28 @@ pub(super) fn ordered_quantum_loss_reinjection_penalty_ms(
         .carrier_loss_rate()
         .filter(|rate| rate.is_finite())
         .map_or(0.0, |rate| rate.clamp(0.0, 1.0));
-    let loss = base_loss.max(carrier_loss);
+    ordered_loss_cost_ms(path, payload_bytes, base_loss.max(carrier_loss))
+}
+
+/// An initial exchange prices a single packet. A payload-bearing opening
+/// prices the same number of ordered bytes as its serialization estimate.
+/// Keep application datagram loss and native QUIC loss separate, and never
+/// charge the single-packet term already present in either quote twice.
+pub(super) fn quic_open_loss_increment_ms(path: CompletionPath<'_>, payload_bytes: usize) -> f64 {
+    let Some(loss) = path
+        .carrier_loss_rate()
+        .filter(|x| x.is_finite() && *x > 0.)
+    else {
+        return 0.;
+    };
+    if path.underlay() != UnderlayProtocol::Udp {
+        return 0.;
+    }
+    (ordered_loss_cost_ms(path, payload_bytes, loss) - adaptive_loss_reinjection_penalty_ms(path))
+        .max(0.)
+}
+
+fn ordered_loss_cost_ms(path: CompletionPath<'_>, payload_bytes: usize, loss: f64) -> f64 {
     if !loss.is_finite() || loss <= f64::EPSILON {
         return 0.0;
     }

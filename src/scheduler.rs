@@ -50,6 +50,11 @@ pub(crate) fn ecf_marginal_completion_ms(
 }
 
 #[inline]
+pub(crate) fn quic_open_loss_increment_ms(path: PathSnapshot, payload_bytes: usize) -> f64 {
+    policy::quic_open_loss_increment_ms(path.completion(), payload_bytes)
+}
+
+#[inline]
 pub(crate) fn ordered_quantum_loss_reinjection_penalty_ms(
     path: PathSnapshot,
     payload_bytes: usize,

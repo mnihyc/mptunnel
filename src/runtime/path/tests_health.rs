@@ -254,6 +254,7 @@ fn t03_current_quic_shape_atomically_supersedes_stale_scalar_timing() {
 
 fn request_quic_path_metrics(now: Instant, deadline: Instant) -> UdpPathMetrics {
     UdpPathMetrics {
+        feedback_totals: Default::default(),
         native_delivery: None,
         controller_path_epoch: 1,
         direction: PathMetricDirection::ClientToServer,
@@ -2079,4 +2080,66 @@ fn same_instant_open_projection_and_reservation_agree_on_exact_cooldown() {
             (!terminal).then_some(RelayPathLoadOwner::ExactInstance(id))
         );
     }
+}
+
+#[test]
+fn quic_open_loss_scope_cannot_be_extended_by_rtt_changes_or_epoch_replacement() {
+    let now = Instant::now();
+    let mut record = ClientPathHealthRecord::default();
+    let instance = crate::model::path::next_carrier_path_instance_id();
+    record.install_peer_usage(instance, 0, PathUsage::Available);
+    let mut metrics = request_quic_path_metrics(now, now + Duration::from_secs(2));
+    assert!(!record.quic_open_loss_is_current(now));
+    metrics.loss_ppm = Some(150_000);
+    metrics.feedback_totals.acked_bytes = 85_000;
+    metrics.feedback_totals.lost_bytes = 15_000;
+    record.mark_quic_path_metrics(instance, metrics);
+    let at = record.carrier_loss_observed_at().unwrap();
+    let expiry = at + record.rate_sample_freshness_horizon();
+    assert!(!record.quic_open_loss_is_current(at - Duration::from_nanos(1)));
+    assert!(record.quic_open_loss_is_current(at));
+    metrics.loss_ppm = None;
+    metrics.srtt = Duration::from_secs(2);
+    record.mark_quic_path_metrics(instance, metrics);
+    assert!(record.quic_open_loss_is_current(expiry - Duration::from_nanos(1)));
+    assert!(!record.quic_open_loss_is_current(expiry));
+    assert_eq!(record.carrier_loss_observed_at(), Some(at));
+    metrics.controller_path_epoch += 1;
+    record.mark_quic_path_metrics(instance, metrics);
+    assert!(!record.quic_open_loss_is_current(at));
+    assert_eq!(record.carrier_loss_rate, None);
+}
+
+#[test]
+fn polling_unchanged_native_totals_cannot_reprice_an_idle_quic_open() {
+    let now = Instant::now();
+    let mut record = ClientPathHealthRecord::default();
+    let instance = crate::model::path::next_carrier_path_instance_id();
+    record.install_peer_usage(instance, 0, PathUsage::Available);
+    let mut metrics = request_quic_path_metrics(now, now + Duration::from_secs(2));
+    metrics.loss_ppm = Some(150_000);
+    metrics.feedback_totals.acked_bytes = 85_000;
+    metrics.feedback_totals.lost_bytes = 15_000;
+    record.mark_quic_path_metrics(instance, metrics);
+    let first = record.carrier_loss_observed_at().unwrap();
+    let expiry = first + record.rate_sample_freshness_horizon();
+    assert!(record.quic_open_loss_is_current(first));
+
+    // The controller exports cumulative telemetry even on a silent path.
+    // Re-reading it at a different SRTT is not new packet feedback.
+    metrics.srtt = Duration::from_secs(2);
+    record.mark_quic_path_metrics(instance, metrics);
+    assert!(!record.quic_open_loss_is_current(expiry));
+
+    // An ACK can advance while a rounded loss estimate remains unchanged.
+    metrics.feedback_totals.acked_bytes += 1;
+    record.mark_quic_path_metrics(instance, metrics);
+    assert!(record.quic_open_loss_is_current(expiry));
+    let next_expiry =
+        record.carrier_loss_observed_at().unwrap() + record.rate_sample_freshness_horizon();
+    assert!(!record.quic_open_loss_is_current(next_expiry));
+    metrics.feedback_totals.lost_bytes += 1;
+    metrics.srtt = Duration::from_secs(3);
+    record.mark_quic_path_metrics(instance, metrics);
+    assert!(record.quic_open_loss_is_current(next_expiry));
 }

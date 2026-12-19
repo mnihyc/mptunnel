@@ -257,11 +257,29 @@ impl ClientPathContext {
                 | usize::from(snapshot.policy.expensive)
         };
         let mut min_open_cost = [None::<f64>; 4];
-        if use_initial_open_cost {
+        if use_initial_open_cost || lane == TrafficClass::Latency {
             for candidate in candidates.iter_mut().filter(|c| joined(c.key)) {
-                let cost = scheduler::initial_open_cost_ms(candidate.snapshot, lane);
-                candidate.eta_ms = cost;
-                if cost.is_finite() {
+                if use_initial_open_cost {
+                    candidate.eta_ms = scheduler::initial_open_cost_ms(candidate.snapshot, lane);
+                }
+                if lane == TrafficClass::Latency
+                    && candidate.key.underlay == UnderlayProtocol::Udp
+                    && health
+                        .path_record(candidate.key)
+                        .is_some_and(|r| r.quic_open_loss_is_current(now))
+                {
+                    // With no serialized payload, the ACK-eliciting
+                    // opening itself is one packet in the loss model.
+                    let bytes = if use_initial_open_cost {
+                        0
+                    } else {
+                        payload_bytes
+                    };
+                    candidate.eta_ms +=
+                        scheduler::quic_open_loss_increment_ms(candidate.snapshot, bytes);
+                }
+                let cost = candidate.eta_ms;
+                if use_initial_open_cost && cost.is_finite() {
                     let slot = &mut min_open_cost[class_idx(candidate.snapshot)];
                     *slot = Some(slot.map_or(cost, |cur| cur.min(cost)));
                 }

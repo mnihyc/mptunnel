@@ -1438,6 +1438,7 @@ fn quic_path_metrics_feed_path_model_without_fake_bulk_evidence() {
         health.udp[0].mark_quic_path_metrics(
             path_instance_id,
             UdpPathMetrics {
+                feedback_totals: Default::default(),
                 native_delivery: None,
                 controller_path_epoch: 1,
                 direction: PathMetricDirection::ClientToServer,
@@ -1484,6 +1485,7 @@ fn quic_path_metrics_feed_path_model_without_fake_bulk_evidence() {
         health.udp[0].mark_quic_path_metrics(
             path_instance_id,
             UdpPathMetrics {
+                feedback_totals: Default::default(),
                 native_delivery: None,
                 controller_path_epoch: 1,
                 direction: PathMetricDirection::ClientToServer,

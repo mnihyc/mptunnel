@@ -566,3 +566,53 @@ fn initial_open_uses_rtt_equivalence_tier_without_one_sample_rttvar_or_handshake
         "live 40 ms TCP must beat 200 ms QUIC on initial stream open"
     );
 }
+
+#[test]
+fn quic_open_loss_changes_a_live_exchange_without_changing_eligibility() {
+    let context = packet_path_context(&[
+        "tcp://127.0.0.1:12750?max-tcp-carriers=1",
+        "quic://127.0.0.1:12751",
+    ]);
+    let tcp = RelayPathKey {
+        underlay: UnderlayProtocol::Tcp,
+        index: 0,
+    };
+    let quic = RelayPathKey {
+        underlay: UnderlayProtocol::Udp,
+        index: 0,
+    };
+    for key in [tcp, quic] {
+        context.install_relay_path_instance_for_test(RelayPathInstance {
+            key,
+            path_instance_id: next_carrier_path_instance_id(),
+            attachment_id: 0,
+        });
+    }
+    {
+        let mut health = context.health().lock().unwrap();
+        let _ = health
+            .path_record_mut(tcp)
+            .unwrap()
+            .set_peer_timing_for_test(80., 40.);
+        let q = health.path_record_mut(quic).unwrap();
+        q.carrier_srtt_ms = Some(50.);
+        q.carrier_rttvar_ms = Some(10.);
+    }
+    let order = || context.ordered_reliable_path_keys(TrafficClass::Latency, PATH_OPEN_SCORE_BYTES);
+    let record = |p, at| {
+        context
+            .health()
+            .lock()
+            .unwrap()
+            .path_record_mut(quic)
+            .unwrap()
+            .set_quic_loss_for_test(p, at)
+    };
+    assert_eq!(order(), vec![quic, tcp]);
+    record(500_000, Instant::now());
+    assert_eq!(order(), vec![tcp, quic]);
+    record(0, Instant::now());
+    assert_eq!(order(), vec![quic, tcp]);
+    record(500_000, Instant::now() - Duration::from_secs(2));
+    assert_eq!(order(), vec![quic, tcp]);
+}

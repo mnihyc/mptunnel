@@ -28,8 +28,18 @@ pub(in crate::runtime) struct QuicAckPollDiagnostics {
     pub(in crate::runtime) carrier_app_limited: bool,
 }
 
+/// Absolute native feedback on this controller path. An idle telemetry
+/// poll can repeat the same loss fraction without another packet outcome.
+/// Keep the two totals distinct. Late ACKs can cover previously lost data.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::runtime) struct QuicFeedbackTotals {
+    pub(in crate::runtime) acked_bytes: u64,
+    pub(in crate::runtime) lost_bytes: u64,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(in crate::runtime) struct UdpPathMetrics {
+    pub(in crate::runtime) feedback_totals: QuicFeedbackTotals,
     pub(in crate::runtime) native_delivery: Option<crate::protocol::NativeDeliverySnapshot>,
     pub(in crate::runtime) controller_path_epoch: u64,
     pub(in crate::runtime) direction: PathMetricDirection,

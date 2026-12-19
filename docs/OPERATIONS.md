@@ -253,10 +253,10 @@ rather than to a global path role.
 
 ### MPP wire-version upgrade
 
-MPTUNNEL 0.6.11 speaks MPP wire version 16 and remains wire-compatible with
-0.6.0 through 0.6.10. You can upgrade either endpoint first. Updating the client
-first improves new connections when some paths are still starting.
-Update both endpoints to benefit from the scheduling and transport changes.
+The 0.6 line uses MPP wire version 16. You can upgrade either endpoint
+first. Client placement affects new connections. Each sender controls its
+own scheduling, congestion state and feedback, so update both ends to use
+the same policy in both directions.
 When upgrading from 0.5.x or an earlier wire version, upgrade
 each client and server in a session as one coordinated pair before enabling
 traffic. A v15 endpoint rejects the first v16 MPP frame; there is no negotiated
@@ -744,12 +744,25 @@ are debug events; `quic.carrier_port_migrated` records the group/path and old/ne
 ports, while `tcp.carrier_port_replaced` records the logical group/member plus
 the old and new wire IDs, instance IDs, and selected ports. Rotation failures
 remain warnings.
-`max-tcp-carriers=N` applies only to TCP client paths, accepts 1..=65535, and
-defaults to `3`.
-With one configured TCP endpoint, every member is regular capacity. With
-multiple TCP endpoints, each primary is regular and its additional ready
-members are backup capacity. Server listener paths reject this client capacity
-policy.
+`max-tcp-carriers=N` applies only to TCP client paths and accepts `1..=65535`.
+When omitted, a lone regular (non-`backup`, non-`control-only`) configured TCP
+endpoint defaults to `3`, while multiple regular TCP endpoints and `backup` or
+`control-only` TCP endpoints default to `1`. Every ready member of a TCP carrier
+group retains its configured endpoint usage (`AVAILABLE` for regular endpoints,
+`BACKUP` when `backup=true`); explicit `max-tcp-carriers=N` on multiple TCP
+endpoints exposes all requested carriers in their configured tier without
+silently demoting siblings to backup. Server listener paths reject this client
+capacity policy.
+
+A missing TCP member first tries to connect immediately. During the first
+`path_probe_interval_s`, it can fit additional attempts between that launch
+and the first regular retry. With the default 10 s interval and immediate
+refusals, retries are due after 0.5, 1.5, 3.5, 7.5 and 10 seconds, then every
+10 seconds. A shorter interval fits fewer early attempts. Each launch keeps
+at least 500 ms of spacing, or the configured interval when shorter. Slow
+handshakes and runtime load can delay recovery. Each member has its own
+clock. A connection that stays ready through the next retry time resets its
+backoff. Other ready carriers continue serving traffic.
 
 Each check is `PASS`, `WARN`, `FAIL`, or `INFO`. Invalid configuration,
 invalid target VPN configuration, or a failed explicitly requested

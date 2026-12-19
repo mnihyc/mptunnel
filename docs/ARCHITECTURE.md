@@ -61,11 +61,11 @@ A native TCP ACK or QUIC packet ACK is path evidence. It never releases the MPP
 connection-level flight ledger; only a `STREAM_ACK` for the MPP range does.
 
 Each configured QUIC path owns its authenticated native connection. Each TCP
-endpoint owns a bounded carrier group reconciled toward its configured maximum;
-every authenticated member is ready for regular or backup scheduling. A lone
-TCP endpoint exposes its bounded members as regular capacity. With multiple
-configured TCP endpoints, each primary remains regular and its correlated
-siblings are ready backups. Diagnostic reachability probes are isolated from
+endpoint owns a bounded carrier group reconciled toward its configured maximum
+(defaulting to three members for a lone regular TCP endpoint, or one when
+multiple regular TCP endpoints are configured or the endpoint is `backup` or
+`control-only`). Following authentication, join and readiness exchange, each
+member retains its endpoint's regular or backup usage. Diagnostic reachability probes are isolated from
 those durable instances. TCP and QUIC keep their own handshake and liveness
 mechanics, while the path layer records only authenticated exchange timing as
 path RTT, not connection setup time.
@@ -416,13 +416,19 @@ evidence, while detach and reattach invalidates that stream's ownership even if
 the carrier itself stayed live.
 
 One configured TCP endpoint owns a bounded carrier group whose maximum is the
-healthy target; the configuration default creates three members. Each physical
-carrier has its own actor, encrypted reader/writer, `PathId`, instance identity,
-attachments, queues, flight, evidence, and `PATH_STATUS` sequence. The session
-group owner reconciles every missing member. A lone endpoint exposes all of its
-members as regular capacity. With several endpoints, each primary is regular
-and its correlated siblings are ready backups; live directional evidence ranks
-members inside that eligible tier. Flow close or detach removes only its flow
+healthy target; omitting `max-tcp-carriers` defaults to three members for a lone
+regular TCP endpoint, or one when multiple regular TCP endpoints are configured
+or the endpoint is `backup` or `control-only`. Each physical carrier has its own
+actor, encrypted reader/writer, `PathId`, instance identity, attachments,
+queues, flight, evidence, and `PATH_STATUS` sequence. The session group owner
+reconciles each missing member. The member owns a regular probe deadline
+and can fit early retries with exponentially increasing spacing into the
+first interval. Late scheduling creates no catch-up attempts.
+Every ready member retains its configured
+endpoint usage (regular or explicit `backup`), and live directional evidence
+ranks members inside that eligible tier (with startup tie-breaking preferring
+member ordinal zero of distinct endpoints before higher sibling ordinals). Flow
+close or detach removes only its flow
 or attachment and cannot create, retain, replace, or close a carrier.
 
 Datagram failover keeps timing ownership below the carrier-neutral association.

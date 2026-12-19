@@ -37,6 +37,7 @@ pub use spec::{
     DEFAULT_TCP_CARRIER_MAX, Endpoint, EndpointParseError, LossPolicyPercent,
     MIN_CARRIER_PORT_HOP_INTERVAL_MS, PathBinding, PathMetadata, PathPolicy, PathSpec,
     PathSpecParseError, RateHint, TcpCarrierRange, TcpCarrierRangeError,
+    count_regular_tcp_endpoints,
 };
 
 /// Shared process-wide `rustls` crypto provider (`ring`).

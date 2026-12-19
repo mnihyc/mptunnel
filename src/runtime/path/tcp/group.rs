@@ -184,10 +184,25 @@ impl Drop for ClientTcpCarrierReservation {
     }
 }
 
+/// One accelerated retry inside the initial one-second TCP timeout is
+/// useful on immediate refusal. Retain the same floor against rapid flaps.
+const TCP_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReconnectSchedule {
+    Fresh,
+    Early {
+        started: tokio::time::Instant,
+        spacing: Duration,
+    },
+    Periodic,
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::runtime) struct ClientTcpMemberRetry {
     endpoint_generation: u64,
     not_before: tokio::time::Instant,
+    schedule: ReconnectSchedule,
     hop_instance: Option<CarrierPathInstanceId>,
     hop_not_before: Option<tokio::time::Instant>,
 }
@@ -197,6 +212,7 @@ impl ClientTcpMemberRetry {
         Self {
             endpoint_generation: 0,
             not_before: now,
+            schedule: ReconnectSchedule::Fresh,
             hop_instance: None,
             hop_not_before: None,
         }
@@ -204,6 +220,69 @@ impl ClientTcpMemberRetry {
 
     pub(in crate::runtime) fn next_maintenance_at(&self) -> Option<tokio::time::Instant> {
         self.hop_not_before
+    }
+
+    /// One clock per member. Reaching the previous deadline while ready,
+    /// or after a ready lifetime observed on the previous pass, starts the
+    /// next outage at the initial delay. A brief accept/drop inside the
+    /// interval cannot erase the backoff earned by repeated rapid failures.
+    fn observe_instance(
+        &mut self,
+        instance: Option<CarrierPathInstanceId>,
+        now: tokio::time::Instant,
+        hop_interval: Option<Duration>,
+    ) {
+        if now >= self.not_before && (instance.is_some() || self.hop_instance.is_some()) {
+            self.schedule = ReconnectSchedule::Fresh;
+        }
+        if self.hop_instance != instance {
+            self.hop_instance = instance;
+            self.hop_not_before = instance.and(hop_interval).map(|interval| now + interval);
+        }
+    }
+
+    /// Early attempts share the first configured probe interval. They must
+    /// leave room for its ordinary opportunity. Otherwise recovery just after
+    /// the last early attempt can miss that entire interval. Anchor at the
+    /// first launch, so runtime delay never creates a series of catch-up jobs.
+    fn begin_attempt(&mut self, now: tokio::time::Instant, interval: Duration) -> bool {
+        if now < self.not_before {
+            return false;
+        }
+        let floor = TCP_RECONNECT_INITIAL_BACKOFF.min(interval);
+        let (started, spacing) = match self.schedule {
+            ReconnectSchedule::Fresh => (now, floor),
+            ReconnectSchedule::Early { started, spacing } => (started, spacing),
+            ReconnectSchedule::Periodic => {
+                self.not_before = now + interval;
+                return true;
+            }
+        };
+        let remaining = interval.saturating_sub(now.saturating_duration_since(started));
+        // A runtime wakes at or after a deadline. Charging ordinary wake
+        // lateness to the next spacing would turn even a one-nanosecond
+        // overshoot into loss of a whole retry at an exact-fit boundary.
+        // Keep the nominal opportunity, subject to the actual spacing floor.
+        let late = now.saturating_duration_since(self.not_before.max(started));
+        let delay = spacing.saturating_sub(late).max(floor);
+        if remaining >= delay.saturating_add(floor) {
+            self.schedule = ReconnectSchedule::Early {
+                started,
+                spacing: spacing.saturating_mul(2),
+            };
+            self.not_before = now + delay;
+        } else {
+            // A delayed attempt may already be the ordinary opportunity.
+            // If it fell just short, still enforce the minimum spacing.
+            self.schedule = ReconnectSchedule::Periodic;
+            self.not_before = now
+                + if remaining.is_zero() {
+                    interval
+                } else {
+                    remaining.max(floor)
+                };
+        }
+        true
     }
 
     fn defer_maintenance(&mut self, now: tokio::time::Instant, interval: Duration) {
@@ -388,7 +467,11 @@ impl ClientTcpCarrierGroups {
         retry: &[ClientTcpMemberRetry],
         jobs: &CarrierMaintenance,
     ) -> Option<tokio::time::Instant> {
-        self.iter()
+        if context.ensure_session_active().is_err() {
+            return None;
+        }
+        let hop_next = self
+            .iter()
             .filter(|group| {
                 !self.has_planned_replacement_overlap(group.config_index)
                     && !jobs.pending(CarrierMaintenanceSlot::TcpGroupRotation(group.config_index))
@@ -408,7 +491,27 @@ impl ClientTcpCarrierGroups {
                     .is_some_and(|session| session.can_plan_replacement())
             })
             .filter_map(|path_index| retry.get(path_index)?.next_maintenance_at())
-            .min()
+            .min();
+        let reconnect_next = self
+            .iter()
+            .filter(|group| {
+                group.policy.snapshot().enabled
+                    && self.occupied(group.config_index).unwrap_or_default()
+                        < usize::from(group.range.max())
+            })
+            .flat_map(|group| group.members.iter().copied())
+            .filter(|&path_index| {
+                !jobs.pending(CarrierMaintenanceSlot::TcpMember(path_index))
+                    && context.tcp_sessions.get(path_index).is_some_and(|session| {
+                        session.connection_instance_id().is_none() && session.can_establish()
+                    })
+            })
+            .filter_map(|path_index| retry.get(path_index).map(|member| member.not_before))
+            .min();
+        match (hop_next, reconnect_next) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Reconciles the bounded healthy target and planned ranged-port
@@ -446,27 +549,23 @@ impl ClientTcpCarrierGroups {
                     .get_mut(path_index)
                     .expect("TCP group member must have retry state");
                 if retry.endpoint_generation != policy_snapshot.generation {
-                    retry.endpoint_generation = policy_snapshot.generation;
-                    retry.not_before = now;
-                    retry.hop_instance = None;
-                    retry.hop_not_before = None;
+                    *retry = ClientTcpMemberRetry {
+                        endpoint_generation: policy_snapshot.generation,
+                        ..ClientTcpMemberRetry::new(now)
+                    };
                 }
                 let ready_instance = session.connection_instance_id();
-                if retry.hop_instance != ready_instance {
-                    retry.hop_instance = ready_instance;
-                    retry.hop_not_before = ready_instance.and_then(|_| {
-                        context
-                            .tcp_paths
-                            .get(path_index)
-                            .and_then(|path| path.port_hop_interval())
-                            .map(|interval| now + interval)
-                    });
-                }
+                retry.observe_instance(
+                    ready_instance,
+                    now,
+                    context
+                        .tcp_paths
+                        .get(path_index)
+                        .and_then(|path| path.port_hop_interval()),
+                );
                 if ready_instance.is_some() {
                     continue;
                 }
-                retry.hop_instance = None;
-                retry.hop_not_before = None;
                 let slot = CarrierMaintenanceSlot::TcpMember(path_index);
                 if jobs.pending(slot) || !session.can_establish() {
                     continue;
@@ -476,14 +575,21 @@ impl ClientTcpCarrierGroups {
                 {
                     continue;
                 }
-                if retry.not_before > now {
+                if !retry.begin_attempt(now, retry_interval) {
                     continue;
                 }
-                // The existing probe interval bounds attempt start rate.
-                // After that boundary, exact readiness loss wakes immediate
-                // replacement; repeated authenticate-then-drop cycles cannot
-                // spin.
-                retry.not_before = now + retry_interval;
+                #[cfg(feature = "lab-diagnostics")]
+                crate::lab_diagnostics::lab_diagnostic(
+                    "tcp_member_attempt",
+                    format_args!(
+                        "config_index={} path_index={} generation={} spacing_us={} interval_us={}",
+                        group.config_index,
+                        path_index,
+                        retry.endpoint_generation,
+                        retry.not_before.saturating_duration_since(now).as_micros(),
+                        retry_interval.as_micros(),
+                    ),
+                );
                 let session = session.clone();
                 let connect_timeout = tcp_carrier_establishment_timeout(context, path_index);
                 jobs.start(slot, async move {
@@ -531,16 +637,14 @@ impl ClientTcpCarrierGroups {
                     .get_mut(path_index)
                     .expect("TCP group member must have retry state");
                 let ready_instance = session.connection_instance_id();
-                if retry.hop_instance != ready_instance {
-                    retry.hop_instance = ready_instance;
-                    retry.hop_not_before = ready_instance.and_then(|_| {
-                        context
-                            .tcp_paths
-                            .get(path_index)
-                            .and_then(|path| path.port_hop_interval())
-                            .map(|interval| now + interval)
-                    });
-                }
+                retry.observe_instance(
+                    ready_instance,
+                    now,
+                    context
+                        .tcp_paths
+                        .get(path_index)
+                        .and_then(|path| path.port_hop_interval()),
+                );
             }
             rotation_order.retain(|path_index| {
                 retry

@@ -97,3 +97,108 @@ async fn failed_replacement_is_deferred_by_one_complete_maintenance_interval() {
         retry.next_maintenance_at().unwrap()
     );
 }
+
+#[test]
+fn tcp_member_retry_respects_short_default_and_long_configured_intervals() {
+    for (cap_ms, first_interval) in [
+        (50, &[50][..]),
+        (750, &[750]),
+        (1_000, &[500, 1_000]),
+        (1_200, &[500, 1_200]),
+        (10_000, &[500, 1_500, 3_500, 7_500, 10_000]),
+        (
+            90_000,
+            &[500, 1_500, 3_500, 7_500, 15_500, 31_500, 63_500, 90_000],
+        ),
+    ] {
+        let cap = Duration::from_millis(cap_ms);
+        let start = tokio::time::Instant::now();
+        let mut now = start;
+        let mut retry = ClientTcpMemberRetry::new(start);
+        for &due in first_interval {
+            assert!(retry.begin_attempt(now, cap));
+            now = start + Duration::from_millis(due);
+            assert_eq!(retry.not_before, now);
+            assert!(!retry.begin_attempt(now - Duration::from_nanos(1), cap));
+        }
+        for _ in 0..3 {
+            assert!(retry.begin_attempt(now, cap));
+            now += cap;
+            assert_eq!(retry.not_before, now);
+        }
+    }
+}
+
+#[test]
+fn short_late_and_missed_probe_intervals_do_not_create_catch_up_attempts() {
+    let now = tokio::time::Instant::now();
+    let interval = Duration::from_secs(10);
+    for (elapsed_ms, delay_ms) in [(7_798, 2_202), (9_950, 500), (10_001, 10_000)] {
+        let mut retry = ClientTcpMemberRetry::new(now);
+        for t in [0, 500, 1500, 3500] {
+            assert!(retry.begin_attempt(now + Duration::from_millis(t), interval));
+        }
+        let delayed = now + Duration::from_millis(elapsed_ms);
+        assert!(retry.begin_attempt(delayed, interval));
+        assert_eq!(retry.not_before, delayed + Duration::from_millis(delay_ms));
+        assert!(!retry.begin_attempt(delayed, interval));
+        let next = retry.not_before;
+        assert!(retry.begin_attempt(next, interval));
+        assert_eq!(retry.not_before, next + interval);
+    }
+}
+
+#[test]
+fn late_timer_does_not_skip_an_exact_fit_probe_or_create_a_burst() {
+    let epoch = tokio::time::Instant::now();
+    let interval = Duration::from_secs(2);
+    let floor = TCP_RECONNECT_INITIAL_BACKOFF;
+    for late in [Duration::from_nanos(1), Duration::from_millis(5), floor] {
+        let mut retry = ClientTcpMemberRetry::new(epoch);
+        assert!(retry.begin_attempt(epoch, interval));
+        let woke = epoch + floor + late;
+        assert!(retry.begin_attempt(woke, interval));
+        assert_eq!(retry.not_before, epoch + Duration::from_millis(1_500));
+        assert!(retry.not_before.saturating_duration_since(woke) >= floor);
+        let last = retry.not_before + late;
+        assert!(retry.begin_attempt(last, interval));
+        // A launch exactly at the regular opportunity starts periodic
+        // spacing. One before it must still leave the spacing floor.
+        let delay = if last >= epoch + interval {
+            interval
+        } else {
+            floor
+        };
+        assert_eq!(retry.not_before, last + delay);
+        assert!(!retry.begin_attempt(last, interval));
+    }
+}
+
+#[test]
+fn observed_tcp_lifetime_resets_retry_even_without_an_intervening_tick() {
+    let now = tokio::time::Instant::now();
+    let mut retry = ClientTcpMemberRetry::new(now);
+    let cap = Duration::from_secs(90);
+    let start = TCP_RECONNECT_INITIAL_BACKOFF;
+    let instance = Some(CarrierPathInstanceId::from_raw(1));
+    assert!(retry.begin_attempt(now, cap));
+    retry.observe_instance(instance, now, None);
+    retry.observe_instance(None, now + start / 2, None);
+    // A flapping member cannot spin by briefly authenticating.
+    assert!(!retry.begin_attempt(now + start / 2, cap));
+    let again = now + start;
+    assert!(retry.begin_attempt(again, cap));
+    assert_eq!(retry.not_before, again + start * 2);
+    retry.observe_instance(instance, again, Some(cap));
+    assert_eq!(retry.next_maintenance_at(), Some(again + cap));
+
+    // The next event is a disconnection after the guard interval. The
+    // absence of an unrelated maintenance tick must not grow the backoff.
+    let disconnected = again + start * 3;
+    retry.observe_instance(None, disconnected, Some(cap));
+    assert_eq!(retry.next_maintenance_at(), None);
+    assert!(retry.begin_attempt(disconnected, cap));
+    assert_eq!(retry.not_before, disconnected + start);
+    retry.observe_instance(instance, disconnected + start, None);
+    assert_eq!(retry.schedule, ReconnectSchedule::Fresh);
+}

@@ -2147,10 +2147,12 @@ fn validate_mpp_outbound(
     }
     validate_path_names(client.paths.iter().map(|path| path.name.as_str()))?;
     validate_client_security_config(&client.security)?;
+    let regular_tcp_endpoints =
+        crate::transport::count_regular_tcp_endpoints(client.paths.iter().map(|path| &path.spec));
     let carrier_slots = client.paths.iter().fold(0usize, |total, path| {
         total.saturating_add(
             path.spec
-                .tcp_carrier_range()
+                .effective_tcp_carrier_range(regular_tcp_endpoints)
                 .map_or(1, |range| usize::from(range.max())),
         )
     });

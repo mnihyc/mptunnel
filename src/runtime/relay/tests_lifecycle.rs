@@ -2129,3 +2129,54 @@ async fn withdrawn_startup_remains_owned_until_logical_drop_without_cancelling_o
     ordinary.handle.abort();
     assert!(ordinary.handle.await.unwrap_err().is_cancelled());
 }
+
+#[tokio::test]
+async fn unattached_automatic_bulk_path_ignores_backup_and_non_bulk_paths() {
+    let context = ClientPathContext::new(
+        vec![
+            "tcp://127.0.0.1:12910?max-tcp-carriers=1"
+                .parse()
+                .expect("regular tcp"),
+            "tcp://127.0.0.1:12911?backup=true&max-tcp-carriers=1"
+                .parse()
+                .expect("backup tcp"),
+            "quic://127.0.0.1:12912?allow-bulk=false"
+                .parse()
+                .expect("non-bulk quic"),
+        ],
+        ClientSecurityConfig::for_test(
+            SharedSecret::new(b"0123456789abcdef0123456789abcdef".to_vec()).expect("secret"),
+        ),
+        ResourceLimits::default(),
+    )
+    .expect("context");
+    let stream_id = StreamId(77_201);
+    let (commands, _receivers) = reliable_path_command_channels(1);
+    let opened = OpenedRemoteStream::pending(
+        test_stream(
+            stream_id,
+            UnderlayProtocol::Tcp,
+            0,
+            commands,
+            TrafficClass::Latency,
+        ),
+        0,
+    );
+    let (mut remotes, _remote_input) = ReliableRelayRemoteSet::new(opened, 4);
+    assert!(
+        !has_unattached_automatic_bulk_path(&context, &remotes),
+        "once the sole automatic-bulk path is attached, backup and non-bulk paths must not trigger preopen discovery"
+    );
+    assert!(
+        reliable_relay_additional_path_open_candidates(
+            &context,
+            &remotes,
+            TrafficClass::Throughput,
+            64 * 1024,
+        )
+        .is_empty()
+    );
+    // Detaching the regular path restores eligibility immediately.
+    remotes.remove_path_at(0);
+    assert!(has_unattached_automatic_bulk_path(&context, &remotes));
+}

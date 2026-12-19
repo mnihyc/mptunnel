@@ -18,9 +18,9 @@ use super::io::{
 use super::lifecycle::{
     ClientReliableReturnPlan, RelayAdditionalPathOpenResult,
     begin_reliable_relay_attach_with_suppressions, cancel_pending_additional_path_opens,
-    matching_additional_path_open_pending, reliable_relay_can_send_pending_fin,
-    reliable_relay_disconnected_retry_delay, reliable_relay_lane_changed,
-    reliable_relay_product_stall_deadline,
+    has_unattached_automatic_bulk_path, matching_additional_path_open_pending,
+    reliable_relay_can_send_pending_fin, reliable_relay_disconnected_retry_delay,
+    reliable_relay_lane_changed, reliable_relay_product_stall_deadline,
     reliable_relay_product_stall_preserves_attached_path_set,
     reliable_relay_product_stall_should_try_alternate_attach,
     reliable_relay_queued_send_blocked_for_retry, reliable_relay_receive_hole_reinjection_active,
@@ -1732,9 +1732,8 @@ where
             }
             let topology_preopen = request_demand_update.preopen_additional_paths
                 || response_demand_update.preopen_additional_paths;
-            let has_unattached_configured_paths =
-                remotes.accepted_path_count() < context.tcp_paths.len() + context.udp_paths.len();
-            if topology_preopen && !topology_lane.is_bulk() && has_unattached_configured_paths {
+            let has_unattached_bulk_paths = has_unattached_automatic_bulk_path(context, remotes);
+            if topology_preopen && !topology_lane.is_bulk() && has_unattached_bulk_paths {
                 #[cfg(feature = "lab-diagnostics")]
                 lab_diagnostic(
                     "client_stream_additional_path_open_due",

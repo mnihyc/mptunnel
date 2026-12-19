@@ -240,12 +240,16 @@ fn log_configuration_inventory(config: &AppConfig) {
                         plural_noun(config.paths.len(), "path", "paths"),
                     ),
                 );
+                let regular_tcp_endpoints = crate::transport::count_regular_tcp_endpoints(
+                    config.paths.iter().map(|path| &path.spec),
+                );
                 for path in &config.paths {
                     log_mpp_path(
                         "outbound",
                         id.as_str(),
                         &path.name,
                         &path.spec,
+                        regular_tcp_endpoints,
                         path.tls.shared_transport_secret_configured(),
                     );
                 }
@@ -262,13 +266,14 @@ fn log_mpp_path(
     owner: &str,
     name: &str,
     path: &crate::transport::PathSpec,
+    regular_tcp_endpoints: usize,
     shared_transport_secret: bool,
 ) {
     let transport = crate::transport::encrypted::carrier_security_description(
         path.underlay,
         shared_transport_secret,
     );
-    if let Some(carriers) = path.tcp_carrier_range() {
+    if let Some(carriers) = path.effective_tcp_carrier_range(regular_tcp_endpoints) {
         crate::observability::emit_lifecycle(
             crate::config::LogLevel::Info,
             "path",

@@ -641,11 +641,13 @@ impl ClientPathContext {
             }
         }
 
+        let regular_tcp_endpoints =
+            crate::transport::count_regular_tcp_endpoints(tcp_config_paths.iter());
         let carrier_slots = tcp_config_paths
             .iter()
             .try_fold(udp_paths.len(), |total, path| {
                 total.checked_add(usize::from(
-                    path.tcp_carrier_range()
+                    path.effective_tcp_carrier_range(regular_tcp_endpoints)
                         .expect("TCP configuration has TCP carrier bounds")
                         .max(),
                 ))
@@ -656,14 +658,14 @@ impl ClientPathContext {
         }
 
         // Preserve every configured endpoint's primary index, then append its
-        // remaining bounded pool members. A lone TCP endpoint exposes every
-        // member as regular capacity: another native TCP flow is its only
-        // bounded response to per-flow policing or loss history. When distinct
-        // TCP endpoints exist, each primary remains regular while correlated
-        // siblings use the established MPTCP-style backup preference. This
-        // keeps them authenticated and ready without letting them displace an
-        // independent configured endpoint.
-        let has_distinct_tcp_endpoints = tcp_config_paths.len() > 1;
+        // remaining bounded pool members (RFC Section 7.2). Each pool member
+        // retains its configured endpoint usage verbatim: an omitted default
+        // already resolves to 1 carrier per endpoint when multiple regular TCP
+        // endpoints exist (and for backup/control-only endpoints), while an
+        // explicit `?max-tcp-carriers=N` is honored without silently demoting
+        // requested carriers to backup. `relay_path_key_order` still visits
+        // every endpoint's primary (member ordinal 0) before sibling tiers on
+        // equal scheduling evidence.
         let configured_tcp_path_names = tcp_path_names.clone();
         let configured_tcp_path_ordinals = tcp_path_ordinals.clone();
         let mut tcp_paths = tcp_config_paths.clone();
@@ -675,7 +677,7 @@ impl ClientPathContext {
             .map(|(config_index, path)| {
                 ClientTcpCarrierGroup::new(
                     config_index,
-                    path.tcp_carrier_range()
+                    path.effective_tcp_carrier_range(regular_tcp_endpoints)
                         .expect("TCP configuration has TCP carrier bounds"),
                     vec![config_index],
                 )
@@ -684,8 +686,7 @@ impl ClientPathContext {
         for group in &mut tcp_carrier_groups {
             for member_ordinal in 1..group.range.max() {
                 let path_index = tcp_paths.len();
-                let mut sibling = tcp_config_paths[group.config_index].clone();
-                sibling.metadata.policy.backup |= has_distinct_tcp_endpoints;
+                let sibling = tcp_config_paths[group.config_index].clone();
                 tcp_paths.push(sibling);
                 tcp_path_names.push(configured_tcp_path_names[group.config_index].clone());
                 tcp_path_ordinals.push(configured_tcp_path_ordinals[group.config_index]);

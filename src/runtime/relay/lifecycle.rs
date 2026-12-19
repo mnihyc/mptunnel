@@ -25,6 +25,7 @@ use crate::mux::stream::{ReliableRecvStream, ReliableSendStream};
 use crate::protocol::{Frame, StreamId, UnderlayProtocol};
 use crate::runtime::error::RuntimeError;
 use crate::runtime::path::ClientPathContext;
+use crate::runtime::path::model::path_allows_automatic_bulk_use;
 use crate::runtime::stream::{
     OpenedRemoteStream, ReliableRelayAttachOutcome, ReliableRelayOpenedStartup,
     ReliableRelayRemoteSet, ReliableRelayReturnPlan,
@@ -1126,16 +1127,41 @@ fn spawn_reliable_relay_path_opens(
     spawned
 }
 
+/// Lock-free check for whether any configured carrier eligible for automatic
+/// bulk attachment is not yet attached to `remotes`. Backup, expensive,
+/// control-only, and non-bulk paths are excluded because automatic bulk
+/// discovery never opens them; comparing against total configured paths would
+/// repeatedly wake preopen discovery whenever any non-bulk/backup path exists.
+pub(super) fn has_unattached_automatic_bulk_path(
+    context: &ClientPathContext,
+    remotes: &ReliableRelayRemoteSet,
+) -> bool {
+    context.tcp_paths.iter().enumerate().any(|(index, path)| {
+        path_allows_automatic_bulk_use(path)
+            && !remotes.contains_path_key(RelayPathKey {
+                underlay: UnderlayProtocol::Tcp,
+                index,
+            })
+    }) || context.udp_paths.iter().enumerate().any(|(index, path)| {
+        path_allows_automatic_bulk_use(path)
+            && !remotes.contains_path_key(RelayPathKey {
+                underlay: UnderlayProtocol::Udp,
+                index,
+            })
+    })
+}
+
 fn reliable_relay_additional_path_open_candidates(
     context: &ClientPathContext,
     remotes: &ReliableRelayRemoteSet,
     lane: TrafficClass,
     payload_bytes: usize,
 ) -> Vec<RelayPathKey> {
-    // Each configured key can be attached only once. When all expanded
-    // TCP members and QUIC paths are present the key filter below must
-    // reject every ranking. Detach makes the next call eligible again.
-    if remotes.accepted_path_count() == context.tcp_paths.len() + context.udp_paths.len() {
+    // Each configured automatic-bulk key can be attached only once. When all
+    // automatic-bulk-eligible TCP members and QUIC paths are already attached,
+    // discovery cannot add another carrier without acquiring the health lock.
+    // Detach makes the next call eligible again.
+    if !has_unattached_automatic_bulk_path(context, remotes) {
         return Vec::new();
     }
     // Admission gives unproven OriginalData only to an idle carrier. Offer the

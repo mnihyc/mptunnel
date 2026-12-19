@@ -169,8 +169,8 @@ fn tcp_carrier_groups_publish_every_bounded_pool_member() {
             .iter()
             .map(|path| path.metadata.policy.backup)
             .collect::<Vec<_>>(),
-        [false, false, true, true, true],
-        "distinct endpoint primaries are regular and their siblings are ready backups"
+        [false, false, false, false, false],
+        "explicit max-tcp-carriers preserves each endpoint's configured regular tier"
     );
     assert_eq!(context.tcp_endpoint(0).expect("primary").members, [0, 2, 3]);
     assert_eq!(context.tcp_endpoint(1).expect("secondary").members, [1, 4]);
@@ -205,13 +205,13 @@ fn tcp_carrier_groups_publish_every_bounded_pool_member() {
 
     assert_eq!(
         context.automatic_bulk_path_count(UnderlayProtocol::Tcp, None),
-        2,
-        "automatic acquisition counts regular endpoint primaries before ready backups"
+        5,
+        "all explicitly configured regular pool members are automatic bulk eligible"
     );
     assert_eq!(
         context.ordered_tcp_path_indices(TrafficClass::Throughput, 64 * 1024),
         [0, 1, 2, 4, 3],
-        "every bounded member is an establishment candidate"
+        "equal-evidence ordering visits every endpoint primary before sibling tiers"
     );
     let establishment = context
         .reserve_relay_path_load(
@@ -288,39 +288,35 @@ fn single_tcp_endpoint_exposes_its_bounded_pool_as_regular_capacity() {
 }
 
 #[test]
-fn multiple_default_tcp_endpoints_publish_their_bounded_pool_target() {
+fn multiple_default_tcp_endpoints_default_to_one_regular_carrier_each() {
     let context = tcp_path_test_context(3);
 
     let health = context.health().lock().expect("path health");
-    assert_eq!(health.tcp.len(), 9, "three bounded carriers per endpoint");
+    assert_eq!(
+        health.tcp.len(),
+        3,
+        "multiple regular TCP endpoints default to one carrier each"
+    );
     drop(health);
 
     for config_index in 0..3 {
         let endpoint = context
             .tcp_endpoint(config_index)
             .expect("configured TCP endpoint group");
-        assert_eq!(endpoint.range.max(), 3);
-        assert_eq!(endpoint.members.len(), 3);
+        assert_eq!(endpoint.range.max(), 1);
+        assert_eq!(endpoint.members.len(), 1);
     }
-    assert_eq!(
-        (0..3)
-            .map(|index| {
-                usize::from(
-                    context
-                        .tcp_endpoint(index)
-                        .expect("configured TCP endpoint group")
-                        .range
-                        .max(),
-                )
-            })
-            .sum::<usize>(),
-        9,
-        "three default endpoints reserve three bounded carrier slots each"
+    assert!(
+        context
+            .tcp_paths
+            .iter()
+            .all(|path| !path.metadata.policy.backup),
+        "default multi-TCP endpoints keep every carrier in the regular tier"
     );
     assert_eq!(
         context.ordered_tcp_path_indices(TrafficClass::Throughput, 64 * 1024),
-        [0, 1, 2, 3, 5, 7, 4, 6, 8],
-        "equal-evidence startup visits every endpoint before a sibling tier"
+        [0, 1, 2],
+        "equal-evidence startup visits every distinct endpoint in configured order"
     );
 
     let first = context
@@ -335,6 +331,55 @@ fn multiple_default_tcp_endpoints_publish_their_bounded_pool_target() {
     assert_eq!(
         [first.key().index, second.key().index, third.key().index],
         [0, 1, 2]
+    );
+}
+
+#[test]
+fn lone_regular_tcp_with_backup_or_control_only_tcp_keeps_three_regular_and_one_standby() {
+    let security = ClientSecurityConfig::for_test(
+        SharedSecret::new(b"0123456789abcdef0123456789abcdef".to_vec()).expect("secret"),
+    );
+    let context = ClientPathContext::new(
+        vec![
+            "tcp://127.0.0.1:12710".parse().expect("regular tcp"),
+            "tcp://127.0.0.1:12711?backup=true"
+                .parse()
+                .expect("backup tcp"),
+            "tcp://127.0.0.1:12712?control-only=true"
+                .parse()
+                .expect("control-only tcp"),
+            "quic://127.0.0.1:12713".parse().expect("quic"),
+        ],
+        security,
+        ResourceLimits::default(),
+    )
+    .expect("mixed regular + backup + control-only topology");
+
+    assert_eq!(context.tcp_endpoint(0).expect("regular").range.max(), 3);
+    assert_eq!(context.tcp_endpoint(1).expect("backup").range.max(), 1);
+    assert_eq!(
+        context.tcp_endpoint(2).expect("control-only").range.max(),
+        1
+    );
+    assert_eq!(context.tcp_paths.len(), 5);
+    assert_eq!(
+        context
+            .tcp_paths
+            .iter()
+            .map(|path| (path.metadata.policy.backup, path.metadata.policy.probe_only))
+            .collect::<Vec<_>>(),
+        [
+            (false, false),
+            (true, false),
+            (false, true),
+            (false, false),
+            (false, false),
+        ],
+        "lone regular TCP gets 3 regular carriers while backup and control-only each default to 1"
+    );
+    assert_eq!(
+        context.automatic_bulk_path_count(UnderlayProtocol::Tcp, None),
+        3
     );
 }
 

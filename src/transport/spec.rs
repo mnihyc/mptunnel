@@ -406,6 +406,19 @@ impl Default for PathMetadata {
     }
 }
 
+/// Counts configured TCP endpoints that carry regular (non-backup,
+/// non-control-only) traffic in an outbound topology (RFC Section 7.2).
+pub fn count_regular_tcp_endpoints<'a>(specs: impl IntoIterator<Item = &'a PathSpec>) -> usize {
+    specs
+        .into_iter()
+        .filter(|spec| {
+            spec.underlay == UnderlayProtocol::Tcp
+                && !spec.metadata.policy.backup
+                && !spec.metadata.policy.probe_only
+        })
+        .count()
+}
+
 impl PathSpec {
     pub(crate) fn validate_quic_initial_rate_target(&self) -> Result<(), PathSpecParseError> {
         if self.underlay != UnderlayProtocol::Udp {
@@ -417,6 +430,36 @@ impl PathSpec {
     pub fn tcp_carrier_range(&self) -> Option<TcpCarrierRange> {
         (self.underlay == UnderlayProtocol::Tcp)
             .then_some(self.metadata.tcp_carriers.unwrap_or_default())
+    }
+
+    /// Resolves the effective TCP carrier pool target for this path within one
+    /// outbound topology (RFC Section 7.2).
+    ///
+    /// Explicit `?max-tcp-carriers=N` is always honored verbatim. When omitted:
+    /// - A lone regular data-eligible TCP endpoint defaults to
+    ///   `DEFAULT_TCP_CARRIER_MAX` (3) carriers to overcome per-flow policing
+    ///   or independent native TCP loss history.
+    /// - When multiple regular data-eligible TCP endpoints exist, or when this
+    ///   endpoint is configured as `backup` or `control-only`, the omitted
+    ///   default is `1` carrier so standby/distinct endpoints do not establish
+    ///   unnecessary duplicate sockets or distort the backup tier.
+    pub fn effective_tcp_carrier_range(
+        &self,
+        regular_tcp_endpoints: usize,
+    ) -> Option<TcpCarrierRange> {
+        if self.underlay != UnderlayProtocol::Tcp {
+            return None;
+        }
+        if let Some(explicit) = self.metadata.tcp_carriers {
+            return Some(explicit);
+        }
+        let policy = self.metadata.policy;
+        let max = if !policy.backup && !policy.probe_only && regular_tcp_endpoints <= 1 {
+            DEFAULT_TCP_CARRIER_MAX
+        } else {
+            1
+        };
+        Some(TcpCarrierRange::new(max).expect("default TCP carrier count is non-zero"))
     }
 
     /// A ranged QUIC carrier migrates in place. A ranged TCP group uses this

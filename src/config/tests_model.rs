@@ -298,6 +298,30 @@ fn udp_path_configuration_is_strict_and_requires_sni_identity() {
         .parse()
         .expect("bounded TCP carrier range");
     assert_eq!(validate_mpp_outbound(&outbound, resources), Ok(()));
+
+    // Multiple regular default TCP endpoints default to 1 carrier each (RFC §7.2),
+    // so 12 default TCP paths fit cleanly within `max_paths = 12`.
+    let mut multi = outbound.clone();
+    multi.paths = (0..12)
+        .map(|idx| ClientPathConfig {
+            name: format!("tcp-{idx}"),
+            spec: format!("tcp://127.0.0.1:{}", 4400 + idx)
+                .parse()
+                .expect("default tcp endpoint"),
+            security: outbound.security.clone(),
+            tls: outbound.paths[0].tls.clone(),
+        })
+        .collect();
+    assert_eq!(
+        validate_mpp_outbound(
+            &multi,
+            ResourceLimits {
+                max_paths: 12,
+                ..ResourceLimits::default()
+            }
+        ),
+        Ok(())
+    );
 }
 
 #[test]

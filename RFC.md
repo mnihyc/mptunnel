@@ -1131,12 +1131,17 @@ drain, replacement, or failure.
 
 ### 7.2 Bounded TCP carrier pools
 
-A client configures a TCP carrier group with the current `MIN-MAX` grammar;
-the Product default is `1-3`. `MIN` is obsolete: it is range-validated for the
-accepted grammar but has no protocol or runtime effect. Only `MAX` controls
-carrier count. A future revision may remove `MIN` or restore elastic behavior
-through a proven algorithm; this revision MUST NOT use it for establishment,
-scheduling, restoration, or retirement.
+A client configures a TCP carrier group with the explicit `max-tcp-carriers=MAX`
+parameter. When `max-tcp-carriers` is omitted, the Product default depends only
+on configured outbound topology:
+
+- When an MPP outbound contains one regular (non-`backup`, non-`control-only`)
+  configured TCP endpoint, that lone regular TCP endpoint defaults to `3`
+  carriers so the bounded pool can overcome per-flow policing or independent
+  native TCP loss history.
+- When an MPP outbound contains multiple regular configured TCP endpoints, or
+  when a TCP endpoint is explicitly configured as `backup` or `control-only`,
+  an omitted `max-tcp-carriers` defaults to `1` carrier.
 
 The maximum is the healthy pool target and the hard bound on current member
 ordinals owned by the group. Outside one planned replacement transaction, at
@@ -1151,17 +1156,16 @@ TLS handshake, TCP admission prelude, `PATH_JOIN`, sequence-zero
 `PATH_STATUS`, and readiness exchange. No performance comparison or
 directional promotion transaction is required before readiness.
 
-Usage follows configured topology, not a measured-throughput threshold. When
-an MPP outbound contains one configured TCP carrier group, every ready member
-retains that endpoint's configured usage so the bounded pool can overcome
-per-flow policing or independent native TCP loss history. When the outbound
-contains multiple configured TCP groups, member ordinal zero of each group
-retains the endpoint's configured usage and greater member ordinals are locally
-reserved as `BACKUP`. The client advertises the same sibling preference for
-the peer direction. An endpoint explicitly configured as backup remains backup
-for every member. Thus separately configured endpoint primaries are considered
-before their correlated siblings without inferring a source address, interface,
-or physical bottleneck.
+Usage follows configured endpoint policy verbatim, never a measured-throughput
+threshold or an implicit multi-endpoint mutation. Every ready member of a TCP
+carrier group retains its configured endpoint's usage (`AVAILABLE` for regular
+endpoints, `BACKUP` for endpoints explicitly configured with `backup=true`).
+Explicit `max-tcp-carriers=MAX` on multiple TCP endpoints therefore exposes all
+requested carriers in their configured tier without silently demoting siblings
+to `BACKUP`. On equal scheduling evidence during startup, local tie-breaking
+still visits member ordinal zero of every configured endpoint before higher
+sibling ordinals so distinct endpoints are exercised first without inferring a
+source address, interface, or physical bottleneck.
 
 One physical carrier consumes one group reservation and one session-unique TCP
 `PathId` from connection initiation. Pre-readiness connection,
@@ -1194,8 +1198,24 @@ carried into the successor.
 
 Exact native failure removes only the failed instance and immediately wakes
 pool reconciliation. Restoration never waits for a throughput observation,
-source-address change, interface event, or application retry. Repeated
-connection attempts remain bounded by the existing establishment policy.
+source-address change, interface event, or application retry. The first
+attempt is immediate. Its launch anchors the next regular opportunity one
+configured probe interval later. The reference profile inserts early retries
+at doubling spacings starting at 500 ms, provided each still leaves room
+for the regular opportunity. Minimum spacing is the lesser of 500 ms and
+the configured interval. Thus a 10 s interval targets elapsed times 0, 0.5,
+1.5, 3.5, 7.5, 10, 20 s and so on. The first early retry fits within the
+initial one-second TCP retransmission interval on immediate refusal.
+
+Early wake times use the preceding scheduled deadline. A late launch respects
+the actual spacing floor even if it leaves too little room
+before the regular opportunity. A launch after the first interval starts
+regular spacing immediately. Missed attempts never accumulate. Readiness
+observed through the next eligible launch resets the sequence. A shorter
+ready lifetime retains its backoff. A new endpoint policy generation starts
+a fresh clock. These are earliest launch times. Establishment, authentication
+and application recovery take additional time.
+
 An outstanding physical establishment or planned port rotation MUST leave
 other eligible member and QUIC owner vacancies independently serviceable.
 Each attempt retains its own establishment deadline and reservation.
@@ -1216,14 +1236,15 @@ define a stable configured coordinate, but that coordinate would be neither
 link identity, capacity evidence, a traffic share, nor common-bottleneck
 inference.
 
-Because only `MAX` is effective, one group configured `3-3` and one group
-configured `1-3` expose the same three ready carriers. Three otherwise
-identical `1-1` groups instead expose three separately configured primaries:
-all three retain their configured usage, while siblings in a multi-group pool
-are backup capacity. A pooled range shares endpoint enablement, credentials,
-and locator rotation; explicit endpoints remain independent control domains.
-Three omitted default ranges request three pools of three carriers, not one
-three-carrier pool.
+Because only `max-tcp-carriers=MAX` is effective, one endpoint configured with
+`max-tcp-carriers=3` exposes three ready carriers in its configured tier. Three
+separately configured regular TCP endpoints with omitted `max-tcp-carriers`
+default to `1` carrier each (three total ready primaries, matching their
+configured usage), whereas explicit `max-tcp-carriers=3` on each endpoint
+exposes all three carriers per endpoint in that endpoint's configured tier
+without silently demoting siblings to `BACKUP`. A pooled group shares endpoint
+enablement, credentials, and locator rotation; explicit endpoints remain
+independent control domains.
 
 Planned maintenance selects the earliest-due healthy member and rotates at most
 one member per group at a time. A successful replacement receives a fresh
@@ -5462,11 +5483,10 @@ A conforming implementation preserves all of the following:
     `PathId` values and distinct carrier instances.
 19. Each TCP carrier group reconciles toward its configured healthy member
     maximum without exceeding it; only the sole planned-replacement overlap in
-    Section 7.2 may temporarily raise its physical count to `MAX + 1`. The
-    reserved first range value changes no behavior.
+    Section 7.2 may temporarily raise its physical count to `MAX + 1`.
 20. Every authenticated ready TCP pool member has bidirectional Product
     authority subject to directional `AVAILABLE`/`BACKUP` usage. Usage follows
-    configured endpoint topology and never a throughput comparison.
+    configured endpoint policy verbatim and never a throughput comparison.
 21. Carrier presence never forces payload placement or duplication. The
     ordinary scheduler revalidates exact carrier health, usage, Product
     authority, writer-capacity generation, writer reservation, credit,

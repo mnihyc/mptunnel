@@ -642,7 +642,9 @@
 #   congestion; use 0 for draft BBR3 behavior;
 # - max-datagram-payload-bytes=512..65000: QUIC client only; omission uses the
 #   smaller of `[resources].max_payload_bytes` and 65000;
-# - max-tcp-carriers=1..65535: TCP client only; omission defaults to 3;
+# - max-tcp-carriers=1..65535: TCP client only; omission defaults to 3 for a
+#   lone regular TCP endpoint, or 1 when multiple regular TCP endpoints are
+#   configured or the endpoint is backup/control-only;
 # - port-rotation-interval-s=5..4294967.295: ranged TCP/QUIC client paths only;
 #   omission on a ranged path defaults to 300 s.
 #

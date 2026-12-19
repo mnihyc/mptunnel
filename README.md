@@ -165,9 +165,12 @@ Point an application at SOCKS5 `127.0.0.1:1080` or HTTP proxy `127.0.0.1:8080`:
 curl --proxy socks5h://127.0.0.1:1080 https://example.com
 ```
 
-A configured **path** names a remote endpoint and its carrier policy. A TCP path
-opens a carrier group (three by default, adjustable with `max-tcp-carriers`);
-each QUIC path creates one carrier. This example therefore has four carrier slots.
+A configured **path** names a remote endpoint and its carrier policy. In each
+outbound, count TCP endpoints that are neither `backup` nor `control-only`.
+A single such endpoint defaults to three carriers. With two or more, each
+defaults to one. Backup and control-only TCP endpoints always default to one.
+Use `max-tcp-carriers` on a TCP client path to set its own count. Each QUIC
+path creates one carrier. This example therefore has four carrier slots.
 Add path entries to build larger sets, including multiple QUIC carriers; the
 default session limit is 64 carrier slots. Paths use the operating system's
 routing unless you configure source addresses and routes.

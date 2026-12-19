@@ -1372,15 +1372,22 @@ state to `Finalized` with one immutable retained-ordinal set.
 
 Until a multipath plan is finalized, the responder admits fresh unique
 response offsets only below `h`. Data ACK does not refill this one-shot prefix.
-The requester may enroll frozen candidates at most once while ordinary demand
-or recovery requests additional capacity. It may finalize as soon as all frozen
-candidates have settled. When its contiguous response frontier reaches `h`,
-it MUST close the startup round without waiting for unfinished enrollment and
-MUST NOT start more `STARTUP` opens solely because the prefix completed. It
-serializes the ordinals that are both accepted and still attached in strictly
-increasing order and publishes `STREAM_RETURN_PLAN_FINAL` on the current
-logical stream attachments. Never-started or still-pending candidates are
-omitted from this round; omission is not evidence of path or carrier failure.
+Once initial `CREATE` acceptance establishes the logical stream, the reference
+requester closes all never-started startup candidates immediately so that
+`STREAM_RETURN_PLAN_FINAL` carrying the accepted opening ordinal can be
+published ahead of the first request `STREAM_DATA` without incurring a
+1-RTT stop-and-wait at `h`. Post-acceptance multipath capacity then attaches
+via explicit `ORDINARY` opens, which carry independent exact `STREAM_DETACH`
+lifecycle without re-entering the `CREATE` ghost-ownership round. If any
+`STARTUP` enrollment is already in flight, the requester may finalize as soon
+as all frozen candidates have settled, and when its contiguous response
+frontier reaches `h`, it MUST close the startup round without waiting for
+unfinished enrollment and MUST NOT start more `STARTUP` opens solely because
+the prefix completed. It serializes the ordinals that are both accepted and
+still attached in strictly increasing order and publishes
+`STREAM_RETURN_PLAN_FINAL` on the current logical stream attachments.
+Never-started or still-pending candidates are omitted from this round;
+omission is not evidence of path or carrier failure.
 
 Closing the round fences the exact generations of its unfinished `STARTUP`
 operations before later ordinary opens can commit on those path keys. It

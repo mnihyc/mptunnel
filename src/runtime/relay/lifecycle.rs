@@ -224,6 +224,22 @@ impl ClientReliableReturnPlan {
         Some(ordinal)
     }
 
+    /// Closes unstarted optional startup candidates immediately after initial
+    /// `CREATE` acceptance so the requester can publish `FINAL` alongside its
+    /// first request data instead of stalling for one RTT at `trigger_bytes`.
+    /// Any candidate already `Opening` remains governed by settlement or `h`;
+    /// later multipath capacity attaches as `ORDINARY` (RFC Section 8.1).
+    pub(super) fn omit_unstarted_candidates_after_create(&mut self) {
+        if self.done || self.final_retained.is_some() {
+            return;
+        }
+        for settlement in &mut self.settlements {
+            if matches!(settlement, ReliableReturnCandidateSettlement::Unresolved) {
+                *settlement = ReliableReturnCandidateSettlement::Omitted;
+            }
+        }
+    }
+
     /// Close optional enrollment only after the actual contiguous h frontier.
     /// A pending or unused candidate is omitted, not evidence of carrier failure.
     /// The actor fences those operations before publishing the immutable FINAL.

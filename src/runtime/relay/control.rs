@@ -1114,6 +1114,11 @@ where
             additional_path_open_tx.clone(),
         );
     }
+    // Close the CREATE ghost-ownership round immediately when no STARTUP
+    // candidate is already in flight so FINAL rides ahead of initial request
+    // data without a 1-RTT stop at `trigger_bytes`. Post-acceptance capacity
+    // attaches as ORDINARY (RFC Section 8.1).
+    return_plan.omit_unstarted_candidates_after_create();
     #[cfg(feature = "lab-diagnostics")]
     let mut last_reported_budget: Option<(TrafficClass, usize, usize)> = None;
     #[cfg(feature = "lab-diagnostics")]

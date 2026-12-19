@@ -988,6 +988,74 @@ async fn immutable_final_retries_once_per_attachment_membership_wave() {
     );
 }
 
+#[tokio::test]
+async fn immediate_post_create_closure_publishes_final_before_h_and_uses_ordinary() {
+    let stream_id = StreamId(150);
+    let lost_key = relay_key(UnderlayProtocol::Tcp, 0);
+    let winner_key = relay_key(UnderlayProtocol::Tcp, 1);
+    let unused_key = relay_key(UnderlayProtocol::Udp, 0);
+    let (commands, mut receivers) = reliable_path_command_channels(8);
+    let opening = OpenedRemoteStream::pending(
+        test_stream(
+            stream_id,
+            winner_key.underlay,
+            winner_key.index,
+            commands,
+            TrafficClass::Latency,
+        ),
+        winner_key.index,
+    );
+    let winner_instance = opening.path_instance_id();
+    let plan = Arc::new(
+        ReliableRelayReturnPlan::new(
+            58_400,
+            PathUsage::Available,
+            vec![
+                (lost_key, None),
+                (winner_key, Some(winner_instance)),
+                (unused_key, None),
+            ],
+        )
+        .expect("three-candidate return plan"),
+    );
+    let (mut remotes, _remote_input) = ReliableRelayRemoteSet::new(opening, 8);
+    let mut startup = ClientReliableReturnPlan::from_initial_open(
+        ReliableRelayOpenedStartup {
+            plan,
+            opening_ordinal: 1,
+            failed_ordinals: vec![0],
+        },
+        remotes.paths[0].instance(),
+    )
+    .expect("requester owns startup settlement");
+
+    startup.omit_unstarted_candidates_after_create();
+    let retained = startup
+        .prepare_final(&remotes)
+        .expect("post-CREATE closure prepares FINAL immediately without waiting for h")
+        .to_vec();
+    assert_eq!(retained, vec![1]);
+    assert_eq!(
+        startup.begin_candidate_for_open(unused_key, None),
+        None,
+        "post-acceptance additional opens must use ORDINARY once FINAL is prepared",
+    );
+    assert!(
+        remotes
+            .publish_return_plan_final(&retained)
+            .expect("publish FINAL immediately on opening carrier"),
+    );
+    expect_return_plan_final(&mut receivers, stream_id, &[1]).await;
+    assert!(!startup.is_done());
+    assert!(!startup.observe_response_frontier(58_400));
+    assert!(!startup.is_done());
+    assert!(!startup.observe_response_frontier(58_401));
+    assert!(
+        startup.is_done(),
+        "FINAL retention clears only once the response frontier passes h",
+    );
+}
+
 #[test]
 fn live_demand_class_change_updates_lane_accounting() {
     assert!(reliable_relay_lane_changed(

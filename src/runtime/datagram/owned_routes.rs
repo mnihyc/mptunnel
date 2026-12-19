@@ -1338,14 +1338,12 @@ async fn open_native_route(
     let started = std::time::Instant::now();
     match key.underlay {
         UnderlayProtocol::Tcp => {
-            let queue = (context.mux_limits.max_datagram_queue_bytes
-                / context.mux_limits.max_payload_bytes.max(1))
-            .max(1);
+            let data_slots = context.mux_limits.udp_payload_queue_slots();
             let mut attachment = context
                 .tcp_sessions
                 .get(key.index)
                 .ok_or(RuntimeError::NoSchedulableTcpPath)?
-                .open_datagram_attachment(deadline, queue)
+                .open_datagram_attachment(deadline, data_slots)
                 .await?;
             let instance = attachment.path_instance_id();
             if !lease.bind_to_instance(instance) {

@@ -256,6 +256,7 @@ pub(in crate::runtime) enum ReliablePathCommand {
     },
     OpenDatagramAttachment {
         attachment_id: u64,
+        data_slots: usize,
         frames: mpsc::Sender<Result<ClientTcpDatagramInbound, RuntimeError>>,
         failure: oneshot::Sender<()>,
         open_deadline: tokio::time::Instant,

@@ -67,10 +67,16 @@ impl MuxLimits {
         self.max_payload_bytes.min(u16::MAX as usize)
     }
 
-    /// Count bounds remain conservative even for maximum-sized native packets;
-    /// smaller DNS requests need not each reserve the stream codec's maximum.
-    pub(crate) fn udp_request_queue_slots(self) -> usize {
+    /// Only queues that enforce the native UDP envelope may use this count.
+    /// This covers both request ingress and TCP attachment response DATA.
+    pub(crate) fn udp_payload_queue_slots(self) -> usize {
         (self.max_datagram_queue_bytes / self.udp_payload_limit().max(1)).max(1)
+    }
+
+    /// Retain the separate full-frame allowance for control and completions.
+    /// The native UDP payload limit does not constrain those queues.
+    pub(crate) fn datagram_frame_slots(self) -> usize {
+        (self.max_datagram_queue_bytes / self.max_payload_bytes.max(1)).max(1)
     }
 }
 

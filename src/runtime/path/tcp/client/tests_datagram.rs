@@ -18,7 +18,9 @@ async fn inbound_close_survives_a_full_queue_without_closing_its_sibling() {
         let mut state = ClientTcpDatagramState::new(2, 4);
         let (frames, receiver) = mpsc::channel(1);
         let (failure, failed) = oneshot::channel();
-        state.attach(7, frames, failure, 1024).unwrap();
+        state
+            .attach(7, frames.max_capacity(), frames, failure, 1024)
+            .unwrap();
         for flow in [DatagramFlowId(1), DatagramFlowId(2)] {
             state.commit_open_flow(7, flow, TargetAddr::Ip("127.0.0.1:53".parse().unwrap()));
         }
@@ -109,10 +111,14 @@ fn explicit_datagram_close_keeps_sibling_route_and_absorbs_late_feedback() {
     let mut state = ClientTcpDatagramState::new(2, 4);
     let (frames, _closed_rx) = mpsc::channel(2);
     let (failure, _closed_failure) = oneshot::channel();
-    state.attach(11, frames, failure, 1024).unwrap();
+    state
+        .attach(11, frames.max_capacity(), frames, failure, 1024)
+        .unwrap();
     let (frames, mut sibling_rx) = mpsc::channel(2);
     let (failure, _sibling_failure) = oneshot::channel();
-    state.attach(22, frames, failure, 1024).unwrap();
+    state
+        .attach(22, frames.max_capacity(), frames, failure, 1024)
+        .unwrap();
     let target = TargetAddr::Ip("127.0.0.1:53".parse().unwrap());
     state.commit_open_flow(11, DatagramFlowId(1), target.clone());
     state.commit_open_flow(22, DatagramFlowId(2), target);
@@ -171,7 +177,9 @@ fn pending_datagram_closes_keep_flow_credit_and_wake_on_real_capacity() {
     let mut state = ClientTcpDatagramState::new(2, 4);
     let (frames, mut receiver) = mpsc::channel(1);
     let (failure, _failed) = oneshot::channel();
-    state.attach(7, frames, failure, 1024).unwrap();
+    state
+        .attach(7, frames.max_capacity(), frames, failure, 1024)
+        .unwrap();
     let target = TargetAddr::Ip("127.0.0.1:53".parse().unwrap());
     for flow in [DatagramFlowId(1), DatagramFlowId(2)] {
         state.commit_open_flow(7, flow, target.clone());
@@ -254,7 +262,9 @@ fn pending_datagram_close_cancellation_cannot_wake_a_replacement_route() {
     let mut state = ClientTcpDatagramState::new(2, 4);
     let (frames, mut receiver) = mpsc::channel(1);
     let (failure, _failed) = oneshot::channel();
-    state.attach(7, frames, failure, 1024).unwrap();
+    state
+        .attach(7, frames.max_capacity(), frames, failure, 1024)
+        .unwrap();
     let target = TargetAddr::Ip("127.0.0.1:53".parse().unwrap());
     let flow_id = DatagramFlowId(1);
     state.commit_open_flow(7, flow_id, target.clone());
@@ -283,7 +293,9 @@ fn pending_datagram_close_cancellation_cannot_wake_a_replacement_route() {
     state.remove_attachment(7);
     let (frames, mut replacement) = mpsc::channel(1);
     let (failure, _failed_replacement) = oneshot::channel();
-    state.attach(8, frames, failure, 1024).unwrap();
+    state
+        .attach(8, frames.max_capacity(), frames, failure, 1024)
+        .unwrap();
     state.commit_open_flow(8, flow_id, target);
     receiver.try_recv().unwrap().unwrap();
     stale.wake_by_ref();
@@ -313,10 +325,14 @@ fn pending_datagram_close_receiver_loss_and_native_failure_release_custody() {
         let mut state = ClientTcpDatagramState::new(2, 4);
         let (frames, receiver) = mpsc::channel(1);
         let (failure, mut failed) = oneshot::channel();
-        state.attach(7, frames, failure, 1024).unwrap();
+        state
+            .attach(7, frames.max_capacity(), frames, failure, 1024)
+            .unwrap();
         let (frames, mut sibling) = mpsc::channel(1);
         let (failure, mut sibling_failed) = oneshot::channel();
-        state.attach(8, frames, failure, 1024).unwrap();
+        state
+            .attach(8, frames.max_capacity(), frames, failure, 1024)
+            .unwrap();
         let target = TargetAddr::Ip("127.0.0.1:53".parse().unwrap());
         state.commit_open_flow(7, DatagramFlowId(1), target.clone());
         state.commit_open_flow(8, DatagramFlowId(2), target);
@@ -369,7 +385,9 @@ async fn pending_datagram_close_progress_does_not_cancel_a_held_native_operation
     let mut state = ClientTcpDatagramState::new(2, 4);
     let (frames, mut receiver) = mpsc::channel(1);
     let (failure, _failed) = oneshot::channel();
-    state.attach(7, frames, failure, 1024).unwrap();
+    state
+        .attach(7, frames.max_capacity(), frames, failure, 1024)
+        .unwrap();
     let flow_id = DatagramFlowId(1);
     state.commit_open_flow(7, flow_id, TargetAddr::Ip("127.0.0.1:53".parse().unwrap()));
     state
@@ -414,7 +432,9 @@ fn pending_datagram_close_self_wake_cannot_repoll_forever_in_one_turn() {
     let mut state = ClientTcpDatagramState::new(2, 4);
     let (frames, _receiver) = mpsc::channel(1);
     let (failure, _failed) = oneshot::channel();
-    state.attach(7, frames, failure, 1024).unwrap();
+    state
+        .attach(7, frames.max_capacity(), frames, failure, 1024)
+        .unwrap();
     let flow_id = DatagramFlowId(1);
     state.commit_open_flow(7, flow_id, TargetAddr::Ip("127.0.0.1:53".parse().unwrap()));
     state
@@ -469,6 +489,7 @@ fn cancelled_attachment_open_closes_custody_before_overtaking_full_control_queue
     let (response, response_rx) = oneshot::channel();
     let command = ReliablePathCommand::OpenDatagramAttachment {
         attachment_id: 41,
+        data_slots: 1,
         frames,
         failure,
         open_deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(1),
@@ -571,6 +592,7 @@ async fn inbound_datagram_is_timestamped_before_attachment_queueing() {
     state
         .attach(
             attachment_id,
+            frames.max_capacity(),
             frames,
             failure,
             crate::protocol::codec::CodecLimits::default().max_payload_bytes,
@@ -768,6 +790,7 @@ async fn extracted_tcp_datagram_receiver_progresses_while_writer_receipt_is_held
     let received_at = tokio::time::Instant::now();
     frames_tx
         .send(Ok(ClientTcpDatagramInbound {
+            feedback_slot: None,
             received_at,
             frame: crate::runtime::path::received::ReceivedPathFrame::Frame(
                 Frame::DatagramFeedback {
@@ -874,7 +897,9 @@ async fn tcp_logical_inbox_credit_is_shared_across_flows_and_survives_dequeue() 
     let mut state = ClientTcpDatagramState::new(4, 4);
     let (frames, mut receiver) = mpsc::channel(1);
     let (failure, _failed) = oneshot::channel();
-    state.attach(7, frames, failure, 4).unwrap();
+    state
+        .attach(7, frames.max_capacity(), frames, failure, 4)
+        .unwrap();
     for flow in [DatagramFlowId(9), DatagramFlowId(10)] {
         state.commit_open_flow(7, flow, TargetAddr::Ip("127.0.0.1:53".parse().unwrap()));
     }
@@ -931,7 +956,9 @@ async fn tcp_deferred_data_expires_before_route_without_deadline_renewal() {
     let mut state = ClientTcpDatagramState::new(4, 4);
     let (frames, mut receiver) = mpsc::channel(1);
     let (failure, _failed) = oneshot::channel();
-    state.attach(7, frames, failure, 4).unwrap();
+    state
+        .attach(7, frames.max_capacity(), frames, failure, 4)
+        .unwrap();
     state.commit_open_flow(
         7,
         DatagramFlowId(9),
@@ -968,7 +995,9 @@ async fn tcp_retired_or_full_attachment_drops_owned_envelope_and_releases_physic
     let mut state = ClientTcpDatagramState::new(4, 4);
     let (frames, mut receiver) = mpsc::channel(1);
     let (failure, _failed) = oneshot::channel();
-    state.attach(7, frames, failure, 4).unwrap();
+    state
+        .attach(7, frames.max_capacity(), frames, failure, 4)
+        .unwrap();
     state.commit_open_flow(
         7,
         DatagramFlowId(9),
@@ -1005,4 +1034,138 @@ async fn tcp_retired_or_full_attachment_drops_owned_envelope_and_releases_physic
         3,
         1000,
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn feedback_and_data_share_order_but_have_independent_tcp_inbox_credit() {
+    use crate::runtime::path::received::{InputInbox, ReceivedPathFrame};
+    for slots in [1, 2, 16] {
+        let channels = super::ClientTcpDatagramAttachment::channel(slots, slots);
+        let id = channels.attachment_id;
+        let mut state = ClientTcpDatagramState::new(4, 4);
+        let mut receiver = channels.frames_rx;
+        state
+            .attach(
+                id,
+                channels.data_slots,
+                channels.frames_tx,
+                channels.failure_tx,
+                4,
+            )
+            .unwrap();
+        let physical = InputInbox::new(1, 4);
+        let flow = DatagramFlowId(9);
+        state.commit_open_flow(id, flow, TargetAddr::Ip("127.0.0.1:53".parse().unwrap()));
+        let ack = || {
+            ReceivedPathFrame::Frame(Frame::DatagramFeedback {
+                flow_id: flow,
+                received: Vec::new(),
+            })
+        };
+        // The extra metadata item cannot consume one of the DATA slots.
+        for _ in 0..=slots {
+            state.route_inbound(ack()).unwrap();
+        }
+        for i in 0..slots {
+            state
+                .route_inbound(decoded_datagram_for_route(&physical, flow, i as u64, 1000))
+                .unwrap();
+        }
+        for _ in 0..slots {
+            assert!(matches!(
+                receiver.try_recv().unwrap().unwrap().frame,
+                ReceivedPathFrame::Frame(Frame::DatagramFeedback { .. })
+            ));
+        }
+        // When the DATA side is full there is still space for feedback. A
+        // dequeue alone does not release the retained DATA byte charge.
+        let mut held = Vec::new();
+        for i in 0..slots {
+            let item = receiver.try_recv().unwrap().unwrap();
+            assert!(
+                matches!(&item.frame, ReceivedPathFrame::Datagram(data) if data.datagram_id == DatagramId(i as u64))
+            );
+            held.push(item);
+        }
+        state
+            .route_inbound(decoded_datagram_for_route(&physical, flow, 17, 1000))
+            .unwrap();
+        state.route_inbound(ack()).unwrap();
+        assert!(matches!(
+            receiver.try_recv().unwrap().unwrap().frame,
+            ReceivedPathFrame::Frame(Frame::DatagramFeedback { .. })
+        ));
+        assert!(receiver.try_recv().is_err());
+        drop(held);
+        state
+            .route_inbound(decoded_datagram_for_route(&physical, flow, 18, 1000))
+            .unwrap();
+        state.route_inbound(ack()).unwrap();
+        assert!(
+            matches!(receiver.try_recv().unwrap().unwrap().frame, ReceivedPathFrame::Datagram(data) if data.datagram_id == DatagramId(18))
+        );
+        assert!(matches!(
+            receiver.try_recv().unwrap().unwrap().frame,
+            ReceivedPathFrame::Frame(Frame::DatagramFeedback { .. })
+        ));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn logical_response_credit_uses_udp_bytes_even_when_the_codec_can_hold_megabytes() {
+    use crate::runtime::path::received::{InputInbox, ReceivedPathFrame};
+    let limits = crate::mux::MuxLimits::default();
+    let data_slots = limits.udp_payload_queue_slots();
+    assert_eq!(data_slots, 256);
+    let channels =
+        super::ClientTcpDatagramAttachment::channel(data_slots, limits.datagram_frame_slots());
+    let id = channels.attachment_id;
+    let mut state = ClientTcpDatagramState::new(1, 1);
+    let mut rx = channels.frames_rx;
+    assert_eq!(
+        rx.max_capacity(),
+        data_slots + limits.datagram_frame_slots()
+    );
+    state
+        .attach(
+            id,
+            channels.data_slots,
+            channels.frames_tx,
+            channels.failure_tx,
+            limits.max_payload_bytes,
+        )
+        .unwrap();
+    let physical = InputInbox::new(1, limits.max_payload_bytes);
+    let flow = DatagramFlowId(1);
+    state.commit_open_flow(id, flow, TargetAddr::Ip("127.0.0.1:53".parse().unwrap()));
+    let route = |s: &mut ClientTcpDatagramState, i, bytes| {
+        let data = ReceivedPathFrame::decoded_at(
+            Frame::DatagramData {
+                flow_id: flow,
+                datagram_id: DatagramId(i),
+                ttl_ms: 1000,
+                payload: Bytes::from(vec![0; bytes]),
+            },
+            Some(tokio::time::Instant::now()),
+        );
+        s.route_inbound(physical.admit(data).unwrap()).unwrap();
+    };
+    route(&mut state, 0, limits.udp_payload_limit() + 1);
+    assert!(rx.try_recv().is_err());
+    let mut held = Vec::new();
+    for i in 1..=data_slots {
+        route(&mut state, i as u64, 1200);
+        held.push(rx.try_recv().unwrap().unwrap());
+    }
+    route(&mut state, 257, 1200);
+    assert!(
+        rx.try_recv().is_err(),
+        "retained DATA still owns the count after dequeue"
+    );
+    drop(held.pop());
+    route(&mut state, 258, limits.udp_payload_limit());
+    assert!(
+        matches!(rx.try_recv().unwrap().unwrap().frame,ReceivedPathFrame::Datagram(data) if data.datagram_id==DatagramId(258))
+    );
+    assert!(data_slots * limits.udp_payload_limit() <= limits.max_datagram_queue_bytes);
 }

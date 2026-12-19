@@ -199,13 +199,13 @@ fn spawn_udp_edge_lane_retirement<M>(mut lane: UdpEdgeLane<M>) {
 }
 
 pub(in crate::runtime) fn udp_edge_queue_slots(mux_limits: MuxLimits) -> usize {
-    mux_limits.udp_request_queue_slots()
+    mux_limits.udp_payload_queue_slots()
 }
 
 pub(in crate::runtime) fn udp_edge_completion_queue(mux_limits: MuxLimits) -> usize {
     // Received MPP payloads and terminal reports have their own lifetime and
     // envelope. Raising request capacity must not enlarge this retained inbox.
-    (mux_limits.max_datagram_queue_bytes / mux_limits.max_payload_bytes.max(1)).max(1)
+    mux_limits.datagram_frame_slots()
 }
 
 pub(in crate::runtime) fn udp_edge_lane_limit(mux_limits: MuxLimits) -> usize {

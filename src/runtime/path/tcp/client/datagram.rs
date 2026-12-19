@@ -39,11 +39,15 @@ impl ClientTcpDatagramWriteError {
 }
 
 pub(in crate::runtime) struct ClientTcpDatagramInbound {
+    // Metadata credit lasts only until mpsc dequeue. DATA instead travels
+    // with its existing InputCredit through logical delivery or disposal.
+    pub(super) feedback_slot: Option<tokio::sync::OwnedSemaphorePermit>,
     pub(in crate::runtime) frame: ReceivedPathFrame,
     pub(in crate::runtime) received_at: tokio::time::Instant,
 }
 
 pub(in crate::runtime::path::tcp) struct ClientTcpDatagramAttachmentChannels {
+    pub(in crate::runtime::path::tcp) data_slots: usize,
     pub(in crate::runtime::path::tcp) attachment_id: u64,
     pub(in crate::runtime::path::tcp) frames_tx:
         mpsc::Sender<Result<ClientTcpDatagramInbound, RuntimeError>>,
@@ -150,7 +154,10 @@ impl ClientTcpDatagramInboundOwner {
     ) -> std::task::Poll<Result<ClientTcpDatagramInbound, RuntimeError>> {
         // Preserve the existing biased receiver ordering: already queued input
         // is observed before terminal carrier failure.
-        if let std::task::Poll::Ready(frame) = self.frames.poll_recv(cx) {
+        if let std::task::Poll::Ready(mut frame) = self.frames.poll_recv(cx) {
+            if let Some(Ok(inbound)) = &mut frame {
+                inbound.feedback_slot.take();
+            }
             return std::task::Poll::Ready(
                 frame.unwrap_or(Err(RuntimeError::ReliablePathSessionClosed)),
             );
@@ -171,13 +178,19 @@ impl ClientTcpDatagramInboundOwner {
 
 impl ClientTcpDatagramAttachment {
     pub(in crate::runtime::path::tcp) fn channel(
-        frame_queue: usize,
+        data_slots: usize,
+        feedback_slots: usize,
     ) -> ClientTcpDatagramAttachmentChannels {
         let attachment_id = next_client_tcp_datagram_attachment_id();
-        let (frames_tx, frames_rx) = mpsc::channel(frame_queue.max(1));
+        // One FIFO preserves wire order. The sum reserves room for both
+        // classes without charging native UDP messages as stream records.
+        let data_slots = data_slots.clamp(1, tokio::sync::Semaphore::MAX_PERMITS / 2);
+        let feedback_slots = feedback_slots.clamp(1, data_slots);
+        let (frames_tx, frames_rx) = mpsc::channel(data_slots + feedback_slots);
         let (failure_tx, failure_rx) = oneshot::channel();
         ClientTcpDatagramAttachmentChannels {
             attachment_id,
+            data_slots,
             frames_tx,
             frames_rx,
             failure_tx,
@@ -350,6 +363,7 @@ struct ClientTcpDatagramAttachmentRoute {
     // The existing attachment queue, shared by all flow IDs on this attachment.
     // Physical reader custody remains one separate queue per actual carrier.
     inbox: InputInbox,
+    feedback: Arc<tokio::sync::Semaphore>,
     failure: Option<oneshot::Sender<()>>,
 }
 
@@ -390,6 +404,7 @@ impl ClientTcpDatagramState {
     pub(in crate::runtime::path::tcp) fn attach(
         &mut self,
         attachment_id: u64,
+        data_slots: usize,
         frames: mpsc::Sender<Result<ClientTcpDatagramInbound, RuntimeError>>,
         failure: oneshot::Sender<()>,
         max_payload: usize,
@@ -410,7 +425,12 @@ impl ClientTcpDatagramState {
         self.attachments.insert(
             attachment_id,
             ClientTcpDatagramAttachmentRoute {
-                inbox: InputInbox::new(frames.max_capacity(), max_payload),
+                // Match the native receive buffer at the server. An
+                // oversized peer DATA frame gets no logical slot or ACK.
+                inbox: InputInbox::new(data_slots, max_payload.min(u16::MAX as usize)),
+                feedback: Arc::new(tokio::sync::Semaphore::new(
+                    frames.max_capacity().saturating_sub(data_slots).max(1),
+                )),
                 frames,
                 failure: Some(failure),
             },
@@ -604,13 +624,29 @@ impl ClientTcpDatagramState {
                         // consuming this same attachment's Q after mpsc dequeue.
                         attachment.inbox.handoff_reserved(data, permit, |data| {
                             Ok(ClientTcpDatagramInbound {
+                                feedback_slot: None,
                                 frame: ReceivedPathFrame::Datagram(data),
                                 received_at,
                             })
                         });
                     }
                     frame => {
-                        permit.send(Ok(ClientTcpDatagramInbound { frame, received_at }));
+                        // Only revocable positive feedback consumes metadata
+                        // credit. A close has its own existing flow admission
+                        // and, if the mailbox is full, its own capacity wake.
+                        let feedback_slot = if terminal {
+                            None
+                        } else {
+                            let Ok(slot) = attachment.feedback.clone().try_acquire_owned() else {
+                                return Ok(());
+                            };
+                            Some(slot)
+                        };
+                        permit.send(Ok(ClientTcpDatagramInbound {
+                            frame,
+                            received_at,
+                            feedback_slot,
+                        }));
                     }
                 }
                 false
@@ -622,7 +658,11 @@ impl ClientTcpDatagramState {
                     ready: self.close_ready.insert(flow_id),
                     send: Box::pin(async move {
                         frames
-                            .send(Ok(ClientTcpDatagramInbound { frame, received_at }))
+                            .send(Ok(ClientTcpDatagramInbound {
+                                frame,
+                                received_at,
+                                feedback_slot: None,
+                            }))
                             .await
                             .is_ok()
                     }),

@@ -844,7 +844,7 @@ async fn attach_server_datagram_route(
 }
 
 fn server_datagram_request_queue_len(mux_limits: MuxLimits) -> usize {
-    mux_limits.udp_request_queue_slots()
+    mux_limits.udp_payload_queue_slots()
 }
 
 struct QueuedServerDatagramRequest {

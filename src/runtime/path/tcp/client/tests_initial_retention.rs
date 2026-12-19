@@ -203,13 +203,21 @@ async fn tcp_datagram_close_after_full_inbox_keeps_carrier_and_sibling_usable() 
         received: vec![],
     };
     peer.write_frame(&feedback).await.unwrap();
+    peer.write_frame(&Frame::DatagramData {
+        flow_id: DatagramFlowId(2),
+        datagram_id: crate::protocol::DatagramId(1),
+        ttl_ms: 10_000,
+        payload: bytes::Bytes::from_static(b"reply"),
+    })
+    .await
+    .unwrap();
     peer.write_frame(&Frame::DatagramClose {
         flow_id: DatagramFlowId(1),
     })
     .await
     .unwrap();
-    // Pong joins actual actor processing of both preceding wire frames. The
-    // consumer has not polled its one-slot inbox, so close meets real pressure.
+    // Pong witnesses the actor processing the entire prefix. The
+    // consumer has left both metadata and DATA slots occupied.
     tokio::time::timeout(PEER_GUARD, routed(&mut peer, 301))
         .await
         .unwrap();
@@ -219,6 +227,10 @@ async fn tcp_datagram_close_after_full_inbox_keeps_carrier_and_sibling_usable() 
             flow_id: DatagramFlowId(2),
             ..
         })
+    ));
+    assert!(matches!(
+        attachment.next_frame().await.unwrap().frame,
+        ReceivedPathFrame::Datagram(data) if data.payload.as_ref()==b"reply"
     ));
     let close = tokio::time::timeout(PEER_GUARD, attachment.next_frame())
         .await

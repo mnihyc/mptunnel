@@ -125,6 +125,7 @@ async fn tcp_datagram_actor_acquisition_expiry_has_no_endpoint_failure_authority
     let mut command = Box::pin(handle_disconnected_client_tcp_command(
         ReliablePathCommand::OpenDatagramAttachment {
             attachment_id: 91,
+            data_slots: 1,
             frames,
             failure,
             open_deadline: deadline,
@@ -175,6 +176,7 @@ async fn tcp_datagram_actor_preserves_native_io_timeout_and_socket_error_authori
         handle_disconnected_client_tcp_command(
             ReliablePathCommand::OpenDatagramAttachment {
                 attachment_id: 92,
+                data_slots: 1,
                 frames,
                 failure,
                 open_deadline: tokio::time::Instant::now() + Duration::from_secs(30),

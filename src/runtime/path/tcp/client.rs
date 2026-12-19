@@ -451,10 +451,10 @@ impl ClientTcpPathSessionHandle {
     pub(in crate::runtime) async fn open_datagram_attachment(
         &self,
         open_deadline: tokio::time::Instant,
-        frame_queue: usize,
+        data_slots: usize,
     ) -> Result<ClientTcpDatagramAttachment, RuntimeError> {
         self.complete_session_operation(
-            self.open_datagram_attachment_active(open_deadline, frame_queue),
+            self.open_datagram_attachment_active(open_deadline, data_slots),
         )
         .await
     }
@@ -462,7 +462,7 @@ impl ClientTcpPathSessionHandle {
     async fn open_datagram_attachment_active(
         &self,
         open_deadline: tokio::time::Instant,
-        frame_queue: usize,
+        data_slots: usize,
     ) -> Result<ClientTcpDatagramAttachment, RuntimeError> {
         let mut changes = self.runtime.carrier_groups.subscribe();
         loop {
@@ -470,13 +470,17 @@ impl ClientTcpPathSessionHandle {
                 .wait_for_ready_session_slot(&mut changes, open_deadline)
                 .await?;
             let commands = session.commands.clone();
-            let channels = ClientTcpDatagramAttachment::channel(frame_queue);
+            let channels = ClientTcpDatagramAttachment::channel(
+                data_slots,
+                self.runtime.mux_limits.datagram_frame_slots(),
+            );
             let attachment_id = channels.attachment_id;
             let (response_tx, response_rx) = oneshot::channel();
             let queued = tokio::select! {
                 biased;
                 result = commands.send_control(ReliablePathCommand::OpenDatagramAttachment {
                     attachment_id,
+                    data_slots: channels.data_slots,
                     frames: channels.frames_tx,
                     failure: channels.failure_tx,
                     open_deadline,

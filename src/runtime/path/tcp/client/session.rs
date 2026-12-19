@@ -1596,6 +1596,7 @@ async fn handle_disconnected_client_tcp_command(
         }
         ReliablePathCommand::OpenDatagramAttachment {
             attachment_id,
+            data_slots,
             frames,
             failure,
             open_deadline,
@@ -1627,6 +1628,7 @@ async fn handle_disconnected_client_tcp_command(
                     }
                     if let Err(err) = state.datagrams.attach(
                         attachment_id,
+                        data_slots,
                         frames,
                         failure,
                         runtime.codec_limits.max_payload_bytes,

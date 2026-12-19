@@ -1250,6 +1250,15 @@ Live-target and response-completion limits remain separate and unchanged.
 These are local queue bounds, not an aggregate process memory limit; many
 associations can each consume resources. Bursts beyond capacity still drop.
 
+Each client TCP datagram attachment has one ordered inbox. Its response
+payloads use the same UDP envelope as the server target socket, giving 256
+slots by default within the configured 16 MiB payload budget. An oversized
+reply receives no positive feedback. The payload retains its charge through
+delivery or disposal, including time after dequeue. Positive feedback has a
+separate metadata allowance of `max_datagram_queue_bytes / max_payload_bytes`
+rounded down with at least one slot (16 by default). These bounds apply
+per attachment. The local completion and live-target limits stay independent.
+
 Incoming TCP datagram close notifications survive a full attachment inbox.
 Their closing flows retain existing flow admission until notification handoff
 or cancellation; a stalled consumer can therefore delay new flow admission.

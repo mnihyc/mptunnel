@@ -2118,6 +2118,21 @@ MPP protocol validation, or native carrier failure handling. A successfully
 published local `DGRAM_CLOSE` retires only its exact attachment's route; late
 frames for that closed route are handled by bounded closed-flow history.
 
+For native UDP responses the TCP attachment MUST enforce the same
+payload envelope as the target receiver, at most the lesser of the MPP
+payload limit and 65,535 bytes. Derive the number of DATA slots by dividing
+the configured datagram byte budget by that envelope. Discard excess DATA
+without granting feedback. The independent physical decode queue still
+serves arbitrary valid MPP frames.
+
+On a TCP datagram attachment, reverse DATA and positive feedback use
+independent bounded admission to a single ordered inbox. The payload charge
+stays with DATA through logical delivery or disposal. Feedback consumes only
+a metadata slot until dequeue. Each class keeps its own count bound, so a
+feedback burst cannot claim the payload allowance or reorder a close. A
+full feedback class may discard positive feedback without acknowledging any
+new data. Terminal control retains its separate flow-scoped authority.
+
 An authenticated incoming `DGRAM_CLOSE` is terminal control, not droppable UDP
 payload. If the local attachment inbox is full, the TCP client MUST retain the
 close under that flow's existing admission limit until the inbox accepts it or

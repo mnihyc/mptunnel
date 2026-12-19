@@ -45,14 +45,12 @@ impl TcpDatagramClientSession {
             .tcp_paths
             .get(path_index)
             .ok_or(RuntimeError::NoSchedulableTcpPath)?;
-        let frame_queue = (context.mux_limits.max_datagram_queue_bytes
-            / context.mux_limits.max_payload_bytes.max(1))
-        .max(1);
+        let data_slots = context.mux_limits.udp_payload_queue_slots();
         let attachment = context
             .tcp_sessions
             .get(path_index)
             .ok_or(RuntimeError::NoSchedulableTcpPath)?
-            .open_datagram_attachment(open_deadline, frame_queue)
+            .open_datagram_attachment(open_deadline, data_slots)
             .await?;
         if !load_lease.bind_to_instance(attachment.path_instance_id()) {
             return Err(RuntimeError::ReliablePathRetired);

@@ -31,6 +31,14 @@ pub(crate) const QUIC_TIMER_GRANULARITY: Duration = TRANSPORT_TIMER_GRANULARITY;
 // Product datagram feedback is carrier-neutral; these budgets must not change
 // just because a QUIC protocol timer is retuned.
 pub(crate) const DATAGRAM_FEEDBACK_DELAY_BUDGET: Duration = Duration::from_millis(25);
+// Burst-coalescing bounds strictly inside `DATAGRAM_FEEDBACK_DELAY_BUDGET`
+// (RFC §9.2 / §15.3.2): first datagram after idle flushes immediately (0 ms),
+// subsequent burst packets coalesce up to 16 packets or 5 ms before flushing.
+pub(crate) const DATAGRAM_FEEDBACK_COALESCE_MAX_PACKETS: usize = 16;
+pub(crate) const DATAGRAM_FEEDBACK_COALESCE_DELAY: Duration = Duration::from_millis(5);
+const _: () = assert!(
+    DATAGRAM_FEEDBACK_COALESCE_DELAY.as_nanos() <= DATAGRAM_FEEDBACK_DELAY_BUDGET.as_nanos()
+);
 pub(crate) const DATAGRAM_RESPONSE_DEADLINE_MULTIPLIER: u32 = 3;
 pub(crate) const RELIABLE_INITIAL_RTT: Duration = Duration::from_millis(333);
 pub(crate) const QUIC_MAX_ACK_DELAY: Duration = Duration::from_millis(25);

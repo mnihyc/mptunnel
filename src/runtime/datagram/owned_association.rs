@@ -2,7 +2,7 @@
 //! Native operations live in routes, never in a packet's borrowing waiter.
 
 use super::*;
-use crate::protocol::OffsetRange;
+use crate::runtime::datagram::feedback::{FeedbackBatch, feedback_range_limit};
 use crate::runtime::datagram::owned_payload::{DatagramPayloadBudget, DatagramPayloadLease};
 use crate::runtime::datagram::owned_routes::{
     OwnedDatagramRoutes, OwnedRouteEvent, OwnedRouteSource, OwnedRouteToken, OwnedRouteWrite,
@@ -67,7 +67,7 @@ struct Delivery {
 #[derive(Default)]
 struct Controls {
     source: Option<OwnedRouteSource>,
-    ranges: BTreeMap<u64, u64>,
+    feedback: FeedbackBatch,
     close: bool,
     control_was_last: bool,
 }
@@ -726,43 +726,15 @@ impl OwnedDatagramAssociation {
         let Some(evidence) = source.evidence.as_ref() else {
             return Ok(());
         };
-        let limits = evidence.codec;
-        let limit = limits.max_ack_ranges.min(usize::from(u16::MAX)).min(
-            limits
-                .max_frame_bytes
-                .saturating_sub(crate::protocol::codec::FRAME_HEADER_LEN + 8 + 2)
-                / 16,
-        );
+        let limit = feedback_range_limit(evidence.codec);
         let control = self
             .controls
             .entry(Self::position(source.token.key()))
             .or_default();
         control.source = Some(source.clone());
-        let mut start = id.0;
-        let mut end = start
-            .checked_add(1)
-            .ok_or(RuntimeError::Protocol("datagram feedback range overflow"))?;
-        if let Some((&lower, &upper)) = control.ranges.range(..=start).next_back()
-            && upper >= start
-        {
-            start = lower;
-            end = end.max(upper);
-            control.ranges.remove(&lower);
-        }
-        while let Some((&lower, &upper)) = control.ranges.range(start..).next() {
-            if lower > end {
-                break;
-            }
-            end = end.max(upper);
-            control.ranges.remove(&lower);
-        }
-        control.ranges.insert(start, end);
-        while control.ranges.len() > limit {
-            control.ranges.pop_first();
-        }
-        Ok(())
+        control.feedback.record(id, limit, Instant::now())
     }
-    fn drive_control(&mut self) -> bool {
+    fn drive_control(&mut self, flush: &mut Option<Instant>) -> bool {
         use std::ops::Bound::{Excluded, Unbounded};
         let next = self
             .control_cursor
@@ -789,6 +761,13 @@ impl OwnedDatagramAssociation {
             self.controls.remove(&position);
             return false;
         }
+        // A blocked route owns its actual capacity wake. Never arm a
+        // past timer while the route is finishing an earlier write.
+        let now = Instant::now();
+        control.feedback.promote_due(now);
+        if let Some(at) = control.feedback.deadline() {
+            *flush = Some(flush.map_or(at, |old| old.min(at)));
+        }
         if !routes.can_write(&source.token) {
             return false;
         }
@@ -803,7 +782,7 @@ impl OwnedDatagramAssociation {
         }
         let frame = if control.close {
             control.close = false;
-            control.ranges.clear();
+            control.feedback = FeedbackBatch::default();
             Frame::DatagramClose {
                 flow_id: source.token.flow_id(),
             }
@@ -814,13 +793,10 @@ impl OwnedDatagramAssociation {
         {
             let (_, nonce) = self.selected_pong.take().unwrap();
             Frame::Pong { nonce }
-        } else if !control.ranges.is_empty() {
+        } else if control.feedback.ready() {
             Frame::DatagramFeedback {
                 flow_id: source.token.flow_id(),
-                received: std::mem::take(&mut control.ranges)
-                    .into_iter()
-                    .map(|(start, end)| OffsetRange { start, end })
-                    .collect(),
+                received: control.feedback.take(now),
             }
         } else {
             return false;
@@ -1455,11 +1431,12 @@ impl OwnedDatagramAssociation {
         if self.expire_response() || self.select_response() {
             return OwnerEvent::Progress;
         }
+        let mut feedback_flush = None;
         // Every metadata-only row visit spends a cooperative unit, including
         // a pending writer prefix. Cursor resumes at the next row after yield.
         for _ in 0..self.controls.len() {
             tokio::task::consume_budget().await;
-            if self.drive_control() {
+            if self.drive_control(&mut feedback_flush) {
                 return OwnerEvent::Progress;
             }
         }
@@ -1512,6 +1489,7 @@ impl OwnedDatagramAssociation {
             .chain(response)
             .chain(expiry)
             .chain(preparation)
+            .chain(feedback_flush)
             .min();
         let has_timer = deadline.is_some();
         let deadline = deadline.unwrap_or_else(Instant::now);
@@ -1539,7 +1517,7 @@ impl OwnedDatagramAssociation {
         self.clear_received();
         self.core.complete_product_lifetime();
         for control in self.controls.values_mut() {
-            control.ranges.clear();
+            control.feedback = FeedbackBatch::default();
             control.close = true;
         }
     }

@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 mod association;
 // Retained route and payload ownership used by the active Product actor.
 mod edge;
+pub(in crate::runtime) mod feedback;
 mod owned_evidence;
 mod owned_payload;
 mod owned_routes;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::protocol::OffsetRange;
 use crate::runtime::path::received::{InputInbox, PathFrameReceiver};
 use std::sync::atomic::Ordering;
 
@@ -168,7 +169,10 @@ async fn actor_duplicate_waiting_for_completion_is_not_acked_and_original_flow_d
         .receive(b.clone(), data(&inbox_b, b.token.flow_id(), 71, expiry))
         .unwrap();
     assert!(
-        owner.controls.values().all(|c| c.ranges.is_empty()),
+        owner
+            .controls
+            .values()
+            .all(|c| c.feedback.ranges().is_empty()),
         "pending custody is not positive admission"
     );
     owner.routes.as_mut().unwrap().retire(&a.token);
@@ -181,7 +185,8 @@ async fn actor_duplicate_waiting_for_completion_is_not_acked_and_original_flow_d
     assert_eq!(rx.recv().await.unwrap(), Bytes::from_static(b"response"));
     assert!(
         owner.controls[&OwnedDatagramAssociation::position(a.token.key())]
-            .ranges
+            .feedback
+            .ranges()
             .is_empty(),
         "retired A cannot write via replacement A"
     );
@@ -190,7 +195,8 @@ async fn actor_duplicate_waiting_for_completion_is_not_acked_and_original_flow_d
         .unwrap();
     assert_eq!(
         owner.controls[&OwnedDatagramAssociation::position(b.token.key())]
-            .ranges
+            .feedback
+            .ranges()
             .get(&71),
         Some(&72)
     );
@@ -231,7 +237,12 @@ async fn actor_original_decode_deadline_prevents_late_completion_and_feedback() 
     let permit = tx.reserve().await.unwrap();
     assert!(!owner.publish_delivery(permit, |payload| payload));
     assert!(rx.try_recv().is_err());
-    assert!(owner.controls.values().all(|c| c.ranges.is_empty()));
+    assert!(
+        owner
+            .controls
+            .values()
+            .all(|c| c.feedback.ranges().is_empty())
+    );
     assert!(owner.response_ids.is_empty());
 }
 
@@ -347,7 +358,12 @@ async fn actor_full_local_data_recipient_keeps_original_q_and_does_not_block_req
         "reverse request ACK progresses while local response is unadmitted"
     );
     assert!(owner.has_delivery());
-    assert!(owner.controls.values().all(|c| c.ranges.is_empty()));
+    assert!(
+        owner
+            .controls
+            .values()
+            .all(|c| c.feedback.ranges().is_empty())
+    );
 }
 
 #[tokio::test]
@@ -480,7 +496,12 @@ async fn actor_short_deferred_response_expires_behind_long_selected_and_releases
         owner.selected.as_ref().unwrap().1.data.datagram_id,
         DatagramId(91)
     );
-    assert!(owner.controls.values().all(|c| c.ranges.is_empty()));
+    assert!(
+        owner
+            .controls
+            .values()
+            .all(|c| c.feedback.ranges().is_empty())
+    );
     let Some(ReceivedPathFrame::Datagram(new)) = inbox.admit(replacement()) else {
         panic!("expired deferred DATA must promptly refund original credit")
     };
@@ -1092,4 +1113,104 @@ async fn standby_session_open_failure_is_terminal_without_an_active_request() {
     ));
     assert!(!owner.routes.as_ref().unwrap().is_current(&source.token));
     assert!(owner.active.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn actor_coalesces_burst_response_feedback_after_idle_immediate_first_packet() {
+    use crate::model::capacity::{
+        DATAGRAM_FEEDBACK_COALESCE_DELAY, DATAGRAM_FEEDBACK_COALESCE_MAX_PACKETS,
+    };
+
+    let mut owner = owner().await;
+    owner.active = None;
+    owner.core.clear_pending();
+    let (a, _input, _) = install(
+        &mut owner,
+        RelayPathKey {
+            underlay: UnderlayProtocol::Tcp,
+            index: 0,
+        },
+        None,
+    );
+    let pos = OwnedDatagramAssociation::position(a.token.key());
+
+    // First response after idle flushes immediately (0 ms delay).
+    owner.accept_feedback(&a, DatagramId(1)).unwrap();
+    assert!(owner.controls[&pos].feedback.ready());
+    assert!(owner.drive_control(&mut None));
+    assert!(owner.controls[&pos].feedback.ranges().is_empty());
+    // Settle the in-flight control write before the next emission.
+    owner.next_event().await;
+
+    // Burst responses within the coalescing window buffer until 16 packets or 5 ms.
+    tokio::time::advance(Duration::from_millis(1)).await;
+    for id in 2..=DATAGRAM_FEEDBACK_COALESCE_MAX_PACKETS as u64 {
+        owner.accept_feedback(&a, DatagramId(id)).unwrap();
+        assert!(
+            !owner.drive_control(&mut None),
+            "burst feedback packet {id} must coalesce before batch/timer threshold"
+        );
+    }
+    assert_eq!(
+        *owner.controls[&pos].feedback.ranges(),
+        BTreeMap::from([(2, DATAGRAM_FEEDBACK_COALESCE_MAX_PACKETS as u64 + 1)])
+    );
+    owner
+        .accept_feedback(
+            &a,
+            DatagramId(DATAGRAM_FEEDBACK_COALESCE_MAX_PACKETS as u64 + 1),
+        )
+        .unwrap();
+    assert!(
+        owner.drive_control(&mut None),
+        "reaching max batch count must emit one coalesced DATAGRAM_FEEDBACK frame"
+    );
+    assert!(owner.controls[&pos].feedback.ranges().is_empty());
+    owner.next_event().await;
+
+    // Trailing partial burst flushes cleanly once the 5 ms coalesce timer elapses.
+    tokio::time::advance(Duration::from_millis(1)).await;
+    owner.accept_feedback(&a, DatagramId(50)).unwrap();
+    assert!(!owner.drive_control(&mut None));
+    tokio::time::advance(DATAGRAM_FEEDBACK_COALESCE_DELAY).await;
+    assert!(
+        owner.drive_control(&mut None),
+        "coalesce timer expiry must flush trailing DATAGRAM_FEEDBACK"
+    );
+    assert!(owner.controls[&pos].feedback.ranges().is_empty());
+    owner.next_event().await;
+
+    // If the coalesce timer expires while a route write is still in flight
+    // (`!routes.can_write`), `next_event()` must promote `feedback_flush_now`
+    // and clear `feedback_flush_at` instead of busy-spinning on a past deadline.
+    tokio::time::advance(DATAGRAM_FEEDBACK_COALESCE_DELAY + Duration::from_millis(1)).await;
+    owner.accept_feedback(&a, DatagramId(60)).unwrap();
+    assert!(
+        owner.drive_control(&mut None),
+        "idle write starts an in-flight control write"
+    );
+    assert!(!owner.routes.as_ref().unwrap().can_write(&a.token));
+    // Admit a second response while the first write is still in flight; its
+    // 5 ms coalesce timer expires before the write finishes.
+    tokio::time::advance(Duration::from_millis(1)).await;
+    owner.accept_feedback(&a, DatagramId(61)).unwrap();
+    assert!(owner.controls[&pos].feedback.deadline().is_some());
+    tokio::time::advance(DATAGRAM_FEEDBACK_COALESCE_DELAY + Duration::from_millis(1)).await;
+    // `next_event()` must promote the expired timer cleanly and consume the
+    // route's WriteFinished event rather than returning a past-timer busy-spin.
+    let event = owner.next_event().await;
+    assert!(matches!(event, OwnerEvent::Progress));
+    assert!(
+        owner.controls[&pos].feedback.deadline().is_none(),
+        "expired coalesce timer must be cleared even while route is busy"
+    );
+    assert!(
+        owner.controls[&pos].feedback.ready(),
+        "expired coalesce timer must promote pending ranges for immediate flush"
+    );
+    assert!(
+        owner.drive_control(&mut None),
+        "promoted feedback must flush immediately once route becomes writable"
+    );
+    assert!(owner.controls[&pos].feedback.ranges().is_empty());
 }

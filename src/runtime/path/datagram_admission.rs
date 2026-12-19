@@ -7,14 +7,18 @@ use super::{
     AcceptedServerDatagramFlow, ServerDatagramPendingAdmission, ServerDatagramRequest,
     ServerDatagramSendOutcome,
 };
-use crate::protocol::codec::{CodecLimits, FRAME_HEADER_LEN};
+#[cfg(test)]
+use crate::model::capacity::{
+    DATAGRAM_FEEDBACK_COALESCE_DELAY, DATAGRAM_FEEDBACK_COALESCE_MAX_PACKETS,
+};
+use crate::protocol::codec::CodecLimits;
 use crate::protocol::{DatagramFlowId, DatagramId, OffsetRange};
+use crate::runtime::datagram::feedback::{FeedbackBatch, feedback_range_limit};
 use crate::runtime::error::RuntimeError;
 use futures::{Stream, stream::FuturesUnordered};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
-    mem::size_of,
     ops::Bound,
     pin::Pin,
     sync::{Arc, Mutex},
@@ -28,51 +32,10 @@ pub(super) struct ServerDatagramAdmissionCompletion {
     pub(super) result: Result<ServerDatagramSendOutcome, RuntimeError>,
 }
 
-// DATAGRAM_FEEDBACK encodes u64 flow, u16 count, then two u64 values per range.
-// Match all encoder limits, including narrow custom frames and the wire count.
-fn feedback_range_limit(limits: CodecLimits) -> usize {
-    let fixed = FRAME_HEADER_LEN + size_of::<u64>() + size_of::<u16>();
-    let range_bytes = 2 * size_of::<u64>();
-    limits
-        .max_ack_ranges
-        .min(usize::from(u16::MAX))
-        .min(limits.max_frame_bytes.saturating_sub(fixed) / range_bytes)
-}
-
 #[derive(Default)]
 struct Feedback {
-    ranges: BTreeMap<u64, u64>,
+    batch: FeedbackBatch,
     terminal: Option<Result<ServerDatagramSendOutcome, RuntimeError>>,
-}
-
-impl Feedback {
-    fn accept(&mut self, id: DatagramId, limit: usize) -> Result<(), RuntimeError> {
-        let mut start = id.0;
-        let mut end = start
-            .checked_add(1)
-            .ok_or(RuntimeError::Protocol("datagram feedback range overflow"))?;
-        if let Some((&lower, &upper)) = self.ranges.range(..=start).next_back()
-            && upper >= start
-        {
-            start = lower;
-            end = end.max(upper);
-            self.ranges.remove(&lower);
-        }
-        while let Some((&lower, &upper)) = self.ranges.range(start..).next() {
-            if lower > end {
-                break;
-            }
-            end = end.max(upper);
-            self.ranges.remove(&lower);
-        }
-        self.ranges.insert(start, end);
-        // Forget only positive evidence. Never cover a missing ID to reduce
-        // range count. This is bounded feedback loss, not target data loss.
-        while self.ranges.len() > limit {
-            self.ranges.pop_first();
-        }
-        Ok(())
-    }
 }
 
 #[derive(Default)]
@@ -80,6 +43,9 @@ struct DriverState {
     pending: PendingAdmissions,
     feedback: BTreeMap<DatagramFlowId, Feedback>,
     ready: BTreeSet<DatagramFlowId>,
+    // At most one entry per delayed batch. Idle, ready and terminal
+    // flows incur no work when an unrelated flow advances.
+    deadlines: BTreeSet<(tokio::time::Instant, DatagramFlowId)>,
     last_feedback: Option<DatagramFlowId>,
     closed: bool,
     failed: bool,
@@ -87,46 +53,107 @@ struct DriverState {
 }
 
 impl DriverState {
+    #[cfg(test)]
     fn apply(&mut self, completion: RawAdmissionCompletion) -> Option<FuturesUnordered<Pending>> {
+        self.apply_at(completion, tokio::time::Instant::now()).0
+    }
+
+    fn apply_at(
+        &mut self,
+        completion: RawAdmissionCompletion,
+        now: tokio::time::Instant,
+    ) -> (Option<FuturesUnordered<Pending>>, bool) {
         let RawAdmissionCompletion {
             flow_id,
             datagram_id,
             result,
         } = completion;
-        let feedback = self.feedback.get_mut(&flow_id)?;
+        let Some(feedback) = self.feedback.get_mut(&flow_id) else {
+            return (None, false);
+        };
         if feedback.terminal.is_some() {
-            return None;
+            return (None, false);
         }
-        let mut retired = None;
-        match result {
-            Ok(ServerDatagramSendOutcome::Accepted) => {
-                if let Err(error) = feedback.accept(datagram_id, self.max_ranges) {
-                    feedback.terminal = Some(Err(error));
-                    feedback.ranges.clear();
-                    retired = self.pending.flows.remove(&flow_id);
-                }
-                self.ready.insert(flow_id);
+        let before = feedback.batch.deadline();
+        let terminal = match result {
+            Ok(ServerDatagramSendOutcome::Accepted) => feedback
+                .batch
+                .record(datagram_id, self.max_ranges, now)
+                .err()
+                .map(Err),
+            Ok(ServerDatagramSendOutcome::Retired | ServerDatagramSendOutcome::Full) => {
+                return (None, false);
             }
-            Ok(ServerDatagramSendOutcome::Retired | ServerDatagramSendOutcome::Full) => {}
-            terminal => {
-                // First exact terminal completion supersedes all pending ACKs
-                // and cancels sibling receipts. Keep flow membership charged
-                // until the carrier consumes the terminal event.
-                feedback.ranges.clear();
-                feedback.terminal = Some(terminal);
-                retired = self.pending.flows.remove(&flow_id);
-                self.ready.insert(flow_id);
+            other => Some(other),
+        };
+        let retired = if let Some(result) = terminal {
+            // Terminal ownership supersedes all unflushed positives.
+            feedback.batch = FeedbackBatch::default();
+            feedback.terminal = Some(result);
+            self.pending.flows.remove(&flow_id)
+        } else {
+            None
+        };
+        let after = feedback.batch.deadline();
+        if before != after {
+            if let Some(at) = before {
+                self.deadlines.remove(&(at, flow_id));
+            }
+            if let Some(at) = after {
+                self.deadlines.insert((at, flow_id));
             }
         }
-        retired
+        let ready = feedback.terminal.is_some() || feedback.batch.ready();
+        if ready {
+            self.ready.insert(flow_id);
+        }
+        (retired, ready)
+    }
+
+    fn remove_feedback(&mut self, flow_id: DatagramFlowId) -> Option<Feedback> {
+        self.ready.remove(&flow_id);
+        let feedback = self.feedback.remove(&flow_id)?;
+        if let Some(at) = feedback.batch.deadline() {
+            self.deadlines.remove(&(at, flow_id));
+        }
+        Some(feedback)
+    }
+
+    // One promotion per opportunity. A second due entry remains the
+    // earliest wake, and cannot be hidden behind a slow consumer.
+    fn promote_due_feedback(&mut self, now: tokio::time::Instant) -> bool {
+        let Some(&(at, id)) = self.deadlines.first() else {
+            return false;
+        };
+        if at > now {
+            return false;
+        }
+        self.deadlines.pop_first();
+        let batch = &mut self.feedback.get_mut(&id).expect("live batch").batch;
+        debug_assert_eq!(batch.deadline(), Some(at));
+        batch.promote_due(now);
+        debug_assert!(batch.ready());
+        self.ready.insert(id)
+    }
+
+    fn next_flush_deadline(&self) -> Option<tokio::time::Instant> {
+        self.deadlines.first().map(|&(at, _)| at)
     }
 
     fn take_ready(&mut self) -> Result<Option<ServerDatagramAdmissionCompletion>, RuntimeError> {
+        self.take_ready_at(tokio::time::Instant::now())
+    }
+
+    fn take_ready_at(
+        &mut self,
+        now: tokio::time::Instant,
+    ) -> Result<Option<ServerDatagramAdmissionCompletion>, RuntimeError> {
         if self.failed {
             return Err(RuntimeError::Protocol(
                 "server datagram completion driver stopped",
             ));
         }
+        self.promote_due_feedback(now);
         let after = self.last_feedback.map_or(Bound::Unbounded, Bound::Excluded);
         let flow_id = self
             .ready
@@ -143,14 +170,13 @@ impl DriverState {
             .feedback
             .get_mut(&flow_id)
             .expect("ready feedback owner");
-        let received = std::mem::take(&mut feedback.ranges)
-            .into_iter()
-            .map(|(start, end)| OffsetRange { start, end })
-            .collect();
-        let result = feedback
-            .terminal
-            .take()
-            .unwrap_or(Ok(ServerDatagramSendOutcome::Accepted));
+        let (received, result) = match feedback.terminal.take() {
+            Some(result) => (Vec::new(), result),
+            None => (
+                feedback.batch.take(now),
+                Ok(ServerDatagramSendOutcome::Accepted),
+            ),
+        };
         // The main carrier applies this event synchronously before receiving
         // another membership change, then retains its one immutable wire frame.
         Ok(Some(ServerDatagramAdmissionCompletion {
@@ -163,6 +189,7 @@ impl DriverState {
     fn clear(&mut self) -> (PendingAdmissions, BTreeMap<DatagramFlowId, Feedback>) {
         self.closed = true;
         self.ready.clear();
+        self.deadlines.clear();
         (
             std::mem::take(&mut self.pending),
             std::mem::take(&mut self.feedback),
@@ -238,6 +265,17 @@ impl ServerDatagramAdmissions {
                 // One completion is one transition. Constrained runtime polls
                 // yield before another transition; no independent item cap.
                 tokio::task::coop::consume_budget().await;
+                let (flush_deadline, promoted_now) = {
+                    let mut state = state.lock().expect("datagram completion state");
+                    if state.closed {
+                        break;
+                    }
+                    let promoted = state.promote_due_feedback(tokio::time::Instant::now());
+                    (state.next_flush_deadline(), promoted)
+                };
+                if promoted_now {
+                    ready.notify_one();
+                }
                 let completion = std::future::poll_fn(|cx| {
                     let mut state = state.lock().expect("datagram completion state");
                     if state.closed {
@@ -247,19 +285,25 @@ impl ServerDatagramAdmissions {
                         Poll::Ready(completion) => {
                             // Membership removal and publication linearize under
                             // this same short boundary; no result escapes first.
-                            let retired = state.apply(completion);
-                            Poll::Ready(Some(retired))
+                            let (retired, became_ready) =
+                                state.apply_at(completion, tokio::time::Instant::now());
+                            Poll::Ready(Some((retired, became_ready)))
                         }
                         Poll::Pending => Poll::Pending,
                     }
                 });
+                let has_flush_timer = flush_deadline.is_some();
+                let sleep_deadline = flush_deadline.unwrap_or_else(tokio::time::Instant::now);
                 tokio::select! {
                     progressed = completion => {
-                        let Some(retired) = progressed else { break; };
+                        let Some((retired, became_ready)) = progressed else { break; };
                         drop(retired);
-                        // Never invoke notification callbacks under state lock.
-                        ready.notify_one();
+                        if became_ready {
+                            // Never invoke notification callbacks under state lock.
+                            ready.notify_one();
+                        }
                     }
+                    _ = tokio::time::sleep_until(sleep_deadline), if has_flush_timer => {}
                     _ = changed.notified() => {}
                 }
             }
@@ -311,8 +355,7 @@ impl ServerDatagramAdmissions {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let feedback = state.feedback.remove(&flow_id);
-            state.ready.remove(&flow_id);
+            let feedback = state.remove_feedback(flow_id);
             (state.pending.flows.remove(&flow_id), feedback)
         };
         // Close caller receipt custody before returning to membership release;
@@ -740,102 +783,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn feedback_union_forgets_only_oldest_positive_ranges_and_rejects_max_id() {
-        let mut feedback = Feedback::default();
-        for id in [0, 4, 8] {
-            feedback.accept(DatagramId(id), 2).unwrap();
-        }
-        assert_eq!(feedback.ranges, BTreeMap::from([(4, 5), (8, 9)]));
-        feedback.accept(DatagramId(5), 2).unwrap();
-        feedback.accept(DatagramId(7), 2).unwrap();
-        assert_eq!(
-            feedback.ranges,
-            BTreeMap::from([(4, 6), (7, 9)]),
-            "missing 6 is never ACKed"
-        );
-        feedback.accept(DatagramId(6), 2).unwrap();
-        feedback.accept(DatagramId(8), 2).unwrap();
-        assert_eq!(feedback.ranges, BTreeMap::from([(4, 9)]));
-        let before = feedback.ranges.clone();
-        assert!(feedback.accept(DatagramId(u64::MAX), 2).is_err());
-        assert_eq!(
-            feedback.ranges, before,
-            "overflow cannot synthesize a range"
-        );
-        feedback.accept(DatagramId(u64::MAX - 1), 2).unwrap();
-        assert_eq!(feedback.ranges.get(&(u64::MAX - 1)), Some(&u64::MAX));
-    }
-
-    #[test]
-    fn feedback_range_bound_matches_all_actual_encoder_limits() {
-        use crate::protocol::{Frame, codec::encode_frame};
-        let fixed = FRAME_HEADER_LEN + 8 + 2;
-        let limits = CodecLimits {
-            max_ack_ranges: 9,
-            max_frame_bytes: fixed + 2 * 16,
-            ..CodecLimits::default()
-        };
-        assert_eq!(feedback_range_limit(limits), 2);
-        let mut feedback = Feedback::default();
-        for id in [0, 2, 4] {
-            feedback
-                .accept(DatagramId(id), feedback_range_limit(limits))
-                .unwrap();
-        }
-        let received = feedback
-            .ranges
-            .into_iter()
-            .map(|(start, end)| OffsetRange { start, end })
-            .collect();
-        let encoded = encode_frame(
-            &Frame::DatagramFeedback {
-                flow_id: DatagramFlowId(1),
-                received,
-            },
-            limits,
-        )
-        .unwrap();
-        assert_eq!(encoded.len(), limits.max_frame_bytes);
-        assert!(
-            encode_frame(
-                &Frame::DatagramFeedback {
-                    flow_id: DatagramFlowId(1),
-                    received: vec![
-                        OffsetRange { start: 0, end: 1 },
-                        OffsetRange { start: 2, end: 3 },
-                        OffsetRange { start: 4, end: 5 },
-                    ]
-                },
-                limits
-            )
-            .is_err(),
-            "one additional sparse range exceeds the actual wire frame"
-        );
-        assert_eq!(
-            feedback_range_limit(CodecLimits {
-                max_ack_ranges: 1,
-                ..limits
-            }),
-            1
-        );
-        assert_eq!(
-            feedback_range_limit(CodecLimits {
-                max_ack_ranges: usize::MAX,
-                max_frame_bytes: usize::MAX,
-                ..limits
-            }),
-            usize::from(u16::MAX)
-        );
-        assert_eq!(
-            feedback_range_limit(CodecLimits {
-                max_frame_bytes: fixed + 15,
-                ..limits
-            }),
-            0
-        );
-    }
-
-    #[test]
     fn feedback_snapshot_successor_fairness_and_close_are_bounded() {
         let mut state = DriverState {
             max_ranges: 2,
@@ -860,7 +807,7 @@ pub(super) mod tests {
             state.apply(accepted(1, id));
         }
         assert_eq!(
-            state.feedback[&DatagramFlowId(1)].ranges,
+            *state.feedback[&DatagramFlowId(1)].batch.ranges(),
             BTreeMap::from([(6, 7), (8, 9)])
         );
         assert_eq!(
@@ -879,7 +826,7 @@ pub(super) mod tests {
             result: Ok(ServerDatagramSendOutcome::Closed),
         });
         state.apply(accepted(1, 10));
-        assert!(state.feedback[&DatagramFlowId(1)].ranges.is_empty());
+        assert!(state.feedback[&DatagramFlowId(1)].batch.ranges().is_empty());
         assert_eq!(
             state.feedback.len(),
             2,
@@ -1125,5 +1072,132 @@ pub(super) mod tests {
         })
         .await
         .expect("cross-flow completion and synchronous retirement watchdog");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn burst_feedback_coalesces_after_idle_immediate_and_flushes_on_batch_delay_or_close() {
+        let mut state = DriverState {
+            max_ranges: 64,
+            ..DriverState::default()
+        };
+        let flow = DatagramFlowId(77);
+        state.feedback.entry(flow).or_default();
+        let t0 = tokio::time::Instant::now();
+
+        // First datagram after idle is ready immediately (0 ms delay).
+        let (_, ready) = state.apply_at(accepted(77, 0), t0);
+        assert!(ready, "first packet after idle must flush immediately");
+        let first = state.take_ready_at(t0).unwrap().unwrap();
+        assert_eq!(first.received, vec![OffsetRange { start: 0, end: 1 }]);
+
+        // Subsequent burst packets within the coalesce window accumulate up to 16.
+        let t1 = t0 + std::time::Duration::from_millis(1);
+        for id in 1..DATAGRAM_FEEDBACK_COALESCE_MAX_PACKETS as u64 {
+            let (_, ready) = state.apply_at(accepted(77, id), t1);
+            assert!(
+                !ready,
+                "burst packet {id} below threshold stays buffered within coalesce window"
+            );
+            assert!(state.take_ready_at(t1).unwrap().is_none());
+        }
+        assert_eq!(
+            state.next_flush_deadline(),
+            Some(t1 + DATAGRAM_FEEDBACK_COALESCE_DELAY)
+        );
+        // The 16th burst packet flushes the entire merged range immediately.
+        let (_, ready) = state.apply_at(
+            accepted(77, DATAGRAM_FEEDBACK_COALESCE_MAX_PACKETS as u64),
+            t1,
+        );
+        assert!(ready, "reaching max batch count must flush immediately");
+        let batch = state.take_ready_at(t1).unwrap().unwrap();
+        assert_eq!(
+            batch.received,
+            vec![OffsetRange {
+                start: 1,
+                end: DATAGRAM_FEEDBACK_COALESCE_MAX_PACKETS as u64 + 1,
+            }]
+        );
+
+        // Partial tail burst flushes cleanly once DATAGRAM_FEEDBACK_COALESCE_DELAY elapses.
+        let t2 = t1 + std::time::Duration::from_millis(1);
+        let (_, ready) = state.apply_at(accepted(77, 100), t2);
+        assert!(!ready);
+        assert!(state.take_ready_at(t2).unwrap().is_none());
+        let tail = state
+            .take_ready_at(t2 + DATAGRAM_FEEDBACK_COALESCE_DELAY)
+            .unwrap()
+            .expect("coalesce delay must flush trailing burst");
+        assert_eq!(
+            tail.received,
+            vec![OffsetRange {
+                start: 100,
+                end: 101
+            }]
+        );
+
+        // Terminal close preempts a buffered burst immediately without waiting.
+        let t3 = t2 + DATAGRAM_FEEDBACK_COALESCE_DELAY + std::time::Duration::from_millis(1);
+        let (_, ready) = state.apply_at(accepted(77, 101), t3);
+        assert!(!ready);
+        let (_, ready) = state.apply_at(
+            RawAdmissionCompletion {
+                flow_id: flow,
+                datagram_id: DatagramId(102),
+                result: Ok(ServerDatagramSendOutcome::Closed),
+            },
+            t3,
+        );
+        assert!(ready, "terminal event must bypass coalescing immediately");
+        let close = state.take_ready_at(t3).unwrap().unwrap();
+        assert_eq!(close.result.unwrap(), ServerDatagramSendOutcome::Closed);
+        assert!(close.received.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_delayed_flows_own_deadlines_and_reuse_never_inherits_a_timer() {
+        let mut s = DriverState {
+            max_ranges: 64,
+            ..Default::default()
+        };
+        let now = tokio::time::Instant::now();
+        for id in 0..4096 {
+            s.feedback.entry(DatagramFlowId(id)).or_default();
+        }
+        for id in [1, 2, 3] {
+            s.apply_at(accepted(id, 0), now);
+            assert_eq!(
+                s.take_ready_at(now).unwrap().unwrap().flow_id,
+                DatagramFlowId(id)
+            );
+            s.apply_at(accepted(id, 1), now);
+            s.apply_at(accepted(id, 2), now);
+        }
+        assert_eq!(s.deadlines.len(), 3);
+        s.remove_feedback(DatagramFlowId(2));
+        s.feedback.entry(DatagramFlowId(2)).or_default();
+        assert_eq!(s.deadlines.len(), 2);
+        let due = now + DATAGRAM_FEEDBACK_COALESCE_DELAY;
+        assert_eq!(s.next_flush_deadline(), Some(due));
+        assert!(s.promote_due_feedback(due));
+        assert_eq!(s.deadlines.len(), 1);
+        assert_eq!(s.next_flush_deadline(), Some(due));
+        let mut got = Vec::new();
+        while let Some(r) = s.take_ready_at(due).unwrap() {
+            assert_eq!(r.received, vec![OffsetRange { start: 1, end: 3 }]);
+            got.push(r.flow_id.0);
+        }
+        got.sort_unstable();
+        assert_eq!(got, vec![1, 3]);
+        assert!(s.next_flush_deadline().is_none());
+        s.apply_at(accepted(2, 0), due);
+        assert_eq!(
+            s.take_ready_at(due).unwrap().unwrap().received,
+            vec![OffsetRange { start: 0, end: 1 }]
+        );
+        s.apply_at(accepted(2, 1), due);
+        assert_eq!(s.deadlines.len(), 1);
+        drop(s.clear());
+        assert!(s.deadlines.is_empty());
     }
 }

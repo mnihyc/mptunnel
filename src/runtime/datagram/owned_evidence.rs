@@ -125,8 +125,19 @@ impl RouteEvidence {
         flow: DatagramFlowId,
         ranges: &[OffsetRange],
     ) {
+        self.feedback_at(context, index, instance, flow, ranges, Instant::now());
+    }
+
+    fn feedback_at(
+        &self,
+        context: &ClientPathContext,
+        index: usize,
+        instance: CarrierPathInstanceId,
+        flow: DatagramFlowId,
+        ranges: &[OffsetRange],
+        now: Instant,
+    ) {
         let mut state = self.state.lock().expect("route evidence");
-        let now = Instant::now();
         match &self.kind {
             Kind::Quic { .. } => {
                 let Evidence { sent, rtt, .. } = &mut *state;
@@ -143,25 +154,35 @@ impl RouteEvidence {
                     sent, rtt, rttvar, ..
                 } = &mut *state;
                 sent.expire(now);
+                // Sample only the latest sent datagram in a coalesced feedback
+                // range, as in QUIC. The measured interval can still include
+                // wait time until the receiver publishes the batch.
+                let mut latest_sent_at: Option<Instant> = None;
                 sent.drain_in_ranges(flow, ranges, |_, item| {
-                    if item.sample_rtt {
-                        let sample = now
-                            .duration_since(item.sent_at)
-                            .max(TRANSPORT_TIMER_GRANULARITY);
-                        let sample_var = rtt
-                            .map(|old| old.abs_diff(sample))
-                            .unwrap_or_else(|| sample.div_f64(2.0));
-                        *rttvar = Some(
-                            rttvar
-                                .map(|old| old.mul_f64(0.75) + sample_var.mul_f64(0.25))
-                                .unwrap_or(sample_var),
-                        );
-                        *rtt = Some(
-                            rtt.map(|old| old.mul_f64(0.875) + sample.mul_f64(0.125))
-                                .unwrap_or(sample),
+                    if item.sample_rtt && item.sent_at <= now {
+                        latest_sent_at = Some(
+                            latest_sent_at
+                                .map_or(item.sent_at, |current| current.max(item.sent_at)),
                         );
                     }
                 });
+                if let Some(sent_at) = latest_sent_at {
+                    let sample = now
+                        .saturating_duration_since(sent_at)
+                        .max(TRANSPORT_TIMER_GRANULARITY);
+                    let sample_var = rtt
+                        .map(|old| old.abs_diff(sample))
+                        .unwrap_or_else(|| sample.div_f64(2.0));
+                    *rttvar = Some(
+                        rttvar
+                            .map(|old| old.mul_f64(0.75) + sample_var.mul_f64(0.25))
+                            .unwrap_or(sample_var),
+                    );
+                    *rtt = Some(
+                        rtt.map(|old| old.mul_f64(0.875) + sample.mul_f64(0.125))
+                            .unwrap_or(sample),
+                    );
+                }
             }
         }
     }
@@ -332,6 +353,76 @@ mod exact_timing_tests {
             timing.response_timeout(&context, 1),
             Duration::from_millis(1),
             "original caller remaining lifetime still clips the opportunity"
+        );
+    }
+
+    #[test]
+    fn tcp_feedback_samples_only_latest_sent_item_and_ignores_future_timestamps() {
+        let security = crate::config::ClientSecurityConfig::for_test(
+            crate::config::SharedSecret::new(b"0123456789abcdef0123456789abcdef".to_vec()).unwrap(),
+        );
+        let context = ClientPathContext::new(
+            vec!["tcp://127.0.0.1:16272".parse().unwrap()],
+            security,
+            crate::performance::ResourceLimits::default(),
+        )
+        .unwrap();
+        let snapshot = PathSnapshot::new(
+            PathId(0),
+            crate::protocol::UnderlayProtocol::Tcp,
+            30.0,
+            100_000_000.0,
+        );
+        let evidence = RouteEvidence::tcp(CodecLimits::default(), snapshot, MuxLimits::default());
+        let flow = DatagramFlowId(42);
+        let now = Instant::now();
+        let t0 = now - Duration::from_millis(40);
+        let t1 = now - Duration::from_millis(25);
+        let t2 = now - Duration::from_millis(15);
+        let future = now + Duration::from_millis(50);
+
+        {
+            let mut state = evidence.state.lock().unwrap();
+            for (id, sent_at, sample_rtt) in [
+                (DatagramId(1), t0, true),
+                (DatagramId(2), t1, true),
+                (DatagramId(3), t2, true),
+                // A non-sampling latest item must not shadow earlier sampleable items.
+                (DatagramId(4), now - Duration::from_millis(5), false),
+                // A future-timestamped item (`sent_at > now`) must be ignored.
+                (DatagramId(5), future, true),
+            ] {
+                state.sent.insert(
+                    (flow, id),
+                    SentDatagram {
+                        sent_at,
+                        bytes: 1200,
+                        ttl: Duration::from_secs(5),
+                        sample_rtt,
+                    },
+                );
+            }
+        }
+
+        evidence.feedback_at(
+            &context,
+            0,
+            CarrierPathInstanceId::from_raw(1),
+            flow,
+            &[OffsetRange { start: 1, end: 6 }],
+            now,
+        );
+
+        let state = evidence.state.lock().unwrap();
+        assert_eq!(
+            state.rtt,
+            Some(Duration::from_millis(15)),
+            "coalesced TCP feedback must sample only the latest eligible item (15 ms), never inflating from earlier burst items or future timestamps"
+        );
+        assert_eq!(
+            state.rttvar,
+            Some(Duration::from_micros(7_500)),
+            "initial rttvar must be half the single latest RTT sample"
         );
     }
 }

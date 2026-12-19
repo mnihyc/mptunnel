@@ -2183,7 +2183,19 @@ discards without positive feedback, not carrier failures.
 `DGRAM_FEEDBACK` reports directional MPP admission, not target execution or
 end-to-end delivery. Request feedback stops request replay because target
 processing may have begun. Response feedback permits cached response state to
-retire.
+retire. A positive receipt on an idle flow becomes due immediately.
+Here idle means no feedback snapshot in the previous 5 ms. An active flow
+batches up to 16 receipts or the encoder's range limit. The first pending
+receipt sets a 5 ms deadline, and further arrivals cannot defer that deadline.
+Metadata is bounded per exact attachment and flow. A due batch waits on
+real writer capacity if blocked. Terminal closure or retirement supersedes
+unpublished positives and removes their deadline. No pending state transfers
+to a later use of the same ID. The 5 ms batching allowance is inside the
+25 ms Product feedback-delay budget in Section 15.3.2. It does not bound
+network, queue or scheduling delay. For a coalesced `DGRAM_FEEDBACK`, retire
+all covered observations and sample the latest eligible local send time.
+This avoids counting a separate RTT for each earlier packet. The sample
+still includes the time spent waiting for feedback.
 
 Before feedback, an alternative-carrier attempt preserves the same identity.
 An authenticated `OPEN_DGRAM_FLOW` admits a response attachment. A duplicate

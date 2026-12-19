@@ -533,7 +533,7 @@ fn reliable_path_product_bdp_bytes(path: PathSnapshot) -> f64 {
     (rate_bps / 8.0) * (path.peer_timing().srtt_ms().max(1.0) / 1000.0)
 }
 
-fn min_reliable_service_quantum_bytes(mux_limits: MuxLimits) -> usize {
+pub(crate) fn min_reliable_service_quantum_bytes(mux_limits: MuxLimits) -> usize {
     let cap = reliable_relay_buffer_len(mux_limits).max(1);
     (MIN_RELIABLE_SERVICE_QUANTUM_PACKETS * TRANSPORT_MSS_BYTES)
         .min(cap)

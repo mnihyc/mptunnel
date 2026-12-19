@@ -427,3 +427,109 @@ fn latency_startup_credit_follows_the_directional_demand_episode() {
         usize::MAX
     );
 }
+
+#[test]
+fn discovery_needs_activity_beyond_one_flight_at_an_observed_peer_clock() {
+    use crate::model::timing::{PathTiming, PeerTiming};
+    let limits = MuxLimits::default();
+    let mut path = PathSnapshot::new(
+        crate::protocol::PathId(0),
+        crate::protocol::UnderlayProtocol::Tcp,
+        2.0,
+        1e9,
+    );
+    let initial = PATH_OPEN_SCORE_BYTES as u64;
+    let service = min_reliable_service_quantum_bytes(limits) as u64;
+    let workload = initial + service;
+    let peer = PeerTiming::new(120., 10.);
+    let turn = peer.pto();
+    assert!(!additional_service_demand(workload, turn, None, limits));
+    path.set_timing(PathTiming::tcp(
+        path.transport_timing(),
+        PeerTiming::prior(120., 10.),
+    ));
+    assert!(!additional_service_demand(
+        workload,
+        turn,
+        Some(path),
+        limits
+    ));
+    path.set_timing(PathTiming::tcp(path.transport_timing(), peer));
+    assert!(!additional_service_demand(
+        initial,
+        turn,
+        Some(path),
+        limits
+    ));
+    assert!(!additional_service_demand(
+        initial + 1,
+        turn,
+        Some(path),
+        limits
+    ));
+    assert!(!additional_service_demand(
+        workload,
+        turn - Duration::from_nanos(1),
+        Some(path),
+        limits
+    ));
+    assert!(additional_service_demand(
+        workload,
+        turn,
+        Some(path),
+        limits
+    ));
+    assert!(!additional_service_demand(
+        workload,
+        turn + Duration::from_nanos(1),
+        Some(path),
+        limits
+    ));
+    assert!(additional_service_demand(
+        workload + service,
+        turn * 2,
+        Some(path),
+        limits
+    ));
+    assert!(!additional_service_demand(
+        workload + service - 1,
+        turn * 2,
+        Some(path),
+        limits
+    ));
+}
+
+#[test]
+fn discovery_does_not_promote_a_lane_or_create_work_on_a_poll() {
+    use crate::model::timing::{PathTiming, PeerTiming};
+    let limits = MuxLimits::default();
+    let mut tracker = ReliableRelayFlowDemandTracker::new();
+    let mut path = PathSnapshot::new(
+        crate::protocol::PathId(0),
+        crate::protocol::UnderlayProtocol::Tcp,
+        2.,
+        1e9,
+    );
+    let peer = PeerTiming::new(100., 10.);
+    path.set_timing(PathTiming::tcp(path.transport_timing(), peer));
+    let observation = ReliableRelayFlowPathEvidence::timing_only(Some(path));
+    let initial = PATH_OPEN_SCORE_BYTES as u64;
+    tracker.refresh(ReliableRelayFlowSignals::new(initial), observation, limits);
+    tracker.epoch_started_at = Some(Instant::now() - peer.pto());
+    let total = initial * 2;
+    let active = tracker.refresh(ReliableRelayFlowSignals::new(total), observation, limits);
+    assert!(active.preopen_on_progress);
+    assert!(!active.preopen_additional_paths && !active.promoted_to_throughput);
+    assert_eq!(active.lane, TrafficClass::Latency);
+    let quiet = tracker.refresh(ReliableRelayFlowSignals::new(total), observation, limits);
+    assert!(!quiet.preopen_on_progress);
+    tracker.last_progress_at = Instant::now() - peer.pto();
+    tracker.refresh(ReliableRelayFlowSignals::new(total), observation, limits);
+    let next = tracker.refresh(
+        ReliableRelayFlowSignals::new(total + 1),
+        observation,
+        limits,
+    );
+    assert!(!next.preopen_on_progress);
+    assert_eq!(tracker.epoch_bytes, 1);
+}

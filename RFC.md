@@ -1407,6 +1407,19 @@ unfinished enrollment and MUST NOT start more `STARTUP` opens solely because
 the prefix completed. It serializes the ordinals that are both accepted and
 still attached in strictly increasing order and publishes
 `STREAM_RETURN_PLAN_FINAL` on the current logical stream attachments.
+
+The reference requester can discover ordinary capacity before classifying a
+stream as Throughput. The usual volume trigger remains in force. In a live
+direction below that trigger, consider an earlier opportunity only on new
+progress after an observed peer PTO. Subtract the initial scoring allowance
+(14,600 bytes) from the direction's active-epoch volume. At its average rate
+over the whole epoch, that surplus must support at least one minimum service
+quantum per peer PTO. The reference minimum is two model packets, capped by
+the relay buffer. This is an estimate of whether another writer has useful
+work. The receiver cannot observe the peer's unsent backlog. A known final
+offset on the receiving side or closed local source takes no earlier
+opportunity. This policy adds no periodic timer and changes neither the
+startup plan, traffic class, eligibility nor carrier selection.
 Never-started or still-pending candidates are omitted from this round;
 omission is not evidence of path or carrier failure.
 

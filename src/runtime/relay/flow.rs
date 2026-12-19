@@ -1,6 +1,7 @@
 use crate::model::capacity::{
     MIN_RELIABLE_PIPE_PACKETS, PATH_OPEN_SCORE_BYTES, QUIC_TIMER_GRANULARITY,
-    reliable_relay_buffer_len, reliable_relay_scheduler_quantum_cap,
+    min_reliable_service_quantum_bytes, reliable_relay_buffer_len,
+    reliable_relay_scheduler_quantum_cap,
 };
 use crate::model::timing::peer_pto_from_snapshot;
 use crate::mux::MuxLimits;
@@ -191,6 +192,13 @@ impl ReliableRelayFlowDemandTracker {
         let preopen_additional_paths = !idle_gap
             && self.current != TrafficClass::Throughput
             && self.epoch_bytes >= path_open_threshold;
+        // A slow first path may hide demand queued at the remote sender.
+        // Price earlier capacity discovery separately from promotion. This
+        // signal only exists on a new advance, never on a polling wake.
+        let preopen_on_progress = product_delta > 0
+            && self.current != TrafficClass::Throughput
+            && self.epoch_bytes < path_open_threshold
+            && additional_service_demand(self.epoch_bytes, flow_age, path.timing, mux_limits);
         // Reaching the path-sized demand threshold is itself sufficient bulk
         // evidence. Requiring another event or timer here would deadlock the
         // latency startup admission boundary at exactly the same byte offset.
@@ -226,6 +234,7 @@ impl ReliableRelayFlowDemandTracker {
             promoted_to_throughput,
             rebalance_due,
             preopen_additional_paths,
+            preopen_on_progress,
             #[cfg(feature = "lab-diagnostics")]
             observed_bytes,
             #[cfg(feature = "lab-diagnostics")]
@@ -248,6 +257,34 @@ impl ReliableRelayFlowDemandTracker {
     pub(in crate::runtime) fn mark_rebalance_attempted(&mut self) {
         self.next_rebalance_at = Instant::now() + self.last_rebalance_interval;
     }
+}
+
+/// Leave the entire first scoring flight to the original path. After
+/// observing a peer recovery interval, the remaining volume must support
+/// a minimum service quantum per such interval over the active epoch.
+/// Neither local transport RTT nor reverse-direction rate is evidence.
+fn additional_service_demand(
+    bytes: u64,
+    age: Duration,
+    timing: Option<PathSnapshot>,
+    limits: MuxLimits,
+) -> bool {
+    let surplus = bytes.saturating_sub(PATH_OPEN_SCORE_BYTES as u64);
+    if surplus == 0 {
+        return false;
+    }
+    let Some(peer) = timing
+        .map(|path| path.peer_timing())
+        .filter(|t| t.is_observed())
+    else {
+        return false;
+    };
+    let interval = peer.pto();
+    // The right side fits in u128 even at Duration::MAX. Saturating a
+    // larger left side cannot change the comparison.
+    age >= interval
+        && u128::from(surplus).saturating_mul(interval.as_nanos())
+            >= min_reliable_service_quantum_bytes(limits) as u128 * age.as_nanos()
 }
 
 fn reliable_flow_bulk_rate_threshold_bps(path: Option<PathSnapshot>, mux_limits: MuxLimits) -> f64 {
@@ -286,6 +323,7 @@ pub(in crate::runtime) struct ReliableRelayFlowDecision {
     pub(in crate::runtime) promoted_to_throughput: bool,
     pub(in crate::runtime) rebalance_due: bool,
     pub(in crate::runtime) preopen_additional_paths: bool,
+    pub(super) preopen_on_progress: bool,
     #[cfg(feature = "lab-diagnostics")]
     pub(in crate::runtime) observed_bytes: u64,
     #[cfg(feature = "lab-diagnostics")]

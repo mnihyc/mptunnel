@@ -1768,9 +1768,15 @@ where
                 break Err(err);
             }
             let topology_preopen = request_demand_update.preopen_additional_paths
-                || response_demand_update.preopen_additional_paths;
-            let has_unattached_bulk_paths = has_unattached_automatic_bulk_path(context, remotes);
-            if topology_preopen && !topology_lane.is_bulk() && has_unattached_bulk_paths {
+                || response_demand_update.preopen_additional_paths
+                || (request_demand_update.preopen_on_progress && state.endpoint.local_open)
+                || (response_demand_update.preopen_on_progress
+                    && state.endpoint.remote_open
+                    && state.endpoint.pending_remote_fin_offset.is_none());
+            if topology_preopen
+                && !topology_lane.is_bulk()
+                && has_unattached_automatic_bulk_path(context, remotes)
+            {
                 #[cfg(feature = "lab-diagnostics")]
                 lab_diagnostic(
                     "client_stream_additional_path_open_due",

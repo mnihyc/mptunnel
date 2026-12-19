@@ -4321,9 +4321,16 @@ samples do not reduce or expire capacity; higher ones may raise it. Subsequent
 backlogged observations age previous maxima. Source limitation comes from the
 exact Product claim and local supply state, not a later unrelated queue poll.
 
-Receipt aggregation contributes the maximum observed excess volume over
-predicted service across ten completed-flight rounds. Each observation is
-bounded by the current supply target. A gap in retained correlations loses
+Receipt aggregation contributes the maximum observed excess over predicted
+service from up to ten completed-flight rounds of the current busy period.
+A new write after a fully drained interval of at least one minimum RTT
+retires the prior excess before further supply. Recompute the preceding
+pipe with its existing rate and gain and zero excess, applying both window
+bounds. The new burst gain takes effect at the next timed receipt. Shorter
+gaps and quiet periods with outstanding payload retain the existing
+allowance. This transition changes neither the rate history nor ownership
+of previously admitted bytes. Each excess observation is bounded by the
+current supply target. A gap in retained correlations loses
 arrival timing: the actor restarts the aggregation episode and counts only the
 current transaction's volume, even though the receipt confirms the entire
 cumulative prefix. Cumulative accounting jumps MUST NOT be treated as an

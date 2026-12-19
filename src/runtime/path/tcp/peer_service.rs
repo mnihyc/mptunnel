@@ -285,6 +285,13 @@ impl TcpPeerService {
                     .zip(self.min_rtt)
                     .is_some_and(|(at, min_rtt)| now.saturating_duration_since(at) >= min_rtt)
                 {
+                    // The preceding pipe drained. Its compressed receipt
+                    // burst cannot justify a second unpaced allowance for
+                    // the very first write of this episode. Reprice the
+                    // old pipe without that surplus before the next receipt
+                    // can update the gain. No outstanding work is revoked.
+                    self.rounds.clear();
+                    self.window = self.supply_window(0);
                     self.pace_bps = 0.0;
                     self.busy_round_start = self.round_count;
                     self.supply_busy_round_start = self.round_count;
@@ -552,9 +559,7 @@ impl TcpPeerService {
             .map(|round| round.extra_acked)
             .max()
             .unwrap_or(0);
-        let gain = self.pipe_gain();
-        let pipe = (rate * self.min_rtt.unwrap().as_secs_f64() / 8.0 * gain).ceil() as u64;
-        self.window = pipe.saturating_add(extra).clamp(self.floor, self.ceiling);
+        self.window = self.supply_window(extra);
         #[cfg(feature = "lab-diagnostics")]
         crate::lab_diagnostics::lab_diagnostic(
             "tcp_peer_service",
@@ -682,6 +687,14 @@ impl TcpPeerService {
     /// restart; standing queue and duplicate repair now cost real service.
     fn sustained(&self) -> bool {
         self.round_count.saturating_sub(self.busy_round_start) >= SUSTAINED_BUSY_ROUNDS
+    }
+
+    // Reconstruct from the actual pipe. Simply subtracting a remembered
+    // excess from a clamped allowance could cut into the underlying BDP.
+    fn supply_window(&self, extra: u64) -> u64 {
+        let rtt = self.min_rtt.expect("timed TCP service");
+        let pipe = (self.rate_bps * rtt.as_secs_f64() / 8.0 * self.pipe_gain()).ceil() as u64;
+        pipe.saturating_add(extra).clamp(self.floor, self.ceiling)
     }
 
     /// The supply clock counts completed flights from its own anchor.

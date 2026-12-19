@@ -1325,3 +1325,71 @@ fn paced_sub_quantum_writes_stay_app_limited_and_never_promote_sustained() {
         t += Duration::from_millis(5);
     }
 }
+
+#[test]
+fn drained_idle_retires_only_old_aggregation_credit() {
+    let now = Instant::now();
+    for restart in [false, true] {
+        let mut service = TcpPeerService::new(MuxLimits::default());
+        let marks = write_window(&mut service, now);
+        for (i, marker) in marks.iter().enumerate() {
+            confirm(
+                &mut service,
+                marker,
+                now + Duration::from_millis(100 + i as u64),
+            );
+        }
+        let current = service.snapshot().unwrap();
+        let last = service.delivered_at.unwrap();
+        let rtt = service.min_rtt.unwrap();
+        let pipe = service.supply_window(0);
+        let before = service.window;
+        let clock = service.round_count;
+        let stored = service.rate_rounds.clone();
+        assert_eq!(service.sent, service.delivered);
+        assert!(before > pipe);
+        let at = if restart {
+            last + rtt
+        } else {
+            last + rtt - Duration::from_nanos(1)
+        };
+        let mark = write_quantum(&mut service, at);
+        assert_eq!(service.rounds.is_empty(), restart);
+        assert_eq!(service.window, if restart { pipe } else { before });
+        assert_eq!(service.round_count, clock);
+        assert_eq!(service.rate_rounds, stored);
+        assert_eq!(service.rate_observed_at, Some(current.rate_observed_at));
+        assert_eq!(service.snapshot().unwrap().rate_bps, current.rate_bps);
+        assert_eq!(service.sent - service.delivered, service.quantum);
+        assert!(service.custody().confirmed_marker_at.is_none());
+        confirm(&mut service, &mark, at + rtt);
+        assert_eq!(service.round_count, clock + 1);
+        assert_eq!(service.rounds.back().unwrap().extra_acked, service.quantum);
+    }
+}
+
+#[test]
+fn delayed_outstanding_prefix_and_clipped_pipe_preserve_their_allowance() {
+    let mut service = TcpPeerService::new(MuxLimits::default());
+    let now = Instant::now();
+    let rtt = Duration::from_millis(100);
+    let marks = write_window(&mut service, now);
+    for marker in &marks {
+        confirm(&mut service, marker, now + rtt);
+    }
+    let before = service.window;
+    let mark = write_quantum(&mut service, now + rtt);
+    let next = write_quantum(&mut service, now + rtt * 4);
+    assert_eq!(service.window, before);
+    assert!(!service.rounds.is_empty());
+    assert_eq!(service.sent - service.delivered, 2 * service.quantum);
+    confirm(&mut service, &mark, now + rtt * 5);
+    confirm(&mut service, &next, now + rtt * 6);
+    // Previous excess may be partly or completely hidden by the ceiling.
+    // The restart must keep every byte the pipe itself still warrants.
+    service.ceiling = service.supply_window(0);
+    service.window = service.ceiling;
+    let _ = write_quantum(&mut service, now + rtt * 7);
+    assert_eq!(service.window, service.ceiling);
+    assert!(service.rounds.is_empty());
+}

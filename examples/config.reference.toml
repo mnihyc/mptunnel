@@ -152,7 +152,8 @@
 # saturation. This QUIC-native bound does not restrict a TCP-only finite prior.
 # `unknown` and `unlimited` keep exact Quinn BBR3 startup defaults. A high prior
 # permits a larger initial burst and can create queueing or loss; native
-# congestion control and recovery remain authoritative.
+# congestion control and recovery remain authoritative. A local prior affects
+# only what this endpoint sends. A response uses the other sender's settings.
 # initial_rate_mbps = 100
 # Compatibility-named directional accounting and diagnostic target for accepted
 # Product recovery work. Each MPP inbound/outbound performance table may

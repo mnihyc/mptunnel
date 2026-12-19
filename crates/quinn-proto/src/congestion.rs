@@ -483,6 +483,12 @@ pub trait Controller: Send + Sync {
         None
     }
 
+    /// Whether the congestion controller is still in uncongested Startup
+    /// slow-start (before reaching full bottleneck bandwidth).
+    fn in_startup(&self) -> bool {
+        false
+    }
+
     /// Legacy compatibility hook for downstream controllers.
     ///
     /// Quinn's pacer consumes [`ControllerMetrics::pacing_rate`] exclusively.

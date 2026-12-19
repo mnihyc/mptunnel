@@ -16,9 +16,10 @@ use rand_pcg::Pcg32;
 use crate::congestion::bbr3::max_filter::MaxFilter;
 use crate::congestion::{
     BandwidthSample, Controller, ControllerFactory, ControllerMetrics, LostPacketOutcome,
-    LostPacketTerminal, RecoveryTransactionId,
-    SpaceId, BASE_DATAGRAM_SIZE,
+    LostPacketTerminal, RecoveryTransactionId, SpaceId,
 };
+#[cfg(test)]
+use crate::congestion::BASE_DATAGRAM_SIZE;
 use crate::RttEstimator;
 use crate::{Duration, Instant};
 
@@ -41,6 +42,19 @@ const MIN_MAX_DATAGRAM_SIZE: u16 = 1200;
 
 /// the maximum for the maximum datagram size <https://datatracker.ietf.org/doc/html/rfc9000#section-18.2>
 const MAX_DATAGRAM_SIZE: u64 = 65527;
+
+/// RFC 9002 Section 7.2 initial congestion window scaled to the active datagram size:
+/// `min(10 * max_datagram_size, max(14720, 2 * max_datagram_size))`.
+const fn rfc9002_initial_window(smss: u64) -> u64 {
+    let two_smss = 2 * smss;
+    let ten_smss = 10 * smss;
+    let lower = if two_smss > 14_720 { two_smss } else { 14_720 };
+    if ten_smss < lower {
+        ten_smss
+    } else {
+        lower
+    }
+}
 
 /// 64 KBytes in bytes
 /// one of the default high values for `set_send_quantum`
@@ -462,6 +476,11 @@ pub struct Bbr3 {
     smss: u64,
     /// equivalent to C.InitialCwnd: The initial congestion window set by the transport protocol implementation for the connection at initialization time.
     initial_cwnd: u64,
+    /// True when the caller explicitly fixed `initial_window` via `Bbr3Config::initial_window`,
+    /// disabling automatic RFC 9002 §7.2 MTU scaling on `on_mtu_update`.
+    explicit_initial_window: bool,
+    /// Optional sender-local startup target window floor configured via `initial_window_and_pacing_rate`.
+    startup_target_window: Option<u64>,
     /// equivalent to C.delivered: The total amount of data delivered so far over the lifetime of the transport connection C.
     /// This MUST NOT include pure ACK packets. It SHOULD include spurious retransmissions that have been acknowledged as delivered.
     delivered: u64,
@@ -853,10 +872,15 @@ impl Bbr3 {
             Ord::max(MIN_MAX_DATAGRAM_SIZE, current_mtu) as u64,
             MAX_DATAGRAM_SIZE,
         );
+        let explicit_initial_window = config.initial_window.is_some();
+        let base_initial_window = config
+            .initial_window
+            .unwrap_or_else(|| rfc9002_initial_window(smss));
         let startup_target = config.startup_target;
-        let initial_cwnd = startup_target
-            .map(|target| config.initial_window.max(target.window))
-            .unwrap_or(config.initial_window);
+        let startup_target_window = startup_target.map(|target| target.window);
+        let initial_cwnd = startup_target_window
+            .map(|window| base_initial_window.max(window))
+            .unwrap_or(base_initial_window);
         let startup_pacing_gain = config.startup_pacing_gain.unwrap_or(STARTUP_PACING_GAIN);
         let default_pacing_gain = config.default_pacing_gain.unwrap_or(DEFAULT_PACING_GAIN);
         let probe_bw_down_pacing_gain = config
@@ -886,6 +910,8 @@ impl Bbr3 {
         Self {
             smss,
             initial_cwnd,
+            explicit_initial_window,
+            startup_target_window,
             delivered: 0,
             inflight: 0,
             is_cwnd_limited: false,
@@ -4071,13 +4097,37 @@ impl Controller for Bbr3 {
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
+        let prev_smss = self.smss;
         self.smss = Ord::min(
             Ord::max(MIN_MAX_DATAGRAM_SIZE, new_mtu) as u64,
             MAX_DATAGRAM_SIZE,
         );
+        if !self.explicit_initial_window {
+            let base_initial_window = rfc9002_initial_window(self.smss);
+            self.initial_cwnd = self
+                .startup_target_window
+                .map_or(base_initial_window, |window| {
+                    base_initial_window.max(window)
+                });
+            if self.smss > prev_smss
+                && self.lost == 0
+                && self.state == BbrState::Startup
+                && !self.full_bw_reached
+                && !self.in_recovery
+                && self.inflight_longterm == u64::MAX
+                && self.inflight_shortterm == u64::MAX
+            {
+                self.cwnd = self.cwnd.max(self.initial_cwnd);
+            }
+        }
         self.min_pipe_cwnd = 4 * self.smss;
         self.set_send_quantum();
+        // `self.rs` retains the previous ACK batch's rate sample until the next
+        // `on_end_acks`; temporarily clear it so `set_cwnd()` recomputes bounds
+        // for the new MTU without double-adding `rate_sample.newly_acked`.
+        let saved_rs = self.rs.take();
         self.set_cwnd();
+        self.rs = saved_rs;
     }
 
     fn on_ack_frequency_update(
@@ -4108,6 +4158,10 @@ impl Controller for Bbr3 {
         self.latest_completed_bandwidth_sample
     }
 
+    fn in_startup(&self) -> bool {
+        self.state == BbrState::Startup && !self.full_bw_reached
+    }
+
     fn clone_box(&self) -> Box<dyn Controller> {
         Box::new(self.clone())
     }
@@ -4131,7 +4185,7 @@ impl Controller for Bbr3 {
 /// to not send at 100% capacity when calculating pacing.
 #[derive(Debug, Clone)]
 pub struct Bbr3Config {
-    initial_window: u64,
+    initial_window: Option<u64>,
     startup_target: Option<Bbr3StartupTarget>,
     loss_compensation_floor: f64,
     loss_journal_max_bytes: usize,
@@ -4167,11 +4221,12 @@ impl Bbr3Config {
         self
     }
 
-    /// Default limit on the amount of outstanding data in bytes.
+    /// Explicit override for the initial limit on outstanding data in bytes.
     ///
-    /// Recommended value: `min(10 * max_datagram_size, max(2 * max_datagram_size, 14720))`
+    /// When unset (the default), BBRv3 computes the RFC 9002 §7.2 initial window dynamically from
+    /// the active datagram size: `min(10 * max_datagram_size, max(2 * max_datagram_size, 14720))`.
     pub fn initial_window(&mut self, value: u64) -> &mut Self {
-        self.initial_window = value;
+        self.initial_window = Some(value);
         self
     }
 
@@ -4203,9 +4258,8 @@ impl Bbr3Config {
 impl Default for Bbr3Config {
     fn default() -> Self {
         Self {
-            // Bounded by the datagram size a path starts at, not [`MAX_DATAGRAM_SIZE`] (the
-            // RFC 9000 ceiling), which would clamp 14720 up to 9x the intended window.
-            initial_window: 14720.clamp(2 * BASE_DATAGRAM_SIZE, 10 * BASE_DATAGRAM_SIZE),
+            // Compute the RFC 9002 §7.2 initial window from the live datagram size by default.
+            initial_window: None,
             startup_target: None,
             // Keep the generic Quinn controller aligned with the BBR draft. MPTUNNEL's adapter
             // explicitly applies its sender-local policy after resolving path omission/override.
@@ -7022,7 +7076,7 @@ mod test {
     fn test_probe_rng() {
         let seed: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         let config = Bbr3Config {
-            initial_window: 14720.clamp(2 * BASE_DATAGRAM_SIZE, 10 * BASE_DATAGRAM_SIZE),
+            initial_window: None,
             startup_target: None,
             loss_compensation_floor: 0.0,
             loss_journal_max_bytes: Bbr3Config::default().loss_journal_max_bytes,
@@ -15201,5 +15255,109 @@ mod test {
             avg_goodput_mbps > 420.0,
             "shallow FIFO goodput collapsed: {avg_goodput_mbps:.1} Mbps"
         );
+    }
+
+    #[test]
+    fn initial_window_scales_with_active_mtu_per_rfc9002_and_honors_explicit_override() {
+        let default = Arc::new(Bbr3Config::default());
+        assert_eq!(Bbr3::new(default.clone(), 1200).initial_window(), 12_000);
+        assert_eq!(Bbr3::new(default.clone(), 1232).initial_window(), 12_320);
+        assert_eq!(Bbr3::new(default.clone(), 1452).initial_window(), 14_520);
+        assert_eq!(Bbr3::new(default.clone(), 1472).initial_window(), 14_720);
+        assert_eq!(Bbr3::new(default.clone(), 9000).initial_window(), 18_000);
+
+        // DPLPMTUD discovery during uncongested Startup upgrades initial_cwnd and cwnd.
+        let mut bbr = Bbr3::new(default.clone(), 1200);
+        assert_eq!(bbr.cwnd, 12_000);
+        bbr.on_mtu_update(1452);
+        assert_eq!(bbr.initial_window(), 14_520);
+        assert_eq!(bbr.cwnd, 14_520);
+
+        // Once congestion bounds or recovery are active, on_mtu_update updates initial_cwnd
+        // metadata but must never override congestion-bounded cwnd.
+        let mut congested = Bbr3::new(default.clone(), 1200);
+        congested.in_recovery = true;
+        congested.cwnd = 9_600;
+        congested.on_mtu_update(1452);
+        assert_eq!(congested.initial_window(), 14_520);
+        assert_eq!(congested.cwnd, 9_600);
+
+        // Explicit Bbr3Config::initial_window disables automatic MTU scaling.
+        let mut explicit_cfg = Bbr3Config::default();
+        explicit_cfg.initial_window(10_000);
+        let mut explicit = Bbr3::new(Arc::new(explicit_cfg), 1452);
+        assert_eq!(explicit.initial_window(), 10_000);
+        assert_eq!(explicit.cwnd, 10_000);
+        explicit.on_mtu_update(9000);
+        assert_eq!(explicit.initial_window(), 10_000);
+
+        // MTU shrink (e.g. DPLPMTUD black-hole recovery) must never inflate a reduced cwnd.
+        let mut shrunk = Bbr3::new(default.clone(), 1452);
+        shrunk.cwnd = 6_000;
+        shrunk.on_mtu_update(1200);
+        assert_eq!(shrunk.initial_window(), 12_000);
+        assert_eq!(shrunk.cwnd, 6_000);
+
+        // Persistent congestion or any loss in Startup (`lost > 0`) must prevent
+        // `on_mtu_update` from inflating cwnd back to `initial_cwnd`, even after
+        // exiting recovery while still in Startup.
+        let mut post_loss = Bbr3::new(default.clone(), 1200);
+        post_loss.lost = 1200;
+        post_loss.cwnd = post_loss.min_pipe_cwnd;
+        post_loss.in_recovery = false;
+        post_loss.on_mtu_update(1452);
+        assert_eq!(post_loss.initial_window(), 14_520);
+        assert_eq!(post_loss.cwnd, post_loss.min_pipe_cwnd);
+
+        // `startup_target_window` floor is preserved across MTU updates.
+        let mut targeted_cfg = Bbr3Config::default();
+        targeted_cfg.startup_target = Some(Bbr3StartupTarget {
+            window: 32_000,
+            pacing_rate: 10_000_000,
+        });
+        let mut targeted = Bbr3::new(Arc::new(targeted_cfg), 1200);
+        assert_eq!(targeted.initial_window(), 32_000);
+        targeted.on_mtu_update(1452);
+        assert_eq!(targeted.initial_window(), 32_000);
+        assert_eq!(targeted.cwnd, 32_000);
+
+        // `on_mtu_update` after an ACK batch must not double-add stale
+        // `self.rs.newly_acked` when recomputing cwnd bounds.
+        let mut post_ack = Bbr3::new(default, 1200);
+        let t0 = Instant::now();
+        let mut rtt = RttEstimator::new(Duration::from_millis(20));
+        post_ack.on_packet_sent(t0, 1200, 1, SpaceId::Data);
+        let t1 = t0 + Duration::from_millis(20);
+        rtt.update(Duration::ZERO, Duration::from_millis(20));
+        post_ack.on_ack(t1, t0, 1200, 1, SpaceId::Data, false, &rtt);
+        post_ack.on_end_acks(t1, 0, false, Some(1), SpaceId::Data);
+        let cwnd_after_ack = post_ack.cwnd;
+        assert!(post_ack.rs.is_some());
+        post_ack.on_mtu_update(1452);
+        assert_eq!(
+            post_ack.cwnd,
+            cwnd_after_ack.max(14_520),
+            "on_mtu_update must not double-add stale rs.newly_acked"
+        );
+        // Repeating on_mtu_update at the same MTU must be strictly idempotent.
+        let cwnd_after_mtu = post_ack.cwnd;
+        post_ack.on_mtu_update(1452);
+        assert_eq!(post_ack.cwnd, cwnd_after_mtu);
+    }
+
+    #[test]
+    fn in_startup_is_true_while_ramping_and_false_after_full_bw_reached() {
+        let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), 1200);
+        assert!(
+            bbr.in_startup(),
+            "fresh Bbr3 controller in BbrState::Startup must report in_startup() == true"
+        );
+        bbr.full_bw_reached = true;
+        assert!(
+            !bbr.in_startup(),
+            "once full_bw_reached is set, in_startup() must flip false"
+        );
+        bbr.state = BbrState::ProbeBw(ProbeBwSubstate::Cruise);
+        assert!(!bbr.in_startup());
     }
 }

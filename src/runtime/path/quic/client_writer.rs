@@ -111,6 +111,12 @@ pub(super) async fn drain_client_udp_stream_commands(
     #[cfg(feature = "lab-diagnostics")]
     let drain_started = Instant::now();
     let byte_budget = reliable_path_command_writer_run_budget_bytes(mux_limits);
+    // Flush PreparedOriginal claims after one bulk service quantum (`64 KiB`)
+    // so NativeOperationCommitment (`first_unpacketized == accepted_end`)
+    // observes Quinn's `cwnd`/pacing frontier without multi-RTT over-commitment.
+    let prepared_byte_budget =
+        crate::model::capacity::reliable_bulk_carrier_feed_quantum_bytes(mux_limits)
+            .min(byte_budget);
     let item_budget = reliable_path_command_writer_run_budget_items(mux_limits);
     let mut next_command = Some(first_command);
     pending_frames.clear();
@@ -389,7 +395,12 @@ pub(super) async fn drain_client_udp_stream_commands(
             return Ok(false);
         }
         sent_items = sent_items.saturating_add(1);
-        if sent_bytes >= byte_budget || sent_items >= item_budget {
+        let effective_byte_budget = if has_prepared_claim {
+            prepared_byte_budget
+        } else {
+            byte_budget
+        };
+        if sent_bytes >= effective_byte_budget || sent_items >= item_budget {
             flush_client_udp_frame_batch(
                 send,
                 pending_frames,
@@ -412,11 +423,11 @@ pub(super) async fn drain_client_udp_stream_commands(
                     stream_id.0,
                     sent_items,
                     sent_bytes,
-                    byte_budget,
+                    effective_byte_budget,
                     item_budget,
                     commands.pending_bytes(),
                     drain_started.elapsed().as_micros(),
-                    true,
+                    sent_bytes >= effective_byte_budget,
                     sent_items >= item_budget,
                 ),
             );

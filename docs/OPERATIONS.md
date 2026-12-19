@@ -655,7 +655,11 @@ operational-rate authority. `unknown` and `unlimited` retain exact Quinn BBR3
 startup defaults even when an initial RTT is present. Native observations and
 BBR state transitions govern the controller after construction. Overestimating
 the prior authorizes a larger first burst and may cause queueing or loss;
-native congestion control and recovery remain active.
+native congestion control and recovery remain active. A client-side hint
+changes the client's sending direction. It does not configure the server's
+initial flight for responses. A bidirectional burst may queue on either leg
+while its sender waits for congestion credit, even on an already authenticated
+carrier. Set a finite prior only from a credible local estimate.
 
 MPP does not let pre-authentication setup traffic immediately replace a finite
 QUIC prior. After the carrier-ready boundary, the first subsequently sent Data

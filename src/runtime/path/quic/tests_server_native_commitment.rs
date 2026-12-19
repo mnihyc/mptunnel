@@ -287,3 +287,159 @@ async fn server_quic_prepared_original_waits_for_unacknowledged_native_bytes() {
     assert_eq!(fixture.commands_tx.pending_bytes(), 0);
     assert_eq!(fixture.commands_tx.writer_pending_bytes(), 0);
 }
+
+/// A QUIC `PreparedOriginal` drain must flush after one bulk service quantum
+/// (`64 KiB`) instead of batching all `512 KiB` before calling `write_frames`,
+/// so `NativeOperationCommitment` (`first_unpacketized == accepted_end`) can
+/// observe Quinn's `cwnd`/pacing frontier without multi-RTT HOL over-commitment.
+#[tokio::test(flavor = "current_thread")]
+async fn server_quic_prepared_original_flushes_at_one_bulk_quantum_for_native_commitment() {
+    let stream_id = StreamId(410);
+    let (mut fixture, _accepted_rx) =
+        ServerUdpTerminalWriterFixture::open_with_native_authority(stream_id, None, true).await;
+    fixture.drain_zero_credit_admission().await;
+    let commitment = fixture
+        .server_send
+        .as_mut()
+        .unwrap()
+        .bind_native_commitment()
+        .unwrap();
+    fixture
+        .commands_rx
+        .as_mut()
+        .unwrap()
+        .bind_native_commitment(commitment.clone())
+        .unwrap();
+
+    let bulk_quantum = crate::model::capacity::reliable_bulk_carrier_feed_quantum_bytes(
+        fixture.context.mux_limits,
+    );
+    assert_eq!(bulk_quantum, 64 * 1024);
+
+    // Stage 4 * 64 KiB (256 KiB) on a real Throughput prepared source (same
+    // setup as `publish_latency_source`, using `TrafficClass::Throughput`).
+    let mut stream = fixture.accepted.take_stream();
+    let ReliablePathStreamOutput::Switchable(binding) = &stream.output else {
+        panic!("shared response binding");
+    };
+    let binding = binding.clone();
+    let limits = fixture.context.mux_limits;
+    let mut send_stream = ReliableSendStream::new_with_initial_max_offset(stream_id, limits, 0);
+    fixture
+        .context
+        .reliable_streams
+        .route_frame(
+            &fixture._path_registration,
+            stream_id,
+            Frame::StreamMaxData {
+                stream_id,
+                max_offset: limits.max_stream_window_bytes,
+            },
+        )
+        .await
+        .expect("route actual response receive credit");
+    let Frame::StreamMaxData { max_offset, .. } =
+        stream.recv_frame().await.expect("receive routed credit")
+    else {
+        panic!("expected response receive credit");
+    };
+    send_stream.update_max_offset(max_offset);
+    let owner = SharedResponseProduct::new(
+        ResponseProductState {
+            sender: ServerResponseSenderService::new(fixture.session_id, stream_id),
+            send_stream,
+            last_send_ack: Default::default(),
+            prepared: PreparedResponseSource::new(TrafficClass::Throughput, bulk_quantum),
+        },
+        binding,
+    );
+    {
+        let mut state = owner.lock();
+        for _ in 0..4 {
+            state.sender.enqueue_data_for_lane(
+                Bytes::from(vec![0xcd; bulk_quantum]),
+                TrafficClass::Throughput,
+            );
+        }
+        publish_prepared_response_work(
+            &mut state,
+            &owner,
+            TrafficClass::Throughput,
+            bulk_quantum,
+            true,
+        );
+    }
+
+    // Publish coherent native scheduling shape so the sole QUIC output is admissible.
+    let authority = fixture.commands_tx.native_rate_authority().unwrap();
+    let scope = crate::model::carrier_rate_authority::CarrierRateAuthorityScope::new(
+        fixture._path_registration.path_instance_id(),
+        crate::protocol::PathMetricDirection::ServerToClient,
+    );
+    let shape = authority.refresh_scheduling_shape(scope).unwrap();
+    assert!(
+        authority
+            .commit_if_current(shape.stamp(), || {
+                fixture
+                    .context
+                    .reliable_streams
+                    .stage_native_scheduling_shape(&fixture._path_registration, shape)
+            })
+            .unwrap()
+    );
+    fixture
+        .context
+        .reliable_streams
+        .fanout_native_scheduling_shape(&fixture._path_registration, shape);
+
+    let mut notice = try_recv_reliable_path_priority_command(fixture.commands_rx.as_mut().unwrap())
+        .or_else(|| {
+            crate::runtime::path::commands::try_recv_reliable_path_command(
+                fixture.commands_rx.as_mut().unwrap(),
+            )
+        });
+
+    // Run with the real Native cadence until one `drain_normal_command` claims
+    // and flushes from the 4-quantum (256 KiB) staged backlog; that single
+    // drain run must stop after exactly ONE 64 KiB quantum (leaving 3 quanta
+    // staged) instead of batching all 256 KiB before writing to Quinn.
+    {
+        let metrics = crate::runtime::path::quic::metrics::run_server_quic_path_metrics(
+            fixture.context.clone(),
+            fixture._path_registration.clone(),
+            fixture._server_connection.clone(),
+        );
+        let service = async {
+            while owner.lock().send_stream.next_offset() == 0 {
+                let command = match notice.take() {
+                    Some(command) => command,
+                    None => recv_reliable_path_command(fixture.commands_rx.as_mut().unwrap())
+                        .await
+                        .expect("Native cadence retries the bulk prepared notice"),
+                };
+                assert!(matches!(&command, ReliablePathCommand::PreparedOriginal(_)));
+                assert!(!fixture.drain_normal_command(command).await.unwrap());
+            }
+        };
+        tokio::pin!(metrics, service);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                () = &mut service => {}
+                () = &mut metrics => panic!("Native cadence ended before first bulk flush"),
+            }
+        })
+        .await
+        .expect("bulk prepared flush watchdog");
+    }
+    let state = owner.lock();
+    assert_eq!(
+        state.send_stream.next_offset(),
+        bulk_quantum as u64,
+        "one QUIC PreparedOriginal drain must flush at 1 bulk quantum (64 KiB), not batch 4..8 quanta before NativeOperationCommitment re-checks"
+    );
+    assert_eq!(
+        state.sender.data_bytes(),
+        3 * bulk_quantum,
+        "remaining 3 quanta must stay staged until NativeOperationCommitment confirms packetization"
+    );
+}

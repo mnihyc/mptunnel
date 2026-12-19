@@ -663,6 +663,7 @@ impl Connection {
             if space_id == SpaceId::Data {
                 ack_eliciting |= self.can_send_1rtt(now, frame_space_1rtt);
             }
+            let mut ack_only = false;
 
             pad_datagram_to_mtu |= space_id == SpaceId::Data && self.config.pad_to_mtu;
 
@@ -722,31 +723,47 @@ impl Connection {
                     debug_assert!(untracked_bytes <= segment_size as u64);
 
                     let bytes_to_send = segment_size as u64 + untracked_bytes;
-                    if self.path.in_flight.bytes + bytes_to_send > self.path.congestion.window() {
-                        space_idx += 1;
-                        send_blocked = true;
+                    let full =
+                        self.path.in_flight.bytes + bytes_to_send > self.path.congestion.window();
+                    let blocked = if full {
                         cwnd_blocked = true;
-                        // We continue instead of breaking here in order to avoid
-                        // blocking loss probes queued for higher spaces.
-                        trace!("blocked by congestion control");
-                        continue;
-                    }
-
-                    // Check whether the next datagram is blocked by pacing
-                    let smoothed_rtt = self.path.rtt.get();
-                    if let Some(delay) = self.path.pacing.delay(
-                        smoothed_rtt,
+                        true
+                    } else if let Some(delay) = self.path.pacing.delay(
+                        self.path.rtt.get(),
                         bytes_to_send,
                         self.path.current_mtu(),
                         now,
                         &controller_metrics,
                     ) {
                         self.timers.set(Timer::Pacing, delay);
+                        true
+                    } else {
+                        false
+                    };
+                    if blocked {
                         send_blocked = true;
-                        // Loss probes should be subject to pacing, even though
-                        // they are not congestion controlled.
-                        trace!("blocked by pacing");
-                        break;
+                        // RFC 9002 Sections 7 and 7.7. Only a separate, unpadded
+                        // ACK can bypass either gate. Never amend a GSO batch,
+                        // send an ACK in 0-RTT or bypass client Initial padding.
+                        if can_send.acks
+                            && self.spaces[space_id].crypto.is_some()
+                            && builder_storage.is_none()
+                            && num_datagrams == 0
+                            && !(space_id == SpaceId::Initial && self.side.is_client())
+                        {
+                            ack_eliciting = false;
+                            ack_only = true;
+                            pad_datagram_to_mtu = false;
+                            trace!("blocked sender releasing due ACK");
+                        } else if full {
+                            // Higher spaces may have loss probes.
+                            trace!("blocked by congestion control");
+                            space_idx += 1;
+                            continue;
+                        } else {
+                            trace!("blocked by pacing");
+                            break;
+                        }
                     }
                 }
 
@@ -975,7 +992,7 @@ impl Connection {
 
             // Send an off-path PATH_RESPONSE. Prioritized over on-path data to ensure that path
             // validation can occur while the link is saturated.
-            if space_id == SpaceId::Data && num_datagrams == 1 {
+            if !ack_only && space_id == SpaceId::Data && num_datagrams == 1 {
                 if let Some((token, remote)) = self.path_responses.pop_off_path(self.path.remote) {
                     // `unwrap` guaranteed to succeed because `builder_storage` was populated just
                     // above.
@@ -1006,8 +1023,22 @@ impl Connection {
                 }
             }
 
-            let sent =
-                self.populate_packet(now, space_id, buf, builder.max_size, builder.exact_number);
+            let sent = if ack_only {
+                let mut sent = SentFrames::default();
+                let ack_budget = builder.max_size.saturating_sub(buf.len());
+                Self::populate_acks(
+                    now,
+                    self.receiving_ecn,
+                    &mut sent,
+                    &mut self.spaces[space_id],
+                    buf,
+                    ack_budget,
+                    &mut self.stats,
+                );
+                sent
+            } else {
+                self.populate_packet(now, space_id, buf, builder.max_size, builder.exact_number)
+            };
 
             // ACK-only packets should only be sent when explicitly allowed. If we write them due to
             // any other reason, there is a bug which leads to one component announcing write
@@ -1032,6 +1063,13 @@ impl Connection {
 
             // Keep information about the packet around until it gets finalized
             sent_frames = Some(sent);
+
+            if ack_only {
+                // End this transmit after the single ACK-only datagram so its
+                // small wire length does not become a GSO segment size for any
+                // subsequent packet.
+                break;
+            }
 
             // Don't increment space_idx.
             // We stay in the current space and check if there is more data to send.

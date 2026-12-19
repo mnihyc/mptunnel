@@ -3669,6 +3669,90 @@ fn immediate_ack_triggers_ack() {
 }
 
 #[test]
+fn cwnd_limited_connection_still_emits_ack_only_without_pto() {
+    let _guard = subscribe();
+    let mut pair = Pair::default_with_deterministic_pns();
+    pair.latency = Duration::from_millis(50);
+    let (client_ch, server_ch) = pair.connect_with(client_config_with_deterministic_pns());
+    pair.drive();
+
+    // Queue 32 datagrams on the server and advance server pacing in 5ms steps
+    // (dropping server->client packets so none are ACKed) until the server's
+    // congestion window is completely full with additional datagrams still queued.
+    let payload = Bytes::from(vec![0xAB; 1050]);
+    for _ in 0..32 {
+        let _ = pair
+            .server_datagrams(server_ch)
+            .send(payload.clone(), false);
+    }
+    let client_addr = pair.client.addr;
+    for _ in 0..40 {
+        pair.server.drive(pair.time, client_addr);
+        pair.server.outbound.clear();
+        let next_timeout = pair.server_conn_mut(server_ch).poll_timeout();
+        match next_timeout {
+            Some(t) if t <= pair.time + Duration::from_millis(20) => pair.time = t,
+            _ => break,
+        }
+    }
+    let server_acks_tx_before = pair.server_conn_mut(server_ch).stats().frame_tx.acks;
+    let server_dgrams_tx_before = pair.server_conn_mut(server_ch).stats().frame_tx.datagram;
+    assert!(
+        (10..32).contains(&server_dgrams_tx_before),
+        "server must have filled cwnd while leaving unsent datagrams queued (sent={server_dgrams_tx_before})"
+    );
+    // Confirm the server is currently blocked from sending any more datagrams.
+    let mut probe_buf = Vec::new();
+    let now = pair.time;
+    assert!(
+        pair.server_conn_mut(server_ch)
+            .poll_transmit(now, 1, &mut probe_buf)
+            .is_none(),
+        "server must be cwnd-blocked with no ACKs due"
+    );
+
+    // Have the client send an ack-eliciting packet with IMMEDIATE_ACK.
+    pair.client_conn_mut(client_ch).immediate_ack();
+    let _ = pair.client_datagrams(client_ch).send(payload, false);
+    pair.drive_client();
+    // Deliver client->server packets after one-way latency (50 ms, well before
+    // PTO); server's own datagrams were never delivered so cwnd stays full!
+    pair.time += Duration::from_millis(50);
+    pair.server.drive(pair.time, client_addr);
+
+    assert_eq!(
+        pair.server.outbound.len(),
+        1,
+        "RFC 9002 §7: cwnd-limited connection with due ACKs and queued data must emit exactly one ACK-only packet without waiting for PTO"
+    );
+    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    assert_eq!(
+        server_stats_after.frame_tx.acks,
+        server_acks_tx_before + 1,
+        "exactly one ACK-only packet must be transmitted"
+    );
+    assert_eq!(
+        server_stats_after.frame_tx.datagram, server_dgrams_tx_before,
+        "RFC 9002 §7 ACK-only packet must not transmit extra datagrams while cwnd is full"
+    );
+    let ack_pkt_len = pair.server.outbound[0].1.len();
+    assert!(
+        ack_pkt_len < 200,
+        "ACK-only packet must not piggyback full datagrams while cwnd is full (len={ack_pkt_len})"
+    );
+    // A subsequent poll_transmit while still cwnd-limited and with no new ACKs
+    // due must return None (no infinite loop).
+    let mut buf = Vec::new();
+    let now = pair.time;
+    assert!(
+        pair.server_conn_mut(server_ch)
+            .poll_transmit(now, 1, &mut buf)
+            .is_none(),
+        "once ACK-only is sent, cwnd-limited connection must stop transmitting until ACKed or PTO"
+    );
+}
+
+#[test]
 fn out_of_order_ack_eliciting_packet_triggers_ack() {
     let _guard = subscribe();
     let mut pair = Pair::default_with_deterministic_pns();
@@ -4755,6 +4839,74 @@ impl ControllerFactory for PacingOnlyConfig {
             cwnd_limited_reports: self.cwnd_limited_reports.clone(),
         })
     }
+}
+
+#[test]
+fn pacing_blocked_sender_releases_only_due_ack_then_resumes_payload() {
+    let _guard = subscribe();
+    let reports = Arc::new(AtomicU64::new(0));
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(PacingOnlyConfig {
+        cwnd_limited_reports: reports.clone(),
+    }));
+    let mut client_cfg = client_config();
+    client_cfg.transport = Arc::new(transport);
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(50);
+    let (client, server) = pair.connect_with(client_cfg);
+    pair.drive();
+
+    // Exhaust the current pacing grant with capacity still available.
+    // Drop the outbound packets so no peer ACK can free credit.
+    let payload = Bytes::from(vec![0xBC; 1050]);
+    for _ in 0..32 {
+        pair.client_datagrams(client)
+            .send(payload.clone(), false)
+            .unwrap();
+    }
+    let now = pair.time;
+    pair.client.drive(now, pair.server.addr);
+    pair.client.outbound.clear();
+    let before = pair.client_conn_mut(client).stats().frame_tx;
+    assert!((1..32).contains(&before.datagram));
+    let flight = pair
+        .client_conn_mut(client)
+        .with_active_path_snapshot(|p| p.bytes_in_flight);
+    let wake = pair.client_conn_mut(client).poll_timeout().unwrap();
+    assert!(wake > now);
+    assert!(pair
+        .client_conn_mut(client)
+        .poll_transmit(now, 1, &mut Vec::new())
+        .is_none());
+
+    // Deliver an ACK-eliciting frame without advancing the simulation clock.
+    pair.latency = Duration::ZERO;
+    pair.server_conn_mut(server).immediate_ack();
+    pair.server_datagrams(server).send(payload, false).unwrap();
+    pair.drive_server();
+    pair.client.drive(now, pair.server.addr);
+    let after = pair.client_conn_mut(client).stats().frame_tx;
+    assert_eq!(after.acks, before.acks + 1);
+    assert_eq!(after.datagram, before.datagram);
+    assert_eq!(pair.client.outbound.len(), 1);
+    assert!(pair.client.outbound[0].1.len() < 200);
+    assert_eq!(
+        flight,
+        pair.client_conn_mut(client)
+            .with_active_path_snapshot(|p| p.bytes_in_flight)
+    );
+    assert_eq!(reports.load(Ordering::Relaxed), 0);
+    assert!(pair
+        .client_conn_mut(client)
+        .poll_transmit(now, 1, &mut Vec::new())
+        .is_none());
+
+    // The ACK does not remove the need to wake the queued sender.
+    let next = pair.client_conn_mut(client).poll_timeout().unwrap();
+    assert_eq!(next, wake);
+    pair.time = next;
+    pair.client.drive(next, pair.server.addr);
+    assert!(pair.client_conn_mut(client).stats().frame_tx.datagram > after.datagram);
 }
 
 /// `C.is_cwnd_limited` means the sender filled the congestion window. A flow held back by

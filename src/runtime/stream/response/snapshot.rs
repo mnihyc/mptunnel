@@ -211,9 +211,7 @@ impl ResponseStreamBinding {
             if entry.commands.is_closed() {
                 continue;
             }
-            let peer_service = (entry.key.underlay == crate::protocol::UnderlayProtocol::Tcp)
-                .then(|| entry.commands.tcp_peer_service(entry.path_instance_id))
-                .flatten();
+            let (peer_service, custody) = server_target_service(entry, multipath);
             let snapshot = server_bulk_output_snapshot_with_peer_service_at(
                 entry,
                 outputs.data_level_queue_bytes,
@@ -226,7 +224,7 @@ impl ResponseStreamBinding {
                 entry,
                 snapshot,
                 peer_service,
-                multipath,
+                custody,
                 lane,
                 self.mux_limits,
                 request_feedback_ingress,
@@ -246,12 +244,37 @@ impl ResponseStreamBinding {
     }
 }
 
+/// Native transports do not publish TCP service. On the common single
+/// path, no custody read is needed to compare alternatives.
+pub(super) fn server_target_service(
+    entry: &ResponseStreamOutputEntry,
+    multipath: bool,
+) -> (
+    Option<crate::runtime::path::tcp::peer_service::TcpPeerServiceSnapshot>,
+    Option<crate::runtime::path::custody::CarrierCustody>,
+) {
+    let instance = entry.path_instance_id;
+    match (entry.key.underlay, multipath) {
+        (crate::protocol::UnderlayProtocol::Tcp, true) => entry
+            .commands
+            .tcp_service_and_custody(instance)
+            .map_or((None, None), |(service, fifo)| (service, Some(fifo))),
+        (crate::protocol::UnderlayProtocol::Tcp, false) => {
+            (entry.commands.tcp_peer_service(instance), None)
+        }
+        (crate::protocol::UnderlayProtocol::Udp, true) => {
+            (None, entry.commands.cached_carrier_custody(instance))
+        }
+        (crate::protocol::UnderlayProtocol::Udp, false) => (None, None),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn server_sender_path_target_at(
     entry: &ResponseStreamOutputEntry,
     snapshot: PathSnapshot,
     peer_service: Option<crate::runtime::path::tcp::peer_service::TcpPeerServiceSnapshot>,
-    include_custody: bool,
+    custody: Option<crate::runtime::path::custody::CarrierCustody>,
     _lane: TrafficClass,
     mux_limits: MuxLimits,
     request_feedback_ingress: Option<super::RequestFeedbackIngress>,
@@ -298,20 +321,22 @@ pub(super) fn server_sender_path_target_at(
             has_sustained_tcp_peer_rate: fresh_service.is_some_and(|service| service.sustained),
             ecf_rate_expires_at,
             has_bulk_rate_evidence: bulk_rate.is_some(),
-            custody: if include_custody {
-                entry
-                    .commands
-                    .cached_carrier_custody(entry.path_instance_id)
-                    .map_or(OutputCustodyLiveness::default(), |custody| {
-                        OutputCustodyLiveness {
-                            outstanding_bytes: custody.outstanding_bytes(),
-                            progress_at: custody.progress_at,
-                            min_rtt: custody.min_rtt,
-                        }
+            has_tcp_progress: fresh_service.is_some()
+                && custody.is_some_and(|fifo| {
+                    fifo.has_tcp_progress(now, || {
+                        crate::model::timing::reliable_data_retransmission_interval(
+                            Some(snapshot.underlay),
+                            Some(snapshot),
+                        )
                     })
-            } else {
-                OutputCustodyLiveness::default()
-            },
+                }),
+            custody: custody.map_or(OutputCustodyLiveness::default(), |fifo| {
+                OutputCustodyLiveness {
+                    outstanding_bytes: fifo.outstanding_bytes(),
+                    progress_at: fifo.progress_at,
+                    min_rtt: fifo.min_rtt,
+                }
+            }),
         },
         product_admission_active: entry.commands.product_admission_active(),
         command_queue: entry.commands.queue_snapshot(),

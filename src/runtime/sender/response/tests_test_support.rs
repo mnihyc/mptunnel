@@ -50,6 +50,7 @@ pub(in crate::runtime::sender) fn response_target(
             product_assignment_qualified: true,
             has_fresh_tcp_peer_rate: underlay == UnderlayProtocol::Tcp,
             has_sustained_tcp_peer_rate: underlay == UnderlayProtocol::Tcp,
+            has_tcp_progress: false,
             ecf_rate_expires_at: None,
             has_bulk_rate_evidence: true,
             custody: OutputCustodyLiveness::default(),

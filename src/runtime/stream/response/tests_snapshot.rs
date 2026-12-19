@@ -1502,7 +1502,7 @@ fn timed_response_rate_and_the_earlier_product_raise_both_bound_ecf() {
     let lane = TrafficClass::Throughput;
     let mut snap = server_bulk_output_snapshot(&entry, 0, lane, limits);
     let target = |e: &super::ResponseStreamOutputEntry, s| {
-        super::server_sender_path_target_at(e, s, None, false, lane, limits, None, now).observation
+        super::server_sender_path_target_at(e, s, None, None, lane, limits, None, now).observation
     };
     snap.rate_scope = PathRateScope::PathCapacity;
     let native = target(&entry, snap);
@@ -2487,14 +2487,13 @@ fn r3_capture(
             MuxLimits::default(),
             decision_at,
         );
-        let peer_service = (entry.key.underlay == crate::protocol::UnderlayProtocol::Tcp)
-            .then(|| entry.commands.tcp_peer_service(entry.path_instance_id))
-            .flatten();
+        let (peer_service, custody) =
+            super::server_target_service(entry, outputs.entries.len() > 1);
         super::server_sender_path_target_at(
             entry,
             snapshot,
             peer_service,
-            outputs.entries.len() > 1,
+            custody,
             TrafficClass::Throughput,
             MuxLimits::default(),
             ingress,

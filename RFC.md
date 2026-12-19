@@ -4584,8 +4584,27 @@ immutable repair quantum captured for target ranking, and let
 limits speculative duplicate traffic. A `head_race` on a uniformly owned
 prefix of an unqualified owner may cover up to one bulk service quantum
 (64 KiB by default) on a qualified strictly faster target. This permits one
-rescue of a larger prefix, subject to retained coverage and credit. For non-speculative bulk
-repairs, if the only currently ready alternate is materially slower than a
+rescue of a larger prefix, subject to retained coverage and credit.
+
+Only for the reported missing head of an unqualified owner, an already
+selected qualified regular TCP alternate MAY use Section 15.1's marginal
+completion estimate for an earlier race. Require an active, non-expensive
+output with observed peer timing, fresh physical rate and no active
+latency-sensitive flow. Its nonempty pipe must have a timed receipt in
+the current busy period, finite positive pace and no observed native
+repair within its retransmission interval. The rate and FIFO observation
+MUST belong to the same physical instance and publication.
+
+This estimate discounts already travelling bytes. It retains unsent
+queues and excess debt. Its authority ends by the earlier of rate expiry
+and one minimum RTT from the last receipt. Recheck that bound for the
+actual extent, including any widening. A pending earlier opportunity
+arms the earlier wake. This estimate cannot change target ordering,
+weaken an active progressing-owner comparison, postpone an existing
+opportunity or skip any normal credit, coverage or Apply check.
+
+For non-speculative bulk repairs, if the only currently ready alternate
+is materially slower than a
 non-ready regular peer holding an active, non-stalled carrier custody liveness
 clock and positive repair headroom (`peer_eta + peer_silence + peer_grace <
 selected_eta`), prepared recovery withholds the slower ready target and arms a

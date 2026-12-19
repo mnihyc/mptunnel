@@ -444,6 +444,223 @@ fn a_tcp_prefix_wait_needs_a_reported_lower_hole_and_ends_on_head_advance() {
     assert_eq!(due.frame, fixture.frames[1]);
 }
 
+fn active_tcp_alternate(
+    fixture: &mut CreditFrontierFixture,
+    now: Instant,
+) -> (
+    ResponseAcquisitionOutputId,
+    crate::runtime::path::custody::CarrierCustody,
+) {
+    use crate::runtime::path::custody::CarrierCustody;
+    let target = credit_frontier_target(&fixture.binding, 2);
+    fixture
+        .binding
+        .set_output_peer_timing_for_test(target.key, 40.0, 0.0);
+    // One 100 Mbps x 40 ms pipe is outside the sender's local queue.
+    let fifo = CarrierCustody {
+        sent_bytes: 1_000_000,
+        delivered_bytes: 500_000,
+        progress_at: Some(now - Duration::from_millis(1)),
+        confirmed_marker_at: Some(now - Duration::from_millis(41)),
+        pace_bps: 100_000_000.,
+        min_rtt: Some(Duration::from_millis(40)),
+        sustained: false,
+        native_repair_at: None,
+    };
+    (target, fifo)
+}
+
+fn publish_alternate(
+    fixture: &CreditFrontierFixture,
+    target: ResponseAcquisitionOutputId,
+    fifo: crate::runtime::path::custody::CarrierCustody,
+    now: Instant,
+) {
+    use crate::runtime::path::tcp::peer_service::TcpPeerServiceSnapshot;
+    fixture.receivers[2].publish_tcp_peer_service(
+        target.path_instance_id,
+        Some(TcpPeerServiceSnapshot {
+            rate_bps: 100_000_000.,
+            outstanding_bytes: fifo.outstanding_bytes(),
+            app_limited: false,
+            sustained: false,
+            rate_observed_at: now,
+        }),
+        fifo,
+    );
+}
+
+#[test]
+fn live_tcp_alternate_may_advance_only_an_actual_reported_head() {
+    let mut fixture = credit_frontier_fixture(8193, Duration::ZERO);
+    qualify_reported_target(&mut fixture);
+    let mut ack = AuthoritativeStreamAckSnapshot::default();
+    report_response_ack(
+        &mut fixture,
+        &mut ack,
+        None,
+        OffsetRange {
+            start: 0,
+            end: 4096,
+        },
+    );
+    let end = fixture.stream.next_offset();
+    report_response_ack(
+        &mut fixture,
+        &mut ack,
+        Some(4096),
+        OffsetRange { start: 8192, end },
+    );
+    let owner = credit_frontier_target(&fixture.binding, 0);
+    fixture
+        .binding
+        .set_output_peer_timing_for_test(owner.key, 120., 10.);
+    let lane = TrafficClass::Throughput;
+    let targets = fixture.binding.sender_path_targets(lane, 4096);
+    let range = OffsetRange {
+        start: 4096,
+        end: 8192,
+    };
+    let (timing, _) = fixture
+        .binding
+        .observe_prepared_recovery_timing(range, |identity| {
+            targets
+                .iter()
+                .find(|t| {
+                    t.observation.key == identity.key
+                        && t.observation.incarnation == identity.incarnation
+                })
+                .map(response_completion_snapshot)
+        })
+        .unwrap();
+    // Age is past an idle-pipe append and before a complete drain. This
+    // uses the assignment's actual timestamp and no sleep.
+    let now = timing.assignment_at + Duration::from_millis(35);
+    let (id, mut fifo) = active_tcp_alternate(&mut fixture, now);
+    publish_alternate(&fixture, id, fifo, now);
+    let mut targets = fixture.binding.sender_path_targets(lane, 4096);
+    let index = targets
+        .iter()
+        .position(|t| t.observation.key == id.key)
+        .unwrap();
+    let service = measured_head_service(&targets[index], 4096, now).unwrap();
+    let full = repair_completion(&targets[index], lane, 4096).unwrap();
+    assert!(service.0 < now - timing.assignment_at && now - timing.assignment_at < full);
+    assert_eq!(service.1, now + Duration::from_millis(39));
+    let query = |ack: &AuthoritativeStreamAckSnapshot,
+                 list: &[ResponseSenderPathTarget],
+                 ready: &[ResponseAcquisitionOutputId],
+                 at| {
+        fixture.sender.next_prepared_recovery(
+            &fixture.binding,
+            &fixture.stream,
+            ack,
+            lane,
+            list,
+            ready,
+            at,
+        )
+    };
+    assert!(
+        query(&Default::default(), &targets, &[id], now)
+            .candidate
+            .is_none()
+    );
+    assert!(query(&ack, &targets, &[], now).candidate.is_none());
+    let candidate = query(&ack, &targets, &[id], now)
+        .candidate
+        .expect("timely observed append");
+    assert_eq!(candidate.frame, fixture.frames[1]);
+    let ResponseCopyAuthority::ReportedHead { expires_at, .. } = candidate.authority else {
+        panic!("expected a revocable head race")
+    };
+    assert!(expires_at > now && expires_at <= service.1);
+    // A prior busy period or the first credible retransmission invalidates
+    // the marginal quote without changing the existing loss clock.
+    targets[index].observation.has_tcp_progress = false;
+    assert!(query(&ack, &targets, &[id], now).candidate.is_none());
+    let loss = timing.loss_at.unwrap();
+    let original = query(&ack, &targets, &[id], loss).candidate.unwrap();
+    targets[index].observation.has_tcp_progress = true;
+    let same = query(&ack, &targets, &[id], loss).candidate.unwrap();
+    assert_eq!(original.frame, same.frame);
+    assert!(matches!(same.authority, ResponseCopyAuthority::Due));
+    fifo.native_repair_at = Some(now);
+    publish_alternate(&fixture, id, fifo, now);
+    let late = fixture.binding.sender_path_targets(lane, 4096);
+    assert!(!late[index].observation.has_tcp_progress);
+    assert!(query(&ack, &late, &[id], now).candidate.is_none());
+}
+
+#[test]
+fn tcp_alternate_service_requires_local_progress_resolved_on_the_same_output() {
+    let mut fixture = credit_frontier_fixture(8193, Duration::ZERO);
+    qualify_reported_target(&mut fixture);
+    let now = Instant::now();
+    let (id, fifo) = active_tcp_alternate(&mut fixture, now);
+    let target = |candidate| {
+        publish_alternate(&fixture, id, candidate, now);
+        fixture
+            .binding
+            .sender_path_targets(TrafficClass::Throughput, 4096)
+            .into_iter()
+            .find(|t| t.observation.key == id.key)
+            .unwrap()
+    };
+    let t = target(fifo);
+    let (eta, until) = measured_head_service(&t, 4096, now).unwrap();
+    assert!(measured_head_service(&t, 4096, until).is_none());
+    let mut q = t.clone();
+    q.observation.ecf_rate_expires_at = Some(now + Duration::from_millis(2));
+    assert_eq!(
+        measured_head_service(&q, 4096, now).unwrap().1,
+        now + Duration::from_millis(2)
+    );
+    assert!(measured_head_service(&q, 4096, now + Duration::from_millis(2)).is_none());
+    for property in 0..10 {
+        let mut alt = t.clone();
+        let m = &mut alt.observation;
+        match property {
+            0 => m.snapshot.active_latency_sensitive_flows = 1,
+            1 => m.has_fresh_tcp_peer_rate = false,
+            2 => m.product_assignment_qualified = false,
+            3 => m.snapshot.policy.backup = true,
+            4 => m.snapshot.policy.expensive = true,
+            5 => m.snapshot.state = scheduler::PathState::Suspect,
+            6 => m.custody.progress_at = Some(now + Duration::from_micros(1)),
+            7 => m.custody.min_rtt = None,
+            8 => m.ecf_rate_expires_at = None,
+            _ => m.snapshot.tcp_peer_unconfirmed_bytes = None,
+        }
+        assert!(
+            measured_head_service(&alt, 4096, now).is_none(),
+            "guard {property}"
+        );
+    }
+    for property in 0..6 {
+        let mut held = fifo;
+        match property {
+            0 => held.confirmed_marker_at = None,
+            1 => held.delivered_bytes = 0,
+            2 => held.sent_bytes = held.delivered_bytes,
+            3 => held.pace_bps = 0.,
+            4 => held.pace_bps = f64::INFINITY,
+            _ => held.native_repair_at = Some(now),
+        }
+        assert!(
+            measured_head_service(&target(held), 4096, now).is_none(),
+            "receipt {property}"
+        );
+    }
+    // A real unsent queue still counts. Marginal pricing can discount only
+    // the pipeline and cannot erase a backlog in the selected writer.
+    let mut loaded = t;
+    loaded.observation.snapshot.queue_bytes = 500_000;
+    assert!(
+        measured_head_service(&loaded, 4096, now).unwrap().0 >= eta + Duration::from_millis(39)
+    );
+}
+
 #[test]
 fn bulk_ordered_owner_custody_replaces_reorder_and_age_repair() {
     use crate::model::timing::OrderedCarrierCustodyMark;

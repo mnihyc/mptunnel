@@ -1823,6 +1823,22 @@ impl ReliablePathCommandSender {
         self.metrics.peer_service.changed_notify.clone()
     }
 
+    /// Multipath placement consumes both the physical rate and the FIFO
+    /// receipt. Keep the two projections on one publication, including any
+    /// sent-only advance. Single-purpose users retain their scalar read.
+    pub(in crate::runtime) fn tcp_service_and_custody(
+        &self,
+        id: CarrierPathInstanceId,
+    ) -> Option<(
+        Option<super::tcp::peer_service::TcpPeerServiceSnapshot>,
+        super::custody::CarrierCustody,
+    )> {
+        self.metrics
+            .peer_service
+            .observe(id)
+            .map(|(_, rate, fifo)| (rate, fifo))
+    }
+
     pub(in crate::runtime) fn tcp_peer_service(
         &self,
         instance: CarrierPathInstanceId,

@@ -57,6 +57,9 @@ pub(crate) struct ResponsePathObservation {
     /// Carrier-owned TCP peer service holds a fresh (`< 10 s`) sustained
     /// capacity observation (BBR `full_bw` plateau past IW10 slow start).
     pub(crate) has_sustained_tcp_peer_rate: bool,
+    /// The observed nonempty TCP pipe has an actual confirmation and no
+    /// recent socket repair. Its time limit comes from the same custody.
+    pub(crate) has_tcp_progress: bool,
     /// Earliest finite expiry of evidence behind this ECF price.
     pub(crate) ecf_rate_expires_at: Option<Instant>,
     /// Fresh achieved-service evidence usable for completion ranking.

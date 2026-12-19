@@ -60,6 +60,24 @@ impl CarrierCustody {
         )
     }
 
+    /// A new busy origin also has a progress time. Only a timed receipt
+    /// inside the current busy period can witness ongoing service. Keep the
+    /// repair exclusion on the same retransmission clock as ordinary custody.
+    pub(in crate::runtime) fn has_tcp_progress(
+        self,
+        now: Instant,
+        repair_interval: impl FnOnce() -> Duration,
+    ) -> bool {
+        self.delivered_bytes > 0
+            && self.outstanding_bytes() > 0
+            && self.confirmed_marker_at.is_some()
+            && self.pace_bps.is_finite()
+            && self.pace_bps > 0.0
+            && self
+                .native_repair_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= repair_interval())
+    }
+
     /// A later TCP receipt ahead of this exact range discounts the suffix
     /// already queued *behind* it. Estimate time to confirm the range, which
     /// includes the return path. Never extrapolate this receipt across more
@@ -74,18 +92,12 @@ impl CarrierCustody {
     ) -> Option<Instant> {
         let progress = self.progress_at?;
         let rtt = self.min_rtt?;
-        if self.confirmed_marker_at.is_none()
-            || self.delivered_bytes == 0
-            || self.delivered_bytes >= fifo_end
+        if self.delivered_bytes >= fifo_end
             || fifo_end >= self.sent_bytes
-            || !self.pace_bps.is_finite()
-            || self.pace_bps <= 0.0
             || now >= timing.fallback_at
             || progress <= timing.assignment_at
             || progress > now
-            || self
-                .native_repair_at
-                .is_some_and(|at| now.saturating_duration_since(at) < interval)
+            || !self.has_tcp_progress(now, || interval)
         {
             return None;
         }

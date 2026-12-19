@@ -335,6 +335,45 @@ enum ReportedHeadRace {
     Pending { ready_at: Instant },
 }
 
+/// Only a live, continuously measured TCP target can quote marginal
+/// service for the *optional* receiver-head race. Ordinary ranking and
+/// ordered-owner protection keep their original price. All inputs belong
+/// to the target observation already made for this writer opportunity.
+fn measured_head_service(
+    alternate: &ResponseSenderPathTarget,
+    bytes: usize,
+    now: Instant,
+) -> Option<(Duration, Instant)> {
+    let path = &alternate.observation;
+    if path.key.underlay != crate::protocol::UnderlayProtocol::Tcp
+        || !path.product_assignment_qualified
+        || !path.has_tcp_progress
+        || !path.has_fresh_tcp_peer_rate
+    {
+        return None;
+    }
+    let snapshot = response_completion_snapshot(alternate);
+    if snapshot.tcp_peer_unconfirmed_bytes.is_none()
+        || !snapshot.peer_timing().is_observed()
+        || snapshot.active_latency_sensitive_flows != 0
+        || snapshot.policy.expensive
+        || scheduler::path_is_backup(snapshot)
+        || snapshot.state != scheduler::PathState::Active
+    {
+        return None;
+    }
+    let progress = path.custody.progress_at?;
+    let end = progress
+        .checked_add(path.custody.min_rtt?)?
+        .min(path.ecf_rate_expires_at?);
+    if progress > now || end <= now {
+        return None;
+    }
+    let estimate =
+        scheduler::ecf_marginal_completion_ms(snapshot, TrafficClass::Throughput, bytes)?;
+    Some((Duration::try_from_secs_f64(estimate / 1_000.0).ok()?, end))
+}
+
 /// The receiver is blocked now. Give the Original at least one comparable
 /// service interval and race only if the alternate can finish before ordinary
 /// repair permission. When `effective_custody` holds an active `Progressing`
@@ -1001,6 +1040,72 @@ impl ServerResponseSenderService {
             };
             // Only a not-yet-due completion needs speculative authority.
             // Raw historical copy debt cannot grant traversal past a spent head.
+            // The first and widened prefixes use the same selected output
+            // and the same clocks. A marginal estimate can advance only a
+            // currently unavailable opportunity. It cannot revoke an
+            // existing race or weaken the active ordered-owner comparison.
+            let head_window = |alternate: &ResponseSenderPathTarget, bytes| {
+                let owner_rttvar = owner_snapshot
+                    .map(|snapshot| snapshot.peer_timing())
+                    .filter(|timing| timing.is_observed())
+                    .map_or(Duration::ZERO, |timing| {
+                        let ms = timing.rttvar_ms();
+                        if ms.is_finite() && ms > 0.0 {
+                            Duration::from_secs_f64(ms / 1_000.0)
+                        } else {
+                            Duration::ZERO
+                        }
+                    });
+                let full = alternate_repair_completion(
+                    binding,
+                    owner.key.underlay,
+                    effective_custody,
+                    alternate,
+                    lane,
+                    bytes,
+                    use_cached_custody,
+                )?;
+                let window = |eta| {
+                    reported_head_window(
+                        timing,
+                        owner_completion,
+                        effective_custody,
+                        owner_custody,
+                        owner_rttvar,
+                        eta,
+                        observed_at,
+                    )
+                };
+                let regular = window(full);
+                if matches!(regular, Some(ReportedHeadRace::Ready { .. }))
+                    || matches!(
+                        effective_custody,
+                        Some(OrderedCarrierCustody::Progressing { .. })
+                    )
+                {
+                    return regular;
+                }
+                let Some((cost, end)) = measured_head_service(alternate, bytes, observed_at)
+                    .filter(|(eta, _)| *eta < full)
+                else {
+                    return regular;
+                };
+                match window(cost) {
+                    Some(ReportedHeadRace::Ready { expires_at }) => Some(ReportedHeadRace::Ready {
+                        expires_at: expires_at.min(end),
+                    }),
+                    Some(ReportedHeadRace::Pending { ready_at }) => {
+                        let next = match regular {
+                            Some(ReportedHeadRace::Pending { ready_at: old }) => ready_at.min(old),
+                            _ => ready_at,
+                        };
+                        Some(ReportedHeadRace::Pending {
+                            ready_at: next.min(end),
+                        })
+                    }
+                    None => regular,
+                }
+            };
             let mut head_race_ready_at = None;
             let head_race = if deadline > observed_at
                 && !credit_frontier
@@ -1026,35 +1131,7 @@ impl ServerResponseSenderService {
                     scored_bytes,
                 )
                 .and_then(|alternate| {
-                    let eta = alternate_repair_completion(
-                        binding,
-                        owner.key.underlay,
-                        effective_custody,
-                        alternate,
-                        lane,
-                        scored_bytes,
-                        use_cached_custody,
-                    )?;
-                    let owner_rttvar = owner_snapshot
-                        .map(|snapshot| snapshot.peer_timing())
-                        .filter(|timing| timing.is_observed())
-                        .map_or(Duration::ZERO, |timing| {
-                            let ms = timing.rttvar_ms();
-                            if ms.is_finite() && ms > 0.0 {
-                                Duration::from_secs_f64(ms / 1_000.0)
-                            } else {
-                                Duration::ZERO
-                            }
-                        });
-                    match reported_head_window(
-                        timing,
-                        owner_completion,
-                        effective_custody,
-                        owner_custody,
-                        owner_rttvar,
-                        eta,
-                        observed_at,
-                    )? {
+                    match head_window(alternate, scored_bytes)? {
                         ReportedHeadRace::Ready { expires_at } => Some((alternate, expires_at)),
                         ReportedHeadRace::Pending { ready_at } => {
                             head_race_ready_at = Some(ready_at);
@@ -1325,35 +1402,7 @@ impl ServerResponseSenderService {
                             .and_then(|full_frontier| {
                                 let full_bytes =
                                     flight_interval_bytes(scored.start, full_frontier.range.end);
-                                let full_eta = alternate_repair_completion(
-                                    binding,
-                                    owner.key.underlay,
-                                    effective_custody,
-                                    hr_target,
-                                    lane,
-                                    full_bytes,
-                                    use_cached_custody,
-                                )?;
-                                let owner_rttvar = owner_snapshot
-                                    .map(|snapshot| snapshot.peer_timing())
-                                    .filter(|timing| timing.is_observed())
-                                    .map_or(Duration::ZERO, |timing| {
-                                        let ms = timing.rttvar_ms();
-                                        if ms.is_finite() && ms > 0.0 {
-                                            Duration::from_secs_f64(ms / 1_000.0)
-                                        } else {
-                                            Duration::ZERO
-                                        }
-                                    });
-                                match reported_head_window(
-                                    timing,
-                                    owner_completion,
-                                    effective_custody,
-                                    owner_custody,
-                                    owner_rttvar,
-                                    full_eta,
-                                    observed_at,
-                                )? {
+                                match head_window(hr_target, full_bytes)? {
                                     ReportedHeadRace::Ready { expires_at } => {
                                         Some((full_frontier.range.end, expires_at))
                                     }

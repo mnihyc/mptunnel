@@ -2,7 +2,7 @@
 
 use super::snapshot::{
     server_bulk_output_snapshot_with_peer_service_at, server_native_bulk_output_snapshot_at,
-    server_sender_path_target_at,
+    server_sender_path_target_at, server_target_service,
 };
 use super::{ResponseAcquisitionOutputId, ResponseStreamBinding, ResponseStreamOutputs};
 use crate::model::carrier_rate_authority::CarrierRateAuthorityScope;
@@ -268,9 +268,7 @@ impl ResponseStreamBinding {
             }
             let native = entry.key.underlay == UnderlayProtocol::Udp
                 && entry.commands.native_rate_authority().is_some();
-            let peer_service = (entry.key.underlay == UnderlayProtocol::Tcp)
-                .then(|| entry.commands.tcp_peer_service(entry.path_instance_id))
-                .flatten();
+            let (peer_service, custody) = server_target_service(entry, multipath);
             let snapshot = if native {
                 server_native_bulk_output_snapshot_at(
                     entry,
@@ -293,7 +291,7 @@ impl ResponseStreamBinding {
                 entry,
                 snapshot,
                 peer_service,
-                multipath,
+                custody,
                 lane,
                 self.mux_limits,
                 ingress,

@@ -4334,26 +4334,33 @@ Before a prepared acquisition, reserve its maximum writer quantum against:
     clamp(G * rate_bytes_per_second * minimum_rtt_seconds + extra_receipt_bytes,
           startup_floor_bytes, path_flight_ceiling_bytes)
 
-`G` is 2 during a burst and 5/4 once backlog is sustained. A busy period
-starts when payload is written with no bytes outstanding at least one minimum
-RTT after the last confirmed progress; its custody burst window lasts until
-four further flight rounds complete, and its `G = 2` supply burst window
-follows the same four flight rounds—re-anchored once on the first non-app-limited
-delivery after Guard-1 `app_limited` probe rounds (or after wall-clock expiry /
-pre-expiry `1.25x` recovery breakout) so sub-quantum probes never prematurely
-consume the four rounds of `G = 2` startup supply while steady-state and paced
-flows step down promptly to `5/4`. BBR leaves startup after three rounds without
-growth, and one more round measures service at the reached rate. During a burst
-the
-carrier's native and relay windows are still restarting, and the extra pipe
-lets the burst finish on the carriers it started on instead of spilling onto
-slower ones. Once sustained, one measured pipe keeps the ordered carrier busy;
-the additional quarter absorbs rate-estimate and RTT jitter, and receipt
-bursts are covered by the separate aggregation term. A larger multiple is not
-a pacing safety margin there: this supply is released unpaced into the
-carrier, so every byte beyond the pipe waits in a terminating relay or
-bottleneck queue in front of latency-sensitive frames sharing the carrier. A
-persistent RTT rise is adopted through the higher-baseline promotion below.
+The supply gain `G` is 2 for the first four completed-flight rounds and
+5/4 thereafter. A write to an empty pipe at least one minimum RTT after
+the previous receipt restarts both the custody and supply round counters.
+The custody counter measures the age of this busy period. Two other
+observations can restart just the supply counter, counting the current
+round as its first.
+
+* The first backlogged measurement in a rate history starts the supply
+  count even if several small exploratory rounds preceded it. An eligible
+  measurement replacing expired rate history starts a new count too.
+* A demand-limited sample reaching 1.25 times the saved plateau reference
+  without delay inflation starts a new count and clears the plateau.
+  Backlogged growth is evaluated separately at the end of its rate round.
+
+A new busy period can retain an earlier valid rate history. A small write
+alone gives no guarantee of a new supply window. Several small writes can
+fill the available pipe. The four-round horizon allows for measuring a
+growing rate and three subsequent rounds of stable service. It is local
+supply policy, independent of the congestion controller's startup state.
+
+The initial extra pipe permits continued service as native and relay
+windows restart. Under sustained load, one measured pipe keeps the ordered
+carrier busy. The additional quarter covers estimation error and RTT
+variation. Receipt bursts have a separate aggregation allowance. Increasing
+supply can put more bytes into a terminating relay or bottleneck queue
+ahead of latency-sensitive frames. A sustained RTT rise can be adopted
+through the minimum-RTT refresh described below.
 
 The startup floor is 512 KiB capped by the configured aggregate carrier
 `max_path_flight_bytes`. The reserved quantum is at most 64 KiB, the configured

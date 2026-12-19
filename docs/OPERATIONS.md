@@ -727,47 +727,6 @@ A ranged outbound carrier endpoint is likewise reported as `INFO` and skipped:
 probing one concrete port cannot validate an externally published range, and
 runtime carrier selection remains authoritative.
 
-Every port in an outbound carrier range must forward or redirect to the same
-fixed server listener. `port-rotation-interval-s` is accepted on ranged TCP and
-QUIC paths, defaults to five minutes, and has a 5-second minimum. QUIC uses a
-fresh protected socket while retaining the authenticated native connection;
-native QUIC migration and validation remain authoritative. A successful QUIC
-port rotation is therefore warm rather than a reconnect: configured hints and
-the retained connection identity remain, and Quinn alone decides how its live
-native state responds. A later full QUIC reconnect receives the configured
-hints but never inherits the predecessor's measurements, queue, flight, ACK, or
-sample authority. TCP authenticates one group-scoped transient successor,
-atomically publishes its fresh wire and instance identities, and then drains
-the predecessor. Existing logical work uses ordinary detachment and recovery;
-native TCP state is never transferred. Configured startup hints remain
-available to the logical member, while the successor's own readiness RTT warms
-its local timing hint. Live predecessor rate/sample authority is not inherited.
-The server's ordinary session path limit counts the overlap and is never
-relaxed by a client replacement claim. Normal successful QUIC and TCP rotations
-are debug events; `quic.carrier_port_migrated` records the group/path and old/new
-ports, while `tcp.carrier_port_replaced` records the logical group/member plus
-the old and new wire IDs, instance IDs, and selected ports. Rotation failures
-remain warnings.
-`max-tcp-carriers=N` applies only to TCP client paths and accepts `1..=65535`.
-When omitted, a lone regular (non-`backup`, non-`control-only`) configured TCP
-endpoint defaults to `3`, while multiple regular TCP endpoints and `backup` or
-`control-only` TCP endpoints default to `1`. Every ready member of a TCP carrier
-group retains its configured endpoint usage (`AVAILABLE` for regular endpoints,
-`BACKUP` when `backup=true`); explicit `max-tcp-carriers=N` on multiple TCP
-endpoints exposes all requested carriers in their configured tier without
-silently demoting siblings to backup. Server listener paths reject this client
-capacity policy.
-
-A missing TCP member first tries to connect immediately. During the first
-`path_probe_interval_s`, it can fit additional attempts between that launch
-and the first regular retry. With the default 10 s interval and immediate
-refusals, retries are due after 0.5, 1.5, 3.5, 7.5 and 10 seconds, then every
-10 seconds. A shorter interval fits fewer early attempts. Each launch keeps
-at least 500 ms of spacing, or the configured interval when shorter. Slow
-handshakes and runtime load can delay recovery. Each member has its own
-clock. A connection that stays ready through the next retry time resets its
-backoff. Other ready carriers continue serving traffic.
-
 Each check is `PASS`, `WARN`, `FAIL`, or `INFO`. Invalid configuration,
 invalid target VPN configuration, or a failed explicitly requested
 `--management-address` check exits non-zero. A currently stopped configured
@@ -842,6 +801,47 @@ the `initial-*` and scheduling boolean options; TCP listeners may also use
 `allow-datagrams`. Source binding, datagram-payload limits, TCP carrier counts,
 port rotation, and port ranges are rejected on listeners. The reference
 configuration defines every range, default, and complete example.
+
+Every port in an outbound carrier range must forward or redirect to the same
+fixed server listener. `port-rotation-interval-s` is accepted on ranged TCP and
+QUIC paths, defaults to five minutes, and has a 5-second minimum. QUIC uses a
+fresh protected socket while retaining the authenticated native connection;
+native QUIC migration and validation remain authoritative. A successful QUIC
+port rotation is therefore warm rather than a reconnect: configured hints and
+the retained connection identity remain, and Quinn alone decides how its live
+native state responds. A later full QUIC reconnect receives the configured
+hints but never inherits the predecessor's measurements, queue, flight, ACK, or
+sample authority. TCP authenticates one group-scoped transient successor,
+atomically publishes its fresh wire and instance identities, and then drains
+the predecessor. Existing logical work uses ordinary detachment and recovery;
+native TCP state is never transferred. Configured startup hints remain
+available to the logical member, while the successor's own readiness RTT warms
+its local timing hint. Live predecessor rate/sample authority is not inherited.
+The server's ordinary session path limit counts the overlap and is never
+relaxed by a client replacement claim. Normal successful QUIC and TCP rotations
+are debug events; `quic.carrier_port_migrated` records the group/path and old/new
+ports, while `tcp.carrier_port_replaced` records the logical group/member plus
+the old and new wire IDs, instance IDs, and selected ports. Rotation failures
+remain warnings.
+
+`max-tcp-carriers=N` applies only to TCP client paths and accepts `1..=65535`.
+Within one outbound, count the configured TCP endpoints with both `backup`
+and `control-only` false. A single such endpoint defaults to three carriers.
+With two or more, each defaults to one. Backup and control-only endpoints
+default to one each. An explicit count applies to that endpoint even when
+other endpoints use defaults. Each ready carrier advertises its endpoint's
+configured usage. A backup advertises `BACKUP`. Every regular member
+advertises `AVAILABLE`. Server listeners reject this client option.
+
+A missing TCP member first tries to connect immediately. During the first
+`path_probe_interval_s`, it can fit additional attempts between that launch
+and the first regular retry. With the default 10 s interval and immediate
+refusals, retries are due after 0.5, 1.5, 3.5, 7.5 and 10 seconds, then every
+10 seconds. A shorter interval fits fewer early attempts. Each launch keeps
+at least 500 ms of spacing, or the configured interval when shorter. Slow
+handshakes and runtime load can delay recovery. Each member has its own
+clock. A connection that stays ready through the next retry time resets its
+backoff. Other ready carriers continue serving traffic.
 
 A configured path `name` is its stable endpoint-local path identity. The
 server preserves that name with its bound socket or QUIC endpoint; a

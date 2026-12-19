@@ -144,12 +144,8 @@ pub(in crate::runtime) struct TcpPeerService {
     round_count: u64,
     /// `round_count` when the current busy period began after idleness.
     busy_round_start: u64,
-    /// `round_count` anchor for `pipe_gain()` supply-window stepdown. Matches
-    /// `busy_round_start` in normal backlogged service, and re-anchors once on
-    /// the first non-app-limited delivery after Guard-1 `app_limited` probe
-    /// rounds so startup doubling still receives `SUSTAINED_BUSY_ROUNDS` of
-    /// `PEER_BURST_PIPE_GAIN` (2.0x) without delaying `custody().sustained` or
-    /// prolonging `2.0x` gain during steady-state or paced traffic.
+    /// The supply anchor may move independently of the custody anchor.
+    /// See `pipe_gain` and the rate-history transitions in `acknowledge`.
     supply_busy_round_start: u64,
     rate_rounds: VecDeque<(u64, f64)>,
     source_backlogged: bool,
@@ -688,12 +684,10 @@ impl TcpPeerService {
         self.round_count.saturating_sub(self.busy_round_start) >= SUSTAINED_BUSY_ROUNDS
     }
 
-    /// Supply pipe gain for the peer-prefix window: grants `SUSTAINED_BUSY_ROUNDS`
-    /// (4) rounds of `PEER_BURST_PIPE_GAIN` (2.0x) from `supply_busy_round_start`
-    /// (re-anchored once on the first non-app-limited delivery after Guard-1
-    /// `app_limited` probe rounds), then steps down promptly to
-    /// `PEER_SUSTAINED_PIPE_GAIN` (1.25x) in exact lockstep with `round_count`
-    /// so steady-state and paced flows never accumulate bloated standing queues.
+    /// The supply clock counts completed flights from its own anchor.
+    /// Idle restart moves both supply and custody anchors. New rate
+    /// history, first backlogged service and a clean demand-limited
+    /// breakout can re-anchor supply alone (RFC Section 15.1.2).
     fn pipe_gain(&self) -> f64 {
         if self
             .round_count

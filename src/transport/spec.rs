@@ -427,6 +427,9 @@ impl PathSpec {
         self.metadata.quic_startup_target().map(|_| ())
     }
 
+    /// Configured or standalone TCP range, without outbound topology.
+    /// Use `effective_tcp_carrier_range` for runtime planning, path counts
+    /// and validation with other endpoints in the same outbound.
     pub fn tcp_carrier_range(&self) -> Option<TcpCarrierRange> {
         (self.underlay == UnderlayProtocol::Tcp)
             .then_some(self.metadata.tcp_carriers.unwrap_or_default())

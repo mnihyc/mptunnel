@@ -65,10 +65,10 @@ endpoint owns a bounded carrier group reconciled toward its configured maximum
 (defaulting to three members for a lone regular TCP endpoint, or one when
 multiple regular TCP endpoints are configured or the endpoint is `backup` or
 `control-only`). Following authentication, join and readiness exchange, each
-member retains its endpoint's regular or backup usage. Diagnostic reachability probes are isolated from
-those durable instances. TCP and QUIC keep their own handshake and liveness
-mechanics, while the path layer records only authenticated exchange timing as
-path RTT, not connection setup time.
+member retains its endpoint's regular or backup usage. Diagnostic reachability
+probes run separately. TCP and QUIC keep their own handshake and liveness
+mechanisms. The path layer measures path RTT from authenticated exchanges
+after connection setup.
 
 Carrier establishment may select one concrete destination port from a configured
 inclusive set before resolution. Every address-family attempt for that

@@ -3764,7 +3764,16 @@ Native transmission and Product confirmation can each take multiple RTTs.
    The follow-up demand is the staged backlog beyond the offer, looking
    ahead no further than the reorder limit and the largest of the scheduling
    horizon, two aggregate faster-peer BDPs, and one candidate one-way BDP.
-   The last term requires a settled rate. The reference cost is the earliest
+   The last term requires a settled rate. For this calculation the reorder
+   envelope uses the smallest configured path-flight, reorder and stream
+   limit, raised to at least the base payload. The base is the larger of
+   the current offer and the smaller of the configured relay chunk and the
+   64 KiB service quantum, with a one-byte minimum. The scheduling horizon
+   is the rounded geometric mean of that base and the reorder envelope,
+   bounded by both. With a 64 KiB base and a 64 MiB envelope it is 2 MiB.
+   This lookahead grants no Product credit.
+
+   The reference cost is the earliest
    faster-peer completion plus the follow-up demand at the combined faster
    rate and a margin of
    `max(RTTVAR_ref, SRTT_ref / 2) + RTTVAR_candidate`. Suppress the
@@ -4616,13 +4625,20 @@ arms the earlier wake. This estimate cannot change target ordering,
 weaken an active progressing-owner comparison, postpone an existing
 opportunity or skip any normal credit, coverage or Apply check.
 
-For non-speculative bulk repairs, if the only currently ready alternate
-is materially slower than a
-non-ready regular peer holding an active, non-stalled carrier custody liveness
-clock and positive repair headroom (`peer_eta + peer_silence + peer_grace <
-selected_eta`), prepared recovery withholds the slower ready target and arms a
-finite crossing or lapse wakeup deadline. At that deadline the sender
-re-evaluates the alternatives using current ownership and service evidence.
+When an ordinary prepared bulk response repair has a live owner
+whose custody has not stalled, the selected Ready alternate can be
+materially slower than a non-ready regular peer. The latter must be
+active, non-stale, eligible for the repair, non-expensive, outside the
+avoid set and have positive repair headroom. It must also have outstanding
+work with a known progress instant less than one peer PTO ago. Use a
+grace interval of one minimum RTT (or peer SRTT when unknown), with
+a one millisecond minimum. Silence is the time beyond that grace.
+If `peer_eta + peer_silence + peer_grace < selected_eta`, defer the
+slower Ready target. Re-evaluate the current alternatives by the earlier
+of price equality and loss of that peer's liveness, taking the earliest
+such deadline across peers and respecting one millisecond timer granularity.
+This response wait does not apply to a speculative early completion or
+an early reported-head race.
 
 For a retained candidate range `r` and target `t`, define:
 
@@ -5341,25 +5357,29 @@ A prepared response writer MAY race one previously uncopied Throughput
 quantum at the current contiguous frontier when an applied scoped peer report
 covers that exact missing range. This requires a sole live, currently
 unqualified Original owner whose carrier custody has not confirmed peer
-delivery (`Delivered`), and a distinct, currently Product-qualified Ready
-output with ordinary repair space. When the owner (TCP or QUIC) holds an active
-bulk-regime `Progressing` ordered-carrier custody projection, racing is
-permitted only once the owner is delayed beyond healthy single-RTT progress
-(silent for at least `min_rtt + min(rttvar, min_rtt)`, deferring via a `Pending`
-wake at `progress_at + min_rtt + min(rttvar, min_rtt)` if earlier, or FIFO
-backlog exceeding `2 * min_rtt`), comparing the alternate's completion
-projection (FIFO-adjusted for QUIC owners per Section 15.2.4, and including
-ordered-quantum expected UDP/QUIC carrier loss recovery delay across both
-response and request repair target scoring so lossy QUIC paths never steal
-speculative repairs from clean carriers) against the
-owner's silence-adjusted custody projection and ordinary custody repair deadline; when custody is `Stalled`, it compares
-scheduler completion projections and the ordinary custody repair deadline; when
-custody is absent (or `Progressing` outside the bulk regime), it compares
-scheduler completion projections and the ordinary target deadline. The alternate
-must have a faster current completion projection than the owner. One alternate
-service interval must already have elapsed since the Original assignment, and
-starting the copy now must still project arrival before ordinary repair on that
-alternate would become due.
+delivery and a distinct, currently Product-qualified Ready output with
+ordinary repair space.
+
+An active bulk-regime `Progressing` owner first receives its normal
+propagation opportunity. A race needs silence for at least
+`min_rtt + min(rttvar, min_rtt)` or a FIFO backlog exceeding
+`2 * min_rtt`. In the first case, an earlier visit can schedule a wake at
+`progress_at + min_rtt + min(rttvar, min_rtt)`. Compare the alternate
+against the silence-adjusted custody projection and the ordinary custody
+repair deadline. Section 15.2.4 defines the additional FIFO check for
+QUIC owners. With `Stalled` custody use the scheduler's completion
+projections and the ordinary custody deadline. With absent custody or
+`Progressing` outside that regime use the scheduler's projections and
+the ordinary target deadline.
+
+The alternate must have a faster current completion projection than the
+owner. One alternate service interval must already have elapsed since the
+Original assignment. Starting the copy now must still project arrival
+before ordinary repair on that alternate would become due. Section 15.2
+defines the limited marginal comparison if applicable. Both request and
+response repair ranking account for estimated ordered-quantum loss
+delay on QUIC. This cost can change the ranking without excluding QUIC
+when it still offers the earliest service.
 
 The final selected Native/Product transaction re-proves the head and the
 current target. Apply checks the retained frame, exact assignment, output

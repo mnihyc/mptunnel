@@ -4016,10 +4016,9 @@ fn ecf_does_not_starve_high_bw_higher_rtt_tcp_on_round1_iw10_rate() {
         "1G/30ms TCP must NOT be starved by its Round-1 IW10 rate when 1G/20ms QUIC has 4 MiB backlog"
     );
 
-    // Cross-path BDP horizon (`R_fast * SRTT_cand`): even if a clean 0%-loss
-    // higher-RTT TCP experiences a transient 350 ms IW10 RTT spike (rttvar 100 ms)
-    // behind a 100 Mbps / 20 ms QUIC peer, multi-MiB staged backlog (e.g. 8 MiB)
-    // must still admit TCP rather than deadlocking at 0 bytes behind 4*BDP_quic (1 MiB).
+    // A 350 ms spike on a previously clean TCP link does not by itself
+    // justify withholding a new trial. Two 100 Mbps / 20 ms reference
+    // pipes are smaller than the default 2 MiB scheduling horizon.
     let mut spiked_tcp = PathSnapshot::new(PathId(1), UnderlayProtocol::Tcp, 350.0, mbps(100.0));
     spiked_tcp.set_timing(crate::model::timing::PathTiming::tcp(
         crate::model::timing::TransportTiming::new(350.0, 100.0),
@@ -4178,11 +4177,10 @@ fn ecf_uses_unqualified_candidate_measured_rate_without_granting_reference_autho
         "unqualified peer must never act as a suppressing ECF reference"
     );
 
-    // Fix F2: scale-invariant ECF backlog horizon (`max(2 MiB, 4*BDP)`):
-    // even with a 24 MiB staged upload backlog on 100 Mbps / 30 ms TCP, a
-    // severely impaired 200 ms / 8% loss / 0.6 Mbps QUIC path must stay
-    // suppressed (with unblock_backlog_bytes = None) rather than leaking
-    // chunks because 24 MiB / 100 Mbps = 2s exceeds its 1s recovery time.
+    // The full 24 MiB backlog cannot be charged against the fast
+    // carrier. Here the scheduling horizon exceeds two fast pipes and
+    // the slow candidate's one-way BDP. No more backlog can lift the
+    // refusal. A clock or new observation still can.
     let fast_100 = BulkEcfPeer {
         snapshot: PathSnapshot::new(PathId(4), UnderlayProtocol::Tcp, 30.0, mbps(100.0)),
         has_bulk_rate_evidence: true,
@@ -4599,10 +4597,9 @@ fn ecf_candidate_one_way_bdp_suppresses_solo_20m_200ms_while_admitting_1g_100ms_
     let quantum = reliable_bulk_carrier_feed_quantum_bytes(mux);
     let now = Instant::now();
 
-    // 1. Solo sustained 20 Mbps / 200 ms TCP behind 300 Mbps / 40 ms QUIC on an
-    //    8 MiB segment: `candidate_one_way_bdp = 250 KB` (`<< 2 * BDP_fast = 3 MB`,
-    //    `> 2 MiB` scheduling horizon) so `SRTT_cand / 2` does NOT cancel out
-    //    (`t_fast = 120 ms < eta_cand = 126.2 ms`); ECF cleanly suppresses it.
+    // The 250 kB candidate one-way BDP and the 2 MiB horizon are both
+    // below the two faster pipes (3 MB). The 8 MiB segment cannot
+    // justify a slow assignment by charging the complete service tail.
     let fast_quic = BulkEcfPeer {
         snapshot: PathSnapshot::new(PathId(0), UnderlayProtocol::Udp, 40.0, mbps(300.0)),
         has_bulk_rate_evidence: true,

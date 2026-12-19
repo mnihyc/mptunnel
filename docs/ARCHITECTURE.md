@@ -198,33 +198,40 @@ port hopping, or incarnation churn cannot release it. Exact path failure is
 immediate, but uses the same retained-range, stable-slot, Product-capacity,
 queue, and native bounds.
 
-Recovery timing follows the evidence owner. Exact path-instance failure is
-immediate. A complete Data ACK establishes gaps; positive partial ACK ranges
-may extend that state but cannot infer omitted ranges. Fragmented request
-feedback waits until one owner RTO/PTO from the exact OriginalData assignment
-epoch. Response feedback may use a later-ACK TCP 5/4-SRTT or QUIC 9/8-SRTT
-time threshold, while ACK silence waits the owner RTO/PTO. For a bulk stream
-whose Original sits on a progressing ordered carrier (TCP or QUIC, RFC 15.2.4),
-that carrier's ordered custody (its confirmed peer prefix, pace and silence)
-decides instead: a later ACK behind its FIFO is reordering, and repair waits
-until the carrier stalls, is repairing native loss, or an alternate would
-demonstrably finish first (including unqualified-owner `head_race` gated past
-`min_rtt + min(rttvar, min_rtt)` or FIFO backlog exceeding `2 * min_rtt`, widened
-up to one `64 KiB` bulk service quantum over a uniform uncopied prefix, while
-non-speculative bulk repairs wait with linear custody-silence aging rather than
-dumping onto a massively slower ready alternate while a strictly faster regular
-peer is actively draining). A burst that has not yet become sustained keeps the time
-thresholds. Accepted recovery
-retains immutable cause clocks. Acceptance of eligible live-owner work into the
+Only an explicitly scoped Data ACK can establish a missing interval.
+Unscoped positives can fill an existing hole. They reveal nothing about
+omitted offsets. Exact path failure permits immediate bounded recovery.
+When a scoped report proves the omission, both senders can compare
+alternate delivery at 5/4 of the TCP peer SRTT or 9/8 of the QUIC peer
+SRTT from the exact assignment. A fragmented report proves nothing
+outside its scope. Ordinary recovery during ACK silence has a separate
+fallback clock based on that owner's RTO or PTO.
+
+Ordered custody can distinguish a queued Original from a lost one. In
+sustained bulk service an advancing owner can delay a speculative copy.
+For queued repairs only QUIC provides exact transport custody. A TCP proxy
+can acknowledge locally before the far endpoint receives anything. A
+prepared response writer can also race an unqualified owner at a
+receiver-reported missing head. A genuinely progressing owner retains its
+normal propagation opportunity. A race needs a faster qualified output and
+time to improve on ordinary recovery. Widening up to one service quantum
+requires uniform ownership, assignment and uncovered bytes across the
+entire proposed prefix. The precise clocks and their limits are in RFC
+Sections 15.2.3 and 15.2.4.
+
+Accepted recovery retains immutable cause clocks. Acceptance of eligible live-owner work into the
 Product queue may record a directional frontier-floor successor epoch `G_s`;
 `G_s` is a non-gating observation and wake, so an otherwise due cause remains
 actionable while `G_s` is in the future. Final writer Apply separately records
 an immutable suppression deadline `D` with each accepted recovery copy. While
-an overlapping copy's exact attachment remains in current Product membership
-and its `D` is in the future, the range is suppressed globally across all
-current Product slots. After expiry, another eligible vacant slot may be
-evaluated, but expiry never releases the accepted publication debt or makes its
-own slot vacant.
+an overlapping copy's exact attachment remains current and `D` is in the
+future, ordinary
+same-range recovery is suppressed across all current Product slots. Only
+the matured frontier exception in RFC Section 15.2.3 can use another
+vacant slot early. The owner fallback must be due and the actual remaining
+grant exhausted or the exact retained head reported missing. Expiry alone
+never vacates a slot or cancels accepted debt.
+
 The unbound request-tail producer checks the same output availability and
 exact-copy exclusions as dispatch. Otherwise, expiry can create a no-progress
 loop: enqueue an impossible duplicate, remove it as deferred, and immediately
@@ -241,13 +248,23 @@ Version 9 gives a stale exact attachment a bounded requalification lifecycle:
 `Qualified -> Stale -> Requalifying -> Acquiring -> Qualified`. A non-owning
 copy of retained Product bytes and its exact attachment ACK prove only that
 attachment's reachability. Only fresh, uniquely owned OriginalData acknowledged
-after that proof restores Product authority. The probe never delivers or owns a
-Data Sequence range; retry remains bounded by retained data, queue, pacing,
-flight, and the existing optional-work budget.
+after that proof can qualify the new Product generation. The first such
+receipt can end acquisition of the path while the byte threshold for the
+larger assignment allowance remains unmet. The probe supplies no new
+sequence range or Product credit. Its retry remains subject to retained
+data, queue, pacing and flight limits.
 
 ## Scheduling contract
 
-Scheduling follows observe, decide, apply:
+The client can open more paths before it changes the stream's traffic
+class. The ordinary volume trigger remains available. A smaller, continuing
+transfer can justify earlier enrollment when fresh progress beyond its
+first scoring allowance would fill a minimum service quantum per measured
+peer PTO. This uses the current direction's active demand epoch. The first
+flight by itself, idle time and repeated polls supply no extra work.
+Placing data on those paths remains a separate decision.
+
+The scheduling transaction has three steps.
 
 1. **Observe** captures one immutable snapshot with path key, physical path
    instance, local health, peer usage, metric provenance, freshness, queue,
@@ -293,9 +310,10 @@ actor dependency, and it never refunds accepted recovery debt.
 
 Latency-sensitive demand prefers completion time and low queue/reorder cost.
 Sustained throughput demand may use several available paths when measured
-delivery opportunity exceeds the ordering and queue cost. A backup path is not
-assigned an additive score penalty; it is considered in the second selection
-set. This keeps preference semantics separate from metric ranking.
+delivery opportunity exceeds the ordering and queue cost. Within a freshness class, ordinary paths
+precede backup paths and cost preference applies within each tier.
+For reliable source admission, a nonstale backup precedes a stale
+ordinary path. Tier selection and completion ranking are separate.
 
 The immutable snapshot keeps carrier queue/flight separate from MPP
 queue/Data-ACK flight. Those views may overlap, so completion ranking uses their
@@ -326,16 +344,19 @@ it. The bounded correlation table preserves early receipts and the newest tail.
 It stores metadata without another payload inventory. Confirmation proves peer
 ingress, not ordered application delivery or stream qualification.
 
-Prepared acquisition reserves one maximum writer quantum against a multiple of
-the recent payload service rate times the minimum receipt RTT, plus measured
-receipt aggregation. A burst after idleness gets two pipes so it finishes on the
-carriers it started on while their windows restart; after four flight rounds of
-continuous backlog the multiple drops to 5/4, because the supply is unpaced and
-anything beyond one pipe would stand in relay and bottleneck queues ahead of
-interactive frames on the same carrier. The target is bounded by the existing startup floor and configured
-aggregate carrier flight limit. Product and native bounds still apply. Recovery
-selected inside that acquisition shares the supply condition; independently
-admitted actor recovery may exceed the target and remains physically charged.
+Prepared acquisition reserves a maximum writer quantum against a
+multiple of the recent payload rate times the minimum receipt RTT, plus
+measured receipt aggregation. The supply estimator uses a gain of two
+during growth and 5/4 after four flight rounds. A new measurement history
+can restart supply growth separately from ordered custody. A larger
+unpaced allowance can increase the standing queue in front of interactive
+traffic. Both the startup floor and the aggregate carrier ceiling apply.
+A fully drained interval of at least one minimum RTT retires the previous
+receipt surplus. The first resumed supply uses the preceding pipe without
+that excess. New receipts can rebuild the allowance.
+Recovery inside the same prepared acquisition shares that limit.
+Independently admitted actor recovery can exceed it and remains
+physically charged.
 
 Rate and aggregation use finite completed-flight histories. Low source-limited
 samples cannot masquerade as a capacity decrease. Missing correlations still

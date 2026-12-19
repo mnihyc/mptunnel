@@ -784,7 +784,7 @@ pub(crate) fn bulk_ecf_candidate_decision<'a>(
         .max(best_ref_timing.srtt_ms().max(1.0) / 2.0)
         + candidate_timing.rttvar_ms().max(0.0);
     // Bound the queued follow-up backlog lookahead by a scale-invariant
-    // horizon: at least `bulk_scheduling_horizon_bytes` (1 MiB default),
+    // horizon: at least the scheduling horizon (2 MiB by default),
     // two aggregate faster-peer BDPs (one BBR startup pipe), and — when the
     // candidate has a settled rate measurement — one candidate one-way BDP
     // (`R_cand * (SRTT_cand / 2)`), capped by the stream reorder envelope.

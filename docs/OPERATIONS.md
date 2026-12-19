@@ -782,8 +782,10 @@ Carrier endpoints use `tcp://HOST:PORT[-END]` or
 unknown, duplicate, empty, or inapplicable options fail configuration load.
 `backup`, `expensive`, `allow-bulk`, `control-only`, and `allow-datagrams` are
 operator constraints that remain in force until configuration or management
-policy changes them. Regular paths precede backup paths; a later tier is tried
-only after the earlier tier is empty or its exact commits fail. Within the same
+policy changes them. Reliable source admission considers a
+nonstale path before a stale one. Within a freshness class, a regular
+path precedes a backup. A later tier is eligible when an earlier tier
+has no eligible output or all its exact attempts fail. Within the same
 freshness and regular/backup class, non-expensive paths precede expensive
 fallbacks. Neither preference is converted into an arbitrary timing penalty.
 `initial-srtt-s`, `initial-rttvar-s`, and the
@@ -1483,31 +1485,31 @@ those structural or resource checks.
 
 The current timers are cause-specific. Exact path-instance failure permits an
 immediate bounded copy, preferring measured survivors but using any eligible
-live survivor when necessary. Complete Data ACKs establish missing ranges;
-positive partial ACK ranges may extend established state but cannot infer an
-omission. Fragmented request feedback waits until one original-carrier RTO/PTO
-from the exact OriginalData assignment epoch. Response feedback may use a
-later-ACK TCP 5/4-SRTT or QUIC 9/8-SRTT time threshold; ACK silence waits that
-carrier's RTO/PTO. A bulk stream's Original on a progressing ordered carrier (TCP or QUIC) is
-instead governed by that carrier's ordered custody (RFC 15.2.4): no copy while
-the carrier keeps confirming progress and no alternate would finish first
-(including unqualified-owner `head_race` gated past `min_rtt + min(rttvar, min_rtt)`
-or FIFO backlog exceeding `2 * min_rtt`, widened up to one `64 KiB` bulk service
-quantum over a uniform uncopied prefix, while non-speculative bulk repairs wait
-with linear custody-silence aging rather than dumping onto a massively slower
-ready alternate while a strictly faster regular peer is actively draining); the
-time thresholds return when the carrier stalls or its socket is repairing
-loss, and apply throughout a burst until its backlog is sustained. Accepted recovery retains immutable cause and repeat-delay
-observations, but they are distinct. Eligible Product-queue acceptance may
+live survivor when necessary. A scoped Data ACK can establish holes only
+inside its declared range. An unscoped positive range can fill an existing
+hole. For an explicit gap either sender can compare alternate service at
+5/4 of TCP peer SRTT or 9/8 of QUIC peer SRTT. Without a reported gap
+the ordinary fallback uses the original owner's RTO or PTO. Exact
+ordered custody can
+withhold an unnecessary repair while a live carrier is making progress.
+The local TCP ACK on a terminating proxy cannot prove remote delivery.
+
+At the first missing byte explicitly reported by the receiver, a prepared
+response writer can race an unqualified owner on a qualified, faster
+carrier. The one-time opportunity keeps the normal grace for a progressing
+owner. It may cover up to one bulk service quantum when the whole prefix
+has the same owner, assignment and copy status. Accepted recovery records
+separate clocks for its cause and repeat suppression. Eligible Product-queue acceptance may
 record a directional live-owner frontier-floor epoch `G_s`; `G_s` is a
 non-gating observation and an otherwise due cause remains actionable while it
 is in the future. Final writer Apply separately records an immutable accepted-
-copy suppression deadline `D`. While an overlapping copy's exact attachment
-remains in current Product membership and its `D` is in the future, recovery of
-that range is suppressed across every current Product slot, including an
-otherwise-vacant slot. After expiry, another eligible vacant slot may be
-evaluated. Expiry never releases accepted publication debt or vacates the same
-slot; Product Data ACK or serialized exact-attachment removal does that. Newly
+copy suppression deadline `D`. Until expiry, ordinary same-range copies
+are suppressed across all slots while the accepted attachment stays in
+current membership. At the immutable owner fallback, the narrow exception
+in RFC Section 15.2.3 may use another vacant slot if the peer's grant is
+exhausted or a scoped report covers the missing head. Neither that
+exception nor expiry vacates the accepted slot. Product Data ACK or
+serialized removal of the exact attachment releases its debt. Newly
 acknowledged contiguous Data-ACK frontier progress, not sparse suffix ACKs,
 polling, or target changes, may extend `G_s`. Neither `G_s` nor `D` depends on the
 accounting percentage. A request
@@ -1577,6 +1579,13 @@ Both endpoints stop reading their local application socket so ordinary TCP
 backpressure bounds memory. Reattachment within the session-retention deadline
 continues the same stream; expiry closes both local sockets and registry state.
 
+A slow first connection can make an additional path useful before a
+transfer is classified as bulk. The client can act on fresh, continuing
+demand beyond the initial flight, using the observed end-to-end peer
+clock. Earlier enrollment can reduce startup waits. It also incurs the
+cost of opening and tracking more attachments. It does not guarantee
+that a particular carrier will receive data or deliver it first.
+
 Immediately before queueing data, the runtime rechecks that the selected live
 carrier attachment and output are still valid. A reconnect or reattachment
 cannot inherit an old scheduling decision, queue reservation, or in-flight
@@ -1584,9 +1593,10 @@ accounting merely because a numeric path identifier was reused.
 
 On the response sender, the output carrying the contiguous Data Sequence
 frontier remains governed by the shared MPP receive window and native carrier
-credit. An additional output without durable, unambiguous Data ACK coverage of
-original transmissions is restricted to one bounded startup flight. Reaching
-the startup sample floor unlocks mature additional-path placement. Native TCP
+credit. An additional output without sufficient, unambiguous Data ACK
+coverage of its original transmissions has a bounded allowance for
+outstanding data. Positive receipts can release space for further probes.
+Reaching the startup sample floor unlocks mature additional-path placement. Native TCP
 or QUIC ACK evidence alone does not unlock it, and Data ACK of duplicated bytes
 is not attributed to either copy.
 

@@ -29,6 +29,13 @@ use crate::transport::{PathSpec, RateHint};
 use smallvec::SmallVec;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// One grid for native QUIC publications and the response scheduler.
+/// Steps of 1,000 ppm are 0.1 percentage points. Rounding up puts only
+/// measured zero in the zero bucket and preserves absent observations.
+pub(in crate::runtime) fn quantized_loss_bucket(loss_ppm: Option<u32>) -> Option<u32> {
+    loss_ppm.map(|ppm| ppm.div_ceil(1_000))
+}
+
 /// Ranked UDP path value shared with the product datagram association.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::runtime) struct UdpPathCandidate {
@@ -654,18 +661,33 @@ pub(in crate::runtime) fn path_snapshot_with_id(
     // source ordering until a sustained typed allocator replaces that scorer,
     // while giving an exact activation-scoped QUIC shape first refusal. The
     // typed sidecar below remains the sole Section 10.2 service-rate value.
+    let quic_unproven_app_limited = path.underlay == UnderlayProtocol::Udp
+        && observation.carrier_current_app_limited == Some(true)
+        && !carrier_has_durable_delivery_window(path, observation);
     let (delivery_rate_bps, rate_scope, carrier_capacity_rate_bps) =
         if let Some(shape) = exact_native_shape {
             let finite_rate = shape.finite_rate_bps().map(|rate| rate as f64);
+            let scoring_rate = finite_rate.map_or(startup_diagnostic_rate_bps, |rate| {
+                if quic_unproven_app_limited {
+                    rate.max(startup_diagnostic_rate_bps)
+                } else {
+                    rate
+                }
+            });
             (
-                finite_rate.unwrap_or(startup_diagnostic_rate_bps),
+                scoring_rate,
                 PathRateScope::PathCapacity,
                 (shape.basis() == CarrierRateAuthorityBasis::NativeOperational)
                     .then_some(finite_rate)
                     .flatten(),
             )
         } else if let Some(rate) = legacy_carrier_rate_bps {
-            (rate, PathRateScope::PathCapacity, Some(rate))
+            let scoring_rate = if quic_unproven_app_limited {
+                rate.max(startup_diagnostic_rate_bps)
+            } else {
+                rate
+            };
+            (scoring_rate, PathRateScope::PathCapacity, Some(rate))
         } else if let Some(rate) = product_progress_rate_bps {
             if startup_diagnostic_rate_bps >= rate {
                 (
@@ -741,6 +763,7 @@ pub(in crate::runtime) fn path_snapshot_with_id(
         UnderlayProtocol::Udp => observation.measured_loss_rate,
     }
     .unwrap_or(0.0);
+    snapshot.carrier_loss_rate = observation.carrier_loss_rate;
     snapshot.queue_bytes = if observation.carrier_queue_bytes_observed {
         observation.carrier_queue_bytes
     } else {
@@ -760,6 +783,9 @@ pub(in crate::runtime) fn path_snapshot_with_id(
     snapshot.carrier_inflight_limit_bytes = observation.carrier_inflight_limit_bytes;
     snapshot.confidence = confidence;
     snapshot.app_limited = observation.carrier_current_app_limited == Some(true);
+    snapshot.quic_in_startup = observation.native_scheduling_shape.is_some_and(
+        crate::runtime::path::authority::NativeCarrierSchedulingShapeSnapshot::in_startup,
+    );
     snapshot
 }
 
@@ -1257,7 +1283,8 @@ pub(in crate::runtime) fn bulk_candidate_has_native_carrier_rate_evidence(
     path: &PathSpec,
     observation: ClientPathObservation,
 ) -> bool {
-    (observation.native_carrier_authority_basis.is_some()
+    (observation.native_carrier_authority_basis
+        == Some(CarrierRateAuthorityBasis::NativeOperational)
         && observation.carrier_delivery_rate_bps.is_some())
         || (observation.explicit_carrier_capacity_proof
             && observation.carrier_delivery_rate_bps.is_some())

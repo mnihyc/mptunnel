@@ -9,9 +9,8 @@ use super::attachment::{
     ResponseSenderPathTarget, ResponseStreamOutputEntry, ResponseStreamOutputs,
 };
 use super::evidence::{
-    ServerPathMetricsEntry, server_output_has_bulk_rate_evidence_at,
-    server_output_local_path_metrics, server_output_peer_path_metrics,
-    server_output_product_assignment_qualified,
+    ServerPathMetricsEntry, server_output_bulk_rate_validity, server_output_local_path_metrics,
+    server_output_peer_path_metrics, server_output_product_assignment_qualified,
     server_output_product_rate_epoch_has_bulk_evidence_at, server_path_metrics_estimate_rate_bps,
     server_path_metrics_has_bulk_rate_evidence_at,
     server_path_metrics_has_qualified_delivery_history, server_path_metrics_native_window_sample,
@@ -25,7 +24,7 @@ use crate::model::capacity::{
 };
 use crate::model::carrier_rate_authority::CarrierRateAuthorityBasis;
 use crate::model::path::CarrierPathKey;
-use crate::model::response::ResponsePathObservation;
+use crate::model::response::{OutputCustodyLiveness, ResponsePathObservation};
 use crate::model::service_rate::{DirectionalServiceRate, DirectionalServiceRateScope};
 use crate::mux::MuxLimits;
 use crate::protocol::SessionId;
@@ -206,21 +205,28 @@ impl ResponseStreamBinding {
             .expect("server reliable stream request feedback ingress lock");
         let now = Instant::now();
 
+        let multipath = outputs.entries.len() > 1;
         let mut targets = Vec::with_capacity(outputs.entries.len());
         for entry in &outputs.entries {
             if entry.commands.is_closed() {
                 continue;
             }
-            let snapshot = server_bulk_output_snapshot_at(
+            let peer_service = (entry.key.underlay == crate::protocol::UnderlayProtocol::Tcp)
+                .then(|| entry.commands.tcp_peer_service(entry.path_instance_id))
+                .flatten();
+            let snapshot = server_bulk_output_snapshot_with_peer_service_at(
                 entry,
                 outputs.data_level_queue_bytes,
                 lane,
                 self.mux_limits,
+                peer_service,
                 now,
             );
             targets.push(server_sender_path_target_at(
                 entry,
                 snapshot,
+                peer_service,
+                multipath,
                 lane,
                 self.mux_limits,
                 request_feedback_ingress,
@@ -240,14 +246,31 @@ impl ResponseStreamBinding {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn server_sender_path_target_at(
     entry: &ResponseStreamOutputEntry,
     snapshot: PathSnapshot,
+    peer_service: Option<crate::runtime::path::tcp::peer_service::TcpPeerServiceSnapshot>,
+    include_custody: bool,
     _lane: TrafficClass,
     mux_limits: MuxLimits,
     request_feedback_ingress: Option<super::RequestFeedbackIngress>,
     now: Instant,
 ) -> ResponseSenderPathTarget {
+    let bulk_rate = server_output_bulk_rate_validity(entry, mux_limits, now);
+    let fresh_service = peer_service.filter(|service| service.is_rate_fresh_at(now));
+    let ecf_rate_expires_at = if peer_service.is_some() {
+        fresh_service.and_then(|service| service.rate_expires_at())
+    } else {
+        // Qualification and scalar ranking can depend on different clocks.
+        let mut end = bulk_rate.and_then(|e| e.expires_at());
+        if snapshot.rate_scope == PathRateScope::PerFlowGoodput
+            && let Some(rate) = entry.product_rate_epoch
+        {
+            end = Some(end.map_or(rate.expires_at, |d| d.min(rate.expires_at)));
+        }
+        end
+    };
     ResponseSenderPathTarget {
         native_authority_stamp: entry.native_scheduling_shape.map(|shape| shape.stamp()),
         observation: ResponsePathObservation {
@@ -261,6 +284,7 @@ pub(super) fn server_sender_path_target_at(
             #[cfg(test)]
             writer_pending_bytes: entry.commands.writer_pending_bytes(),
             original_data_in_flight_bytes: entry.original_data_in_flight_bytes,
+            original_data_acked_bytes: entry.original_data_acked_bytes,
             is_request_feedback: request_feedback_ingress.is_some_and(|ingress| {
                 ingress.key == entry.key && ingress.path_instance_id == entry.path_instance_id
             }),
@@ -270,7 +294,24 @@ pub(super) fn server_sender_path_target_at(
             product_assignment_qualified: server_output_product_assignment_qualified(
                 entry, mux_limits,
             ),
-            has_bulk_rate_evidence: server_output_has_bulk_rate_evidence_at(entry, mux_limits, now),
+            has_fresh_tcp_peer_rate: fresh_service.is_some(),
+            has_sustained_tcp_peer_rate: fresh_service.is_some_and(|service| service.sustained),
+            ecf_rate_expires_at,
+            has_bulk_rate_evidence: bulk_rate.is_some(),
+            custody: if include_custody {
+                entry
+                    .commands
+                    .cached_carrier_custody(entry.path_instance_id)
+                    .map_or(OutputCustodyLiveness::default(), |custody| {
+                        OutputCustodyLiveness {
+                            outstanding_bytes: custody.outstanding_bytes(),
+                            progress_at: custody.progress_at,
+                            min_rtt: custody.min_rtt,
+                        }
+                    })
+            } else {
+                OutputCustodyLiveness::default()
+            },
         },
         product_admission_active: entry.commands.product_admission_active(),
         command_queue: entry.commands.queue_snapshot(),
@@ -425,6 +466,27 @@ pub(super) fn server_bulk_output_snapshot_at(
     mux_limits: MuxLimits,
     now: Instant,
 ) -> PathSnapshot {
+    let peer_service = (entry.key.underlay == crate::protocol::UnderlayProtocol::Tcp)
+        .then(|| entry.commands.tcp_peer_service(entry.path_instance_id))
+        .flatten();
+    server_bulk_output_snapshot_with_peer_service_at(
+        entry,
+        data_level_queue_bytes,
+        lane,
+        mux_limits,
+        peer_service,
+        now,
+    )
+}
+
+pub(super) fn server_bulk_output_snapshot_with_peer_service_at(
+    entry: &ResponseStreamOutputEntry,
+    data_level_queue_bytes: u64,
+    lane: TrafficClass,
+    mux_limits: MuxLimits,
+    peer_service: Option<crate::runtime::path::tcp::peer_service::TcpPeerServiceSnapshot>,
+    now: Instant,
+) -> PathSnapshot {
     if entry.key.underlay == crate::protocol::UnderlayProtocol::Udp
         && entry.commands.native_rate_authority().is_some()
     {
@@ -557,12 +619,13 @@ pub(super) fn server_bulk_output_snapshot_at(
     let scalar_baseline_rate = legacy_local_rate
         .or(legacy_peer_rate)
         .unwrap_or_else(|| startup_rate_prediction_bps(entry.startup_rate_prior));
-    // QUIC has no publisher for this account; do not read its empty watch on
-    // every completion projection.
-    let peer_service = (entry.key.underlay == crate::protocol::UnderlayProtocol::Tcp)
-        .then(|| entry.commands.tcp_peer_service(entry.path_instance_id))
-        .flatten();
-    let (rate_bps, rate_scope) = if let Some(service) = peer_service {
+    // QUIC has no publisher for this account; reuse the caller's pre-read
+    // snapshot so TCP never reads the seqlock twice per scheduling step.
+    // Enforce the 10 s wall-clock freshness horizon before projecting rate so a
+    // recovered TCP carrier is never priced by a stale low-rate sample; raw
+    // physical `tcp_peer_unconfirmed_bytes` below never expires.
+    let fresh_peer_service = peer_service.filter(|service| service.is_rate_fresh_at(now));
+    let (rate_bps, rate_scope) = if let Some(service) = fresh_peer_service {
         (service.rate_bps, PathRateScope::PathCapacity)
     } else {
         match qualified_product_completion_rate
@@ -726,6 +789,9 @@ pub(super) fn server_native_bulk_output_snapshot_at(
     // Native rate authority excludes Product rate samples, not the independent
     // exact-output qualification that permits mature additional-path admission.
     snapshot.has_durable_product_progress = entry.product_qualification.qualified();
+    snapshot.carrier_loss_rate = server_output_local_path_metrics(entry)
+        .filter(|metrics| metrics.metrics.loss_observed)
+        .map(|metrics| (f64::from(metrics.metrics.loss_ppm) / 1_000_000.0).clamp(0.0, 1.0));
     if let Some(shape) = shape {
         let finite_rate_bps = shape.finite_rate_bps();
         snapshot.carrier_delivery_rate_bps = (shape.basis()
@@ -750,6 +816,7 @@ pub(super) fn server_native_bulk_output_snapshot_at(
             .congestion_window()
             .max(u64::from(shape.current_mtu()));
         snapshot.app_limited = shape.app_limited();
+        snapshot.quic_in_startup = shape.in_startup();
         snapshot.confidence = if shape.basis() == CarrierRateAuthorityBasis::NativeOperational {
             1.0
         } else {

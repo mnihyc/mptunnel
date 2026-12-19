@@ -19,9 +19,10 @@ use super::{
     server_output_confidence, server_output_confidence_at,
 };
 use crate::model::capacity::{
-    PATH_OPEN_SCORE_BYTES, RELIABLE_INITIAL_WINDOW_PACKETS, reliable_bulk_product_windows,
+    PATH_OPEN_SCORE_BYTES, RELIABLE_INITIAL_WINDOW_PACKETS,
+    reliable_bulk_carrier_feed_quantum_bytes, reliable_bulk_product_windows,
     reliable_bulk_unproven_exploration_limit_bytes, reliable_path_startup_sample_limit_bytes,
-    reliable_product_feedback_window_bytes, reliable_relay_buffer_len,
+    reliable_product_feedback_window_bytes,
 };
 use crate::model::carrier_rate_authority::CarrierRateAuthorityScope;
 use crate::model::path::{CarrierPathInstanceId, CarrierPathKey, PathPolicy};
@@ -1478,6 +1479,51 @@ fn tcp_recent_product_goodput_promotes_scalar_beside_startup_service_rate() {
 }
 
 #[test]
+fn timed_response_rate_and_the_earlier_product_raise_both_bound_ecf() {
+    use std::time::Duration;
+    let key = CarrierPathKey {
+        underlay: UnderlayProtocol::Udp,
+        path_id: PathId(2),
+    };
+    let (commands, _receivers) = reliable_path_command_channels(8);
+    let mut entry = output_entry(key, commands);
+    install_product_rate(&mut entry, 800_000_000.0);
+    let mut metrics = path_metrics(
+        key,
+        ServerPathMetricsSource::LocalSender,
+        14_000,
+        500_000_000,
+        600_000_000,
+    );
+    let now = metrics.recorded_at;
+    metrics.metrics.rate_valid_for_us = 8_000;
+    entry.local_path_metrics = Some(metrics);
+    let limits = MuxLimits::default();
+    let lane = TrafficClass::Throughput;
+    let mut snap = server_bulk_output_snapshot(&entry, 0, lane, limits);
+    let target = |e: &super::ResponseStreamOutputEntry, s| {
+        super::server_sender_path_target_at(e, s, None, false, lane, limits, None, now).observation
+    };
+    snap.rate_scope = PathRateScope::PathCapacity;
+    let native = target(&entry, snap);
+    assert!(native.has_bulk_rate_evidence);
+    assert_eq!(
+        native.ecf_rate_expires_at,
+        Some(now + Duration::from_millis(8))
+    );
+
+    snap.rate_scope = PathRateScope::PerFlowGoodput;
+    for (product_ms, expected_ms) in [(4, 4), (12, 8)] {
+        entry.product_rate_epoch.as_mut().unwrap().expires_at =
+            now + Duration::from_millis(product_ms);
+        assert_eq!(
+            target(&entry, snap).ecf_rate_expires_at,
+            Some(now + Duration::from_millis(expected_ms)),
+        );
+    }
+}
+
+#[test]
 fn non_native_udp_uses_qualified_local_then_higher_product_for_scalar_rate() {
     let key = CarrierPathKey {
         underlay: UnderlayProtocol::Udp,
@@ -1634,7 +1680,7 @@ fn quic_app_limited_snapshot_preserves_native_window_without_rewriting_product_o
         "an app-limited delivery sample must not erase Quinn's fresh exact native window",
     );
     let expected_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
-        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .saturating_add(reliable_bulk_carrier_feed_quantum_bytes(mux_limits) as u64)
         .max(PATH_OPEN_SCORE_BYTES as u64)
         .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
     assert_eq!(
@@ -1702,7 +1748,7 @@ fn sole_quic_output_preserves_native_window_after_rate_expiry_without_shrinking_
         outputs.source_admission(TrafficClass::Throughput, PATH_OPEN_SCORE_BYTES, mux_limits);
     let snapshot = admission.selected_path.expect("sole live QUIC output");
     let expected_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
-        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .saturating_add(reliable_bulk_carrier_feed_quantum_bytes(mux_limits) as u64)
         .max(PATH_OPEN_SCORE_BYTES as u64)
         .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
     assert_eq!(snapshot.carrier_delivery_rate_bps, None);
@@ -1821,7 +1867,7 @@ fn partial_udp_product_epoch_survives_for_diagnostics_without_becoming_completio
         outputs.source_admission(TrafficClass::Throughput, PATH_OPEN_SCORE_BYTES, mux_limits);
     let after_expiry = admission.selected_path.expect("sole live QUIC output");
     let expected_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
-        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .saturating_add(reliable_bulk_carrier_feed_quantum_bytes(mux_limits) as u64)
         .max(PATH_OPEN_SCORE_BYTES as u64)
         .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
     assert_eq!(after_expiry.carrier_delivery_rate_bps, None);
@@ -2441,9 +2487,14 @@ fn r3_capture(
             MuxLimits::default(),
             decision_at,
         );
+        let peer_service = (entry.key.underlay == crate::protocol::UnderlayProtocol::Tcp)
+            .then(|| entry.commands.tcp_peer_service(entry.path_instance_id))
+            .flatten();
         super::server_sender_path_target_at(
             entry,
             snapshot,
+            peer_service,
+            outputs.entries.len() > 1,
             TrafficClass::Throughput,
             MuxLimits::default(),
             ingress,
@@ -2893,5 +2944,102 @@ fn r3_producer_tcp_product_rate_and_native_presence_keep_separate_provenance() {
         product.peer_timing(),
         zero.peer_timing(),
         "near-leg telemetry does not train peer timing"
+    );
+}
+
+#[test]
+fn native_quic_snapshot_projects_carrier_loss_rate_and_gates_bulk_evidence_on_operational_basis() {
+    use crate::model::carrier_rate_authority::CarrierRateAuthorityBasis;
+    use crate::runtime::stream::response::snapshot::server_native_bulk_output_snapshot_at;
+
+    let key = CarrierPathKey {
+        underlay: UnderlayProtocol::Udp,
+        path_id: PathId(7),
+    };
+    let instance = next_server_carrier_path_instance_id();
+    let scope = CarrierRateAuthorityScope::new(instance, PathMetricDirection::ServerToClient);
+    let authority = NativeCarrierRateAuthorityHandle::from_observation_for_test(
+        scope, 8_000_000, 1, 1, None, // StartupPrior (no operational rate yet)
+    )
+    .expect("startup native authority");
+    let (commands, _rx) = reliable_path_command_channels(8);
+    let commands = commands.with_native_rate_authority(authority.clone());
+    let mut entry = output_entry(key, commands);
+    entry.path_instance_id = instance;
+    let startup_shape = authority
+        .refresh_scheduling_shape_for_test(
+            scope,
+            1,
+            1,
+            None,
+            Duration::from_millis(200),
+            Duration::from_millis(10),
+            20_000,
+            10_000,
+            1_400,
+            None,
+            true,
+        )
+        .expect("startup shape");
+    assert_eq!(
+        startup_shape.basis(),
+        CarrierRateAuthorityBasis::StartupPrior
+    );
+
+    let mut metrics = path_metrics(key, ServerPathMetricsSource::LocalSender, 200_000, 0, 0);
+    metrics.metrics.rate_observed = false;
+    metrics.metrics.pacing_rate_observed = false;
+    metrics.metrics.loss_ppm = 80_000;
+    metrics.metrics.loss_observed = true;
+    let now = metrics.recorded_at;
+    entry.native_scheduling_shape = Some(startup_shape);
+    entry.local_path_metrics = Some(metrics);
+
+    assert!(
+        !server_output_has_bulk_rate_evidence_at(&entry, MuxLimits::default(), now),
+        "Native QUIC in StartupPrior must NOT claim bulk rate evidence"
+    );
+    let snap = server_native_bulk_output_snapshot_at(
+        &entry,
+        0,
+        TrafficClass::Throughput,
+        MuxLimits::default(),
+        Some(startup_shape),
+    );
+    assert_eq!(snap.loss_rate, 0.0, "datagram loss_rate remains isolated");
+    assert!(
+        snap.carrier_loss_rate
+            .is_some_and(|loss| (loss - 0.08).abs() < 1e-6),
+        "Native QUIC snapshot must project carrier_loss_rate=0.08, got {:?}",
+        snap.carrier_loss_rate
+    );
+
+    // Once operational rate is published, has_bulk_rate_evidence becomes true.
+    authority
+        .publish_observation_for_test(1, 1, Some(20_000_000))
+        .expect("publish operational native rate");
+    let op_shape = authority
+        .refresh_scheduling_shape_for_test(
+            scope,
+            1,
+            1,
+            Some(20_000_000),
+            Duration::from_millis(200),
+            Duration::from_millis(10),
+            200_000,
+            100_000,
+            1_400,
+            Some(20_000_000),
+            false,
+        )
+        .expect("operational shape");
+    assert_eq!(
+        op_shape.basis(),
+        CarrierRateAuthorityBasis::NativeOperational
+    );
+    entry.native_scheduling_shape = Some(op_shape);
+    assert!(
+        server_output_has_bulk_rate_evidence_at(&entry, MuxLimits::default(), now),
+        "Native QUIC in NativeOperational with finite rate must claim bulk rate evidence"
     );
 }

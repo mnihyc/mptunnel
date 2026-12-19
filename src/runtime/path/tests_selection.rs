@@ -135,8 +135,8 @@ fn request_bulk_discovery_publishes_only_the_configured_planning_product_window(
         assert_eq!(exact.instance, full.instance);
         assert_eq!(exact.has_bulk_model_evidence, full.has_bulk_model_evidence);
         assert_eq!(
-            exact.has_fresh_native_carrier_rate_evidence,
-            full.has_fresh_native_carrier_rate_evidence
+            exact.native_rate_proof_expires_at,
+            full.native_rate_proof_expires_at
         );
         assert_eq!(exact.fresh_proof, full.fresh_proof);
         assert_eq!(
@@ -494,5 +494,75 @@ fn throughput_startup_prefers_authenticated_carrier_over_unjoined_path() {
         ordered.first().copied(),
         Some(quic_key),
         "authenticated carrier must precede unjoined/establishing paths on throughput opens"
+    );
+}
+
+#[test]
+fn initial_open_uses_rtt_equivalence_tier_without_one_sample_rttvar_or_handshake_rate_bias() {
+    let setup = |tcp_srtt_ms: f64, quic_srtt_ms: f64| -> RelayPathKey {
+        let context = packet_path_context(&[
+            "tcp://127.0.0.1:12750?max-tcp-carriers=1",
+            "quic://127.0.0.1:12751",
+        ]);
+        let tcp_key = RelayPathKey {
+            underlay: UnderlayProtocol::Tcp,
+            index: 0,
+        };
+        let quic_key = RelayPathKey {
+            underlay: UnderlayProtocol::Udp,
+            index: 0,
+        };
+        let tcp_inst = next_carrier_path_instance_id();
+        let quic_inst = next_carrier_path_instance_id();
+        context.install_relay_path_instance_for_test(RelayPathInstance {
+            key: tcp_key,
+            path_instance_id: tcp_inst,
+            attachment_id: 0,
+        });
+        context.install_relay_path_instance_for_test(RelayPathInstance {
+            key: quic_key,
+            path_instance_id: quic_inst,
+            attachment_id: 0,
+        });
+        {
+            let mut health = context.health().lock().expect("health lock");
+            // TCP: single readiness RTT sample (RFC 9002 rttvar = srtt / 2).
+            let _ = health
+                .path_record_mut(tcp_key)
+                .expect("tcp record")
+                .set_peer_timing_for_test(tcp_srtt_ms, tcp_srtt_ms / 2.0);
+
+            // QUIC: 4 handshake ACKs (low rttvar, 230 kbps app-limited rate).
+            let quic_rec = health.path_record_mut(quic_key).expect("quic record");
+            quic_rec.carrier_srtt_ms = Some(quic_srtt_ms);
+            quic_rec.carrier_rttvar_ms = Some(quic_srtt_ms / 6.0);
+            quic_rec.carrier_delivery_rate_bps = Some(230_464.0);
+            quic_rec.carrier_delivery_samples = 1;
+            quic_rec.carrier_delivery_sample_bytes = 4_107;
+            quic_rec.carrier_app_limited = true;
+            quic_rec.carrier_current_app_limited = Some(true);
+            quic_rec.carrier_ack_derived_data_seen = true;
+        }
+        context.ordered_reliable_path_keys(TrafficClass::Latency, PATH_OPEN_SCORE_BYTES)[0]
+    };
+
+    // Equal RTT (101 ms TCP vs 100 ms QUIC): stays in fastest equivalence tier
+    // and preserves configured order (TCP first), avoiding 1-sample rttvar bias.
+    assert_eq!(
+        setup(101.0, 100.0).underlay,
+        UnderlayProtocol::Tcp,
+        "equal-RTT TCP must not lose initial open to QUIC due to 1-sample rttvar/handshake confidence bias"
+    );
+    // Asymmetric fast QUIC (41 ms QUIC vs 200 ms TCP): QUIC wins cleanly.
+    assert_eq!(
+        setup(200.0, 41.2).underlay,
+        UnderlayProtocol::Udp,
+        "live 41 ms QUIC must beat 200 ms TCP on initial stream open"
+    );
+    // Asymmetric fast TCP (40 ms TCP vs 200 ms QUIC): TCP wins cleanly.
+    assert_eq!(
+        setup(40.0, 200.0).underlay,
+        UnderlayProtocol::Tcp,
+        "live 40 ms TCP must beat 200 ms QUIC on initial stream open"
     );
 }

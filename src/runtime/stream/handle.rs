@@ -1079,6 +1079,20 @@ impl ReliablePathStreamHandle {
             ReliablePathStreamOutput::Switchable(_) => None,
         }
     }
+
+    /// Lock-hierarchy-safe custody read refreshed during pre-fence capture;
+    /// never acquires Quinn `conn.state`.
+    pub(in crate::runtime) fn cached_carrier_custody(
+        &self,
+        instance: crate::model::path::CarrierPathInstanceId,
+    ) -> Option<crate::runtime::path::custody::CarrierCustody> {
+        match &self.output {
+            ReliablePathStreamOutput::Fixed(fixed) => {
+                fixed.commands().cached_carrier_custody(instance)
+            }
+            ReliablePathStreamOutput::Switchable(_) => None,
+        }
+    }
     /// Exact command work accepted by this request attachment but not yet
     /// released by its ordered carrier writer.
     pub(in crate::runtime) fn carrier_pending_bytes(&self) -> Option<u64> {
@@ -1565,6 +1579,7 @@ impl FixedReliablePathOutput {
                 .max(u64::from(shape.current_mtu()));
             snapshot.bytes_in_flight = shape.bytes_in_flight();
             snapshot.app_limited = shape.app_limited();
+            snapshot.quic_in_startup = shape.in_startup();
             // Shared lineage loss is diagnostic-only and cannot be fused with
             // this activation-stamped Native scheduling bundle.
             snapshot.loss_rate = 0.0;

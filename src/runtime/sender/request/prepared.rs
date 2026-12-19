@@ -6,7 +6,7 @@ use super::{
     RequestPreparedRecoveryObservation, RequestProductState, RequestQueuedSourceCommit,
     SharedRequestProduct,
 };
-use crate::model::admission::ReliableDataAckFrontierState;
+use crate::model::admission::{BulkEcfSuppression, ReliableDataAckFrontierState};
 use crate::model::carrier_rate_authority::CarrierRateAuthorityStamp;
 use crate::model::path::RelayPathInstance;
 use crate::mux::stream::StreamError;
@@ -355,6 +355,37 @@ impl RequestWorkChangeSnapshot {
         let base = prepared_wait_with_native_commitment(base, extra_waits);
         prepared_wait_with_recovery_deadline(base, deadline)
     }
+
+    /// Wait mode for an ECF-suppressed bulk request writer: sleeps without
+    /// waking on fast-path commits (`work_changed`), writer-boundary flips,
+    /// TCP peer service ACKs, or QUIC `accepted_change_cursor` ticks. Wakes
+    /// only on structural client path changes, crossing deadline, own terminal
+    /// wait, or registration notices (membership/close/error/backlog threshold).
+    fn arm_ecf_suppressed(
+        self,
+        context: &ClientPathContext,
+        instance: RelayPathInstance,
+        commitments: Option<&PreparedNativeCommitmentInputs<RelayPathInstance>>,
+        deadline: Option<Instant>,
+    ) -> RequestPreparedWake {
+        let base = if context.path_structural_generation() != self.path_structural_gen0 {
+            Box::pin(std::future::ready(())) as RequestPreparedWake
+        } else {
+            let path_structural_wait =
+                context.arm_path_structural_publication(self.path_structural_gen0);
+            if context.path_structural_generation() != self.path_structural_gen0 {
+                Box::pin(std::future::ready(())) as RequestPreparedWake
+            } else {
+                path_structural_wait
+            }
+        };
+        let extra_waits = commitments
+            .and_then(|c| c.selected_terminal_wait(instance))
+            .into_iter()
+            .collect();
+        let base = prepared_wait_with_native_commitment(base, extra_waits);
+        prepared_wait_with_recovery_deadline(base, deadline)
+    }
 }
 
 enum LazyRequestWake {
@@ -422,6 +453,24 @@ impl LazyRequestWake {
             }
         }
     }
+
+    fn arm_ecf_suppressed(
+        self,
+        context: &ClientPathContext,
+        instance: RelayPathInstance,
+        commitments: Option<&PreparedNativeCommitmentInputs<RelayPathInstance>>,
+        deadline: Option<Instant>,
+    ) -> RequestPreparedWake {
+        match self {
+            Self::Captured(snapshot) => {
+                snapshot.arm_ecf_suppressed(context, instance, commitments, deadline)
+            }
+            Self::Unarmed => {
+                debug_assert!(false, "unarmed request wake must be captured before drop");
+                Box::pin(std::future::ready(()))
+            }
+        }
+    }
 }
 
 fn other_active_request_recovery_watcher(
@@ -435,12 +484,14 @@ fn other_active_request_recovery_watcher(
         return false;
     }
     // A recorded watcher that gave the watch up (its writer suspended in
-    // other work, or refused) is not active: this claimant must retake it.
+    // other work, refused, or parked under ECF suppression ignoring
+    // `work_changed`) is not active: this claimant must retake it.
     state.prepared.registrations.iter().any(|reg| {
         reg.request_instance() == Some(watcher)
             && reg.holds_recovery_watch()
             && reg.is_deferred_waiting()
             && reg.is_writer_ready()
+            && !reg.is_ecf_suppressed()
     })
 }
 
@@ -449,6 +500,9 @@ fn record_source_error(state: &mut RequestProductState, error: RuntimeError) {
     state.prepared.claims_active = false;
     state.prepared.recovery_watcher = None;
     state.prepared.work_changed.notify_waiters();
+    for registration in &state.prepared.registrations {
+        registration.notify();
+    }
     state.prepared.actor_changed.notify_waiters();
 }
 
@@ -590,6 +644,34 @@ fn current_recovery(
     )
 }
 
+fn current_recovery_cached(
+    state: &mut RequestProductState,
+    context: &ClientPathContext,
+    lane: TrafficClass,
+    inputs: &RequestRelayNativeInputs,
+) -> RequestPreparedRecoveryObservation {
+    let ready = current_ready_instances(state);
+    let RequestProductState {
+        sender,
+        remotes,
+        send_stream,
+        sender_queue,
+        last_send_ack,
+        ..
+    } = state;
+    sender.next_prepared_recovery_cached(
+        context,
+        remotes,
+        send_stream,
+        sender_queue,
+        last_send_ack,
+        lane,
+        inputs,
+        &ready,
+        Instant::now(),
+    )
+}
+
 #[cfg(test)]
 thread_local! {
     static ORIGINAL_SELECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -615,6 +697,8 @@ fn select_current_original(
     commitments: &PreparedNativeCommitmentInputs<RelayPathInstance>,
     waits: &mut Vec<PreparedOriginalWait>,
     reconcile: bool,
+    invoking_writer: RelayPathInstance,
+    ecf_suppression: &mut Option<BulkEcfSuppression>,
 ) -> Option<RequestMultipathPlan> {
     #[cfg(test)]
     ORIGINAL_SELECTIONS.with(|count| count.set(count.get() + 1));
@@ -639,6 +723,7 @@ fn select_current_original(
         lane.is_bulk(),
         inputs,
     )?;
+    let staged_backlog_bytes = state.sender_queue.data_bytes() as u64;
     state
         .sender
         .multipath
@@ -651,6 +736,9 @@ fn select_current_original(
             lane,
             frontier(state),
             &ready,
+            staged_backlog_bytes,
+            Some(invoking_writer),
+            ecf_suppression,
         )
         .ok()
 }
@@ -691,6 +779,25 @@ fn commit_current_recovery(
     }
 }
 
+fn slice_prepared_frame(frame: &Frame, limit: Option<usize>) -> Frame {
+    match (frame, limit) {
+        (
+            Frame::StreamData {
+                stream_id,
+                offset,
+                payload,
+            },
+            Some(limit),
+        ) if limit > 0 && payload.len() > limit => Frame::StreamData {
+            stream_id: *stream_id,
+            offset: *offset,
+            payload: payload.slice(..limit),
+        },
+        _ => frame.clone(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn commit_current_original(
     state: &mut RequestProductState,
     context: &ClientPathContext,
@@ -698,6 +805,7 @@ fn commit_current_original(
     lane: TrafficClass,
     plan: &RequestMultipathPlan,
     frame: &Frame,
+    guard1_capped: bool,
     ready: &ReliableWriterReadyGuard,
 ) -> Option<PreparedOriginalClaim> {
     if plan
@@ -766,6 +874,13 @@ fn commit_current_original(
             }
             let credit_exhausted =
                 state.send_stream.next_offset() == state.send_stream.peer_max_offset();
+            if credit_exhausted {
+                for registration in &state.prepared.registrations {
+                    if registration.is_ecf_suppressed() {
+                        registration.notify();
+                    }
+                }
+            }
             if data_bytes > 0 || credit_exhausted || had_no_inflight_before {
                 state.prepared.work_changed.notify_waiters();
             }
@@ -790,7 +905,7 @@ fn commit_current_original(
             let requeue_needed = !quiet || !watched;
             Some(PreparedOriginalClaim::Claimed {
                 frame: frame.clone(),
-                source_backlogged: data_bytes > 0,
+                source_backlogged: data_bytes > 0 && !guard1_capped,
                 requeue_needed,
             })
         }
@@ -1095,7 +1210,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
                     None => inputs,
                 };
                 let current =
-                    current_recovery(&mut state, context, lane, &current_inputs).candidate?;
+                    current_recovery_cached(&mut state, context, lane, &current_inputs).candidate?;
                 if current.target != candidate.target {
                     other_selected_id = Some(current.target);
                     other_selected = state
@@ -1190,6 +1305,7 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             RequestTcpServiceWakeScope::All,
         ));
     }
+    let mut ecf_suppression: Option<BulkEcfSuppression> = None;
     let Some(plan) = select_current_original(
         &mut state,
         context,
@@ -1199,7 +1315,27 @@ pub(in crate::runtime) fn claim_prepared_request_data(
         &commitments,
         &mut commitment_waits,
         true,
+        instance,
+        &mut ecf_suppression,
     ) else {
+        if let Some(suppression) = ecf_suppression {
+            let wake_deadline = Some(recovery_deadline.map_or(suppression.wake_deadline, |d| {
+                d.min(suppression.wake_deadline)
+            }));
+            if state.prepared.recovery_watcher == Some(instance) {
+                state.prepared.recovery_watcher = None;
+            }
+            registration.discharge_recovery_watch();
+            registration.arm_ecf_suppression(suppression.unblock_backlog_bytes);
+            wake.ensure_captured(&state, context, instance);
+            drop(state);
+            return PreparedOriginalClaim::Blocked(wake.arm_ecf_suppressed(
+                context,
+                instance,
+                Some(&commitments),
+                wake_deadline,
+            ));
+        }
         wake.ensure_captured(&state, context, instance);
         drop(state);
         return PreparedOriginalClaim::Blocked(wake.arm_or_ready(
@@ -1254,20 +1390,31 @@ pub(in crate::runtime) fn claim_prepared_request_data(
         ));
     };
     if plan.product_only_commit(&commands) {
-        return commit_current_original(&mut state, context, instance, lane, &plan, &frame, ready)
-            .unwrap_or_else(|| {
-                wake.ensure_captured(&state, context, instance);
-                drop(state);
-                PreparedOriginalClaim::Blocked(wake.arm_or_ready(
-                    context,
-                    instance,
-                    Some(&commitments),
-                    commitment_waits,
-                    recovery_deadline,
-                    BoundaryWakeScope::AnyReady,
-                    RequestTcpServiceWakeScope::All,
-                ))
-            });
+        let guard1_capped = plan.guard1_ramp_limited();
+        let commit_frame = slice_prepared_frame(&frame, plan.selected_payload_bytes());
+        return commit_current_original(
+            &mut state,
+            context,
+            instance,
+            lane,
+            &plan,
+            &commit_frame,
+            guard1_capped,
+            ready,
+        )
+        .unwrap_or_else(|| {
+            wake.ensure_captured(&state, context, instance);
+            drop(state);
+            PreparedOriginalClaim::Blocked(wake.arm_or_ready(
+                context,
+                instance,
+                Some(&commitments),
+                commitment_waits,
+                recovery_deadline,
+                BoundaryWakeScope::AnyReady,
+                RequestTcpServiceWakeScope::All,
+            ))
+        });
     }
     wake.ensure_captured(&state, context, instance);
     drop(state);
@@ -1275,6 +1422,8 @@ pub(in crate::runtime) fn claim_prepared_request_data(
     let attempt = owner.arm_claim();
     let mut other_selected = None;
     let mut other_selected_id = None;
+    let mut commit_recovery_deadline = recovery_deadline;
+    let mut commit_ecf_suppression: Option<BulkEcfSuppression> = None;
     let result = plan.commit_with_current_native_shape(&commands, |shape| {
         let mut state = match attempt.try_lock() {
             Ok(state) => state,
@@ -1295,7 +1444,8 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             Some(shape) => inputs.with_fenced_target(instance, shape),
             None => inputs,
         };
-        let recovery = current_recovery(&mut state, context, lane, &current_inputs);
+        let recovery = current_recovery_cached(&mut state, context, lane, &current_inputs);
+        commit_recovery_deadline = recovery.next_deadline;
         if let Some(candidate) = recovery.candidate {
             if candidate.target != instance {
                 other_selected_id = Some(candidate.target);
@@ -1309,7 +1459,8 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             }
             return commit_current_recovery(&mut state, context, &candidate, ready, shape);
         }
-        let current_plan = select_current_original(
+        let mut ecf_suppression: Option<BulkEcfSuppression> = None;
+        let Some(current_plan) = select_current_original(
             &mut state,
             context,
             &frame,
@@ -1318,7 +1469,19 @@ pub(in crate::runtime) fn claim_prepared_request_data(
             &commitments,
             &mut commitment_waits,
             false,
-        )?;
+            instance,
+            &mut ecf_suppression,
+        ) else {
+            if let Some(suppression) = ecf_suppression {
+                if state.prepared.recovery_watcher == Some(instance) {
+                    state.prepared.recovery_watcher = None;
+                }
+                registration.discharge_recovery_watch();
+                registration.arm_ecf_suppression(suppression.unblock_backlog_bytes);
+                commit_ecf_suppression = Some(suppression);
+            }
+            return None;
+        };
         if current_plan.target().1 != instance {
             other_selected_id = Some(current_plan.target().1);
             other_selected = state
@@ -1329,13 +1492,16 @@ pub(in crate::runtime) fn claim_prepared_request_data(
                 .cloned();
             return None;
         }
+        let guard1_capped = current_plan.guard1_ramp_limited();
+        let commit_frame = slice_prepared_frame(&frame, current_plan.selected_payload_bytes());
         commit_current_original(
             &mut state,
             context,
             instance,
             lane,
             &current_plan,
-            &frame,
+            &commit_frame,
+            guard1_capped,
             ready,
         )
     });
@@ -1343,12 +1509,25 @@ pub(in crate::runtime) fn claim_prepared_request_data(
         selected.notify();
     }
     result.flatten().unwrap_or_else(|| {
+        if let Some(suppression) = commit_ecf_suppression {
+            let wake_deadline = Some(
+                commit_recovery_deadline.map_or(suppression.wake_deadline, |d| {
+                    d.min(suppression.wake_deadline)
+                }),
+            );
+            return PreparedOriginalClaim::Blocked(wake.arm_ecf_suppressed(
+                context,
+                instance,
+                Some(&commitments),
+                wake_deadline,
+            ));
+        }
         PreparedOriginalClaim::Blocked(wake.arm_or_ready(
             context,
             instance,
             Some(&commitments),
             commitment_waits,
-            recovery_deadline,
+            commit_recovery_deadline,
             other_selected_id.map_or(BoundaryWakeScope::AnyReady, BoundaryWakeScope::Competitor),
             RequestTcpServiceWakeScope::All,
         ))

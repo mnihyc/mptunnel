@@ -211,7 +211,7 @@ fn exact_bulk_output_uses_product_p_while_unproven_exploration_stays_bounded() {
         reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes as usize,
     );
     let expected_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
-        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .saturating_add(reliable_bulk_carrier_feed_quantum_bytes(mux_limits) as u64)
         .max(PATH_OPEN_SCORE_BYTES as u64)
         .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
     assert_eq!(
@@ -305,7 +305,7 @@ fn quic_native_window_downshift_does_not_revoke_product_p() {
     path.carrier_inflight_limit_bytes = 1024 * 1024;
 
     let expected_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
-        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .saturating_add(reliable_bulk_carrier_feed_quantum_bytes(mux_limits) as u64)
         .max(PATH_OPEN_SCORE_BYTES as u64)
         .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
     assert_eq!(
@@ -400,7 +400,7 @@ fn unqualified_pacing_cannot_enlarge_native_or_exploration_authority() {
     path.app_limited = false;
 
     let expected_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
-        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .saturating_add(reliable_bulk_carrier_feed_quantum_bytes(mux_limits) as u64)
         .max(PATH_OPEN_SCORE_BYTES as u64)
         .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
     let product =
@@ -468,7 +468,7 @@ fn quic_product_p_and_native_exploration_authorities_remain_separate() {
         reliable_product_feedback_window_bytes(Some(path), TrafficClass::Throughput, mux_limits);
 
     let expected_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
-        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .saturating_add(reliable_bulk_carrier_feed_quantum_bytes(mux_limits) as u64)
         .max(PATH_OPEN_SCORE_BYTES as u64)
         .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
     assert_eq!(
@@ -494,7 +494,7 @@ fn cold_quic_product_p_does_not_replace_its_bounded_exploration_e() {
     let inflight =
         reliable_product_feedback_window_bytes(Some(path), TrafficClass::Throughput, mux_limits);
     let expected_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
-        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .saturating_add(reliable_bulk_carrier_feed_quantum_bytes(mux_limits) as u64)
         .max(PATH_OPEN_SCORE_BYTES as u64)
         .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
 
@@ -524,7 +524,7 @@ fn tcp_product_p_and_exploration_e_are_invariant_across_native_credit() {
         mux_limits,
     );
     let expected_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
-        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .saturating_add(reliable_bulk_carrier_feed_quantum_bytes(mux_limits) as u64)
         .max(PATH_OPEN_SCORE_BYTES as u64)
         .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
     assert_eq!(with_headroom, modeled);
@@ -553,7 +553,7 @@ fn tcp_product_p_cannot_enlarge_exploration_e() {
     let product_window =
         reliable_product_feedback_window_bytes(Some(path), TrafficClass::Throughput, mux_limits);
     let expected_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
-        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .saturating_add(reliable_bulk_carrier_feed_quantum_bytes(mux_limits) as u64)
         .max(PATH_OPEN_SCORE_BYTES as u64)
         .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
 

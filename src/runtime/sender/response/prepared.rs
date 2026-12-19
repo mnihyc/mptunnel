@@ -1,10 +1,10 @@
 //! Response bytes receive their first DSN and path owner at native claim.
 
 use super::refusal::ResponseRefusal;
-use super::scheduling::select_prepared_response_data_path;
+use super::scheduling::{ResponseEcfContext, select_prepared_response_data_path};
 use super::service::response_data_dispatch_lane;
 use super::{ServerResponseSenderService, SharedResponseProduct};
-use crate::model::admission::ReliableDataAckFrontierState;
+use crate::model::admission::{BulkEcfSuppression, ReliableDataAckFrontierState};
 use crate::model::carrier_rate_authority::CarrierRateAuthorityStamp;
 use crate::mux::stream::{ReliableSendStream, StreamError};
 use crate::protocol::{Frame, UnderlayProtocol};
@@ -204,6 +204,11 @@ pub(in crate::runtime) fn publish_prepared_response_work(
             membership_changed = true;
         }
     }
+    if membership_changed || policy_changed {
+        for registration in &state.prepared.registrations {
+            registration.clear_ecf_suppression();
+        }
+    }
     if changed || policy_changed || membership_changed {
         let data_bytes = state.sender.data_bytes();
         // For a single-quantum steady-state Throughput write with no ACK gap
@@ -230,14 +235,20 @@ pub(in crate::runtime) fn publish_prepared_response_work(
                 winner_pos
                     .and_then(|pos| {
                         let reg = &regs[pos];
-                        (reg.is_writer_ready() && reg.is_tcp_writer_unloaded()).then_some(reg)
+                        (reg.is_writer_ready()
+                            && reg.is_tcp_writer_unloaded()
+                            && !reg.is_ecf_suppressed())
+                        .then_some(reg)
                     })
                     .or_else(|| {
                         let start = winner_pos.map_or(0, |pos| pos + 1);
                         let len = regs.len();
                         (0..len).find_map(|offset| {
                             let reg = &regs[(start + offset) % len];
-                            (reg.is_writer_ready() && reg.is_tcp_writer_unloaded()).then_some(reg)
+                            (reg.is_writer_ready()
+                                && reg.is_tcp_writer_unloaded()
+                                && !reg.is_ecf_suppressed())
+                            .then_some(reg)
                         })
                     })
             })
@@ -274,9 +285,18 @@ pub(in crate::runtime) fn publish_prepared_response_work(
                 .or_else(|| {
                     state.prepared.last_original_winner.and_then(|winner| {
                         state.prepared.registrations.iter().find(|reg| {
-                            reg.response_instance() == Some(winner) && reg.is_writer_ready()
+                            reg.response_instance() == Some(winner)
+                                && reg.is_writer_ready()
+                                && !reg.is_ecf_suppressed()
                         })
                     })
+                })
+                .or_else(|| {
+                    state
+                        .prepared
+                        .registrations
+                        .iter()
+                        .find(|reg| reg.is_writer_ready() && !reg.is_ecf_suppressed())
                 })
                 .or_else(|| {
                     state
@@ -297,9 +317,19 @@ pub(in crate::runtime) fn publish_prepared_response_work(
             state.prepared.work_changed.notify_waiters();
             // A newly attached writer must also discover retained recovery work
             // when the source has gone quiet. Notifications remain coalesced.
+            let steady_bulk_backlog = lane == TrafficClass::Throughput
+                && !policy_changed
+                && !membership_changed
+                && data_bytes > 0
+                && state.last_send_ack.gaps().is_empty()
+                && state.send_stream.next_offset() < state.send_stream.peer_max_offset();
             if data_bytes > 0 || state.send_stream.reinjection_bytes() > 0 {
                 for registration in &state.prepared.registrations {
-                    registration.notify();
+                    if !steady_bulk_backlog
+                        || registration.should_notify_for_steady_backlog(data_bytes as u64)
+                    {
+                        registration.notify();
+                    }
                 }
             }
         }
@@ -542,6 +572,44 @@ impl ResponseWorkChangeSnapshot {
             }
         })
     }
+
+    /// Wait mode for an ECF-suppressed bulk writer: sleeps without waking on
+    /// fast-path commits (`work_changed`), writer-boundary flips, TCP peer
+    /// service ACKs, or QUIC `accepted_change_cursor` ticks. Wakes only on
+    /// structural stream-open, membership, or evidence changes (plus the
+    /// caller's crossing/recovery deadline, own terminal wait, or registration
+    /// notice on stream close/error/gap/credit/backlog threshold).
+    fn arm_ecf_suppressed(self, binding: &Arc<ResponseStreamBinding>) -> PreparedOriginalWait {
+        if !binding.is_response_stream_open()
+            || binding.output_membership_generation() != self.membership0
+            || binding.evidence_generation() != self.evidence0
+        {
+            return Box::pin(std::future::ready(()));
+        }
+        let mut updates = binding.subscribe_updates();
+        if !binding.is_response_stream_open()
+            || binding.output_membership_generation() != self.membership0
+            || binding.evidence_generation() != self.evidence0
+        {
+            return Box::pin(std::future::ready(()));
+        }
+        let weak_binding = Arc::downgrade(binding);
+        let membership0 = self.membership0;
+        let evidence0 = self.evidence0;
+        Box::pin(async move {
+            while updates.changed().await.is_ok() {
+                let Some(binding) = weak_binding.upgrade() else {
+                    return;
+                };
+                if !binding.is_response_stream_open()
+                    || binding.output_membership_generation() != membership0
+                    || binding.evidence_generation() != evidence0
+                {
+                    return;
+                }
+            }
+        })
+    }
 }
 
 #[allow(
@@ -608,6 +676,29 @@ impl LazyResponseWake {
         if let Some(terminal) = commitments.selected_terminal_wait(identity) {
             extra_waits.push(terminal);
         }
+        let base = prepared_wait_with_native_commitment(base, extra_waits);
+        prepared_wait_with_recovery_deadline(base, deadline)
+    }
+
+    fn into_ecf_suppressed_wait(
+        self,
+        binding: &Arc<ResponseStreamBinding>,
+        identity: ResponseAcquisitionOutputId,
+        commitments: &PreparedNativeCommitmentInputs<ResponseAcquisitionOutputId>,
+        deadline: Option<Instant>,
+    ) -> PreparedOriginalWait {
+        let base = match self {
+            Self::Scoped(wait) => wait,
+            Self::Lazy(snapshot) => snapshot.arm_ecf_suppressed(binding),
+            Self::Unarmed { .. } => {
+                debug_assert!(false, "unarmed response wake must be captured before drop");
+                Box::pin(std::future::ready(()))
+            }
+        };
+        let extra_waits = commitments
+            .selected_terminal_wait(identity)
+            .into_iter()
+            .collect();
         let base = prepared_wait_with_native_commitment(base, extra_waits);
         prepared_wait_with_recovery_deadline(base, deadline)
     }
@@ -701,12 +792,14 @@ fn other_active_recovery_watcher(
         return false;
     }
     // A recorded watcher that gave the watch up (its writer suspended in
-    // other work, or refused) is not active: this claimant must retake it.
+    // other work, refused, or parked under ECF suppression ignoring
+    // `work_changed`) is not active: this claimant must retake it.
     state.prepared.registrations.iter().any(|reg| {
         reg.response_instance() == Some(watcher)
             && reg.holds_recovery_watch()
             && reg.is_deferred_waiting()
             && reg.is_writer_ready()
+            && !reg.is_ecf_suppressed()
     })
 }
 
@@ -740,6 +833,9 @@ fn source_error(state: &mut ResponseProductState, error: RuntimeError) {
     state.prepared.claims_active = false;
     state.prepared.recovery_watcher = None;
     state.prepared.work_changed.notify_waiters();
+    for registration in &state.prepared.registrations {
+        registration.notify();
+    }
     state.prepared.actor_changed.notify_waiters();
     state.prepared.actor_urgent.notify_waiters();
 }
@@ -761,6 +857,13 @@ fn notify_after_original_commit(
         }
     }
     let credit_exhausted = state.send_stream.next_offset() == state.send_stream.peer_max_offset();
+    if credit_exhausted {
+        for registration in &state.prepared.registrations {
+            if registration.is_ecf_suppressed() {
+                registration.notify();
+            }
+        }
+    }
     if data_bytes > 0 || credit_exhausted {
         state.prepared.work_changed.notify_waiters();
     } else if state.prepared.response_lane == TrafficClass::Latency {
@@ -1281,7 +1384,7 @@ fn claim_prepared_response_data_inner(
             let observation = owner.binding().observe_prepared_recovery(&inputs, lane)?;
             let current = state
                 .sender
-                .next_prepared_recovery(
+                .next_prepared_recovery_cached(
                     owner.binding(),
                     &state.send_stream,
                     &state.last_send_ack,
@@ -1449,6 +1552,7 @@ fn claim_prepared_response_data_inner(
         ));
     }
     let original_ready = commitments.original_ready(&current_ready, &mut commitment_waits);
+    let mut ecf_suppression: Option<BulkEcfSuppression> = None;
     let Some(selection) = select_prepared_response_data_path(
         lane,
         source.len(),
@@ -1457,7 +1561,31 @@ fn claim_prepared_response_data_inner(
         state.send_stream.reinjection_bytes(),
         frontier(&state),
         &original_ready,
+        ResponseEcfContext {
+            staged_backlog_bytes: state.sender.data_bytes() as u64,
+            now: Instant::now(),
+        },
+        identity,
+        &mut ecf_suppression,
     ) else {
+        if let Some(suppression) = ecf_suppression {
+            let wake_deadline = Some(recovery_deadline.map_or(suppression.wake_deadline, |d| {
+                d.min(suppression.wake_deadline)
+            }));
+            if state.prepared.recovery_watcher == Some(identity) {
+                state.prepared.recovery_watcher = None;
+            }
+            registration.discharge_recovery_watch();
+            registration.arm_ecf_suppression(suppression.unblock_backlog_bytes);
+            wake.ensure_captured(&state, owner.binding(), identity, &outputs);
+            drop(state);
+            return PreparedOriginalClaim::Blocked(wake.into_ecf_suppressed_wait(
+                owner.binding(),
+                identity,
+                &commitments,
+                wake_deadline,
+            ));
+        }
         wake.ensure_captured(&state, owner.binding(), identity, &outputs);
         drop(state);
         return PreparedOriginalClaim::Blocked(wake.into_wait(
@@ -1578,7 +1706,7 @@ fn claim_prepared_response_data_inner(
                 }
                 PreparedOriginalClaim::Claimed {
                     frame,
-                    source_backlogged: data_bytes > 0,
+                    source_backlogged: data_bytes > 0 && !selection.guard1_capped,
                     requeue_needed,
                 }
             }
@@ -1607,6 +1735,8 @@ fn claim_prepared_response_data_inner(
     let attempt = owner.arm_claim();
     let mut selected_elsewhere = None;
     let mut selected_elsewhere_id = None;
+    let mut commit_recovery_deadline = recovery_deadline;
+    let mut commit_ecf_suppression: Option<BulkEcfSuppression> = None;
     let commit = |shape| {
         let mut state = match attempt.try_lock() {
             Ok(state) => state,
@@ -1646,7 +1776,7 @@ fn claim_prepared_response_data_inner(
                 .binding()
                 .reobserve_prepared_original(&inputs, lane, offset, observation)?;
         let commit_ready = ready_outputs(&outputs);
-        let recovery = state.sender.next_prepared_recovery(
+        let recovery = state.sender.next_prepared_recovery_cached(
             owner.binding(),
             &state.send_stream,
             &state.last_send_ack,
@@ -1655,6 +1785,7 @@ fn claim_prepared_response_data_inner(
             &commit_ready,
             Instant::now(),
         );
+        commit_recovery_deadline = recovery.next_deadline;
         if let Some(candidate) = recovery.candidate {
             let selected = ResponseAcquisitionOutputId {
                 key: candidate.target.key,
@@ -1702,7 +1833,8 @@ fn claim_prepared_response_data_inner(
         }
         let current_original_ready =
             commitments.original_ready(&commit_ready, &mut commitment_waits);
-        let current_plan = select_prepared_response_data_path(
+        let mut ecf_suppression: Option<BulkEcfSuppression> = None;
+        let Some(current_plan) = select_prepared_response_data_path(
             lane,
             source.len(),
             owner.binding().mux_limits(),
@@ -1710,7 +1842,23 @@ fn claim_prepared_response_data_inner(
             state.send_stream.reinjection_bytes(),
             frontier(&state),
             &current_original_ready,
-        )?;
+            ResponseEcfContext {
+                staged_backlog_bytes: state.sender.data_bytes() as u64,
+                now: Instant::now(),
+            },
+            identity,
+            &mut ecf_suppression,
+        ) else {
+            if let Some(suppression) = ecf_suppression {
+                if state.prepared.recovery_watcher == Some(identity) {
+                    state.prepared.recovery_watcher = None;
+                }
+                registration.discharge_recovery_watch();
+                registration.arm_ecf_suppression(suppression.unblock_backlog_bytes);
+                commit_ecf_suppression = Some(suppression);
+            }
+            return None;
+        };
         let selected = ResponseAcquisitionOutputId::from(&current_plan.target);
         if selected != identity {
             selected_elsewhere_id = Some(selected);
@@ -1774,7 +1922,7 @@ fn claim_prepared_response_data_inner(
                 }
                 Some(PreparedOriginalClaim::Claimed {
                     frame: frame.clone(),
-                    source_backlogged: data_bytes > 0,
+                    source_backlogged: data_bytes > 0 && !current_plan.guard1_capped,
                     requeue_needed: true,
                 })
             }
@@ -1800,6 +1948,19 @@ fn claim_prepared_response_data_inner(
         selected.notify();
     }
     result.unwrap_or_else(|| {
+        if let Some(suppression) = commit_ecf_suppression {
+            let wake_deadline = Some(
+                commit_recovery_deadline.map_or(suppression.wake_deadline, |d| {
+                    d.min(suppression.wake_deadline)
+                }),
+            );
+            return PreparedOriginalClaim::Blocked(wake.into_ecf_suppressed_wait(
+                owner.binding(),
+                identity,
+                &commitments,
+                wake_deadline,
+            ));
+        }
         PreparedOriginalClaim::Blocked(
             wake.into_wait(
                 owner.binding(),
@@ -1807,7 +1968,7 @@ fn claim_prepared_response_data_inner(
                 identity,
                 &commitments,
                 commitment_waits,
-                recovery_deadline,
+                commit_recovery_deadline,
                 selected_elsewhere_id
                     .map_or(BoundaryWakeScope::AnyReady, BoundaryWakeScope::Competitor),
                 TcpServiceWakeScope::All,

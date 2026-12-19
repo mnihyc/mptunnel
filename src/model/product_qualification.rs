@@ -358,6 +358,10 @@ impl ProductQualificationLedger {
                 .is_some_and(|generation| self.verified_bytes == generation.floor_bytes)
     }
 
+    pub(crate) fn verified_bytes(&self) -> u64 {
+        self.verified_bytes
+    }
+
     #[cfg(test)]
     pub(crate) fn epoch(&self) -> ProductQualificationEpoch {
         self.epoch

@@ -2739,8 +2739,8 @@ fn unqualified_additional_response_path_uses_rfc_exploration_envelope_without_qu
     let exploration =
         reliable_bulk_unproven_exploration_limit_bytes(candidate.observation.snapshot, limits);
     assert_eq!(
-        exploration, 786_432,
-        "default RFC 15.1 E_i is 786,432 B (F + max_chunk)"
+        exploration, 327_680,
+        "default RFC 15.1 E_i is 327,680 B (F + 64 KiB service quantum)"
     );
     let lower = [CarrierPathFlightDebt {
         key: owner.observation.key,
@@ -2748,21 +2748,21 @@ fn unqualified_additional_response_path_uses_rfc_exploration_envelope_without_qu
         bytes: 64 * 1024,
     }];
 
-    // Above legacy 512 KiB, up to E_i = 786,432 B, the unqualified additional
+    // Up to E_i = 327,680 B (F + 64 KiB), the unqualified additional
     // response path MUST be admitted when no qualified regular peer exists.
-    let at_512k = 512 * 1024_u64;
-    candidate.observation.original_data_in_flight_bytes = at_512k;
-    candidate.observation.snapshot.bytes_in_flight = at_512k;
-    candidate.observation.snapshot.data_level_bytes_in_flight = at_512k;
+    let at_floor = 256 * 1024_u64;
+    candidate.observation.original_data_in_flight_bytes = at_floor;
+    candidate.observation.snapshot.bytes_in_flight = at_floor;
+    candidate.observation.snapshot.data_level_bytes_in_flight = at_floor;
     let admitted = select_response_data_path(
         &[owner.clone(), candidate.clone()],
         TrafficClass::Throughput,
         64 * 1024,
         limits,
         &lower,
-        (64 * 1024) + at_512k as usize,
+        (64 * 1024) + at_floor as usize,
     )
-    .expect("unqualified additional response path must admit bytes between 512 KiB and E_i");
+    .expect("unqualified additional response path must admit bytes from F up to E_i");
     assert_eq!(admitted.observation.key, candidate.observation.key);
 
     // At exactly E_i - 64 KiB, one more 64 KiB quantum fits; at E_i, it stops.
@@ -2794,4 +2794,594 @@ fn unqualified_additional_response_path_uses_rfc_exploration_envelope_without_qu
     )
     .expect("frontier owner remains eligible once additional path reaches E_i");
     assert_eq!(capped.observation.key, owner.observation.key);
+}
+
+#[test]
+fn response_ecf_suppresses_slow_regular_without_spilling_to_backup_and_fails_over_on_silence() {
+    use crate::model::response::OutputCustodyLiveness;
+    use std::time::Duration;
+
+    let now = Instant::now();
+    let limits = MuxLimits::default();
+
+    let mut fast = response_target(
+        0,
+        UnderlayProtocol::Tcp,
+        30.0,
+        512 * 1024,
+        16 * 1024 * 1024,
+        true,
+    );
+    fast.observation.snapshot.delivery_rate_bps = 150_000_000.0;
+    fast.observation.snapshot.pacing_rate_bps = 150_000_000.0;
+    fast.observation.custody = OutputCustodyLiveness {
+        outstanding_bytes: 512 * 1024,
+        progress_at: Some(now),
+        min_rtt: Some(Duration::from_millis(30)),
+    };
+    block_data_queue(&mut fast);
+
+    let mut slow = response_target(1, UnderlayProtocol::Udp, 200.0, 0, 16 * 1024 * 1024, false);
+    slow.observation.snapshot.delivery_rate_bps = 5_000_000.0;
+    slow.observation.snapshot.pacing_rate_bps = 5_000_000.0;
+    slow.observation.snapshot.loss_rate = 0.08;
+
+    let mut backup = response_target(2, UnderlayProtocol::Tcp, 20.0, 0, 16 * 1024 * 1024, false);
+    backup.observation.snapshot.policy.backup = true;
+
+    let lower = [CarrierPathFlightDebt {
+        key: fast.observation.key,
+        output_incarnation: fast.observation.incarnation,
+        bytes: 512 * 1024,
+    }];
+
+    // While fast regular peer is actively progressing, slow regular is
+    // suppressed by ECF and backup MUST NOT be spilled onto.
+    let mut ecf_wake = None;
+    let blocked = select_response_data_path_with_ecf(
+        &[fast.clone(), slow.clone(), backup.clone()],
+        TrafficClass::Throughput,
+        64 * 1024,
+        limits,
+        &lower,
+        512 * 1024,
+        ReliableDataAckFrontierState::Live,
+        ResponseEcfContext {
+            staged_backlog_bytes: 2 * 1024 * 1024,
+            now,
+        },
+        &mut ecf_wake,
+    );
+    assert!(
+        blocked.is_none(),
+        "expected ECF block with crossing wake, got selected {:?}",
+        blocked.map(|sel| sel.target.observation.key)
+    );
+    let wake = ecf_wake.expect("expected finite ECF crossing wake deadline");
+    assert!(wake > now);
+
+    // At the exact crossing deadline after silence, slow regular is admitted.
+    let mut after_wake = None;
+    let admitted = select_response_data_path_with_ecf(
+        &[fast, slow.clone(), backup],
+        TrafficClass::Throughput,
+        64 * 1024,
+        limits,
+        &lower,
+        512 * 1024,
+        ReliableDataAckFrontierState::Live,
+        ResponseEcfContext {
+            staged_backlog_bytes: 2 * 1024 * 1024,
+            now: wake,
+        },
+        &mut after_wake,
+    )
+    .expect("slow regular path must be admitted once fast peer silence crosses ECF bound");
+    assert_eq!(admitted.target.observation.key, slow.observation.key);
+}
+
+#[test]
+fn response_cold_quic_unqualified_quantum_fits_single_rtt_beside_fast_tcp() {
+    let limits = MuxLimits::default();
+    let mut fast_tcp = response_target(
+        0,
+        UnderlayProtocol::Tcp,
+        30.0,
+        256 * 1024,
+        16 * 1024 * 1024,
+        true,
+    );
+    fast_tcp.observation.snapshot.delivery_rate_bps = 150_000_000.0;
+    fast_tcp.observation.snapshot.pacing_rate_bps = 150_000_000.0;
+    block_data_queue(&mut fast_tcp);
+
+    let mut cold_quic = response_target(1, UnderlayProtocol::Udp, 40.0, 0, 14_520, false);
+    cold_quic.observation.product_assignment_qualified = false;
+    cold_quic.observation.snapshot.has_durable_product_progress = false;
+    cold_quic.observation.has_bulk_rate_evidence = false;
+
+    let lower = [CarrierPathFlightDebt {
+        key: fast_tcp.observation.key,
+        output_incarnation: fast_tcp.observation.incarnation,
+        bytes: 256 * 1024,
+    }];
+    let first = select_response_data_path_with_payload(
+        &[fast_tcp.clone(), cold_quic.clone()],
+        TrafficClass::Throughput,
+        64 * 1024,
+        limits,
+        &lower,
+        256 * 1024,
+        ReliableDataAckFrontierState::Live,
+    )
+    .expect("cold QUIC must receive a single-RTT exploration quantum");
+    assert_eq!(first.target.observation.key, cold_quic.observation.key);
+    assert_eq!(first.payload_bytes, 13_068);
+
+    // Once that single-RTT chunk is in flight, cold QUIC waits for its ACK.
+    cold_quic.observation.original_data_in_flight_bytes = first.payload_bytes as u64;
+    cold_quic.observation.snapshot.data_level_bytes_in_flight = first.payload_bytes as u64;
+    cold_quic.observation.snapshot.bytes_in_flight = first.payload_bytes as u64;
+    assert!(
+        select_response_data_path_with_payload(
+            &[fast_tcp, cold_quic],
+            TrafficClass::Throughput,
+            64 * 1024,
+            limits,
+            &lower,
+            256 * 1024 + first.payload_bytes,
+            ReliableDataAckFrontierState::Live,
+        )
+        .is_none(),
+        "narrow cold QUIC must not pile up multi-RTT frames before its first RTT ACKs"
+    );
+}
+
+#[test]
+fn unqualified_app_limited_cold_quic_is_not_starved_by_ecf_handshake_rate_sample() {
+    use crate::model::response::OutputCustodyLiveness;
+    use std::time::Duration;
+
+    let limits = MuxLimits::default();
+    let now = Instant::now();
+
+    // Qualified 100 Mbps / 100 ms TCP path momentarily busy with active custody.
+    let mut fast_tcp = response_target(
+        0,
+        UnderlayProtocol::Tcp,
+        100.0,
+        512 * 1024,
+        16 * 1024 * 1024,
+        true,
+    );
+    fast_tcp.observation.snapshot.delivery_rate_bps = 100_000_000.0;
+    fast_tcp.observation.snapshot.pacing_rate_bps = 100_000_000.0;
+    fast_tcp.observation.snapshot.has_durable_product_progress = true;
+    fast_tcp.observation.product_assignment_qualified = true;
+    fast_tcp.observation.has_bulk_rate_evidence = true;
+    fast_tcp.observation.custody = OutputCustodyLiveness {
+        outstanding_bytes: 512 * 1024,
+        progress_at: Some(now),
+        min_rtt: Some(Duration::from_millis(100)),
+    };
+    block_data_queue(&mut fast_tcp);
+
+    // Cold unqualified 100 ms QUIC path whose only carrier delivery sample is a
+    // tiny app-limited 130 kbps handshake/control observation.
+    let mut cold_quic = response_target(1, UnderlayProtocol::Udp, 100.0, 0, 19_336, false);
+    cold_quic.observation.product_assignment_qualified = false;
+    cold_quic.observation.snapshot.has_durable_product_progress = false;
+    cold_quic.observation.snapshot.app_limited = true;
+    cold_quic.observation.snapshot.delivery_rate_bps = 130_000.0;
+    cold_quic.observation.snapshot.carrier_delivery_rate_bps = Some(130_000.0);
+    cold_quic.observation.has_bulk_rate_evidence = true;
+
+    let lower = [CarrierPathFlightDebt {
+        key: fast_tcp.observation.key,
+        output_incarnation: fast_tcp.observation.incarnation,
+        bytes: 512 * 1024,
+    }];
+    let mut ecf_wake = None;
+    let selected = select_response_data_path_with_ecf(
+        &[fast_tcp, cold_quic.clone()],
+        TrafficClass::Throughput,
+        64 * 1024,
+        limits,
+        &lower,
+        512 * 1024,
+        ReliableDataAckFrontierState::Live,
+        ResponseEcfContext {
+            staged_backlog_bytes: 2 * 1024 * 1024,
+            now,
+        },
+        &mut ecf_wake,
+    )
+    .expect("cold unqualified equal-RTT QUIC must not be starved by app-limited handshake rate");
+    assert_eq!(selected.target.observation.key, cold_quic.observation.key);
+    assert_eq!(selected.payload_bytes, (19_336 * 9) / 10);
+}
+
+#[test]
+fn lone_regular_unqualified_quic_with_backup_is_not_capped_to_single_rtt_or_spilled() {
+    let limits = MuxLimits::default();
+
+    // Sole live regular QUIC path (unqualified, cold 14_520 B cwnd) paired
+    // with an attached backup TCP path. Per RFC Section 15.1, multipath
+    // Guard 1 applies only when multiple live non-stale regular outputs exist:
+    // the lone regular QUIC output must keep the full 64 KiB quantum and must
+    // not spill ordinary bulk traffic onto the backup path.
+    let mut cold_quic = response_target(0, UnderlayProtocol::Udp, 40.0, 0, 14_520, false);
+    cold_quic.observation.product_assignment_qualified = false;
+    cold_quic.observation.snapshot.has_durable_product_progress = false;
+    cold_quic.observation.has_bulk_rate_evidence = false;
+
+    let mut backup_tcp = response_target(1, UnderlayProtocol::Tcp, 20.0, 0, 16 * 1024 * 1024, true);
+    backup_tcp.observation.snapshot.policy.backup = true;
+
+    let first = select_response_data_path_with_payload(
+        &[cold_quic.clone(), backup_tcp.clone()],
+        TrafficClass::Throughput,
+        64 * 1024,
+        limits,
+        &[],
+        0,
+        ReliableDataAckFrontierState::Live,
+    )
+    .expect("lone regular QUIC must be selected over backup");
+    assert_eq!(first.target.observation.key, cold_quic.observation.key);
+    assert_eq!(
+        first.payload_bytes,
+        64 * 1024,
+        "lone regular QUIC with attached backup must not be capped to 0.9*cwnd"
+    );
+
+    // Even with 14_520 B already in flight, Guard 1 must not refuse the lone
+    // regular QUIC path or spill bulk traffic onto the attached backup path.
+    cold_quic.observation.original_data_in_flight_bytes = 14_520;
+    cold_quic.observation.snapshot.data_level_bytes_in_flight = 14_520;
+    cold_quic.observation.snapshot.bytes_in_flight = 14_520;
+    let lower = [CarrierPathFlightDebt {
+        key: cold_quic.observation.key,
+        output_incarnation: cold_quic.observation.incarnation,
+        bytes: 14_520,
+    }];
+    let second = select_response_data_path_with_payload(
+        &[cold_quic.clone(), backup_tcp],
+        TrafficClass::Throughput,
+        64 * 1024,
+        limits,
+        &lower,
+        14_520,
+        ReliableDataAckFrontierState::Live,
+    )
+    .expect("lone regular QUIC must remain selected without spilling onto backup");
+    assert_eq!(second.target.observation.key, cold_quic.observation.key);
+    assert_eq!(second.payload_bytes, 64 * 1024);
+}
+
+#[test]
+fn prepared_ecf_suppression_only_parks_suppressed_invoking_writer_and_preserves_backup_guard() {
+    use crate::model::response::OutputCustodyLiveness;
+    use crate::runtime::stream::response::{ResponseAcquisitionOutputId, ResponseDebtProjection};
+    use std::time::{Duration, Instant};
+
+    let limits = MuxLimits::default();
+    let now = Instant::now();
+
+    let mut fast_quic =
+        response_target(0, UnderlayProtocol::Udp, 20.0, 64 * 1024, 512 * 1024, false);
+    // A qualified rate may also come from a timed Product or local ACK
+    // sample. This source expires before the custody crossing and lapse.
+    let rate_end = now + Duration::from_millis(4);
+    fast_quic.observation.ecf_rate_expires_at = Some(rate_end);
+    fast_quic.observation.snapshot.delivery_rate_bps = 100_000_000.0;
+    fast_quic.observation.snapshot.pacing_rate_bps = 100_000_000.0;
+    fast_quic.observation.custody = OutputCustodyLiveness {
+        outstanding_bytes: 64 * 1024,
+        progress_at: Some(now),
+        min_rtt: Some(Duration::from_millis(20)),
+    };
+
+    let mut slow_tcp = response_target(1, UnderlayProtocol::Tcp, 200.0, 0, 16 * 1024 * 1024, true);
+    slow_tcp.observation.snapshot.delivery_rate_bps = 5_000_000.0;
+    slow_tcp.observation.snapshot.pacing_rate_bps = 5_000_000.0;
+
+    let mut backup_tcp =
+        response_target(2, UnderlayProtocol::Tcp, 10.0, 0, 16 * 1024 * 1024, false);
+    backup_tcp.observation.snapshot.policy.backup = true;
+
+    let fast_id = ResponseAcquisitionOutputId::from(&fast_quic);
+    let slow_id = ResponseAcquisitionOutputId::from(&slow_tcp);
+    let backup_id = ResponseAcquisitionOutputId::from(&backup_tcp);
+
+    let lower = [CarrierPathFlightDebt {
+        key: fast_quic.observation.key,
+        output_incarnation: fast_quic.observation.incarnation,
+        bytes: 64 * 1024,
+    }];
+    let projection =
+        ResponseDebtProjection::from_ordered_debts(vec![fast_quic, slow_tcp, backup_tcp], &lower);
+    let ecf = ResponseEcfContext {
+        staged_backlog_bytes: 128 * 1024,
+        now,
+    };
+
+    // Fast QUIC is NOT in `ready` (e.g. waiting on `commitment_waits`); slow TCP
+    // and backup TCP ARE in `ready`.
+    let ready = [slow_id, backup_id];
+
+    // 1. Slow TCP calling: itself ECF-suppressed -> receives suppression and does NOT spill to backup.
+    let mut slow_suppression = None;
+    let res_slow = select_prepared_response_data_path(
+        TrafficClass::Throughput,
+        64 * 1024,
+        limits,
+        &projection,
+        64 * 1024,
+        ReliableDataAckFrontierState::Live,
+        &ready,
+        ecf,
+        slow_id,
+        &mut slow_suppression,
+    );
+    assert!(
+        res_slow.is_none(),
+        "slow TCP must be ECF-suppressed without spilling to backup"
+    );
+    assert!(
+        slow_suppression.is_some(),
+        "invoking writer that was itself ECF-suppressed must receive suppression metadata"
+    );
+
+    assert_eq!(
+        slow_suppression.unwrap().wake_deadline,
+        rate_end,
+        "an ordinary placement wait cannot outlive timed proof on a QUIC output",
+    );
+
+    // 2. Fast QUIC calling while not ready: slow TCP is ECF-suppressed behind
+    //    fast QUIC, so backup spill stays forbidden, YET fast QUIC itself was NOT
+    //    ECF-suppressed -> `ecf_suppression` MUST be `None` so fast QUIC keeps its
+    //    normal `commitment_waits` / `work_changed` / `tcp_service` wakes!
+    let mut fast_suppression = None;
+    let res_fast = select_prepared_response_data_path(
+        TrafficClass::Throughput,
+        64 * 1024,
+        limits,
+        &projection,
+        64 * 1024,
+        ReliableDataAckFrontierState::Live,
+        &ready,
+        ecf,
+        fast_id,
+        &mut fast_suppression,
+    );
+    assert!(
+        res_fast.is_none(),
+        "must still not spill onto backup while slow regular peer waits on fast QUIC"
+    );
+    assert_eq!(
+        fast_suppression, None,
+        "non-ECF-suppressed invoking writer (fast QUIC) must NEVER enter ECF-suppressed wait"
+    );
+}
+
+#[test]
+fn unobserved_tcp_prior_is_not_throttled_by_slower_observed_peer() {
+    use crate::model::timing::{PathTiming, PeerTiming, TransportTiming};
+
+    let limits = MuxLimits::default();
+
+    // Observed slow QUIC (200 ms, busy) + unobserved cold TCP (333 ms prior):
+    // Guard 1 must ignore unobserved priors (`!is_observed()`) so fast TCP is
+    // never falsely throttled to 14,600 B before its first RTT sample.
+    let mut slow_quic = response_target(0, UnderlayProtocol::Udp, 200.0, 0, 128 * 1024, false);
+    slow_quic
+        .observation
+        .snapshot
+        .set_timing(PathTiming::quic(TransportTiming::new(200.0, 5.0)));
+    block_data_queue(&mut slow_quic);
+
+    let mut unobserved_tcp =
+        response_target(1, UnderlayProtocol::Tcp, 333.0, 0, 16 * 1024 * 1024, true);
+    unobserved_tcp.observation.product_assignment_qualified = false;
+    unobserved_tcp.observation.has_sustained_tcp_peer_rate = false;
+    unobserved_tcp.observation.has_bulk_rate_evidence = false;
+    unobserved_tcp
+        .observation
+        .snapshot
+        .set_timing(PathTiming::tcp(
+            TransportTiming::prior(333.0, 0.0),
+            PeerTiming::prior(333.0, 0.0),
+        ));
+
+    let sel_prior = select_response_data_path_with_payload(
+        &[slow_quic, unobserved_tcp.clone()],
+        TrafficClass::Throughput,
+        64 * 1024,
+        limits,
+        &[],
+        0,
+        ReliableDataAckFrontierState::Live,
+    )
+    .expect("unobserved TCP must admit full 64 KiB quantum");
+    assert_eq!(sel_prior.payload_bytes, 64 * 1024);
+    assert!(!sel_prior.guard1_capped);
+
+    // Once both peers are observed and QUIC (20 ms) is strictly lower RTT than
+    // TCP (200 ms), Guard 1 caps TCP's initial probe to 13,140 B and flags
+    // `guard1_capped = true` so TcpPeerService is not poisoned.
+    let mut fast_quic = response_target(0, UnderlayProtocol::Udp, 20.0, 0, 512 * 1024, false);
+    fast_quic.observation.product_assignment_qualified = false;
+    fast_quic.observation.has_bulk_rate_evidence = false;
+    fast_quic
+        .observation
+        .snapshot
+        .set_timing(PathTiming::quic(TransportTiming::new(20.0, 1.0)));
+    block_data_queue(&mut fast_quic);
+
+    unobserved_tcp
+        .observation
+        .snapshot
+        .set_timing(PathTiming::tcp(
+            TransportTiming::new(200.0, 5.0),
+            PeerTiming::new(200.0, 5.0),
+        ));
+    let sel_observed = select_response_data_path_with_payload(
+        &[fast_quic, unobserved_tcp],
+        TrafficClass::Throughput,
+        64 * 1024,
+        limits,
+        &[],
+        0,
+        ReliableDataAckFrontierState::Live,
+    )
+    .expect("observed slower TCP must admit 13,140 B Guard-1 initial probe");
+    assert_eq!(sel_observed.payload_bytes, 13_140);
+    assert!(sel_observed.guard1_capped);
+}
+
+#[test]
+fn repair_target_selection_and_app_limited_tcp_ecf_reference_avoid_lossy_quic() {
+    use crate::model::timing::{PathTiming, PeerTiming, TransportTiming};
+    use std::time::Duration;
+
+    let limits = MuxLimits::default();
+    let now = Instant::now();
+
+    // 1. Ver2-F4: Under PersistentAckGapReinjection, an idle 200 ms 8%-loss QUIC
+    //    carrier (`carrier_loss_rate = Some(0.08)`) MUST include ordered-quantum
+    //    loss delay (~+206 ms for 14.6 KB) and lose to a clean 40 ms TCP sibling
+    //    even when TCP carries a moderate 200 ms in-flight queue.
+    let mut clean_tcp_sibling =
+        response_target(1, UnderlayProtocol::Tcp, 40.0, 128 * 1024, 512 * 1024, true);
+    clean_tcp_sibling.observation.snapshot.delivery_rate_bps = 15_000_000.0; // ~68 ms queue + 20 ms prop = ~96 ms
+    clean_tcp_sibling
+        .observation
+        .snapshot
+        .set_timing(PathTiming::tcp(
+            TransportTiming::new(40.0, 2.0),
+            PeerTiming::new(40.0, 2.0),
+        ));
+    let mut lossy_quic = response_target(0, UnderlayProtocol::Udp, 200.0, 0, 512 * 1024, false);
+    lossy_quic.observation.snapshot.delivery_rate_bps = 20_000_000.0;
+    lossy_quic.observation.snapshot.carrier_loss_rate = Some(0.08);
+    lossy_quic
+        .observation
+        .snapshot
+        .set_timing(PathTiming::quic(TransportTiming::new(200.0, 10.0)));
+    let repair_frame = Frame::StreamData {
+        stream_id: StreamId(1),
+        offset: 0,
+        payload: Bytes::from(vec![0u8; 14_600]),
+    };
+    let chosen_repair = select_response_frame_path_for_extent(
+        [&lossy_quic, &clean_tcp_sibling].into_iter(),
+        TrafficClass::Throughput,
+        &repair_frame,
+        CarrierEmitMode::Classified,
+        &[],
+        Some(RelaySendCause::PersistentAckGapReinjection),
+        14_600,
+    )
+    .expect("clean TCP sibling must be selected for repair");
+    assert_eq!(
+        chosen_repair.observation.key.underlay,
+        UnderlayProtocol::Tcp,
+        "8%-loss QUIC carrier must not beat clean 40 ms TCP for duplicate repair"
+    );
+
+    // 2. Ver2-F5: A paced/app-limited qualified fast TCP carrier with a fresh
+    //    `TcpPeerService` lower-bound rate (`has_fresh_tcp_peer_rate = true`,
+    //    `has_sustained_tcp_peer_rate = false`) MUST still serve as an ECF
+    //    suppressing reference against 200 ms 8%-loss QUIC.
+    let mut paced_fast_tcp =
+        response_target(2, UnderlayProtocol::Tcp, 30.0, 32 * 1024, 512 * 1024, true);
+    paced_fast_tcp.observation.snapshot.delivery_rate_bps = 80_000_000.0;
+    paced_fast_tcp
+        .observation
+        .snapshot
+        .tcp_peer_unconfirmed_bytes = Some(32 * 1024);
+    paced_fast_tcp.observation.product_assignment_qualified = true;
+    paced_fast_tcp.observation.has_fresh_tcp_peer_rate = true;
+    paced_fast_tcp.observation.has_sustained_tcp_peer_rate = false;
+    paced_fast_tcp.observation.custody.outstanding_bytes = 32 * 1024;
+    paced_fast_tcp.observation.custody.progress_at = Some(now);
+    paced_fast_tcp.observation.custody.min_rtt = Some(Duration::from_millis(30));
+    paced_fast_tcp
+        .observation
+        .snapshot
+        .set_timing(PathTiming::tcp(
+            TransportTiming::new(30.0, 2.0),
+            PeerTiming::new(30.0, 2.0),
+        ));
+    block_data_queue(&mut paced_fast_tcp);
+
+    let mut ecf_wake_deadline = None;
+    let selected = select_response_data_path_with_ecf(
+        &[paced_fast_tcp, lossy_quic],
+        TrafficClass::Throughput,
+        64 * 1024,
+        limits,
+        &[],
+        0,
+        ReliableDataAckFrontierState::Live,
+        ResponseEcfContext {
+            staged_backlog_bytes: 256 * 1024,
+            now,
+        },
+        &mut ecf_wake_deadline,
+    );
+    assert!(
+        selected.is_none() && ecf_wake_deadline.is_some(),
+        "paced app-limited fresh fast TCP must suppress 8%-loss 200 ms QUIC via ECF"
+    );
+}
+
+#[test]
+fn ready_ramping_quic_peers_cannot_simultaneously_withhold_the_same_small_tail() {
+    use crate::runtime::stream::response::{ResponseAcquisitionOutputId, ResponseDebtProjection};
+    let now = Instant::now();
+    for bytes in [1, 1024, 1460, 8192, 65_536] {
+        for loss in [0.0, 0.02, 0.08] {
+            let peers = [0, 1].map(|id| {
+                let mut path =
+                    response_target(id, UnderlayProtocol::Udp, 100.0, 0, 512 * 1024, id == 0);
+                let o = &mut path.observation;
+                o.original_data_acked_bytes = 512 * 1024;
+                o.snapshot.set_rttvar_for_test(1.0);
+                o.snapshot.carrier_loss_rate = Some(loss);
+                o.snapshot.quic_in_startup = true;
+                o.snapshot.delivery_rate_bps = 40_000_000.0;
+                o.snapshot.carrier_delivery_rate_bps = Some(o.snapshot.delivery_rate_bps);
+                assert!(o.product_assignment_qualified && o.has_bulk_rate_evidence);
+                path
+            });
+            let ready = peers.each_ref().map(ResponseAcquisitionOutputId::from);
+            let projection = ResponseDebtProjection::from_ordered_debts(peers.to_vec(), &[]);
+            for id in ready {
+                let mut blocked = None;
+                let selection = select_prepared_response_data_path(
+                    TrafficClass::Throughput,
+                    bytes,
+                    MuxLimits::default(),
+                    &projection,
+                    0,
+                    ReliableDataAckFrontierState::Live,
+                    &ready,
+                    ResponseEcfContext {
+                        staged_backlog_bytes: bytes as u64,
+                        now,
+                    },
+                    id,
+                    &mut blocked,
+                );
+                assert!(
+                    selection.is_some(),
+                    "both ready peers withheld {bytes} B at loss {loss}: {blocked:?}"
+                );
+                assert!(blocked.is_none());
+            }
+        }
+    }
 }

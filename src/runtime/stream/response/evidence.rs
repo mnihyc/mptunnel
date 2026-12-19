@@ -212,11 +212,21 @@ pub(super) fn server_output_product_rate_epoch_has_bulk_evidence_at(
     }) && server_output_has_durable_product_ack_progress(entry, mux_limits)
 }
 
+#[cfg(test)]
 pub(super) fn server_output_has_bulk_rate_evidence_at(
     entry: &ResponseStreamOutputEntry,
     mux_limits: crate::mux::MuxLimits,
     now: Instant,
 ) -> bool {
+    server_output_bulk_rate_validity(entry, mux_limits, now).is_some()
+}
+
+pub(super) fn server_output_bulk_rate_validity(
+    entry: &ResponseStreamOutputEntry,
+    mux_limits: crate::mux::MuxLimits,
+    now: Instant,
+) -> Option<crate::model::admission::CompletionRateValidity> {
+    use crate::model::admission::CompletionRateValidity;
     if entry.key.underlay == UnderlayProtocol::Udp
         && entry.commands.native_rate_authority().is_some()
     {
@@ -224,15 +234,32 @@ pub(super) fn server_output_has_bulk_rate_evidence_at(
             let scope = shape.stamp().scope();
             scope.carrier_instance_id() == entry.path_instance_id
                 && scope.direction() == PathMetricDirection::ServerToClient
-        });
+                && shape.basis()
+                    == crate::model::carrier_rate_authority::CarrierRateAuthorityBasis::NativeOperational
+                && shape.finite_rate_bps().is_some()
+        }).then_some(CompletionRateValidity::Activation);
     }
-    let has_local_carrier_sample = server_output_local_path_metrics(entry)
-        .is_some_and(|metrics| server_path_metrics_has_bulk_rate_evidence_at(metrics, now));
     match entry.key.underlay {
-        UnderlayProtocol::Udp => has_local_carrier_sample,
-        // TCP selects ReceiptMode: kernel ACK telemetry cannot become C.
+        UnderlayProtocol::Udp => {
+            let metrics = server_output_local_path_metrics(entry)?;
+            if !server_path_metrics_has_bulk_rate_evidence_at(metrics, now) {
+                return None;
+            }
+            let end = match metrics.carrier_delivery_rate_sample {
+                Some(sample) => sample.expires_at,
+                None => metrics
+                    .recorded_at
+                    .checked_add(std::time::Duration::from_micros(
+                        metrics.metrics.rate_valid_for_us,
+                    ))?,
+            };
+            Some(CompletionRateValidity::Until(end))
+        }
+        // TCP selects ReceiptMode. Kernel ACK telemetry never becomes C.
         UnderlayProtocol::Tcp => {
-            server_output_product_rate_epoch_has_bulk_evidence_at(entry, mux_limits, now)
+            server_output_product_rate_epoch_has_bulk_evidence_at(entry, mux_limits, now).then_some(
+                CompletionRateValidity::Until(entry.product_rate_epoch?.expires_at),
+            )
         }
     }
 }
@@ -517,10 +544,17 @@ pub(super) fn install_path_metrics_entry(
         ),
     };
     if native_quic_diagnostics_only {
-        // Lineage-scoped ACK/loss/peer telemetry remains inspectable, but it
-        // cannot wake or modify the NativeMode scheduling model.
+        // Lineage-scoped ACK/peer telemetry remains diagnostics-only, except
+        // local native sender loss transitions which directly feed ECF
+        // ordered-quantum loss pricing (RFC Section 15.1) and must invalidate
+        // retained model/evidence generations on open response bindings.
+        let loss_changed = source == ServerPathMetricsSource::LocalSender
+            && current.map_or(
+                path_metrics.metrics.loss_observed && path_metrics.metrics.loss_ppm > 0,
+                |previous| server_path_metrics_loss_changed(previous, path_metrics),
+            );
         *current = Some(path_metrics);
-        return (false, false);
+        return (loss_changed, loss_changed);
     }
     let native_window_authority_changed = source == ServerPathMetricsSource::LocalSender
         && current.is_none_or(|previous| {
@@ -571,6 +605,17 @@ pub(super) fn install_path_metrics_entry(
 /// in steps of under a quarter never advanced the generation at all.
 fn srtt_moved_structurally(baseline_us: u32, srtt_us: u32) -> bool {
     baseline_us.abs_diff(srtt_us) > baseline_us / 4
+}
+
+/// Compare with the same absolute buckets as the native publication
+/// cursor. Per-sample deltas could hide a slow accumulation indefinitely.
+pub(in crate::runtime::stream) fn server_path_metrics_loss_changed(
+    previous: ServerPathMetricsEntry,
+    replacement: ServerPathMetricsEntry,
+) -> bool {
+    let observed = |m: PathMetrics| m.loss_observed.then_some(m.loss_ppm);
+    crate::runtime::path::model::quantized_loss_bucket(observed(previous.metrics))
+        != crate::runtime::path::model::quantized_loss_bucket(observed(replacement.metrics))
 }
 
 pub(in crate::runtime::stream) fn server_path_metrics_entries_scheduling_equivalent(

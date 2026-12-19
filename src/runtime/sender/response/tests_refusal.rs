@@ -1486,3 +1486,237 @@ async fn sole_notice_source_is_committed_exactly_once_while_releases_race_claims
     let released: usize = regs.iter().map(|reg| reg.reoffers_for_test()).sum();
     assert!(released > 0, "the run exercised releases against claims");
 }
+
+#[tokio::test]
+async fn ecf_suppressed_response_writer_ignores_fast_path_commits_and_wakes_on_structural_or_backlog_threshold()
+ {
+    let mut f = fixture(2, false, 0, TrafficClass::Throughput, true);
+    let binding = f.owner.binding().clone();
+    let outputs = binding.prepared_outputs();
+    assert_eq!(outputs.len(), 2);
+    let fast_id = outputs[0].identity; // Native QUIC (100 Mbps, 30 ms)
+    let slow_id = outputs[1].identity; // TCP
+
+    // Qualify both outputs via exact Original assignment + ACK so fast Native
+    // QUIC participates as a Product-qualified ECF reference.
+    {
+        let floor =
+            crate::model::capacity::reliable_path_startup_sample_limit_bytes(binding.mux_limits());
+        let mut state = f.owner.lock();
+        for key in [fast_id.key, slow_id.key] {
+            let start = state.send_stream.next_offset();
+            let frame = state
+                .send_stream
+                .send_data(Bytes::from(vec![0x33; floor as usize]))
+                .expect("qualifying frame");
+            binding.record_original_flight(key, &frame);
+            let range = OffsetRange {
+                start,
+                end: start + floor,
+            };
+            binding.release_normalized_acked_ranges(&[range]);
+            state.send_stream.apply_ack(&[range]).expect("qualify ack");
+        }
+    }
+    let native = f.native.as_ref().expect("native observer");
+    let now = Instant::now();
+    native.publish(Ok(quinn::SendStreamProgress {
+        accepted_end: 200_000,
+        first_unpacketized: 200_000,
+    }));
+    let fast_frame = Frame::StreamData {
+        stream_id: StreamId(991),
+        offset: 0,
+        payload: Bytes::from(vec![0x11; 199_900]),
+    };
+    outputs[0]
+        .commands
+        .native_commitment()
+        .expect("fast native commitment")
+        .record_written(&[fast_frame]);
+    native.publish_custody(quinn::SendStreamCustody {
+        delivery: quinn::SendStreamDelivery {
+            accepted_end: 200_000,
+            acked_end: 100_000,
+            acked_at: Some(now),
+            lost_at: None,
+        },
+        min_rtt: Duration::from_millis(80),
+    });
+
+    // Configure slow TCP (20 Mbps, 400 ms RTT) against 80 ms / 100 Mbps Native
+    // QUIC and keep ONLY slow TCP ready.
+    let slow_baseline = crate::protocol::PathMetrics {
+        path_id: slow_id.key.path_id,
+        underlay: UnderlayProtocol::Tcp,
+        direction: crate::protocol::PathMetricDirection::ServerToClient,
+        metric_epoch: 1,
+        metric_age_us: 0,
+        rate_valid_for_us: 1_000_000,
+        srtt_us: 400_000,
+        rttvar_us: 10_000,
+        jitter_us: 0,
+        loss_ppm: 0,
+        ecn_ppm: 0,
+        loss_observed: true,
+        ecn_observed: false,
+        rate_observed: true,
+        pacing_rate_observed: true,
+        delivery_rate_bps: 20_000_000,
+        pacing_rate_bps: 20_000_000,
+        bytes_in_flight_observed: true,
+        queue_observed: false,
+        bytes_in_flight: 0,
+        queue_bytes: 0,
+        inflight_limit_bytes: 512_000,
+        inflight_hi_bytes: 512_000,
+        confidence_ppm: 1_000_000,
+        app_limited: false,
+        has_ack_derived_data_sample: true,
+        data_sample_count: 10,
+        data_sample_bytes: 512_000,
+        approximate_metrics: 0,
+    };
+    binding.update_path_metrics_for_instance(
+        slow_id.key,
+        slow_id.path_instance_id,
+        slow_baseline,
+        crate::runtime::stream::response::ServerPathMetricsSource::LocalSender,
+    );
+    binding.set_output_product_model_for_test(slow_id.key, 20_000_000.0, 400.0);
+    binding.set_output_peer_timing_for_test(slow_id.key, 400.0, 10.0);
+
+    let quantum = 64 * 1024;
+    {
+        let mut state = f.owner.lock();
+        state.sender.enqueue_data_for_lane(
+            Bytes::from(vec![0xAB; 2 * quantum]),
+            TrafficClass::Throughput,
+        );
+        publish_prepared_response_work(
+            &mut state,
+            &f.owner,
+            TrafficClass::Throughput,
+            quantum,
+            true,
+        );
+    }
+    let slow_reg = f
+        .owner
+        .lock()
+        .prepared
+        .registrations
+        .iter()
+        .find(|reg| reg.response_instance() == Some(slow_id))
+        .expect("slow registration")
+        .clone();
+
+    let slow_rx = f.receivers[1].as_mut().expect("slow receiver");
+    let slow_ready = slow_rx
+        .writer_ready_boundary(slow_id.path_instance_id)
+        .expect("slow writer ready");
+    // Give the slow registration the recovery watch first; parking under ECF
+    // suppression must drop `recovery_watcher` and `WATCH` so it never masks
+    // an unwatched quiet recovery stream while ignoring `work_changed`.
+    {
+        let mut state = f.owner.lock();
+        slow_reg.take_recovery_watch(&state.prepared.registrations, false);
+        state.prepared.recovery_watcher = Some(slow_id);
+    }
+    assert!(slow_reg.holds_recovery_watch());
+
+    // Fast receiver is deliberately NOT ready (simulating in-flight write).
+    let mut wait = match claim_prepared_response_data(&f.owner, slow_id, slow_ready, &slow_reg) {
+        PreparedOriginalClaim::Blocked(wait) => wait,
+        other => panic!(
+            "slow 400ms writer must be ECF-suppressed while 80ms Native QUIC is progressing, got {}",
+            std::any::type_name_of_val(&other)
+        ),
+    };
+    assert!(
+        slow_reg.is_ecf_suppressed(),
+        "ECF-suppressed writer must arm steady-state backlog filter"
+    );
+    {
+        let state = f.owner.lock();
+        assert_eq!(
+            state.prepared.recovery_watcher, None,
+            "parking under ECF suppression must clear recovery_watcher"
+        );
+        assert!(
+            !slow_reg.holds_recovery_watch(),
+            "parking under ECF suppression must discharge WATCH"
+        );
+        assert!(
+            !other_active_recovery_watcher(&state, fast_id),
+            "an ECF-suppressed writer must not count as an active recovery watcher"
+        );
+    }
+    assert!(
+        !slow_reg.should_notify_for_steady_backlog((3 * quantum) as u64),
+        "small steady-state backlog refill below threshold must not wake ECF-suppressed slow writer"
+    );
+    assert!(
+        slow_reg.should_notify_for_steady_backlog(16 * 1024 * 1024),
+        "large backlog exceeding unblock threshold must immediately notify slow writer"
+    );
+
+    // Must remain Pending across fast-path commits (`work_changed`) and routine
+    // non-structural updates (<= 25% SRTT jitter that bumps `updates` without
+    // advancing `evidence_generation`).
+    assert!(wait.as_mut().now_or_never().is_none());
+    f.owner.lock().prepared.work_changed.notify_waiters();
+    binding.update_path_metrics_for_instance(
+        slow_id.key,
+        slow_id.path_instance_id,
+        crate::protocol::PathMetrics {
+            metric_epoch: 2,
+            srtt_us: 410_000,
+            ..slow_baseline
+        },
+        crate::runtime::stream::response::ServerPathMetricsSource::LocalSender,
+    );
+    tokio::task::yield_now().await;
+    assert!(
+        wait.as_mut().now_or_never().is_none(),
+        "ECF-suppressed wait must NOT wake on fast-path work_changed commits or routine non-structural updates"
+    );
+
+    // Structural evidence change (e.g. >25% SRTT jump) must wake immediately.
+    binding.update_path_metrics_for_instance(
+        slow_id.key,
+        slow_id.path_instance_id,
+        crate::protocol::PathMetrics {
+            metric_epoch: 9,
+            srtt_us: 20_000,
+            rttvar_us: 2_000,
+            delivery_rate_bps: 150_000_000,
+            pacing_rate_bps: 150_000_000,
+            ..slow_baseline
+        },
+        crate::runtime::stream::response::ServerPathMetricsSource::LocalSender,
+    );
+    tokio::task::yield_now().await;
+    assert!(
+        wait.as_mut().now_or_never().is_some(),
+        "structural evidence_generation change must wake ECF-suppressed wait immediately"
+    );
+
+    // Quiet policy/quantum change with zero newly queued data must still clear
+    // any retained ECF suppression threshold on all registrations.
+    assert!(slow_reg.is_ecf_suppressed());
+    {
+        let mut state = f.owner.lock();
+        publish_prepared_response_work(
+            &mut state,
+            &f.owner,
+            TrafficClass::Throughput,
+            quantum + 1,
+            false,
+        );
+    }
+    assert!(
+        !slow_reg.is_ecf_suppressed(),
+        "quiet policy/quantum transition must clear retained ECF suppression threshold"
+    );
+}

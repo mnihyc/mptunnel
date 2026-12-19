@@ -8,8 +8,9 @@ use super::super::test_support::{
 };
 use crate::model::admission::{BulkCandidatePosition, bulk_original_data_assignment_authority};
 use crate::model::capacity::{
-    PATH_OPEN_SCORE_BYTES, RELIABLE_INITIAL_WINDOW_PACKETS, reliable_bulk_product_windows,
-    reliable_path_startup_sample_limit_bytes, reliable_relay_buffer_len,
+    PATH_OPEN_SCORE_BYTES, RELIABLE_INITIAL_WINDOW_PACKETS,
+    reliable_bulk_carrier_feed_quantum_bytes, reliable_bulk_product_windows,
+    reliable_path_startup_sample_limit_bytes,
 };
 use crate::model::path::CarrierPathKey;
 use crate::mux::MuxLimits;
@@ -320,7 +321,7 @@ fn native_original_final_precommit_enforces_rfc_exploration_cap_independently_of
         .expect("Native response target carries its exact stamp");
     let mux_limits = MuxLimits::default();
     let rfc_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
-        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .saturating_add(reliable_bulk_carrier_feed_quantum_bytes(mux_limits) as u64)
         .max(PATH_OPEN_SCORE_BYTES as u64)
         .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
     let already_assigned = rfc_exploration;

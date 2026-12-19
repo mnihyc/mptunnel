@@ -3566,13 +3566,16 @@ class and TCP or QUIC underlay. Let:
     E_i = min(P_i,
               max(I_0,
                   configured qualification floor
-                  + maximum atomic Product quantum))
+                  + maximum atomic Product service quantum))
 
 W is the shared logical-stream Product resource envelope. P_i is exact output
 i's configured Product envelope for unique bytes awaiting MPP Data ACK. I_0 is
 portable startup Product geometry, not a claim about TCP MSS, QUIC PMTU,
 native congestion window, or achieved capacity. E_i is the Product risk cap
-for an unqualified additional output. Native windows, native send credit,
+for an unqualified additional output, using the maximum atomic bulk Product
+service quantum (`64 KiB` by default, rather than the relay staging buffer
+length) so an unproven carrier retains at most one quantum of overshoot margin
+above the qualification floor `F`. Native windows, native send credit,
 pacing, or connection-wide QUIC limits cannot enlarge these Product resources;
 they remain independently enforced below them. Publication of zero P_i is
 complete negative output authority.
@@ -3620,13 +3623,134 @@ cache and exact Original ownership before the native transaction can expose
 bytes. Failed revalidation changes no Product range or source frontier. Data ACK or
 terminal Product cleanup releases O and O_i exactly once; native ACK does not.
 
-Core Profile 9 ordinary placement retains the implementation's existing legacy
-projected-path rank. That rank may use sampled native queue, flight, loss,
-confidence, application-limited state, active-flow count, Suspect state, and a
-compatibility scalar rate; it remains advisory and neither shrinks nor enlarges
-W, P_i, E_i, or shared receive credit. The exclusion of those fields from the
-typed Section 10.2 component constrains only a future consumer of that
-component; it is not a claim that the current legacy rank already disappeared.
+Core Profile 9 uses projected-path rank for ordinary placement. On an
+initial latency-sensitive open, use the initial exchange cost for endpoint-only
+startup without sender delivery or path proof, or when all paths have unknown
+initial rates and none has bulk rate evidence. Rank regular before backup,
+ordinary cost before expensive within each tier, then carriers able to open
+before carriers still in setup. For each policy class, compute the minimum
+finite cost of a carrier able to open. Cost includes peer SRTT, flow
+contention and the loss/reinjection penalty. Group the carriers costing at
+most 1.25 times that minimum together, ordering the rest by increasing cost.
+Break ties by latency-sensitive load, total load and stable path order. A
+single minimum per class makes this comparison transitive. A pairwise
+percentage comparison would allow chains of overlapping groups.
+
+For Throughput OriginalData with multiple live regular options, the sender
+additionally applies two placement guards. Neither changes `W`, `P_i`, `E_i`
+or receive credit. The guards estimate completion from local observations.
+Native transmission and Product confirmation can each take multiple RTTs.
+
+1. **Limit unqualified exploration.** Work in payload bytes. Let `m` be
+   the model MSS and `C = max(m, floor(0.9 * cwnd))` when a native limit
+   is available. The ten percent reserve allows for framing and transport
+   overhead. Actual packetization, MTU, competing writes and a split TCP
+   path can all change the cost of the offer.
+
+   - QUIC with a known limit uses `C`. Account for unacknowledged
+     stream bytes and carrier queue bytes when observed. In the presence of
+     a faster observed regular peer or positive carrier loss, first take the
+     maximum of native stream bytes and physical bytes in flight, then add
+     the queue. With at most one active flow this estimate replaces logical
+     original flight. With several, use the smaller of the estimate and
+     that stream's original flight. Without a physical observation use
+     original flight. Native ACKs may thus free room here before Product
+     acknowledgment, subject to all Product limits.
+   - TCP uses a ramp only with observed peer timing on both sides of
+     `1.25 * min_observed_peer_srtt < self_observed_srtt` and no fresh
+     sustained TCP service. Its budget is the smaller of `C` (when known)
+     and `max(m, floor(0.9 * PATH_OPEN_SCORE_BYTES)) + delivered_bytes`.
+     The initial ramp allowance is 13,140 bytes with the reference constants.
+     Positive original delivery increases the allowance. With at most one
+     active flow count the greater of original flight and available
+     peer-unconfirmed plus queued bytes. With concurrent flows count only
+     this stream's original flight.
+   - Cap the offer at the remaining budget. If flight remains, withhold
+     when less than the smaller of one model MSS and the offered payload
+     fits. Qualified outputs bypass this guard. A fresh TCP sustained
+     observation also bypasses the TCP ramp.
+
+   A TCP ramp smaller than both the bulk service quantum and any available
+   native budget cannot establish source backlog on its own. Otherwise the
+   actual source and supply state decide sample provenance. Outside RTT
+   refresh, a full supply pipe or backlogged work with at least one service
+   quantum outstanding can provide non-app-limited evidence.
+
+   The local TCP receipt estimator uses a BBR-style plateau and a separate
+   round-minimum delay test. The latter borrows a signal from HyStart++
+   (RFC 9406), with its own threshold and no congestion-control action.
+   After an initial backlogged round, three eligible rounds without 25%
+   growth against the saved peak, or a backlogged round whose minimum RTT
+   reaches `min_rtt + max(min_rtt / 4, 10 ms)`, can mark the estimate
+   sustained. Empty rounds contribute no plateau count. Growth of at least
+   25% without this inflation can clear the plateau, including a clean
+   demand-limited breakout. Consumers discard rate authority at age 10 s.
+   A later eligible sample can replace the expired history. Neither signal
+   proves bottleneck capacity or guarantees a particular qualification time.
+
+2. **Earliest completion first (ECF)**. Compare a ready regular offer
+   of `q` bytes to other live, non-stale regular peers for the same direction.
+   Backup and expensive paths cannot suppress a regular offer. The latency
+   floor uses half the MPP RTT, RTT variation, any suspect-state cost, and
+   the estimated delay for an ordered QUIC quantum. For QUIC, use the larger
+   observed datagram or carrier loss fraction `p`, bounded at 0.9. The
+   independence approximation for `N = ceil(q / 1460)` packets is
+   `PTO * sum(r >= 1, 1 - (1 - p^r)^N)`. The estimate uses the single-packet
+   geometric result for one packet. For larger transfers it stops at a tail
+   probability below 0.000001 or 64 rounds. TCP retransmissions cover a
+   potentially different physical hop, so they cannot supply this end-to-end
+   QUIC loss term.
+
+   A peer can serve as a reference using a fresh TCP receipt rate if it has
+   qualified on this stream or reached a sustained rate. A demand-limited
+   sample can supply a conservative reference rate. A QUIC reference needs
+   Product qualification and fresh bulk evidence. Price references at their
+   marginal completion time. This adds serialization and queued work beyond
+   a 1.25 BDP pipeline allowance to the floor, accounting separately for the
+   physical carrier rate and the flow's share of that rate.
+
+   A candidate with sustained fresh TCP service uses this marginal price.
+   QUIC uses it after native startup when qualified with fresh bulk evidence,
+   or when a fresh non-app-limited observation has room for a service quantum
+   in its congestion window. Otherwise use the latency floor. An unproven
+   probe that cannot act as a reference uses at least one full service quantum
+   for its loss estimate. A peer that **can** act as a reference MUST price
+   the same `q` in both roles. Thus its candidate floor cannot exceed its
+   own marginal price. A ready reference can suppress another ready reference
+   only at a strictly lower marginal price, precluding circular waits
+   in that observation. All ready references are qualified or have
+   sustained TCP service, so exploration leaves their common offer intact.
+
+   The follow-up demand is the staged backlog beyond the offer, looking
+   ahead no further than the reorder limit and the largest of the scheduling
+   horizon, two aggregate faster-peer BDPs, and one candidate one-way BDP.
+   The last term requires a settled rate. The reference cost is the earliest
+   faster-peer completion plus the follow-up demand at the combined faster
+   rate and a margin of
+   `max(RTTVAR_ref, SRTT_ref / 2) + RTTVAR_candidate`. Suppress the
+   candidate only when this cost is strictly lower.
+
+   A non-ready peer must have outstanding carrier work and a known progress
+   instant. Silence beyond one minimum RTT (or SRTT when unknown) adds
+   elapsed time to its price. A peer with outstanding work and no progress
+   for its peer PTO loses reference authority, even when its writer appears
+   ready. This comparison clock does not change any repair deadline.
+   Re-evaluate by the earliest crossing, reference lapse, exit from the
+   faster set, or rate expiry of the candidate or any contributing peer,
+   subject to the 1 ms timer granularity. Use each timed rate's original
+   deadline. If a Product rate raises the estimated service while a second
+   observation licenses comparison, both deadlines apply. Exact operational
+   QUIC controller evidence follows its activation and revision. It has no
+   additional expiry. For a ready reference the retry bound is its grace
+   interval. Only the suppressed writer may replace its
+   ordinary wake sources. A suppressed regular offer does not authorize
+   spilling onto a backup.
+
+That rank and those guards remain advisory placement policy and neither shrink
+nor enlarge `W`, `P_i`, `E_i`, or shared receive credit. The exclusion of
+native fields from the typed Section 10.2 component constrains only a future
+consumer of that component; it is not a claim that the current legacy rank
+already disappeared.
 
 The selected TCP or QUIC writer, its bounded command admission, native socket
 or stream backpressure, pacing, congestion control, and recovery remain final
@@ -3951,8 +4075,9 @@ path key. Evidence eligibility grants no Product or native authority.
 For each active unqualified output, one Product qualification generation begins
 when the serialized stream owner commits its first current-epoch OriginalData
 quantum to that output. The commit freezes the exact positive configured
-qualification floor F_i and exact positive maximum atomic Product quantum
-N_i^max used by that commit and by E_i above. F_i MUST be representable by the
+qualification floor F_i and exact positive maximum atomic Product framing
+ceiling N_i^max used by qualification accounting (distinct from the `64 KiB`
+bulk service quantum used in `E_i` above). F_i MUST be representable by the
 implementation's range-index and byte-measure integer types. A later commit in
 the generation MUST present the same frozen pair; a mismatch fails without
 mutation. The commit also records the exact output-admission epoch and a tagged
@@ -4184,9 +4309,15 @@ Before a prepared acquisition, reserve its maximum writer quantum against:
 
 `G` is 2 during a burst and 5/4 once backlog is sustained. A busy period
 starts when payload is written with no bytes outstanding at least one minimum
-RTT after the last confirmed progress; it is a burst until four further
-flight rounds complete. BBR leaves startup after three rounds without growth,
-and one more round measures service at the reached rate. During a burst the
+RTT after the last confirmed progress; its custody burst window lasts until
+four further flight rounds complete, and its `G = 2` supply burst window
+follows the same four flight rounds—re-anchored once on the first non-app-limited
+delivery after Guard-1 `app_limited` probe rounds (or after wall-clock expiry /
+pre-expiry `1.25x` recovery breakout) so sub-quantum probes never prematurely
+consume the four rounds of `G = 2` startup supply while steady-state and paced
+flows step down promptly to `5/4`. BBR leaves startup after three rounds without
+growth, and one more round measures service at the reached rate. During a burst
+the
 carrier's native and relay windows are still restarting, and the extra pipe
 lets the burst finish on the carriers it started on instead of spilling onto
 slower ones. Once sustained, one measured pipe keeps the ordered carrier busy;

@@ -4,6 +4,7 @@
 //! no queues, flow lifetimes, carrier I/O, or simulator-only heuristics.
 
 use super::{TrafficClass, snapshot::CompletionPath};
+use crate::model::capacity::TRANSPORT_MSS_BYTES;
 use crate::protocol::{PathId, PathUsage, UnderlayProtocol};
 
 pub(crate) const QUIC_INITIAL_WINDOW_PACKETS: f64 = 10.0;
@@ -134,6 +135,101 @@ pub(super) fn score_path(
     })
 }
 
+/// Rate-independent propagation, variation, and ordered-quantum loss floor used
+/// by Earliest Completion First (RFC Section 15.1) before a candidate has fresh
+/// measured delivery-rate evidence (avoiding division by the conservative
+/// startup rate prior).
+///
+/// Advisory interactive-flow preference (`active_flow_penalty_ms`) remains in
+/// `score_path` and `initial_open_cost_ms`, not here, because an interactive
+/// probe on a fast TCP link does not physically add a full PTO of bulk
+/// completion delay and must not force ECF to dump bulk load onto userspace
+/// QUIC.
+pub(super) fn ecf_latency_floor_ms(
+    path: CompletionPath<'_>,
+    lane: TrafficClass,
+    payload_bytes: usize,
+) -> Option<f64> {
+    if !path_is_schedulable(path, lane) {
+        return None;
+    }
+    let mut eta_ms = path.timing().srtt_ms().max(1.0) / 2.0;
+    eta_ms += path.timing().rttvar_ms().max(0.0);
+    eta_ms += ordered_quantum_loss_reinjection_penalty_ms(path, payload_bytes);
+    if path.state() == PathState::Suspect {
+        eta_ms += suspect_penalty_ms(path, lane);
+    }
+    Some(eta_ms)
+}
+
+/// Marginal delivery time of a newly transmitted `payload_bytes` quantum on a
+/// measured path for Earliest Completion First (RFC Section 15.1).
+///
+/// Bytes up to one bandwidth-delay product are already pipelined in flight on
+/// the wire; only local unsent queue or excess standing queue above one BDP
+/// delays the marginal quantum beyond one-way propagation + serialization.
+/// Carrier-wide flight always drains at carrier capacity (not single-flow
+/// goodput), while per-flow debt and the marginal quantum drain at the flow's
+/// fair share (`effective_path_rate_bps`), avoiding fabricated `(K - 1) * SRTT`
+/// delay on shared carriers under both `PathCapacity` and `PerFlowGoodput`.
+pub(super) fn ecf_marginal_completion_ms(
+    path: CompletionPath<'_>,
+    lane: TrafficClass,
+    payload_bytes: usize,
+) -> Option<f64> {
+    let mut eta_ms = ecf_latency_floor_ms(path, lane, payload_bytes)?;
+    let flow_rate = effective_path_rate_bps(path, lane).max(1.0);
+    let srtt_ms = path.timing().srtt_ms();
+    if !srtt_ms.is_finite() || !flow_rate.is_finite() {
+        return None;
+    }
+    let srtt_s = srtt_ms.max(1.0) / 1000.0;
+    let carrier_work = path
+        .queue_bytes()
+        .saturating_add(path.bytes_in_flight())
+        .max(path.tcp_peer_unconfirmed_bytes().unwrap_or(0));
+    let data_level_work = path
+        .data_level_queue_bytes()
+        .saturating_add(path.data_level_bytes_in_flight());
+    // Normal steady-state pipe headroom (1.25x BDP, matching TcpPeerService's
+    // PEER_SUSTAINED_PIPE_GAIN and BBR's ProbeBW gain) is expected pipelining,
+    // not standing congestion queue; only backlog above 1.25x BDP delays the
+    // marginal quantum on equal-RTT clean links.
+    let flow_bdp_bytes = ((flow_rate / 8.0) * srtt_s).ceil() as u64;
+    let flow_pipe_bytes = flow_bdp_bytes.saturating_mul(5) / 4;
+    let flow_excess_bytes = path
+        .data_level_queue_bytes()
+        .max(data_level_work.saturating_sub(flow_pipe_bytes));
+    let flow_excess_s = (flow_excess_bytes as f64) * 8.0 / flow_rate;
+
+    let carrier_rate = if path.rate_scope() == PathRateScope::PathCapacity {
+        path.delivery_rate_bps().max(1.0)
+    } else {
+        let active_bulk_flows = path
+            .active_flows()
+            .saturating_sub(path.active_latency_sensitive_flows())
+            .max(1) as f64;
+        path.carrier_delivery_rate_bps()
+            .filter(|rate| rate.is_finite() && *rate > 0.0)
+            .unwrap_or(flow_rate * active_bulk_flows)
+            .max(flow_rate)
+    };
+    if !carrier_rate.is_finite() {
+        return None;
+    }
+    let carrier_bdp_bytes = ((carrier_rate / 8.0) * srtt_s).ceil() as u64;
+    let carrier_pipe_bytes = carrier_bdp_bytes.saturating_mul(5) / 4;
+    let carrier_excess_bytes = path
+        .queue_bytes()
+        .max(carrier_work.saturating_sub(carrier_pipe_bytes));
+    let carrier_excess_s = (carrier_excess_bytes as f64) * 8.0 / carrier_rate;
+
+    let excess_seconds = carrier_excess_s.max(flow_excess_s);
+    let payload_seconds = (payload_bytes as f64) * 8.0 / flow_rate;
+    eta_ms += (excess_seconds + payload_seconds) * 1000.0;
+    Some(eta_ms)
+}
+
 /// Before delivery evidence, the next operation is one authenticated peer
 /// exchange. Price the existing contention and loss in the same time units.
 /// Startup rate and variation priors do not describe an occupied writer.
@@ -218,7 +314,7 @@ fn prefers_low_reorder(lane: TrafficClass) -> bool {
     lane.is_latency_sensitive()
 }
 
-fn adaptive_loss_reinjection_penalty_ms(path: CompletionPath<'_>) -> f64 {
+pub(super) fn adaptive_loss_reinjection_penalty_ms(path: CompletionPath<'_>) -> f64 {
     let loss = path.loss_rate().clamp(0.0, 1.0);
     if loss <= f64::EPSILON {
         return 0.0;
@@ -226,6 +322,75 @@ fn adaptive_loss_reinjection_penalty_ms(path: CompletionPath<'_>) -> f64 {
     let denominator_floor = 1.0 / QUIC_INITIAL_WINDOW_PACKETS;
     let expected_reinjections = loss / (1.0 - loss).max(denominator_floor);
     expected_reinjections * path_pto_ms(path)
+}
+
+/// Expected extra recovery delay for an ordered `payload_bytes` quantum of
+/// `N = ceil(payload_bytes / MSS)` independent packets under i.i.d. loss `p`:
+///
+///   E[max_{1..=N} G_j] = sum_{r=1..} (1 - (1 - p^r)^N)
+///
+/// Applies to end-to-end UDP/QUIC packet-loss telemetry (`carrier_loss_rate`
+/// alongside `loss_rate`) without conflating QUIC stream loss with MPP
+/// datagram loss pruning. Skips TCP because `TCP_INFO` `total_retrans /
+/// data_segs_out` is a local-hop cumulative counter that never decays while
+/// ECF suppresses sends (a single cold-socket TLP would deadlock TCP); real
+/// end-to-end TCP loss is natively captured in `TcpPeerService` delivery rate
+/// and `peer_timing`. Reduces identically to `p / (1 - p)` when `N = 1` and
+/// `0` when `p = 0`.
+pub(super) fn ordered_quantum_loss_reinjection_penalty_ms(
+    path: CompletionPath<'_>,
+    payload_bytes: usize,
+) -> f64 {
+    if path.underlay() == UnderlayProtocol::Tcp {
+        return 0.0;
+    }
+    let raw_loss = path.loss_rate();
+    let base_loss = if raw_loss.is_finite() {
+        raw_loss.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let carrier_loss = path
+        .carrier_loss_rate()
+        .filter(|rate| rate.is_finite())
+        .map_or(0.0, |rate| rate.clamp(0.0, 1.0));
+    let loss = base_loss.max(carrier_loss);
+    if !loss.is_finite() || loss <= f64::EPSILON {
+        return 0.0;
+    }
+    let denominator_floor = 1.0 / QUIC_INITIAL_WINDOW_PACKETS;
+    let bounded_loss = loss.min(1.0 - denominator_floor);
+    let packets = payload_bytes.div_ceil(TRANSPORT_MSS_BYTES).max(1) as f64;
+    if packets <= 1.0 {
+        return (bounded_loss / (1.0 - bounded_loss)) * path_pto_ms(path);
+    }
+    let mut expected_rounds = 0.0;
+    let mut p_pow = bounded_loss;
+    for _ in 0..64 {
+        let tail_prob = -((packets * (-p_pow).ln_1p()).exp_m1());
+        expected_rounds += tail_prob;
+        if tail_prob < 1e-6 {
+            break;
+        }
+        p_pow *= bounded_loss;
+    }
+    expected_rounds * path_pto_ms(path)
+}
+
+/// Additional ordered-quantum UDP/QUIC loss recovery delay beyond the
+/// single-packet `adaptive_loss_reinjection_penalty_ms` already folded into
+/// `score_path`, preventing single-packet double-counting when a QUIC carrier
+/// simultaneously carries non-zero MPP datagram `loss_rate` and native
+/// `carrier_loss_rate`.
+pub(super) fn ordered_quantum_additional_loss_penalty_ms(
+    path: CompletionPath<'_>,
+    payload_bytes: usize,
+) -> f64 {
+    let total = ordered_quantum_loss_reinjection_penalty_ms(path, payload_bytes);
+    if total <= 0.0 {
+        return 0.0;
+    }
+    (total - adaptive_loss_reinjection_penalty_ms(path)).max(0.0)
 }
 
 fn adaptive_low_confidence_penalty_ms(path: CompletionPath<'_>) -> f64 {

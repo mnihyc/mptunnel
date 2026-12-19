@@ -6,6 +6,16 @@
 
 use crate::model::path::{CarrierPathInstanceId, CarrierPathKey};
 use crate::scheduler::PathSnapshot;
+use std::time::{Duration, Instant};
+
+/// Ordered carrier FIFO liveness facts captured alongside one response-path
+/// observation for deadlock-free Earliest Completion First (ECF) admission.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct OutputCustodyLiveness {
+    pub(crate) outstanding_bytes: u64,
+    pub(crate) progress_at: Option<Instant>,
+    pub(crate) min_rtt: Option<Duration>,
+}
 
 /// One immutable response-path observation consumed by connection scheduling.
 ///
@@ -27,6 +37,9 @@ pub(crate) struct ResponsePathObservation {
     pub(crate) writer_pending_bytes: u64,
     /// Exact connection-data bytes assigned to this path and awaiting Data ACK.
     pub(crate) original_data_in_flight_bytes: u64,
+    /// Cumulative exact connection-data bytes acknowledged on this output
+    /// generation (for exponential slow-start Guard 1 probe ramp).
+    pub(crate) original_data_acked_bytes: u64,
     /// Exact request ingress preferred for path-neutral stream feedback.
     pub(crate) is_request_feedback: bool,
     /// Connection-level recovery has stopped assigning new original response
@@ -37,8 +50,19 @@ pub(crate) struct ResponsePathObservation {
     /// Fresh exact Product delivery at the configured qualification floor.
     /// Native carrier evidence cannot set this bit.
     pub(crate) product_assignment_qualified: bool,
+    /// Carrier-owned TCP peer service holds a fresh (`< 10 s`) delivery-rate
+    /// observation usable as a conservative lower-bound ECF reference (even
+    /// when app-limited on a paced bulk flow).
+    pub(crate) has_fresh_tcp_peer_rate: bool,
+    /// Carrier-owned TCP peer service holds a fresh (`< 10 s`) sustained
+    /// capacity observation (BBR `full_bw` plateau past IW10 slow start).
+    pub(crate) has_sustained_tcp_peer_rate: bool,
+    /// Earliest finite expiry of evidence behind this ECF price.
+    pub(crate) ecf_rate_expires_at: Option<Instant>,
     /// Fresh achieved-service evidence usable for completion ranking.
     pub(crate) has_bulk_rate_evidence: bool,
+    /// Ordered carrier FIFO custody liveness for deadlock-free ECF silence aging.
+    pub(crate) custody: OutputCustodyLiveness,
 }
 
 /// Lower connection-data bytes not yet retired from contiguous Data ACK order.

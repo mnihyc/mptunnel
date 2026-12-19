@@ -70,7 +70,7 @@ pub(in crate::runtime) struct UdpPathMetrics {
 
 #[derive(Debug, Default)]
 struct QuicControllerPublicationCursor {
-    previous: Option<(u64, Option<u64>)>,
+    previous: Option<(u64, Option<u64>, Option<u32>)>,
 }
 
 impl QuicControllerPublicationCursor {
@@ -78,6 +78,7 @@ impl QuicControllerPublicationCursor {
         let current = (
             metrics.controller_path_epoch,
             metrics.controller_bandwidth_bps.filter(|rate| *rate > 0),
+            crate::runtime::path::model::quantized_loss_bucket(metrics.loss_ppm),
         );
         self.previous.replace(current) != Some(current)
     }
@@ -99,7 +100,6 @@ pub(super) async fn run_server_quic_path_metrics(
         return;
     };
     let mut authority_changed = native_authority.accepted_change_cursor();
-    let _ = *authority_changed.borrow_and_update();
     let mut controller_publication = QuicControllerPublicationCursor::default();
     let mut delivery_rate_sample = None;
     #[cfg(feature = "lab-diagnostics")]
@@ -112,13 +112,16 @@ pub(super) async fn run_server_quic_path_metrics(
         if connection.is_closed() {
             return;
         }
+        // Mark the current authority generation seen before sampling so an
+        // advance captured by `tx_metrics()` does not trigger a redundant
+        // immediate wake in the post-publish `select!`.
+        let _ = *authority_changed.borrow_and_update();
         let (metrics, native_shape) = match connection.tx_metrics(&mut tracker) {
             Ok(sample) => sample,
             Err(error) if error.is_retryable_publication() => {
                 tokio::select! {
                     _ = authority_changed.changed() => {}
                     _ = tokio::time::sleep(QUIC_TIMER_GRANULARITY) => {}
-                    _ = &mut activity_started => {}
                 }
                 continue;
             }
@@ -213,9 +216,14 @@ pub(super) async fn run_server_quic_path_metrics(
         tokio::select! {
             _ = tokio::time::sleep(quic_path_metrics_poll_interval(metrics)) => {}
             _ = &mut activity_started => {
-                // A write transition starts an ACK-clock sample; sampling at
-                // the write instant would only republish pre-delivery state.
-                tokio::time::sleep(quic_path_metrics_ack_interval(metrics)).await;
+                // A write transition starts an ACK-clock sample; wait up to one
+                // ACK interval unless the native rate authority publishes a new
+                // revision (which requires an immediate cadence refresh so
+                // `scheduling_shape_snapshot` does not fail closed across `G`).
+                tokio::select! {
+                    _ = tokio::time::sleep(quic_path_metrics_ack_interval(metrics)) => {}
+                    _ = authority_changed.changed() => {}
+                }
             }
             _ = authority_changed.changed() => {}
         }

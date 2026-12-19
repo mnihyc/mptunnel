@@ -316,3 +316,34 @@ fn split_tcp_completion_uses_peer_timing_without_rewriting_transport_shape() {
         fast
     }));
 }
+
+#[test]
+fn ordered_quantum_additional_loss_penalty_eliminates_single_packet_double_count() {
+    let mut quic = PathSnapshot::new(PathId(0), UnderlayProtocol::Udp, 40.0, mbps(100.0));
+    quic.loss_rate = 0.04;
+    quic.carrier_loss_rate = Some(0.04);
+
+    let single_pkt = policy::adaptive_loss_reinjection_penalty_ms(quic.completion());
+    let total_quantum =
+        policy::ordered_quantum_loss_reinjection_penalty_ms(quic.completion(), 64 * 1024);
+    let additional = ordered_quantum_loss_reinjection_penalty_ms(quic, 64 * 1024);
+
+    assert!(single_pkt > 0.0);
+    assert!(total_quantum > single_pkt);
+    assert!(
+        ((single_pkt + additional) - total_quantum).abs() < 1e-9,
+        "score_path single-packet penalty + ordered_quantum additional must equal total quantum penalty without double-counting"
+    );
+    // For a single-packet payload, additional excess beyond score_path is zero.
+    assert_eq!(
+        ordered_quantum_loss_reinjection_penalty_ms(quic, 1_200),
+        0.0
+    );
+    // TCP carries zero UDP/QUIC ordered-quantum penalty.
+    let mut tcp = PathSnapshot::new(PathId(1), UnderlayProtocol::Tcp, 40.0, mbps(100.0));
+    tcp.loss_rate = 0.04;
+    assert_eq!(
+        ordered_quantum_loss_reinjection_penalty_ms(tcp, 64 * 1024),
+        0.0
+    );
+}

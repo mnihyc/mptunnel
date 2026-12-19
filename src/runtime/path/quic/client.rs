@@ -1439,7 +1439,6 @@ fn spawn_client_udp_path_metrics(
             return;
         };
         let mut authority_changed = native_authority.accepted_change_cursor();
-        let _ = *authority_changed.borrow_and_update();
         #[cfg(feature = "lab-diagnostics")]
         let mut last_metrics_poll_at = None;
         let write_activity = connection.write_activity_notify();
@@ -1468,13 +1467,16 @@ fn spawn_client_udp_path_metrics(
                 // ownership transaction or clear its retry-clock inputs.
                 return;
             }
+            // Mark the current authority generation seen before sampling so an
+            // advance captured by `tx_metrics()` does not trigger a redundant
+            // immediate wake in the post-publish `select!`.
+            let _ = *authority_changed.borrow_and_update();
             let (metrics, native_shape) = match connection.tx_metrics(&mut tracker) {
                 Ok(sample) => sample,
                 Err(error) if error.is_retryable_publication() => {
                     tokio::select! {
                         _ = authority_changed.changed() => {}
                         _ = tokio::time::sleep(crate::model::capacity::QUIC_TIMER_GRANULARITY) => {}
-                        _ = &mut activity_started => {}
                     }
                     continue;
                 }
@@ -1530,7 +1532,13 @@ fn spawn_client_udp_path_metrics(
             tokio::select! {
                 _ = tokio::time::sleep(quic_path_metrics_poll_interval(metrics)) => {}
                 _ = &mut activity_started => {
-                    tokio::time::sleep(quic_path_metrics_ack_interval(metrics)).await;
+                    // Wait up to one ACK interval unless the native rate
+                    // authority already published a new revision requiring an
+                    // immediate scheduling-shape refresh.
+                    tokio::select! {
+                        _ = tokio::time::sleep(quic_path_metrics_ack_interval(metrics)) => {}
+                        _ = authority_changed.changed() => {}
+                    }
                 }
                 _ = authority_changed.changed() => {}
             }

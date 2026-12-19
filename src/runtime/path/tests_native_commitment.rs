@@ -375,3 +375,110 @@ async fn terminal_between_capture_and_first_poll_is_not_a_lost_wake() {
         NativeCommitmentError::Native(SendStreamObservationError::ClosedStream)
     );
 }
+
+#[test]
+fn terminal_observer_error_clears_cached_carrier_custody() {
+    use quinn::{SendStreamCustody, SendStreamDelivery};
+    use std::time::{Duration, Instant};
+
+    let (owner, native) = fixture();
+    let now = Instant::now();
+    native.publish(Ok(progress(200, 200)));
+    native.publish_custody(SendStreamCustody {
+        delivery: SendStreamDelivery {
+            accepted_end: 200,
+            acked_end: 100,
+            acked_at: Some(now),
+            lost_at: None,
+        },
+        min_rtt: Duration::from_millis(20),
+    });
+    assert!(
+        owner.capture().is_ok(),
+        "live observer capture refreshes cached custody"
+    );
+    assert!(
+        owner.cached_carrier_custody().is_some(),
+        "live stream must expose cached custody before termination"
+    );
+
+    native.publish(Err(SendStreamObservationError::ClosedStream));
+    assert!(
+        owner.capture().is_err(),
+        "closed observer capture must surface terminal error"
+    );
+    assert!(
+        owner.cached_carrier_custody().is_none(),
+        "terminal observer error on capture must invalidate stale cached custody"
+    );
+
+    // Also verify carrier_custody() clears cached state on terminal error.
+    let (owner2, native2) = fixture();
+    native2.publish(Ok(progress(200, 200)));
+    native2.publish_custody(SendStreamCustody {
+        delivery: SendStreamDelivery {
+            accepted_end: 200,
+            acked_end: 100,
+            acked_at: Some(now),
+            lost_at: None,
+        },
+        min_rtt: Duration::from_millis(20),
+    });
+    assert!(owner2.carrier_custody().is_some());
+    assert!(owner2.cached_carrier_custody().is_some());
+    native2.publish(Err(SendStreamObservationError::Stopped(
+        quinn::VarInt::from_u32(1),
+    )));
+    assert!(owner2.carrier_custody().is_none());
+    assert!(
+        owner2.cached_carrier_custody().is_none(),
+        "terminal observer error on carrier_custody must invalidate stale cached custody"
+    );
+
+    // Also verify stage() clears cached state on terminal error.
+    let sample_frame = crate::protocol::Frame::StreamData {
+        stream_id: crate::protocol::StreamId(1),
+        offset: 0,
+        payload: bytes::Bytes::from_static(b"hello"),
+    };
+    let (owner3, native3) = fixture();
+    native3.publish(Ok(progress(200, 200)));
+    native3.publish_custody(SendStreamCustody {
+        delivery: SendStreamDelivery {
+            accepted_end: 200,
+            acked_end: 100,
+            acked_at: Some(now),
+            lost_at: None,
+        },
+        min_rtt: Duration::from_millis(20),
+    });
+    assert!(owner3.capture().is_ok());
+    assert!(owner3.cached_carrier_custody().is_some());
+    native3.publish(Err(SendStreamObservationError::ClosedStream));
+    owner3.stage(&sample_frame);
+    assert!(
+        owner3.cached_carrier_custody().is_none(),
+        "terminal observer error on stage must invalidate stale cached custody"
+    );
+
+    // Also verify record_written() clears cached state on terminal error.
+    let (owner4, native4) = fixture();
+    native4.publish(Ok(progress(200, 200)));
+    native4.publish_custody(SendStreamCustody {
+        delivery: SendStreamDelivery {
+            accepted_end: 200,
+            acked_end: 100,
+            acked_at: Some(now),
+            lost_at: None,
+        },
+        min_rtt: Duration::from_millis(20),
+    });
+    assert!(owner4.capture().is_ok());
+    assert!(owner4.cached_carrier_custody().is_some());
+    native4.publish(Err(SendStreamObservationError::ClosedStream));
+    owner4.record_written(std::slice::from_ref(&sample_frame));
+    assert!(
+        owner4.cached_carrier_custody().is_none(),
+        "terminal observer error on record_written must invalidate stale cached custody"
+    );
+}

@@ -38,6 +38,12 @@ pub struct PathSnapshot {
     /// sample threshold; a point rate alone is not admission evidence.
     pub has_durable_product_progress: bool,
     pub loss_rate: f64,
+    /// Carrier-level packet loss rate `[0.0, 1.0]` observed on the native
+    /// transport (e.g. QUIC congestion/loss telemetry), kept separate from
+    /// `loss_rate` (authenticated MPP datagram loss) so ordered bulk ECF can
+    /// price multi-packet transport retransmission delay without conflating
+    /// QUIC stream loss with MPP datagram loss or Product pruning.
+    pub carrier_loss_rate: Option<f64>,
     /// Bytes waiting in the carrier-owned writer/socket queue.
     pub queue_bytes: u64,
     /// MPP bytes waiting above the carrier queue.
@@ -58,6 +64,11 @@ pub struct PathSnapshot {
     pub data_level_limit_bytes: u64,
     pub confidence: f64,
     pub app_limited: bool,
+    /// True while a native QUIC congestion controller (e.g. BBRv3) is still
+    /// doubling in uncongested Startup before reaching full bottleneck
+    /// bandwidth (`!full_bw_reached`). Prevents ECF from prematurely judging
+    /// a ramping clean QUIC path by its early slow-start delivery rate.
+    pub(crate) quic_in_startup: bool,
 }
 
 impl PathSnapshot {
@@ -103,6 +114,7 @@ impl PathSnapshot {
             product_progress_rate_bps: None,
             has_durable_product_progress: false,
             loss_rate: 0.0,
+            carrier_loss_rate: None,
             queue_bytes: 0,
             data_level_queue_bytes: 0,
             bytes_in_flight: 0,
@@ -116,6 +128,7 @@ impl PathSnapshot {
             data_level_limit_bytes: 0,
             confidence: 1.0,
             app_limited: false,
+            quic_in_startup: false,
         }
     }
 
@@ -186,6 +199,11 @@ impl CompletionPath<'_> {
     }
 
     #[inline]
+    pub(super) fn carrier_delivery_rate_bps(self) -> Option<f64> {
+        self.0.carrier_delivery_rate_bps
+    }
+
+    #[inline]
     pub(super) fn rate_scope(self) -> PathRateScope {
         self.0.rate_scope
     }
@@ -193,6 +211,11 @@ impl CompletionPath<'_> {
     #[inline]
     pub(super) fn loss_rate(self) -> f64 {
         self.0.loss_rate
+    }
+
+    #[inline]
+    pub(super) fn carrier_loss_rate(self) -> Option<f64> {
+        self.0.carrier_loss_rate
     }
 
     #[inline]

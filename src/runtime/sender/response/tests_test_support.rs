@@ -2,7 +2,7 @@
 
 use crate::model::capacity::reliable_product_feedback_window_bytes;
 use crate::model::path::CarrierPathKey;
-use crate::model::response::ResponsePathObservation;
+use crate::model::response::{OutputCustodyLiveness, ResponsePathObservation};
 use crate::mux::MuxLimits;
 use crate::protocol::{PathId, UnderlayProtocol};
 use crate::runtime::path::commands::reliable_path_command_channels;
@@ -43,11 +43,16 @@ pub(in crate::runtime::sender) fn response_target(
             native_drain_observed: false,
             writer_pending_bytes: 0,
             original_data_in_flight_bytes: bytes_in_flight,
+            original_data_acked_bytes: 0,
             is_request_feedback: request_feedback,
             stale_for_original_data: false,
             has_path_proof_evidence: true,
             product_assignment_qualified: true,
+            has_fresh_tcp_peer_rate: underlay == UnderlayProtocol::Tcp,
+            has_sustained_tcp_peer_rate: underlay == UnderlayProtocol::Tcp,
+            ecf_rate_expires_at: None,
             has_bulk_rate_evidence: true,
+            custody: OutputCustodyLiveness::default(),
         },
         product_admission_active: true,
         command_queue: commands.queue_snapshot(),

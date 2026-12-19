@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn loss_publication_and_scheduling_share_absolute_bucket_boundaries() {
+    assert_eq!(quantized_loss_bucket(None), None);
+    assert_eq!(quantized_loss_bucket(Some(0)), Some(0));
+    for n in 1..=1_000 {
+        let end = n * 1_000;
+        assert_eq!(quantized_loss_bucket(Some(end - 999)), Some(n));
+        assert_eq!(quantized_loss_bucket(Some(end)), Some(n));
+    }
+}
+
+#[test]
 fn t02b_unknown_scalar_compatibility_stays_distinct_from_typed_startup() {
     let path = "tcp://127.0.0.1:10000"
         .parse::<PathSpec>()
@@ -928,5 +939,51 @@ fn stale_rate_evidence_cannot_win_scheduler_or_capacity_selection() {
         ordered_path_scores(&paths, &observations, TrafficClass::Throughput, 64 * 1024,)[0].0,
         1,
         "expired gigabit evidence must not outrank current measured delivery",
+    );
+}
+
+#[test]
+fn unproven_app_limited_quic_handshake_rate_does_not_lose_to_unmeasured_tcp_on_initial_open() {
+    let quic_spec: PathSpec = "quic://127.0.0.1:443".parse().unwrap();
+    let tcp_spec: PathSpec = "tcp://127.0.0.1:443".parse().unwrap();
+
+    // Exact cold-handshake state: live 41 ms QUIC with a single 1.2 KiB
+    // app-limited handshake packet reporting 230 kbps (< 351 kbps default prior).
+    let quic_obs = ClientPathObservation {
+        state: SchedulerPathState::Active,
+        carrier_srtt_ms: Some(41.2),
+        carrier_rttvar_ms: Some(7.2),
+        carrier_delivery_rate_bps: Some(230_464.0),
+        carrier_delivery_samples: 1,
+        carrier_delivery_sample_bytes: 4_107,
+        carrier_app_limited: true,
+        carrier_current_app_limited: Some(true),
+        carrier_ack_derived_data_seen: true,
+        ..ClientPathObservation::default()
+    };
+    // Unmeasured TCP prior (333 ms default SRTT, 351 kbps default rate).
+    let tcp_obs = ClientPathObservation {
+        state: SchedulerPathState::Active,
+        carrier_app_limited: true,
+        ..ClientPathObservation::default()
+    };
+
+    let quic_snap = path_snapshot(&quic_spec, 0, quic_obs);
+    let tcp_snap = path_snapshot(&tcp_spec, 0, tcp_obs);
+    assert!(
+        quic_snap.delivery_rate_bps >= default_path_rate_bps(),
+        "unproven app-limited QUIC handshake sample must not degrade scoring rate below startup prior"
+    );
+    let quic_eta =
+        crate::scheduler::score_path(quic_snap, TrafficClass::Latency, PATH_OPEN_SCORE_BYTES)
+            .expect("quic score")
+            .eta_ms;
+    let tcp_eta =
+        crate::scheduler::score_path(tcp_snap, TrafficClass::Latency, PATH_OPEN_SCORE_BYTES)
+            .expect("tcp score")
+            .eta_ms;
+    assert!(
+        quic_eta < tcp_eta,
+        "live 41 ms QUIC ({quic_eta:.1} ms) must outrank unmeasured 333 ms TCP ({tcp_eta:.1} ms) on initial stream open"
     );
 }

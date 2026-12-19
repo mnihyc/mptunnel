@@ -75,6 +75,22 @@ impl NativeObserver {
         }
     }
 
+    fn snapshot_and_custody(
+        &self,
+    ) -> Result<(SendStreamProgress, Option<SendStreamCustody>), SendStreamObservationError> {
+        match self {
+            Self::Quic(observer) => {
+                let (progress, custody) = observer.snapshot_and_custody()?;
+                Ok((progress, Some(custody)))
+            }
+            #[cfg(test)]
+            Self::Controlled(observer) => {
+                let progress = observer.snapshot()?;
+                Ok((progress, observer.custody().ok()))
+            }
+        }
+    }
+
     fn custody(&self) -> Result<SendStreamCustody, SendStreamObservationError> {
         match self {
             Self::Quic(observer) => observer.custody(),
@@ -170,9 +186,13 @@ impl NativeOperationCommitment {
         let native = self.observer.custody().ok();
         let now = Instant::now();
         let mut custody = self.custody.lock().expect("native FIFO custody");
-        if let Some(native) = native {
-            custody.observe(native);
-        }
+        match native {
+            Some(native) => custody.observe(native),
+            None => {
+                custody.clear_observed();
+                return;
+            }
+        };
         custody.stage(frame, now);
     }
 
@@ -187,6 +207,10 @@ impl NativeOperationCommitment {
         // An unobservable stream has no custody to keep; recovery then keeps
         // its time-threshold epochs.
         let Ok(progress) = self.observer.snapshot() else {
+            self.custody
+                .lock()
+                .expect("native FIFO custody")
+                .clear_observed();
             return;
         };
         self.custody
@@ -197,13 +221,30 @@ impl NativeOperationCommitment {
 
     /// What the peer acknowledged of this FIFO, as carrier custody.
     pub(in crate::runtime) fn carrier_custody(&self) -> Option<CarrierCustody> {
-        let native = self.observer.custody().ok()?;
+        let Ok(native) = self.observer.custody() else {
+            self.custody
+                .lock()
+                .expect("native FIFO custody")
+                .clear_observed();
+            return None;
+        };
         Some(
             self.custody
                 .lock()
                 .expect("native FIFO custody")
                 .observe(native),
         )
+    }
+
+    /// Cached carrier custody refreshed during pre-fence `capture()`, `stage()`,
+    /// or `carrier_custody()`. Acquires only the leaf custody mutex and never
+    /// locks Quinn's `conn.state`, preserving lock hierarchy under
+    /// `ControllerActivationFence`.
+    pub(in crate::runtime) fn cached_carrier_custody(&self) -> Option<CarrierCustody> {
+        self.custody
+            .lock()
+            .expect("native FIFO custody")
+            .cached_custody()
     }
 
     /// Lock-free monotonic revision bumped on native send-stream loss
@@ -213,10 +254,38 @@ impl NativeOperationCommitment {
     }
 
     /// Capture outside Product ownership and before the final writer Ready check.
+    /// Reads both packetization progress and peer-ack custody in one lock
+    /// acquisition and refreshes the cached FIFO custody for subsequent
+    /// in-fence scheduling reads.
     pub(in crate::runtime) fn capture(
         &self,
     ) -> Result<NativeCommitmentView, NativeCommitmentError> {
-        let progress = checked_progress(self.observer.snapshot())?;
+        let (progress, native_custody) = match self.observer.snapshot_and_custody() {
+            Ok(captured) => captured,
+            Err(error) => {
+                self.custody
+                    .lock()
+                    .expect("native FIFO custody")
+                    .clear_observed();
+                return Err(error.into());
+            }
+        };
+        let progress = match checked_progress(Ok(progress)) {
+            Ok(progress) => progress,
+            Err(error) => {
+                self.custody
+                    .lock()
+                    .expect("native FIFO custody")
+                    .clear_observed();
+                return Err(error);
+            }
+        };
+        if let Some(native) = native_custody {
+            self.custody
+                .lock()
+                .expect("native FIFO custody")
+                .observe(native);
+        }
         Ok(NativeCommitmentView {
             observer: self.observer.clone(),
             progress,

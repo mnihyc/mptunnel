@@ -576,6 +576,9 @@ async fn prepared_request_ready_alternate_claims_shared_prefix(stale_a: bool) {
                 TrafficClass::Throughput,
                 ReliableDataAckFrontierState::Live,
                 &[a],
+                0,
+                None,
+                &mut None,
             )
             .expect("actual proof admits A within unchanged additional-path P/E authority");
         assert_eq!(plan.target().1, a);
@@ -760,6 +763,9 @@ async fn fenced_request_source_commit_validates_and_preserves_product_state() {
             TrafficClass::Throughput,
             ReliableDataAckFrontierState::Live,
             &[owner],
+            0,
+            None,
+            &mut None,
         )
         .expect("unchanged actual singleton admission");
     assert_eq!(plan.target().1, owner);
@@ -5248,6 +5254,9 @@ fn prepared_competing_writer_claim_case(case: PreparedWriterClaimCase) -> (u64, 
                     TrafficClass::Throughput,
                     ReliableDataAckFrontierState::Live,
                     &[a],
+                    0,
+                    None,
+                    &mut None,
                 )
                 .expect("the actual sole Ready A has a valid ordinary plan before staleness");
             assert_eq!(plan.target().1, a);

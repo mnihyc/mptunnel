@@ -796,6 +796,8 @@ fn original_data_apply_plan(
         },
         product_mutation: RequestProductSendMutation::Data,
         product_limit_bytes: None,
+        selected_payload_bytes: None,
+        guard1_ramp_limited: false,
         request_load_expectation: None,
         request_proof_expectation: None,
         native_authority_stamp: None,
@@ -1417,7 +1419,7 @@ async fn request_ack_clock_annotation_cannot_retarget_the_ordinary_product_choic
             .path_by_instance(candidate)
             .expect("candidate observation");
         assert!(candidate_observation.has_bulk_model_evidence);
-        assert!(!candidate_observation.has_fresh_native_carrier_rate_evidence);
+        assert!(candidate_observation.native_rate_proof_expires_at.is_none());
         assert!(candidate_observation.fresh_proof.is_some());
         assert!(candidate_observation.output.can_enqueue_frame);
         let state = controller
@@ -2558,6 +2560,8 @@ async fn active_ack_clock_original_data_rechecks_downshifted_product_window_and_
             foreign_optional_bytes: 0,
         },
         product_limit_bytes: None,
+        selected_payload_bytes: None,
+        guard1_ramp_limited: false,
         request_load_expectation: None,
         request_proof_expectation: None,
         native_authority_stamp: None,
@@ -8597,4 +8601,296 @@ async fn request_successor_attachment_inherits_no_qualification_staleness_or_pro
             .is_some_and(|state| state.product_assignment_qualified())
     );
     assert_eq!(controller.requalification_deadline(), None);
+}
+
+#[tokio::test]
+async fn request_claim_slices_cold_quic_to_1rtt_and_demotes_rejected_ready_ecf_peer_without_livelock()
+ {
+    use crate::model::admission::ReliableDataAckFrontierState;
+    use crate::model::capacity::reliable_bulk_product_windows;
+    use crate::model::path::RelayPathProofEpoch;
+    use crate::runtime::path::{RequestRelayOutputObservation, RequestRelayPathObservation};
+    use crate::runtime::sender::request::scheduling::{
+        RequestOutputLifecycleObservation, RequestRelaySchedulingObservation,
+    };
+    use crate::transport::RateHint;
+
+    let mut limits = MuxLimits::default();
+    let mut context =
+        client_test_context_with_paths(&["tcp://127.0.0.1:10261", "quic://127.0.0.1:10262"]);
+    let stream_id = StreamId(4302);
+    let (tcp_commands, _tcp_rx) = reliable_path_command_channels(8);
+    let (quic_commands, _quic_rx) = reliable_path_command_channels(8);
+    let (mut remotes, _remote_input) = ReliableRelayRemoteSet::new(
+        opened_test_relay_stream(stream_id, 0, tcp_commands.clone()),
+        8,
+    );
+    let tcp_inst = remotes.paths[0].instance();
+    let quic_stream =
+        opened_test_relay_stream_with_underlay(stream_id, UnderlayProtocol::Udp, 0, quic_commands);
+    remotes.attach_candidate(quic_stream);
+    let quic_inst = remotes
+        .paths
+        .iter()
+        .find(|p| p.key().underlay == UnderlayProtocol::Udp)
+        .expect("quic attachment")
+        .instance();
+    context.install_relay_path_instance_for_test(tcp_inst);
+    context.install_relay_path_instance_for_test(quic_inst);
+
+    let mut controller = RequestMultipathController::new(stream_id);
+    // Qualify `tcp_inst` through normal MuxLimits::default() floor delivery so
+    // subsequent `record_original_frame_for_test` uses the same frozen parameters.
+    let qual_floor = reliable_path_startup_sample_limit_bytes(limits);
+    let qual_frame = Frame::StreamData {
+        stream_id,
+        offset: 0,
+        payload: Bytes::from(vec![0x11; qual_floor as usize]),
+    };
+    controller.record_original_frame_for_test(tcp_inst, &qual_frame);
+    let _ = controller.apply_product_ack(
+        &context,
+        &remotes,
+        &[OffsetRange {
+            start: 0,
+            end: qual_floor,
+        }],
+        Instant::now(),
+    );
+    assert!(
+        controller
+            .request
+            .path_states
+            .get(tcp_inst)
+            .is_some_and(|state| state.product_assignment_qualified())
+    );
+    controller
+        .request
+        .path_states
+        .get_mut(quic_inst)
+        .mark_capacity_admitted();
+
+    let send_stream = ReliableSendStream::new(stream_id, limits);
+    let frame = send_stream
+        .prepare_data(Bytes::from(vec![0x55; 65_536]))
+        .expect("64 KiB prepared frame");
+    let now = Instant::now();
+    let p_limit = reliable_bulk_product_windows(limits).per_output_product_limit_bytes;
+
+    let build_observation = |obs_limits: MuxLimits,
+                             tcp_flight: u64,
+                             tcp_service: Option<
+        crate::runtime::path::tcp::peer_service::TcpPeerServiceSnapshot,
+    >,
+                             quic_cwnd: u64| {
+        let obs_p_limit = reliable_bulk_product_windows(obs_limits).per_output_product_limit_bytes;
+        let mut tcp_snap = PathSnapshot::new(PathId(0), UnderlayProtocol::Tcp, 20.0, 150_000_000.0);
+        tcp_snap.peer_usage = Some(PathUsage::Available);
+        tcp_snap.data_level_bytes_in_flight = tcp_flight;
+        tcp_snap.data_level_limit_bytes = obs_p_limit;
+        let mut quic_snap =
+            PathSnapshot::new(PathId(1), UnderlayProtocol::Udp, 120.0, 20_000_000.0);
+        quic_snap.peer_usage = Some(PathUsage::Available);
+        quic_snap.carrier_inflight_limit_bytes = quic_cwnd;
+        quic_snap.data_level_limit_bytes = obs_p_limit;
+        RequestRelaySchedulingObservation {
+            stream_id,
+            membership_generation: remotes.membership_generation(),
+            mux_limits: obs_limits,
+            paths: smallvec::smallvec![
+                RequestRelayPathObservation {
+                    output: RequestRelayOutputObservation {
+                        can_enqueue_frame: true,
+                        can_enqueue_stream_lane: true,
+                        load_owned: true,
+                        tcp_peer_service: tcp_service,
+                        ..Default::default()
+                    },
+                    instance: tcp_inst,
+                    shared_snapshot: Some(tcp_snap),
+                    initial_rate: Some(RateHint::BitsPerSecond(150_000_000)),
+                    has_bulk_model_evidence: true,
+                    native_rate_proof_expires_at: Some(
+                        Instant::now() + std::time::Duration::from_secs(1)
+                    ),
+                    fresh_proof: None,
+                    native_authority_stamp: None,
+                    native_authority_unavailable: false,
+                    sized_payload_bytes: None,
+                    guard1_ramp_limited: false,
+                    config_ordinal: 0,
+                    member_ordinal: 0,
+                },
+                RequestRelayPathObservation {
+                    output: RequestRelayOutputObservation {
+                        can_enqueue_frame: true,
+                        can_enqueue_stream_lane: true,
+                        load_owned: true,
+                        ..Default::default()
+                    },
+                    instance: quic_inst,
+                    shared_snapshot: Some(quic_snap),
+                    initial_rate: Some(RateHint::Unknown),
+                    has_bulk_model_evidence: false,
+                    native_rate_proof_expires_at: None,
+                    fresh_proof: Some(RelayPathProofEpoch {
+                        proof_id: 1,
+                        proof_generation: 0,
+                        attached_at: now,
+                    }),
+                    native_authority_stamp: None,
+                    native_authority_unavailable: false,
+                    sized_payload_bytes: None,
+                    guard1_ramp_limited: false,
+                    config_ordinal: 1,
+                    member_ordinal: 0,
+                },
+            ],
+            lifecycle: RequestOutputLifecycleObservation::default(),
+            global_bulk_candidates: smallvec::SmallVec::new(),
+            latency_pressure: false,
+            observed_at: now,
+        }
+    };
+
+    // 1. Cold unqualified QUIC (`cwnd = 14_520`) slices a 64 KiB frame to
+    //    `floor(0.9 * 14_520) = 13_068 B` in both `selected_payload_bytes` and
+    //    `product_mutation`, and clears any stale `ecf_wake_deadline`.
+    let obs_slice = build_observation(limits, 0, None, 14_520);
+    let mut ecf_suppression = Some(crate::model::admission::BulkEcfSuppression {
+        wake_deadline: now + Duration::from_secs(10),
+        unblock_backlog_bytes: Some(128 * 1024),
+    });
+    let plan = controller
+        .plan_original_claim_from_observation(
+            &context,
+            obs_slice,
+            None,
+            &remotes,
+            &frame,
+            TrafficClass::Throughput,
+            ReliableDataAckFrontierState::Live,
+            &[quic_inst],
+            16 * 1024 * 1024,
+            Some(quic_inst),
+            &mut ecf_suppression,
+        )
+        .expect("cold QUIC must admit a 1-RTT sliced quantum when TCP is not ready");
+    assert_eq!(plan.target().1, quic_inst);
+    assert_eq!(plan.selected_payload_bytes(), Some(13_068));
+    assert_eq!(
+        ecf_suppression, None,
+        "successful selection must clear stale ecf_suppression"
+    );
+
+    // 2. Rejected `is_ready = true` peer livelock prevention: configure per-output
+    //    `P = 256 KiB < W = 16 MiB` and put `O_tcp = P - 4096 = 252 KiB` on TCP
+    //    (below TCP's 375 KiB BDP -> 0 excess queue, so TCP initially suppresses
+    //    QUIC on a 128 KiB tail while `O_tcp < P` sets `is_ready = true`, yet a
+    //    64 KiB frame fails TCP's whole-frame per-output `P` headroom!). TCP has
+    //    no active custody -> must be demoted immediately so QUIC wins with zero
+    //    livelock while stream-wide `W` still has headroom.
+    let _ = p_limit;
+    let tcp_service = Some(
+        crate::runtime::path::tcp::peer_service::TcpPeerServiceSnapshot {
+            rate_bps: 150_000_000.0,
+            outstanding_bytes: 0,
+            app_limited: false,
+            sustained: true,
+            rate_observed_at: now,
+        },
+    );
+    let per_output_cap = 256 * 1024u64;
+    let filler = Frame::StreamData {
+        stream_id,
+        offset: 1_000_000,
+        payload: Bytes::from(vec![0; (per_output_cap - 4096) as usize]),
+    };
+    controller.record_original_frame_for_test(tcp_inst, &filler);
+    limits.max_path_flight_bytes = per_output_cap as usize;
+    context.mux_limits.max_path_flight_bytes = per_output_cap as usize;
+    let obs_demote = build_observation(limits, per_output_cap - 4096, tcp_service, 80 * 1024);
+    let mut demote_deadline = None;
+    let demote_plan = controller
+        .plan_original_claim_from_observation(
+            &context,
+            obs_demote,
+            None,
+            &remotes,
+            &frame,
+            TrafficClass::Throughput,
+            ReliableDataAckFrontierState::Live,
+            &[tcp_inst, quic_inst],
+            128 * 1024,
+            Some(quic_inst),
+            &mut demote_deadline,
+        )
+        .expect("failed is_ready peer without custody must demote and admit ready QUIC peer");
+    assert_eq!(demote_plan.target().1, quic_inst);
+    assert_eq!(demote_deadline, None);
+
+    // 3. Per-caller ECF suppression isolation (S2-CRITICAL-1): when fast TCP
+    //    has active custody (progressing) and is NOT in `ready` (e.g. waiting
+    //    on `commitment_waits` or Product headroom) while slow QUIC IS in
+    //    `ready` and gets ECF-suppressed behind TCP:
+    //    - Calling as slow QUIC (`Some(quic_inst)`) MUST report ECF suppression.
+    //    - Calling as fast TCP (`Some(tcp_inst)`) MUST return `ecf_suppression = None`
+    //      so the fast writer NEVER enters ECF-suppressed wait and drops its
+    //      `commitment_waits` / `work_changed` / `tcp_service` wakes!
+    let progressing_custody = crate::runtime::path::custody::CarrierCustody {
+        sent_bytes: 256 * 1024,
+        delivered_bytes: 128 * 1024,
+        progress_at: Some(now),
+        min_rtt: Some(Duration::from_millis(20)),
+        ..Default::default()
+    };
+    tcp_commands.publish_tcp_peer_service(
+        tcp_inst.path_instance_id,
+        tcp_service,
+        progressing_custody,
+    );
+    let obs_for_quic = build_observation(limits, 64 * 1024, tcp_service, 80 * 1024);
+    let mut quic_suppression = None;
+    let err_quic = controller.plan_original_claim_from_observation(
+        &context,
+        obs_for_quic,
+        None,
+        &remotes,
+        &frame,
+        TrafficClass::Throughput,
+        ReliableDataAckFrontierState::Live,
+        &[quic_inst],
+        64 * 1024,
+        Some(quic_inst),
+        &mut quic_suppression,
+    );
+    assert!(err_quic.is_err());
+    assert!(
+        quic_suppression.is_some(),
+        "invoking writer that was itself ECF-suppressed must receive suppression metadata"
+    );
+
+    let obs_for_tcp = build_observation(limits, 64 * 1024, tcp_service, 80 * 1024);
+    let mut tcp_suppression = Some(crate::model::admission::BulkEcfSuppression {
+        wake_deadline: now + Duration::from_secs(1),
+        unblock_backlog_bytes: Some(128 * 1024),
+    });
+    let err_tcp = controller.plan_original_claim_from_observation(
+        &context,
+        obs_for_tcp,
+        None,
+        &remotes,
+        &frame,
+        TrafficClass::Throughput,
+        ReliableDataAckFrontierState::Live,
+        &[quic_inst],
+        64 * 1024,
+        Some(tcp_inst),
+        &mut tcp_suppression,
+    );
+    assert!(err_tcp.is_err());
+    assert_eq!(
+        tcp_suppression, None,
+        "non-ECF-suppressed invoking writer (fast TCP) must NEVER inherit slow peer's ECF suppression"
+    );
 }

@@ -11,7 +11,7 @@ use super::scheduling::{
     ObservedOrdinaryPathChoice, RequestOutputLifecycleObservation,
     RequestRelaySchedulingObservation, RequestSchedulingState, choose_observed_ordinary_data_path,
     choose_ordinary_bulk_relay_path_avoiding, request_ack_clock_measurement_for_ordinary_target,
-    request_original_data_authority_snapshot,
+    request_completion_rate_validity, request_original_data_authority_snapshot,
 };
 #[cfg(test)]
 use super::tcp_capacity::{
@@ -24,8 +24,10 @@ use super::{
 #[cfg(feature = "lab-diagnostics")]
 use crate::lab_diagnostics::lab_diagnostic;
 use crate::model::admission::{
-    BulkCandidatePosition, BulkOriginalDataAssignmentAuthority, ReliableDataAckFrontierState,
-    bulk_original_data_assignment_authority,
+    BulkCandidatePosition, BulkEcfPeer, BulkEcfSuppression, BulkOriginalDataAssignmentAuthority,
+    ReliableDataAckFrontierState, bulk_ecf_candidate_decision,
+    bulk_original_data_assignment_authority, original_data_assignment_has_product_headroom,
+    unqualified_native_single_rtt_quantum_bytes,
 };
 #[cfg(test)]
 use crate::model::capacity::product_delivery_samples_override_startup_prior;
@@ -783,6 +785,13 @@ pub(super) struct RequestMultipathPlan {
     /// Apply rechecks the serialized exact ledger against it after command
     /// reservation, so every OriginalData planner shares one authority seam.
     product_limit_bytes: Option<u64>,
+    /// Optional sized payload prefix (<= the prepared frame's payload) when
+    /// Guard-1 cold-path 1-RTT native quantum sizing narrows an unqualified
+    /// multi-path QUIC (`0.9 * cwnd`) or higher-RTT TCP
+    /// (`floor(0.9 * PATH_OPEN_SCORE_BYTES) + delivered_bytes`, capped by
+    /// `0.9 * cwnd`) candidate (RFC Section 15.1).
+    selected_payload_bytes: Option<usize>,
+    guard1_ramp_limited: bool,
     request_load_expectation: Option<(RelayPathKey, u32, u32)>,
     request_proof_expectation: Option<RelayPathProofEpoch>,
     native_authority_stamp: Option<CarrierRateAuthorityStamp>,
@@ -832,11 +841,21 @@ impl RequestMultipathPlan {
             target,
             product_mutation,
             product_limit_bytes: None,
+            selected_payload_bytes: None,
+            guard1_ramp_limited: false,
             request_load_expectation: None,
             request_proof_expectation: None,
             native_authority_stamp: None,
             path_eligibility_expectation: SmallVec::new(),
         }
+    }
+
+    pub(super) fn selected_payload_bytes(&self) -> Option<usize> {
+        self.selected_payload_bytes
+    }
+
+    pub(super) fn guard1_ramp_limited(&self) -> bool {
+        self.guard1_ramp_limited
     }
 
     pub(super) fn target(&self) -> (u64, RelayPathInstance) {
@@ -1361,22 +1380,59 @@ impl RequestMultipathController {
         lane: TrafficClass,
         frontier_state: ReliableDataAckFrontierState,
         ready: &[RelayPathInstance],
+        staged_backlog_bytes: u64,
+        invoking_writer: Option<RelayPathInstance>,
+        ecf_suppression: &mut Option<BulkEcfSuppression>,
     ) -> Result<RequestMultipathPlan, RequestMultipathPlanError> {
+        *ecf_suppression = None;
         let payload_bytes = reliable_stream_frame_accounted_bytes(frame);
         // Preserve placement withdrawal across temporary writer occupancy.
         // Structural alternatives come from the full observation, before
         // Ready, whole-frame headroom or queue capacity narrows this turn.
-        let has_nonstale_live_path = observation.paths.iter().any(|path| {
-            !self
-                .request
-                .requalification
-                .stale_for_original_data(path.instance)
-                && request_path_eligibility(path.shared_snapshot, lane)
-                    != RequestPathEligibility::Unavailable
-                && remotes.paths.iter().any(|remote| {
-                    remote.instance() == path.instance && remote.stream.product_admission_active()
-                })
-        });
+        let nonstale_live_paths = observation
+            .paths
+            .iter()
+            .filter(|path| {
+                !self
+                    .request
+                    .requalification
+                    .stale_for_original_data(path.instance)
+                    && request_path_eligibility(path.shared_snapshot, lane)
+                        != RequestPathEligibility::Unavailable
+                    && remotes.paths.iter().any(|remote| {
+                        remote.instance() == path.instance
+                            && remote.stream.product_admission_active()
+                    })
+            })
+            .take(2)
+            .count();
+        let has_nonstale_live_path = nonstale_live_paths > 0;
+        // Per RFC Section 15.1, multipath HOL-avoidance Guard 1 (unqualified
+        // native 1-RTT quantum sizing) applies only when multiple live
+        // non-stale regular outputs exist; a lone regular QUIC output with an
+        // attached backup output must not throttle or spill bulk traffic onto
+        // backup.
+        let single_live_regular_path = observation
+            .paths
+            .iter()
+            .filter(|path| {
+                !self
+                    .request
+                    .requalification
+                    .stale_for_original_data(path.instance)
+                    && request_path_eligibility(path.shared_snapshot, lane)
+                        == RequestPathEligibility::Regular
+                    && !path
+                        .shared_snapshot
+                        .is_some_and(|snapshot| snapshot.policy.expensive)
+                    && remotes.paths.iter().any(|remote| {
+                        remote.instance() == path.instance
+                            && remote.stream.product_admission_active()
+                    })
+            })
+            .take(2)
+            .count()
+            <= 1;
         // A plan owns its snapshot. Only the two admission bits vary by tier;
         // retain their initial values without copying carrier evidence or the
         // configured striping inventory. Product headroom reads facts, not bits.
@@ -1385,6 +1441,271 @@ impl RequestMultipathController {
             .iter()
             .map(|p| (p.output.can_enqueue_frame, p.output.can_enqueue_stream_lane))
             .collect::<SmallVec<[_; 4]>>();
+        let request_state = RequestSchedulingState {
+            operation: self.request.ack_clock_operation,
+            path_states: &self.request.path_states,
+            flights: Some(&self.request.flights),
+        };
+        let min_observed_regular_srtt_ms = if lane.is_bulk() {
+            observation
+                .paths
+                .iter()
+                .filter(|path| {
+                    !self
+                        .request
+                        .requalification
+                        .stale_for_original_data(path.instance)
+                        && request_path_eligibility(path.shared_snapshot, lane)
+                            == RequestPathEligibility::Regular
+                        && remotes.paths.iter().any(|remote| {
+                            remote.instance() == path.instance
+                                && remote.stream.product_admission_active()
+                        })
+                })
+                .filter_map(|path| path.shared_snapshot)
+                .filter(|snapshot| !snapshot.policy.expensive)
+                .map(|snapshot| snapshot.peer_timing())
+                .filter(|timing| timing.is_observed())
+                .map(|timing| timing.srtt_ms())
+                .filter(|srtt| srtt.is_finite() && *srtt > 0.0)
+                .reduce(f64::min)
+        } else {
+            None
+        };
+        let bulk_quantum_bytes = crate::model::capacity::reliable_bulk_carrier_feed_quantum_bytes(
+            observation.mux_limits,
+        ) as u64;
+        let candidate_payload_limits: SmallVec<
+            [(
+                RelayPathInstance,
+                Option<crate::model::admission::UnqualifiedSingleRttQuantum>,
+            ); 8],
+        > = observation
+            .paths
+            .iter()
+            .map(|path| {
+                let sized = request_original_data_authority_snapshot(
+                    &observation,
+                    path.instance,
+                    None,
+                    lane,
+                    Some(request_state),
+                    path.output.load_owned,
+                )
+                .map_or(
+                    Some(crate::model::admission::UnqualifiedSingleRttQuantum {
+                        payload_bytes,
+                        guard1_ramp_limited: false,
+                    }),
+                    |snapshot| {
+                        let original_flight = snapshot.data_level_bytes_in_flight;
+                        let path_state = self.request.path_states.get(path.instance);
+                        let qualified =
+                            path_state.is_some_and(|state| state.product_assignment_qualified());
+                        let delivered_bytes =
+                            path_state.map_or(0, |state| state.exact_attributed_acked_bytes());
+                        let has_sustained_measured_rate =
+                            path.output.tcp_peer_service.is_some_and(|service| {
+                                service.is_rate_fresh_at(observation.observed_at)
+                                    && service.sustained
+                            });
+                        let self_timing = snapshot.peer_timing();
+                        let has_faster_observed_regular_peer = self_timing.is_observed()
+                            && min_observed_regular_srtt_ms
+                                .is_some_and(|min_srtt| min_srtt * 1.25 < self_timing.srtt_ms());
+                        let native_flight_bytes = if !single_live_regular_path
+                            && lane.is_bulk()
+                            && !qualified
+                        {
+                            match snapshot.underlay {
+                                UnderlayProtocol::Udp => {
+                                    let custody = remotes
+                                        .paths
+                                        .iter()
+                                        .find(|remote| remote.instance() == path.instance)
+                                        .and_then(|remote| {
+                                            remote.stream.cached_carrier_custody(
+                                                path.instance.path_instance_id,
+                                            )
+                                        });
+                                    let outstanding = custody.map_or(0, |c| c.outstanding_bytes());
+                                    let has_progress =
+                                        custody.is_some_and(|c| c.progress_at.is_some());
+                                    let include_physical_bif = has_faster_observed_regular_peer
+                                        || snapshot
+                                            .carrier_loss_rate
+                                            .is_some_and(|rate| rate > 0.0);
+                                    let physical_flight = if include_physical_bif {
+                                        outstanding.max(snapshot.bytes_in_flight)
+                                    } else {
+                                        outstanding
+                                    };
+                                    (has_progress
+                                        || physical_flight > 0
+                                        || snapshot.queue_bytes > 0)
+                                        .then_some(
+                                            physical_flight.saturating_add(snapshot.queue_bytes),
+                                        )
+                                }
+                                UnderlayProtocol::Tcp
+                                    if has_faster_observed_regular_peer
+                                        && !has_sustained_measured_rate
+                                        && snapshot.active_flows <= 1 =>
+                                {
+                                    remotes
+                                        .paths
+                                        .iter()
+                                        .find(|remote| remote.instance() == path.instance)
+                                        .and_then(|remote| {
+                                            remote.stream.cached_carrier_custody(
+                                                path.instance.path_instance_id,
+                                            )
+                                        })
+                                        .map(|custody| {
+                                            custody
+                                                .outstanding_bytes()
+                                                .saturating_add(snapshot.queue_bytes)
+                                        })
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        unqualified_native_single_rtt_quantum_bytes(
+                            snapshot,
+                            original_flight,
+                            native_flight_bytes,
+                            delivered_bytes,
+                            payload_bytes,
+                            single_live_regular_path,
+                            lane,
+                            qualified,
+                            has_faster_observed_regular_peer,
+                            has_sustained_measured_rate,
+                            observation.mux_limits,
+                        )
+                    },
+                );
+                (path.instance, sized)
+            })
+            .collect();
+        for (path, (_, sized)) in observation.paths.iter_mut().zip(&candidate_payload_limits) {
+            path.sized_payload_bytes = sized.map(|q| q.payload_bytes);
+            path.guard1_ramp_limited = sized.is_some_and(|q| q.guard1_ramp_limited);
+        }
+        let mut ecf_regular_peers: SmallVec<[(RelayPathInstance, BulkEcfPeer); 16]> = if lane
+            .is_bulk()
+            && !single_live_regular_path
+        {
+            observation
+                .paths
+                .iter()
+                .zip(&admission_bits)
+                .filter_map(|(path, &(frame_ready, stream_ready))| {
+                    if self
+                        .request
+                        .requalification
+                        .stale_for_original_data(path.instance)
+                        || request_path_eligibility(path.shared_snapshot, lane)
+                            != RequestPathEligibility::Regular
+                    {
+                        return None;
+                    }
+                    let remote = remotes
+                        .paths
+                        .iter()
+                        .find(|remote| remote.instance() == path.instance)?;
+                    if !remote.stream.product_admission_active() {
+                        return None;
+                    }
+                    let snapshot = request_original_data_authority_snapshot(
+                        &observation,
+                        path.instance,
+                        None,
+                        lane,
+                        Some(request_state),
+                        path.output.load_owned,
+                    )?;
+                    if snapshot.policy.expensive {
+                        return None;
+                    }
+                    let sized_payload = path.sized_payload_bytes;
+                    let can_accept_now = ready.contains(&path.instance)
+                        && frame_ready
+                        && stream_ready
+                        && sized_payload
+                            .is_some_and(|bytes| bytes <= remote.stream.max_frame_payload_bytes)
+                        && original_data_assignment_has_product_headroom(snapshot);
+                    let qualified = self
+                        .request
+                        .path_states
+                        .get(path.instance)
+                        .is_some_and(|state| state.product_assignment_qualified());
+                    let (
+                        has_bulk_rate_evidence,
+                        candidate_has_measured_rate,
+                        candidate_rate_expires_at,
+                    ) = if let Some(service) = path.output.tcp_peer_service {
+                        let fresh = service.is_rate_fresh_at(observation.observed_at);
+                        (
+                            fresh && (qualified || service.sustained),
+                            fresh && service.sustained,
+                            fresh.then(|| service.rate_expires_at()).flatten(),
+                        )
+                    } else {
+                        let validity = request_completion_rate_validity(
+                            path,
+                            snapshot,
+                            Some(request_state),
+                            observation.observed_at,
+                        );
+                        let fresh_rate = validity.is_some();
+                        let bulk_ref = qualified && fresh_rate;
+                        let cand_measured = !snapshot.quic_in_startup
+                            && (bulk_ref
+                                || (snapshot.underlay == UnderlayProtocol::Udp
+                                    && !snapshot.app_limited
+                                    && snapshot.carrier_inflight_limit_bytes
+                                        >= bulk_quantum_bytes
+                                    && fresh_rate));
+                        (
+                            bulk_ref,
+                            cand_measured,
+                            validity.and_then(|v| v.expires_at()),
+                        )
+                    };
+                    // Read pre-fence cached custody so scheduling inside
+                    // ControllerActivationFence never locks Quinn conn.state.
+                    let custody = remote
+                        .stream
+                        .cached_carrier_custody(path.instance.path_instance_id);
+                    Some((
+                        path.instance,
+                        BulkEcfPeer {
+                            snapshot,
+                            has_bulk_rate_evidence,
+                            candidate_has_measured_rate,
+                            candidate_rate_expires_at,
+                            is_ready: can_accept_now,
+                            custody_outstanding_bytes: custody
+                                .map_or(0, |custody| custody.outstanding_bytes()),
+                            custody_progress_at: custody.and_then(|custody| custody.progress_at),
+                            custody_min_rtt: custody.and_then(|custody| custody.min_rtt),
+                        },
+                    ))
+                })
+                .collect()
+        } else {
+            SmallVec::new()
+        };
+        let ecf_has_reference = ecf_regular_peers.len() > 1
+            && ecf_regular_peers.iter().any(|(_, peer)| {
+                peer.has_bulk_rate_evidence
+                    && (peer.is_ready
+                        || (peer.custody_outstanding_bytes > 0
+                            && peer.custody_progress_at.is_some()))
+            });
         for (eligibility, stale) in [
             (RequestPathEligibility::Regular, false),
             (RequestPathEligibility::Backup, false),
@@ -1394,65 +1715,215 @@ impl RequestMultipathController {
             if stale && has_nonstale_live_path {
                 continue;
             }
-            for (path, &(frame_ready, stream_ready)) in
-                observation.paths.iter_mut().zip(&admission_bits)
-            {
-                let eligible = ready.contains(&path.instance)
-                    && request_path_eligibility(path.shared_snapshot, lane) == eligibility
-                    && self
-                        .request
-                        .requalification
-                        .stale_for_original_data(path.instance)
-                        == stale
-                    && remotes.paths.iter().any(|remote| {
-                        remote.instance() == path.instance
-                            && remote.stream.product_admission_active()
-                            && payload_bytes <= remote.stream.max_frame_payload_bytes
-                    });
-                path.output.can_enqueue_frame = frame_ready && eligible;
-                path.output.can_enqueue_stream_lane = stream_ready && eligible;
-            }
-            // A rejected whole-frame Product allowance removes that exact
-            // candidate for this pass only. No credit or new quantum is minted.
-            for _ in 0..observation.paths.len() {
-                let Ok(plan) = self.plan_original_relay_path_send_from_observation(
-                    &observation,
-                    remotes,
-                    frame,
-                    lane,
-                    &[],
-                    frontier_state,
-                    payload_bytes,
-                ) else {
-                    break;
-                };
-                let target = plan.target.instance;
-                let allowed = if lane.is_bulk() {
-                    self.bulk_original_data_authority_from_observation(
-                        context,
-                        remotes,
-                        &plan,
-                        frame,
-                        frontier_state,
-                        plan.load_expectation().is_some(),
-                        authority_observation.unwrap_or(&observation),
-                    )
-                    .is_some_and(RequestOriginalDataApplyAuthority::has_headroom)
-                } else {
-                    self.plan_retains_exact_product_headroom(&plan)
-                };
-                if allowed {
-                    return Ok(plan);
+            let use_ecf = eligibility == RequestPathEligibility::Regular
+                && !stale
+                && lane.is_bulk()
+                && ecf_has_reference;
+            let mut ecf_suppressed_regular;
+            let mut failed_ready_peers: SmallVec<[RelayPathInstance; 16]> = SmallVec::new();
+            loop {
+                ecf_suppressed_regular = false;
+                if use_ecf {
+                    *ecf_suppression = None;
                 }
-                let Some(path) = observation
-                    .paths
-                    .iter_mut()
-                    .find(|path| path.instance == target)
-                else {
-                    break;
-                };
-                path.output.can_enqueue_frame = false;
-                path.output.can_enqueue_stream_lane = false;
+                let mut tried_ready_peers: SmallVec<[RelayPathInstance; 16]> = SmallVec::new();
+                for (path, &(frame_ready, stream_ready)) in
+                    observation.paths.iter_mut().zip(&admission_bits)
+                {
+                    let sized_payload = path.sized_payload_bytes;
+                    let mut eligible = ready.contains(&path.instance)
+                        && !failed_ready_peers.contains(&path.instance)
+                        && request_path_eligibility(path.shared_snapshot, lane) == eligibility
+                        && self
+                            .request
+                            .requalification
+                            .stale_for_original_data(path.instance)
+                            == stale
+                        && sized_payload.is_some_and(|sized| {
+                            remotes.paths.iter().any(|remote| {
+                                remote.instance() == path.instance
+                                    && remote.stream.product_admission_active()
+                                    && sized <= remote.stream.max_frame_payload_bytes
+                            })
+                        });
+                    #[cfg(feature = "lab-diagnostics")]
+                    let mut ecf_suppressed_this = false;
+                    if eligible
+                        && use_ecf
+                        && let Some((_, candidate_peer)) = ecf_regular_peers
+                            .iter()
+                            .find(|(inst, _)| *inst == path.instance)
+                    {
+                        let other_peers = ecf_regular_peers
+                            .iter()
+                            .filter(|(inst, _)| *inst != path.instance)
+                            .map(|(_, peer)| peer);
+                        let decision = bulk_ecf_candidate_decision(
+                            *candidate_peer,
+                            sized_payload.unwrap_or(payload_bytes),
+                            other_peers,
+                            staged_backlog_bytes,
+                            lane,
+                            observation.mux_limits,
+                            observation.observed_at,
+                        );
+                        if decision.suppressed {
+                            eligible = false;
+                            #[cfg(feature = "lab-diagnostics")]
+                            {
+                                ecf_suppressed_this = true;
+                            }
+                            ecf_suppressed_regular = true;
+                            if invoking_writer.is_none_or(|caller| caller == path.instance) {
+                                BulkEcfSuppression::merge(ecf_suppression, decision);
+                            }
+                        } else if candidate_peer.is_ready {
+                            tried_ready_peers.push(path.instance);
+                        }
+                    }
+                    #[cfg(feature = "lab-diagnostics")]
+                    if eligibility == RequestPathEligibility::Regular && !stale && lane.is_bulk() {
+                        let is_stale = self
+                            .request
+                            .requalification
+                            .stale_for_original_data(path.instance);
+                        let qualified = self
+                            .request
+                            .path_states
+                            .get(path.instance)
+                            .is_some_and(|state| state.product_assignment_qualified());
+                        let orig_flight = self
+                            .request
+                            .flights
+                            .original_data_in_flight_bytes(path.instance);
+                        let (srtt_ms, rate_mbps, loss_rate, carrier_flight, carrier_limit) =
+                            path.shared_snapshot.map_or((0.0, 0.0, 0.0, 0, 0), |s| {
+                                (
+                                    s.peer_timing().srtt_ms(),
+                                    s.delivery_rate_bps / 1_000_000.0,
+                                    s.carrier_loss_rate.unwrap_or(s.loss_rate),
+                                    s.bytes_in_flight,
+                                    s.carrier_inflight_limit_bytes,
+                                )
+                            });
+                        lab_diagnostic(
+                            "request_original_candidate_evaluated",
+                            format_args!(
+                                "stream_id={} underlay={:?} path_index={} ready={} frame_ready={} stale={} qualified={} sized_payload={:?} ecf_suppressed={} eligible={} staged_backlog={} orig_flight={} carrier_flight={} carrier_limit={} srtt_ms={:.1} rate_mbps={:.3} loss={:.4}",
+                                self.stream_id.0,
+                                path.instance.key.underlay,
+                                path.instance.key.index,
+                                ready.contains(&path.instance),
+                                frame_ready,
+                                is_stale,
+                                qualified,
+                                sized_payload,
+                                ecf_suppressed_this,
+                                eligible,
+                                staged_backlog_bytes,
+                                orig_flight,
+                                carrier_flight,
+                                carrier_limit,
+                                srtt_ms,
+                                rate_mbps,
+                                loss_rate,
+                            ),
+                        );
+                    }
+                    path.output.can_enqueue_frame = frame_ready && eligible;
+                    path.output.can_enqueue_stream_lane = stream_ready && eligible;
+                }
+                // A rejected whole-frame Product allowance removes that exact
+                // candidate for this pass only. No credit or new quantum is minted.
+                for _ in 0..observation.paths.len() {
+                    let Ok(plan) = self.plan_original_relay_path_send_from_observation(
+                        &observation,
+                        remotes,
+                        frame,
+                        lane,
+                        &[],
+                        frontier_state,
+                        payload_bytes,
+                    ) else {
+                        break;
+                    };
+                    let target = plan.target.instance;
+                    let sized = plan.selected_payload_bytes.unwrap_or(payload_bytes);
+                    let sized_frame = if sized < payload_bytes {
+                        match frame {
+                            Frame::StreamData {
+                                stream_id,
+                                offset,
+                                payload,
+                            } => Some(Frame::StreamData {
+                                stream_id: *stream_id,
+                                offset: *offset,
+                                payload: payload.slice(..sized),
+                            }),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let check_frame = sized_frame.as_ref().unwrap_or(frame);
+                    let allowed = if lane.is_bulk() {
+                        self.bulk_original_data_authority_from_observation(
+                            context,
+                            remotes,
+                            &plan,
+                            check_frame,
+                            frontier_state,
+                            plan.load_expectation().is_some(),
+                            authority_observation.unwrap_or(&observation),
+                        )
+                        .is_some_and(RequestOriginalDataApplyAuthority::has_headroom)
+                    } else {
+                        self.plan_retains_exact_product_headroom(&plan)
+                    };
+                    if allowed {
+                        *ecf_suppression = None;
+                        return Ok(plan);
+                    }
+                    let Some(path) = observation
+                        .paths
+                        .iter_mut()
+                        .find(|path| path.instance == target)
+                    else {
+                        break;
+                    };
+                    path.output.can_enqueue_frame = false;
+                    path.output.can_enqueue_stream_lane = false;
+                }
+                // If ECF suppressed a ready regular candidate while another
+                // regular peer was marked `is_ready = true` and tried in this
+                // pass yet failed selection (e.g., W/E_i/reorder/capacity gate),
+                // demote those failed peers to `is_ready = false` and re-run
+                // immediately so a peer that cannot actually accept work in
+                // this turn can never livelock or starve a ready peer.
+                if use_ecf && ecf_suppressed_regular && !tried_ready_peers.is_empty() {
+                    let mut demoted = false;
+                    for (inst, peer) in &mut ecf_regular_peers {
+                        if peer.is_ready && tried_ready_peers.contains(inst) {
+                            peer.is_ready = false;
+                            if !failed_ready_peers.contains(inst) {
+                                failed_ready_peers.push(*inst);
+                            }
+                            demoted = true;
+                        }
+                    }
+                    if demoted {
+                        continue;
+                    }
+                }
+                break;
+            }
+            if use_ecf && ecf_suppressed_regular {
+                // ECF withheld a ready regular candidate specifically to wait
+                // on a faster progressing regular peer; do not spill onto backup.
+                // `*ecf_suppression` is populated only when the invoking writer
+                // itself was suppressed, so non-suppressed writers keep their
+                // normal wakes.
+                return Err(blocked_attachment_set_error(remotes));
             }
         }
         Err(blocked_attachment_set_error(remotes))
@@ -1863,13 +2334,18 @@ impl RequestMultipathController {
             let Some(score) = scheduler::score_path(snapshot, lane, scoring_payload_bytes) else {
                 break None;
             };
-            if !score.eta_ms.is_finite() {
+            let eta_ms = score.eta_ms
+                + scheduler::ordered_quantum_loss_reinjection_penalty_ms(
+                    snapshot,
+                    scoring_payload_bytes,
+                );
+            if !eta_ms.is_finite() {
                 break None;
             }
             break Some((
                 ClientReinjectionOutputIdentity { instance },
                 snapshot,
-                Duration::from_secs_f64(score.eta_ms.max(0.0) / 1000.0),
+                Duration::from_secs_f64(eta_ms.max(0.0) / 1000.0),
                 accepted_reinjection_bytes,
             ));
         };
@@ -2373,13 +2849,15 @@ impl RequestMultipathController {
         let payload_bytes = scoring_payload_bytes;
         let original_score = scheduler::score_path(original, lane, payload_bytes)?;
         let alternate_score = scheduler::score_path(alternate, lane, payload_bytes)?;
-        if alternate_score.eta_ms >= original_score.eta_ms {
+        let alternate_eta_ms = alternate_score.eta_ms
+            + scheduler::ordered_quantum_loss_reinjection_penalty_ms(alternate, payload_bytes);
+        if alternate_eta_ms >= original_score.eta_ms {
             return None;
         }
         (!scheduler::path_within_adaptive_lead_hysteresis(
             original_score.eta_ms,
             original,
-            alternate_score.eta_ms,
+            alternate_eta_ms,
             alternate,
             payload_bytes,
         ))
@@ -2765,6 +3243,7 @@ impl RequestMultipathController {
             .congestion_window()
             .max(u64::from(shape.current_mtu()));
         snapshot.app_limited = shape.app_limited();
+        snapshot.quic_in_startup = shape.in_startup();
         Some(snapshot)
     }
 
@@ -2891,6 +3370,11 @@ impl RequestMultipathController {
                         TrafficClass::Latency,
                         PATH_OPEN_SCORE_BYTES,
                     )?;
+                    let eta_ms = score.eta_ms
+                        + scheduler::ordered_quantum_loss_reinjection_penalty_ms(
+                            snapshot,
+                            PATH_OPEN_SCORE_BYTES,
+                        );
                     let queued =
                         sender_queue.request_target_queued_reinjection_bytes(instance, false);
                     let service_limit = reliable_reinjection_service_limit_bytes(
@@ -2906,7 +3390,7 @@ impl RequestMultipathController {
                         saw_exhausted_target.set(true);
                         return None;
                     }
-                    Some((score.eta_ms, instance, snapshot, service_limit))
+                    Some((eta_ms, instance, snapshot, service_limit))
                 })
                 .min_by(|left, right| left.0.total_cmp(&right.0))
                 .map(|(_, instance, snapshot, service_limit)| (instance, snapshot, service_limit))
@@ -3438,11 +3922,15 @@ impl RequestMultipathController {
                 }
             }
         };
+        let observed_path = relay_observation.path_by_instance(instance);
+        let target_payload_bytes = observed_path
+            .and_then(|path| path.sized_payload_bytes)
+            .unwrap_or(payload_bytes);
         let (product_mutation, proof) = self.ordinary_request_product_mutation(
             relay_observation,
             lane,
             frame,
-            payload_bytes,
+            target_payload_bytes,
             instance,
         )?;
         let mut selection = RequestMultipathPlan::new(
@@ -3452,6 +3940,9 @@ impl RequestMultipathController {
             },
             product_mutation,
         );
+        selection.selected_payload_bytes =
+            (target_payload_bytes < payload_bytes).then_some(target_payload_bytes);
+        selection.guard1_ramp_limited = observed_path.is_some_and(|path| path.guard1_ramp_limited);
         selection.request_load_expectation =
             observed_request_load_expectation(relay_observation, instance)?;
         selection.request_proof_expectation = proof;
@@ -4484,9 +4975,17 @@ impl RequestMultipathController {
                         return None;
                     }
                     let score = scheduler::score_path(snapshot, lane, payload_bytes)?;
+                    let extra_loss_ms = if cause.is_reinjection() {
+                        scheduler::ordered_quantum_loss_reinjection_penalty_ms(
+                            snapshot,
+                            payload_bytes,
+                        )
+                    } else {
+                        0.0
+                    };
                     Some((
                         position,
-                        score.eta_ms,
+                        score.eta_ms + extra_loss_ms,
                         cyclic_cursor_distance(position, self.next_send_index, remotes.paths.len()),
                     ))
                 })

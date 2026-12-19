@@ -679,6 +679,298 @@ fn server_native_shape_attachment_inherits_and_identical_fanout_is_quiet() {
     );
 }
 
+#[test]
+fn native_quic_local_loss_transitions_propagate_to_already_open_response_binding() {
+    let registry = Arc::new(ServerReliableStreamRegistry::new(4));
+    let port = registry.path_port();
+    let session_id = SessionId(580);
+    let stream_id = StreamId(2);
+    let path_id = PathId(4);
+    let registration = port.register_test_carrier_path(
+        session_id,
+        UnderlayProtocol::Udp,
+        path_id,
+        ServerLocalPathProperties::default(),
+    );
+    let (authority, initial) = native_test_authority_and_shape(
+        registration.path_instance_id(),
+        PathMetricDirection::ServerToClient,
+        1,
+        1,
+        80_000_000,
+    );
+    assert!(port.stage_native_scheduling_shape(&registration, initial));
+
+    let (commands, _receivers) = reliable_path_command_channels(8);
+    let commands = commands.with_native_rate_authority(authority.clone());
+    let accepted = match registry
+        .open_or_attach(ServerStreamOpenRequest {
+            session_id,
+            stream_id,
+            target: TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], 80))),
+            initial_demand: StreamDemandHint::Throughput,
+            return_plan: Default::default(),
+            attachment: ServerStreamPathAttachment {
+                path_registration: registration.clone(),
+                commands,
+                max_frame_payload_bytes: MuxLimits::default().max_payload_bytes,
+            },
+            mux_limits: MuxLimits::default(),
+        })
+        .expect("open response stream with staged Native shape")
+    {
+        ServerReliableStreamOpen::New(accepted, _) => accepted,
+        _ => panic!("expected new response stream"),
+    };
+    let ReliablePathStreamOutput::Switchable(binding) = &accepted.stream().output else {
+        panic!("expected switchable response binding");
+    };
+
+    let read_loss = || {
+        binding
+            .sender_path_targets(TrafficClass::Throughput, 1)
+            .into_iter()
+            .find(|target| target.observation.path_instance_id == registration.path_instance_id())
+            .expect("Native QUIC output")
+            .observation
+            .snapshot
+            .carrier_loss_rate
+    };
+    assert_eq!(read_loss(), None, "initially no loss metrics published");
+
+    let mut updates = binding.subscribe_updates();
+    let _ = updates.borrow_and_update();
+    let clean_metrics = PathMetrics {
+        metric_epoch: 1,
+        rate_valid_for_us: 0,
+        rate_observed: false,
+        pacing_rate_observed: false,
+        srtt_us: 40_000,
+        rttvar_us: 4_000,
+        delivery_rate_bps: 80_000_000,
+        pacing_rate_bps: 80_000_000,
+        loss_ppm: 0,
+        loss_observed: false,
+        has_ack_derived_data_sample: false,
+        data_sample_count: 0,
+        data_sample_bytes: 0,
+        ..native_quic_test_metrics(path_id)
+    };
+
+    // Initial clean publication installs without advancing generations/waking.
+    let ev0 = binding.evidence_generation();
+    let model0 = binding.response_model_generation();
+    port.record_local_path_metrics_with_native_epoch(
+        &registration,
+        clean_metrics,
+        false,
+        Some(1),
+        None,
+    );
+    assert_eq!(read_loss(), None);
+    assert_eq!(binding.evidence_generation(), ev0);
+    assert_eq!(binding.response_model_generation(), model0);
+    assert!(!updates.has_changed().unwrap());
+
+    // Live 8% loss onset on the already-open binding must broadcast, update
+    // `carrier_loss_rate`, advance both generations, and notify waiters.
+    let lossy_metrics = PathMetrics {
+        metric_epoch: 2,
+        loss_observed: true,
+        loss_ppm: 80_000,
+        ..clean_metrics
+    };
+    port.record_local_path_metrics_with_native_epoch(
+        &registration,
+        lossy_metrics,
+        false,
+        Some(1),
+        None,
+    );
+    assert!(
+        read_loss().is_some_and(|loss| (loss - 0.08).abs() < 1e-6),
+        "live 8% QUIC loss must propagate to already-open binding, got {:?}",
+        read_loss()
+    );
+    assert_eq!(binding.evidence_generation(), ev0 + 1);
+    assert_eq!(binding.response_model_generation(), model0 + 1);
+    assert!(updates.has_changed().unwrap());
+    let _ = updates.borrow_and_update();
+
+    // Routine non-loss jitter within the same uniform 0.1% (1_000 ppm) bucket
+    // must remain quiet, including consecutive sub-threshold steps inside
+    // bucket 80 (`79_001..=80_000`) and bucket 81 (`80_001..=81_000`).
+    let quiet_jitter = PathMetrics {
+        metric_epoch: 3,
+        srtt_us: 55_000,
+        loss_observed: true,
+        loss_ppm: 79_600,
+        ..clean_metrics
+    };
+    port.record_local_path_metrics_with_native_epoch(
+        &registration,
+        quiet_jitter,
+        false,
+        Some(1),
+        None,
+    );
+    assert_eq!(binding.evidence_generation(), ev0 + 1);
+    assert!(!updates.has_changed().unwrap());
+
+    let still_bucket_80 = PathMetrics {
+        metric_epoch: 4,
+        loss_observed: true,
+        loss_ppm: 79_200,
+        ..clean_metrics
+    };
+    port.record_local_path_metrics_with_native_epoch(
+        &registration,
+        still_bucket_80,
+        false,
+        Some(1),
+        None,
+    );
+    assert_eq!(binding.evidence_generation(), ev0 + 1);
+    assert!(!updates.has_changed().unwrap());
+
+    // Crossing the fixed 0.1% bucket boundary via a small step into bucket 81
+    // (`80_001..=81_000`) must broadcast rather than drifting indefinitely.
+    let crossed_bucket_81 = PathMetrics {
+        metric_epoch: 5,
+        loss_observed: true,
+        loss_ppm: 80_200,
+        ..clean_metrics
+    };
+    port.record_local_path_metrics_with_native_epoch(
+        &registration,
+        crossed_bucket_81,
+        false,
+        Some(1),
+        None,
+    );
+    assert!(
+        read_loss().is_some_and(|loss| (loss - 0.0802).abs() < 1e-6),
+        "cumulative sub-0.1% drift crossing into bucket 81 must propagate, got {:?}",
+        read_loss()
+    );
+    assert_eq!(binding.evidence_generation(), ev0 + 2);
+    assert_eq!(binding.response_model_generation(), model0 + 2);
+    assert!(updates.has_changed().unwrap());
+    let _ = updates.borrow_and_update();
+
+    // Smooth downward decay in <0.1% steps must likewise fire on uniform bucket crossings.
+    for (epoch, ppm, expected_gen) in [
+        (6, 79_700, ev0 + 3),
+        (7, 79_200, ev0 + 3),
+        (8, 78_800, ev0 + 4),
+    ] {
+        let step = PathMetrics {
+            metric_epoch: epoch,
+            loss_observed: true,
+            loss_ppm: ppm,
+            ..clean_metrics
+        };
+        port.record_local_path_metrics_with_native_epoch(&registration, step, false, Some(1), None);
+        assert_eq!(binding.evidence_generation(), expected_gen);
+        let _ = updates.borrow_and_update();
+    }
+    assert!(
+        read_loss().is_some_and(|loss| (loss - 0.0788).abs() < 1e-6),
+        "downward cumulative drift crossing into bucket 79 must propagate, got {:?}",
+        read_loss()
+    );
+
+    // Loss recovery back to 0 must propagate immediately and advance generations.
+    let recovered = PathMetrics {
+        metric_epoch: 9,
+        loss_observed: true,
+        loss_ppm: 0,
+        ..clean_metrics
+    };
+    port.record_local_path_metrics_with_native_epoch(
+        &registration,
+        recovered,
+        false,
+        Some(1),
+        None,
+    );
+    assert_eq!(read_loss(), Some(0.0));
+    assert_eq!(binding.evidence_generation(), ev0 + 5);
+    assert_eq!(binding.response_model_generation(), model0 + 5);
+    assert!(updates.has_changed().unwrap());
+    let _ = updates.borrow_and_update();
+
+    // Small initial loss onset (<0.1%) must fire immediately, remain quiet
+    // within uniform bucket 1 (`1..=1_000`), and fire when crossing into
+    // uniform bucket 2 (`1_001..=2_000`) and bucket 3 (`2_001..=3_000`).
+    let small_onset = PathMetrics {
+        metric_epoch: 10,
+        loss_observed: true,
+        loss_ppm: 497,
+        ..clean_metrics
+    };
+    port.record_local_path_metrics_with_native_epoch(
+        &registration,
+        small_onset,
+        false,
+        Some(1),
+        None,
+    );
+    assert!(read_loss().is_some_and(|loss| (loss - 0.000497).abs() < 1e-6));
+    assert_eq!(binding.evidence_generation(), ev0 + 6);
+    let _ = updates.borrow_and_update();
+
+    let bucket_1_drift = PathMetrics {
+        metric_epoch: 11,
+        loss_observed: true,
+        loss_ppm: 1_000,
+        ..clean_metrics
+    };
+    port.record_local_path_metrics_with_native_epoch(
+        &registration,
+        bucket_1_drift,
+        false,
+        Some(1),
+        None,
+    );
+    assert_eq!(binding.evidence_generation(), ev0 + 6);
+
+    let crossed_bucket_2 = PathMetrics {
+        metric_epoch: 12,
+        loss_observed: true,
+        loss_ppm: 1_200,
+        ..clean_metrics
+    };
+    port.record_local_path_metrics_with_native_epoch(
+        &registration,
+        crossed_bucket_2,
+        false,
+        Some(1),
+        None,
+    );
+    assert!(read_loss().is_some_and(|loss| (loss - 0.0012).abs() < 1e-6));
+    assert_eq!(binding.evidence_generation(), ev0 + 7);
+    assert!(updates.has_changed().unwrap());
+    let _ = updates.borrow_and_update();
+
+    let crossed_bucket_3 = PathMetrics {
+        metric_epoch: 13,
+        loss_observed: true,
+        loss_ppm: 2_100,
+        ..clean_metrics
+    };
+    port.record_local_path_metrics_with_native_epoch(
+        &registration,
+        crossed_bucket_3,
+        false,
+        Some(1),
+        None,
+    );
+    assert!(read_loss().is_some_and(|loss| (loss - 0.0021).abs() < 1e-6));
+    assert_eq!(binding.evidence_generation(), ev0 + 8);
+    assert!(updates.has_changed().unwrap());
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TestServerPathAuthority {
     state: PeerPathState,

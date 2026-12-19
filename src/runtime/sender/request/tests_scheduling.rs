@@ -67,7 +67,7 @@ fn observed_path(
         shared_snapshot: Some(snapshot),
         initial_rate: Some(RateHint::BitsPerSecond(rate_bps as u64)),
         has_bulk_model_evidence: true,
-        has_fresh_native_carrier_rate_evidence: false,
+        native_rate_proof_expires_at: None,
         fresh_proof: Some(RelayPathProofEpoch {
             proof_id: id_for_proof(instance),
             proof_generation: 0,
@@ -75,6 +75,8 @@ fn observed_path(
         }),
         native_authority_stamp: None,
         native_authority_unavailable: false,
+        sized_payload_bytes: None,
+        guard1_ramp_limited: false,
         config_ordinal: instance.key.index,
         member_ordinal: 0,
     }
@@ -442,7 +444,8 @@ fn t04b_request_contiguous_product_headroom_is_not_reclamped_by_inferred_bdp() {
     let owner = instance(UnderlayProtocol::Udp, 0, 201);
     let sibling = instance(UnderlayProtocol::Tcp, 0, 202);
     let mut favorable = observed_path(owner, 20.0, 500_000_000.0);
-    favorable.has_fresh_native_carrier_rate_evidence = true;
+    favorable.native_rate_proof_expires_at =
+        Some(Instant::now() + std::time::Duration::from_secs(1));
     favorable
         .shared_snapshot
         .as_mut()
@@ -464,7 +467,7 @@ fn t04b_request_contiguous_product_headroom_is_not_reclamped_by_inferred_bdp() {
             adverse.output.can_enqueue_stream_lane,
             adverse.output.load_owned,
             adverse.has_bulk_model_evidence,
-            adverse.has_fresh_native_carrier_rate_evidence,
+            adverse.native_rate_proof_expires_at,
             adverse.fresh_proof,
             adverse_snapshot.state,
             adverse_snapshot.policy,
@@ -477,7 +480,7 @@ fn t04b_request_contiguous_product_headroom_is_not_reclamped_by_inferred_bdp() {
             favorable.output.can_enqueue_stream_lane,
             favorable.output.load_owned,
             favorable.has_bulk_model_evidence,
-            favorable.has_fresh_native_carrier_rate_evidence,
+            favorable.native_rate_proof_expires_at,
             favorable.fresh_proof,
             favorable_snapshot.state,
             favorable_snapshot.policy,
@@ -862,7 +865,7 @@ fn live_request_frontier_cannot_bypass_an_exhausted_product_window() {
 fn tcp_product_lower_bound_cannot_downshift_baseline_without_fresh_native_capacity() {
     let path_instance = instance(UnderlayProtocol::Tcp, 0, 35);
     let mut path = observed_path(path_instance, 180.0, 200_000_000.0);
-    path.has_fresh_native_carrier_rate_evidence = false;
+    path.native_rate_proof_expires_at = None;
     path.initial_rate = Some(RateHint::BitsPerSecond(1_000_000));
     let observation = scheduling_observation([path]);
     let immature =
@@ -935,7 +938,7 @@ fn tcp_product_lower_bound_cannot_downshift_baseline_without_fresh_native_capaci
 fn fresh_native_tcp_capacity_outweighs_mature_product_fallback() {
     let path_instance = instance(UnderlayProtocol::Tcp, 0, 37);
     let mut path = observed_path(path_instance, 100.0, 200_000_000.0);
-    path.has_fresh_native_carrier_rate_evidence = true;
+    path.native_rate_proof_expires_at = Some(Instant::now() + std::time::Duration::from_secs(1));
     path.shared_snapshot
         .as_mut()
         .expect("shared snapshot")
@@ -1069,11 +1072,51 @@ fn expired_request_product_rate_and_shared_sibling_rate_cannot_become_local_auth
 }
 
 #[test]
+fn request_ecf_uses_only_the_selected_evidence_clock() {
+    use crate::model::admission::CompletionRateValidity;
+    use std::time::Duration;
+
+    let output = instance(UnderlayProtocol::Udp, 0, 372);
+    let mut path = observed_path(output, 20.0, 10_000_000.0);
+    let mut snap = path.shared_snapshot.unwrap();
+    let now = Instant::now();
+    let proof_end = now + Duration::from_millis(8);
+    snap.carrier_delivery_rate_bps = Some(10_000_000.0);
+    path.native_rate_proof_expires_at = Some(proof_end);
+    let validity = super::request_completion_rate_validity;
+    assert_eq!(
+        validity(&path, snap, None, now),
+        Some(CompletionRateValidity::Until(proof_end)),
+    );
+    assert_eq!(validity(&path, snap, None, proof_end), None);
+
+    let epoch = RequestProductRateEpoch::new(
+        20_000_000.0,
+        RELIABLE_INITIAL_WINDOW_PACKETS as u32,
+        now,
+        Duration::from_millis(4),
+    )
+    .unwrap();
+    let local = RequestEvidence::default().with_product_rate_epoch(output, epoch);
+    snap.rate_scope = crate::scheduler::PathRateScope::PerFlowGoodput;
+    snap.product_progress_rate_bps = Some(epoch.rate_bps);
+    assert_eq!(
+        validity(&path, snap, Some(local.state()), now),
+        Some(CompletionRateValidity::Until(epoch.expires_at)),
+    );
+    assert_eq!(
+        validity(&path, snap, Some(local.state()), epoch.expires_at),
+        None,
+    );
+    assert_eq!(validity(&path, snap, None, now), None);
+}
+
+#[test]
 fn immature_local_product_cannot_label_restored_startup_as_fresh_completion() {
     let path_instance = instance(UnderlayProtocol::Tcp, 0, 362);
     let mut path = observed_path(path_instance, 100.0, 900_000_000.0);
     path.has_bulk_model_evidence = true;
-    path.has_fresh_native_carrier_rate_evidence = false;
+    path.native_rate_proof_expires_at = None;
     let shared = path.shared_snapshot.as_mut().expect("shared snapshot");
     shared.carrier_delivery_rate_bps = None;
     shared.product_progress_rate_bps = Some(900_000_000.0);
@@ -1571,7 +1614,8 @@ fn backup_quic_path_waits_until_ordinary_scheduling_can_admit_it() {
         .policy
         .backup = false;
     candidate_path.has_bulk_model_evidence = true;
-    candidate_path.has_fresh_native_carrier_rate_evidence = true;
+    candidate_path.native_rate_proof_expires_at =
+        Some(Instant::now() + std::time::Duration::from_secs(1));
     let native = scheduling_observation([reference_path, candidate_path]);
     assert_eq!(
         choose_bulk(&native, &flights, Some(&evidence)),
@@ -1624,7 +1668,8 @@ fn tcp_product_ack_clock_is_only_a_native_capacity_fallback() {
     ));
 
     let mut native_candidate_path = candidate_path;
-    native_candidate_path.has_fresh_native_carrier_rate_evidence = true;
+    native_candidate_path.native_rate_proof_expires_at =
+        Some(Instant::now() + std::time::Duration::from_secs(1));
     let with_native_capacity = scheduling_observation([reference_path, native_candidate_path]);
     assert!(
         choose_measurement_annotation(&with_native_capacity, &flights, &evidence).is_none(),
@@ -2210,4 +2255,175 @@ fn qualified_regular_tcp_peer_can_serve_after_loss_of_its_attachment_proof() {
     let state = evidence.path_states.get(b).unwrap();
     assert!(!state.capacity_admitted() && !state.ack_clock_proven());
     assert!(state.product_rate_epoch().is_none());
+}
+
+#[test]
+fn ul_native_quic_fresh_completion_rate_requires_operational_basis() {
+    use crate::model::carrier_rate_authority::{
+        CarrierRateAuthorityBasis, CarrierRateAuthorityScope,
+    };
+    use crate::protocol::{PathId, PathMetricDirection, PathUsage};
+    use crate::runtime::path::ClientPathContext;
+    use crate::runtime::path::authority::NativeCarrierRateAuthorityHandle;
+    use crate::runtime::path::model::{
+        ClientPathObservation, bulk_candidate_has_native_carrier_rate_evidence, path_snapshot,
+    };
+    use crate::runtime::path::quic::metrics::UdpPathMetrics;
+    use crate::transport::PathSpec;
+    use std::time::Duration;
+
+    let path: PathSpec = "quic://127.0.0.1:19443".parse().unwrap();
+    let security = crate::config::ClientSecurityConfig::for_test(
+        crate::config::SharedSecret::new(b"0123456789abcdef0123456789abcdef".to_vec()).unwrap(),
+    );
+    let context = ClientPathContext::new(
+        vec![path.clone()],
+        security,
+        crate::performance::ResourceLimits::default(),
+    )
+    .unwrap();
+    let inst = instance(UnderlayProtocol::Udp, 0, 901);
+    let scope =
+        CarrierRateAuthorityScope::new(inst.path_instance_id, PathMetricDirection::ClientToServer);
+    let authority =
+        NativeCarrierRateAuthorityHandle::from_observation_for_test(scope, 8_000_000, 1, 1, None)
+            .unwrap();
+    let dummy_metrics = UdpPathMetrics {
+        direction: PathMetricDirection::ClientToServer,
+        controller_path_epoch: 1,
+        srtt: Duration::from_millis(30),
+        rttvar: Duration::from_millis(5),
+        rtt_observed: true,
+        delivery_rate_bps: 0.0,
+        pacing_rate_bps: 0.0,
+        controller_bandwidth_bps: None,
+        delivery_sample_count: 0,
+        delivery_sample_bytes: 0,
+        ack_derived_data_seen: false,
+        last_delivery_sample_at: None,
+        bulk_proof_expires_at: None,
+        loss_ppm: None,
+        ecn_ppm: None,
+        bytes_in_flight: 0,
+        pending_bytes: 0,
+        inflight_hi: 20_000,
+        app_limited: true,
+        native_delivery: Default::default(),
+        latest_delivery_sample_bytes: 0,
+        latest_delivery_sample_count: 0,
+        latest_carrier_ack_elapsed: None,
+        latest_rate_sample_elapsed: None,
+        #[cfg(feature = "lab-diagnostics")]
+        ack_poll: Default::default(),
+    };
+
+    // 1. StartupPrior native shape: neither `bulk_candidate_has_native_carrier_rate_evidence`
+    //    nor `request_snapshot_has_fresh_completion_rate` may claim measured bulk rate.
+    let startup_shape = authority
+        .refresh_scheduling_shape_for_test(
+            scope,
+            1,
+            1,
+            None,
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+            20_000,
+            0,
+            1_400,
+            None,
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        startup_shape.basis(),
+        CarrierRateAuthorityBasis::StartupPrior
+    );
+    let startup_obs = {
+        let mut health = context.health().lock().unwrap();
+        let record = &mut health.udp[0];
+        record.install_udp_peer_usage(PathId(0), inst.path_instance_id, 1, 0, PathUsage::Available);
+        record.mark_quic_native_authority_metrics(
+            inst.path_instance_id,
+            dummy_metrics,
+            startup_shape,
+        );
+        record.observation_at(Instant::now())
+    };
+    assert!(
+        !bulk_candidate_has_native_carrier_rate_evidence(&path, startup_obs),
+        "StartupPrior must not count as native carrier rate evidence"
+    );
+    let startup_snap = path_snapshot(&path, 0, startup_obs);
+    let mut startup_path_obs = observed_path(inst, 30.0, 10_000_000.0);
+    startup_path_obs.native_rate_proof_expires_at = None;
+    startup_path_obs.native_authority_stamp = Some(startup_shape.stamp());
+    assert!(
+        !request_snapshot_has_fresh_completion_rate(
+            &startup_path_obs,
+            startup_snap,
+            None,
+            Instant::now(),
+        ),
+        "UL Native QUIC in StartupPrior must not claim fresh completion rate for ECF"
+    );
+
+    // 2. NativeOperational shape (without wrapper `carrier_last_delivery_at`):
+    //    production client QUIC calls only `mark_quic_native_authority_metrics`,
+    //    so `native_rate_proof_expires_at` is absent yet ECF must see
+    //    the live operational rate!
+    authority
+        .publish_observation_for_test(1, 1, Some(120_000_000))
+        .unwrap();
+    let op_shape = authority
+        .refresh_scheduling_shape_for_test(
+            scope,
+            1,
+            1,
+            Some(120_000_000),
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+            400_000,
+            64_000,
+            1_400,
+            Some(120_000_000),
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        op_shape.basis(),
+        CarrierRateAuthorityBasis::NativeOperational
+    );
+    let op_obs = {
+        let mut health = context.health().lock().unwrap();
+        let record = &mut health.udp[0];
+        record.mark_quic_native_authority_metrics(
+            inst.path_instance_id,
+            UdpPathMetrics {
+                controller_bandwidth_bps: Some(120_000_000),
+                app_limited: false,
+                ..dummy_metrics
+            },
+            op_shape,
+        );
+        record.observation_at(Instant::now())
+    };
+    assert!(
+        bulk_candidate_has_native_carrier_rate_evidence(
+            &path,
+            ClientPathObservation {
+                carrier_delivery_rate_bps: Some(120_000_000.0),
+                ..op_obs
+            },
+        ),
+        "NativeOperational basis must count as native carrier rate evidence"
+    );
+    let op_snap = path_snapshot(&path, 0, op_obs);
+    assert_eq!(op_snap.carrier_delivery_rate_bps, Some(120_000_000.0));
+    let mut op_path_obs = observed_path(inst, 30.0, 120_000_000.0);
+    op_path_obs.native_rate_proof_expires_at = None;
+    op_path_obs.native_authority_stamp = Some(op_shape.stamp());
+    assert!(
+        request_snapshot_has_fresh_completion_rate(&op_path_obs, op_snap, None, Instant::now()),
+        "UL Native QUIC with NativeOperational stamp must expose fresh completion rate to ECF"
+    );
 }

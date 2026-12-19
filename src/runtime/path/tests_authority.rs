@@ -328,6 +328,48 @@ fn scheduling_shape_cache_fails_closed_across_g_until_cadence_refreshes_it() {
 }
 
 #[test]
+fn refresh_with_coherent_shape_updates_cache_atomically_across_g_with_zero_blackout() {
+    let authority_scope = scope(75, PathMetricDirection::ServerToClient);
+    let handle = authority(authority_scope, source(1, 12, Some(80)));
+    let _ = handle
+        .scheduling_shape_for_test(authority_scope, shape(1, 12, Some(80), 60, 64_000, 8_000))
+        .expect("seed exact G1 shape");
+
+    let publication = handle
+        .refresh_shape_at_activation_for_test(shape(1, 12, Some(160), 45, 128_000, 16_000), 1)
+        .expect("coherent shape refresh advances G1 -> G2");
+    assert_eq!(
+        publication.transition(),
+        CarrierRateAuthorityTransition::Applied
+    );
+
+    // Concurrent scheduling_shape_snapshot readers must observe G2 immediately
+    // with zero TransportSourceChanged blackout window before metrics cadence runs.
+    let immediate = handle
+        .scheduling_shape_snapshot(authority_scope)
+        .expect("scheduling_shape cache must advance atomically with G");
+    assert_eq!(immediate.stamp(), publication.stamp());
+    assert_eq!(immediate.finite_rate_bps(), Some(160));
+    assert_eq!(immediate.srtt(), Duration::from_millis(45));
+    assert_eq!(immediate.congestion_window(), 128_000);
+
+    // Activation change A1 -> A2 also advances cache atomically without leaking A1 timing.
+    let migrated = handle
+        .refresh_shape_at_activation_for_test(shape(2, 13, Some(240), 0, 96_000, 4_000), 2)
+        .expect("activation transition advances A1 -> A2");
+    assert_eq!(
+        migrated.transition(),
+        CarrierRateAuthorityTransition::Applied
+    );
+    let after_migration = handle
+        .scheduling_shape_snapshot(authority_scope)
+        .expect("post-migration shape must be immediately readable");
+    assert_eq!(after_migration.stamp(), migrated.stamp());
+    assert_eq!(after_migration.finite_rate_bps(), Some(240));
+    assert_eq!(after_migration.directional_timing(), None);
+}
+
+#[test]
 fn same_activation_absence_retains_the_accepted_native_rate() {
     let handle = authority(
         scope(22, PathMetricDirection::ServerToClient),

@@ -3140,22 +3140,57 @@ impl ResponseStreamBinding {
     }
 
     /// Current custody of the exact ordered carrier instance that still backs
-    /// this live output.
+    /// this live output. Releases `outputs` before querying Native custody so
+    /// lock hierarchy is preserved.
     pub(in crate::runtime) fn output_carrier_custody(
         &self,
         identity: ServerReinjectionOutputIdentity,
         mark: OrderedCarrierCustodyMark,
     ) -> Option<crate::runtime::path::custody::CarrierCustody> {
-        let outputs = self
-            .outputs
-            .lock()
-            .expect("server reliable stream binding lock");
-        let entry = outputs.entries.iter().find(|entry| {
-            entry.key == identity.key
-                && entry.incarnation == identity.incarnation
-                && entry.path_instance_id == mark.instance
-        })?;
-        entry.commands.carrier_custody(mark.instance)
+        let commands = {
+            let outputs = self
+                .outputs
+                .lock()
+                .expect("server reliable stream binding lock");
+            outputs
+                .entries
+                .iter()
+                .find(|entry| {
+                    entry.key == identity.key
+                        && entry.incarnation == identity.incarnation
+                        && entry.path_instance_id == mark.instance
+                })?
+                .commands
+                .clone()
+        };
+        commands.carrier_custody(mark.instance)
+    }
+
+    /// Pre-fence cached custody of the exact ordered carrier instance backing
+    /// this live output. Never locks Quinn `conn.state`; safe under
+    /// `ControllerActivationFence`.
+    pub(in crate::runtime) fn output_cached_carrier_custody(
+        &self,
+        identity: ServerReinjectionOutputIdentity,
+        mark: OrderedCarrierCustodyMark,
+    ) -> Option<crate::runtime::path::custody::CarrierCustody> {
+        let commands = {
+            let outputs = self
+                .outputs
+                .lock()
+                .expect("server reliable stream binding lock");
+            outputs
+                .entries
+                .iter()
+                .find(|entry| {
+                    entry.key == identity.key
+                        && entry.incarnation == identity.incarnation
+                        && entry.path_instance_id == mark.instance
+                })?
+                .commands
+                .clone()
+        };
+        commands.cached_carrier_custody(mark.instance)
     }
 
     /// Until when the ordered owner's custody holds `range` back from
@@ -3239,19 +3274,42 @@ impl ResponseStreamBinding {
     }
 
     /// Current custody of the ordered carrier FIFO behind this live output.
+    /// Releases `outputs` before querying Native custody.
     pub(in crate::runtime) fn output_fifo_custody(
         &self,
         identity: ServerReinjectionOutputIdentity,
     ) -> Option<crate::runtime::path::custody::CarrierCustody> {
-        let outputs = self
-            .outputs
-            .lock()
-            .expect("server reliable stream binding lock");
-        let entry = outputs
-            .entries
-            .iter()
-            .find(|entry| entry.key == identity.key && entry.incarnation == identity.incarnation)?;
-        entry.commands.carrier_custody(entry.path_instance_id)
+        let (commands, path_instance_id) = {
+            let outputs = self
+                .outputs
+                .lock()
+                .expect("server reliable stream binding lock");
+            let entry = outputs.entries.iter().find(|entry| {
+                entry.key == identity.key && entry.incarnation == identity.incarnation
+            })?;
+            (entry.commands.clone(), entry.path_instance_id)
+        };
+        commands.carrier_custody(path_instance_id)
+    }
+
+    /// Pre-fence cached custody of the ordered carrier FIFO behind this live
+    /// output. Never locks Quinn `conn.state`; safe under
+    /// `ControllerActivationFence`.
+    pub(in crate::runtime) fn output_cached_fifo_custody(
+        &self,
+        identity: ServerReinjectionOutputIdentity,
+    ) -> Option<crate::runtime::path::custody::CarrierCustody> {
+        let (commands, path_instance_id) = {
+            let outputs = self
+                .outputs
+                .lock()
+                .expect("server reliable stream binding lock");
+            let entry = outputs.entries.iter().find(|entry| {
+                entry.key == identity.key && entry.incarnation == identity.incarnation
+            })?;
+            (entry.commands.clone(), entry.path_instance_id)
+        };
+        commands.cached_carrier_custody(path_instance_id)
     }
 
     /// First uncopied prefix only; raw accepted debt survives expiry and detach.

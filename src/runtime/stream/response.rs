@@ -10,7 +10,9 @@ mod delivery;
 mod diagnostics;
 mod evidence;
 mod prepared;
-pub(super) use evidence::server_path_metrics_entries_scheduling_equivalent;
+pub(super) use evidence::{
+    server_path_metrics_entries_scheduling_equivalent, server_path_metrics_loss_changed,
+};
 mod requalification;
 mod session;
 mod snapshot;

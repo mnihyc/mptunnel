@@ -1,6 +1,8 @@
 //! QUIC endpoint, connection, authentication, and transport configuration.
 
 #[cfg(test)]
+use super::NativeControllerAuthoritySnapshot;
+#[cfg(test)]
 use super::congestion::checked_positive_bytes_per_second_to_bits_per_second;
 use super::native_datagram::NativeDatagramHub;
 use super::presentation::H3Presentation;
@@ -11,8 +13,8 @@ use super::socket::{
 use super::stream::{DatagramFlowRegistry, IpTunnelRegistry};
 use super::{
     CongestionMetrics, InstrumentedBbrConfig, InstrumentedController,
-    NativeControllerAuthoritySnapshot, NativeControllerShapeSnapshot, QuicCandidateSelector,
-    QuicCandidateVerifier, QuicCarrierError, QuicCarrierTelemetry, RecvStream, SendStream,
+    NativeControllerShapeSnapshot, QuicCandidateSelector, QuicCandidateVerifier, QuicCarrierError,
+    QuicCarrierTelemetry, RecvStream, SendStream,
 };
 use crate::mux::MuxLimits;
 use crate::transport::encrypted::{TcpClientTlsConfig, TcpServerTlsConfig};
@@ -459,6 +461,7 @@ impl Connection {
 
     /// Coherent `(A, I, kind, B_op)` snapshot from the exact active Quinn
     /// controller. This does not consume diagnostic ACK cursors.
+    #[cfg(test)]
     pub(crate) fn native_controller_authority_snapshot(&self) -> NativeControllerAuthoritySnapshot {
         self.connection.with_active_path_snapshot(|path| {
             let instrumented = path

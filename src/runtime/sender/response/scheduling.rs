@@ -7,9 +7,10 @@
 #[cfg(feature = "lab-diagnostics")]
 use crate::lab_diagnostics::lab_diagnostic;
 use crate::model::admission::{
-    BulkCandidatePosition, BulkProductResourceCheck, ReliableDataAckFrontierState,
-    bulk_contiguous_frontier_can_accept_enqueue, bulk_product_candidate_resource_suppression,
-    original_data_assignment_has_product_headroom,
+    BulkCandidatePosition, BulkEcfPeer, BulkEcfSuppression, BulkProductResourceCheck,
+    ReliableDataAckFrontierState, bulk_contiguous_frontier_can_accept_enqueue,
+    bulk_ecf_candidate_decision, bulk_product_candidate_resource_suppression,
+    original_data_assignment_has_product_headroom, unqualified_native_single_rtt_quantum_bytes,
 };
 use crate::model::path::carrier_path_key_order;
 use crate::model::product_qualification::{
@@ -26,6 +27,15 @@ use crate::runtime::stream::response::{
 };
 use crate::scheduler::{self, TrafficClass};
 use smallvec::SmallVec;
+use std::time::Instant;
+
+/// Context supplied by the response sender for Earliest Completion First (ECF)
+/// bulk admission and deadlock-free custody silence aging (RFC Section 15.1).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ResponseEcfContext {
+    pub(super) staged_backlog_bytes: u64,
+    pub(super) now: Instant,
+}
 
 /// Selects the path for the next unique connection-data range.
 ///
@@ -36,6 +46,7 @@ pub(super) struct ResponseDataPathSelection {
     pub(super) target: ResponseSenderPathTarget,
     pub(super) payload_bytes: usize,
     pub(super) position: BulkCandidatePosition,
+    pub(super) guard1_capped: bool,
 }
 
 #[cfg(test)]
@@ -110,6 +121,7 @@ pub(super) fn select_response_data_path_with_projection(
     connection_ordering_debt_bytes: usize,
     frontier_state: ReliableDataAckFrontierState,
 ) -> Option<ResponseDataPathSelection> {
+    let mut ecf_suppression = None;
     select_response_data_path_with_service(
         lane,
         payload_bytes,
@@ -118,7 +130,44 @@ pub(super) fn select_response_data_path_with_projection(
         connection_ordering_debt_bytes,
         frontier_state,
         ResponseOriginalService::Queued,
+        ResponseEcfContext {
+            staged_backlog_bytes: payload_bytes as u64,
+            now: Instant::now(),
+        },
+        None,
+        &mut ecf_suppression,
     )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn select_response_data_path_with_ecf(
+    targets: &[ResponseSenderPathTarget],
+    lane: TrafficClass,
+    payload_bytes: usize,
+    mux_limits: MuxLimits,
+    lower_flights: &[CarrierPathFlightDebt],
+    connection_ordering_debt_bytes: usize,
+    frontier_state: ReliableDataAckFrontierState,
+    ecf: ResponseEcfContext,
+    ecf_wake_deadline: &mut Option<Instant>,
+) -> Option<ResponseDataPathSelection> {
+    let projection = ResponseDebtProjection::from_ordered_debts(targets.to_vec(), lower_flights);
+    let mut suppression = None;
+    let selected = select_response_data_path_with_service(
+        lane,
+        payload_bytes,
+        mux_limits,
+        &projection,
+        connection_ordering_debt_bytes,
+        frontier_state,
+        ResponseOriginalService::Queued,
+        ecf,
+        None,
+        &mut suppression,
+    );
+    *ecf_wake_deadline = suppression.map(|s| s.wake_deadline);
+    selected
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -130,6 +179,9 @@ pub(super) fn select_prepared_response_data_path(
     connection_ordering_debt_bytes: usize,
     frontier_state: ReliableDataAckFrontierState,
     ready: &[ResponseAcquisitionOutputId],
+    ecf: ResponseEcfContext,
+    invoking_writer: ResponseAcquisitionOutputId,
+    ecf_suppression: &mut Option<BulkEcfSuppression>,
 ) -> Option<ResponseDataPathSelection> {
     select_response_data_path_with_service(
         lane,
@@ -139,6 +191,9 @@ pub(super) fn select_prepared_response_data_path(
         connection_ordering_debt_bytes,
         frontier_state,
         ResponseOriginalService::Prepared(ready),
+        ecf,
+        Some(invoking_writer),
+        ecf_suppression,
     )
 }
 
@@ -158,7 +213,11 @@ fn select_response_data_path_with_service(
     connection_ordering_debt_bytes: usize,
     frontier_state: ReliableDataAckFrontierState,
     service: ResponseOriginalService<'_>,
+    ecf: ResponseEcfContext,
+    invoking_writer: Option<ResponseAcquisitionOutputId>,
+    ecf_suppression_out: &mut Option<BulkEcfSuppression>,
 ) -> Option<ResponseDataPathSelection> {
+    *ecf_suppression_out = None;
     let targets = debt_projection.targets();
     let nonstale_live_paths = targets
         .iter()
@@ -183,6 +242,22 @@ fn select_response_data_path_with_service(
             .count()
             == 1
     };
+    // Per RFC Section 15.1, multipath HOL-avoidance Guard 1 (unqualified native
+    // 1-RTT quantum sizing) applies only when multiple live non-stale regular
+    // outputs exist; a lone regular QUIC output with an attached backup output
+    // must not throttle or spill ordinary bulk traffic onto backup.
+    let single_live_regular_path = targets
+        .iter()
+        .filter(|target| {
+            target.product_admission_active
+                && !target.observation.stale_for_original_data
+                && !scheduler::path_is_backup(target.observation.snapshot)
+                && !target.observation.snapshot.policy.expensive
+                && scheduler::path_is_schedulable(target.observation.snapshot, lane)
+        })
+        .take(2)
+        .count()
+        <= 1;
     let connection_window = u64::try_from(mux_limits.max_reorder_bytes)
         .unwrap_or(u64::MAX)
         .min(mux_limits.max_stream_window_bytes);
@@ -205,20 +280,47 @@ fn select_response_data_path_with_service(
             }
             .is_qualified_regular_peer()
         });
+    let min_observed_regular_srtt_ms = if lane.is_bulk() {
+        targets
+            .iter()
+            .filter(|target| {
+                target.product_admission_active
+                    && !target.observation.stale_for_original_data
+                    && !scheduler::path_is_backup(target.observation.snapshot)
+                    && !target.observation.snapshot.policy.expensive
+                    && scheduler::path_is_schedulable(target.observation.snapshot, lane)
+            })
+            .map(|target| target.observation.snapshot.peer_timing())
+            .filter(|timing| timing.is_observed())
+            .map(|timing| timing.srtt_ms())
+            .filter(|srtt| srtt.is_finite() && *srtt > 0.0)
+            .reduce(f64::min)
+    } else {
+        None
+    };
+    let bulk_quantum_bytes =
+        crate::model::capacity::reliable_bulk_carrier_feed_quantum_bytes(mux_limits) as u64;
     let lower_owner = debt_projection.oldest_owner();
-    let select = |allow_backup: bool, allow_stale: bool| {
+    let target_writer_ready = |target: &ResponseSenderPathTarget| match service {
+        #[cfg(test)]
+        ResponseOriginalService::Queued => target.can_enqueue_stream_data(lane),
+        ResponseOriginalService::Prepared(ready) => {
+            ready.contains(&ResponseAcquisitionOutputId::from(target))
+        }
+    };
+    let select = |allow_backup: bool,
+                  allow_stale: bool|
+     -> (
+        Option<ResponseDataPathSelection>,
+        bool,
+        Option<BulkEcfSuppression>,
+    ) {
         let candidates = targets
             .iter()
             .enumerate()
             .filter(|(_, target)| allow_stale || !target.observation.stale_for_original_data)
             .filter(|(_, target)| target.product_admission_active)
-            .filter(|(_, target)| match service {
-                #[cfg(test)]
-                ResponseOriginalService::Queued => target.can_enqueue_stream_data(lane),
-                ResponseOriginalService::Prepared(ready) => {
-                    ready.contains(&ResponseAcquisitionOutputId::from(*target))
-                }
-            })
+            .filter(|(_, target)| target_writer_ready(target))
             // Registration follows the carrier's TCP/QUIC establishment and
             // authenticated PATH_JOIN/SESSION_READY exchange. That is the
             // MPTUN equivalent of an established MPTCP subflow; a second
@@ -228,12 +330,55 @@ fn select_response_data_path_with_service(
             })
             .filter_map(|(target_index, target)| {
                 let snapshot = response_completion_snapshot(target);
-                let score = scheduler::score_path(snapshot, lane, payload_bytes)?;
-                let target_payload_bytes =
+                let base_payload_bytes =
                     payload_bytes.min(usize::try_from(connection_credit).unwrap_or(usize::MAX));
-                if target_payload_bytes == 0 {
+                if base_payload_bytes == 0 {
                     return None;
                 }
+                let self_timing = snapshot.peer_timing();
+                let has_faster_observed_regular_peer = self_timing.is_observed()
+                    && min_observed_regular_srtt_ms
+                        .is_some_and(|min_srtt| min_srtt * 1.25 < self_timing.srtt_ms());
+                let native_flight_bytes = match snapshot.underlay {
+                    crate::protocol::UnderlayProtocol::Udp => {
+                        let outstanding = target.observation.custody.outstanding_bytes;
+                        let include_physical_bif = has_faster_observed_regular_peer
+                            || snapshot.carrier_loss_rate.is_some_and(|rate| rate > 0.0);
+                        let physical_flight = if include_physical_bif {
+                            outstanding.max(snapshot.bytes_in_flight)
+                        } else {
+                            outstanding
+                        };
+                        (target.observation.custody.progress_at.is_some()
+                            || physical_flight > 0
+                            || snapshot.queue_bytes > 0)
+                            .then_some(physical_flight.saturating_add(snapshot.queue_bytes))
+                    }
+                    crate::protocol::UnderlayProtocol::Tcp => Some(
+                        target
+                            .observation
+                            .custody
+                            .outstanding_bytes
+                            .saturating_add(snapshot.queue_bytes),
+                    ),
+                };
+                let unqualified_rtt_quantum = unqualified_native_single_rtt_quantum_bytes(
+                    snapshot,
+                    target.observation.original_data_in_flight_bytes,
+                    native_flight_bytes,
+                    target.observation.original_data_acked_bytes,
+                    base_payload_bytes,
+                    single_live_regular_path,
+                    lane,
+                    target.observation.product_assignment_qualified,
+                    has_faster_observed_regular_peer,
+                    target.observation.has_sustained_tcp_peer_rate,
+                    mux_limits,
+                );
+                let target_payload_bytes =
+                    unqualified_rtt_quantum.map_or(base_payload_bytes, |q| q.payload_bytes);
+                let guard1_capped = unqualified_rtt_quantum.is_some_and(|q| q.guard1_ramp_limited);
+                let score = scheduler::score_path(snapshot, lane, target_payload_bytes)?;
                 let exact_other_path_debt =
                     debt_projection.exact_other_path_debt_bytes(target_index)?;
                 let external_flight = response_external_ordering_debt_bytes(
@@ -242,11 +387,14 @@ fn select_response_data_path_with_service(
                     connection_ordering_debt_bytes,
                 );
                 Some((
+                    target_index,
                     target,
                     snapshot,
                     score.eta_ms,
                     external_flight,
                     target_payload_bytes,
+                    unqualified_rtt_quantum.is_none(),
+                    guard1_capped,
                 ))
             })
             .collect::<SmallVec<[_; 16]>>();
@@ -269,105 +417,221 @@ fn select_response_data_path_with_service(
             });
         #[cfg(feature = "lab-diagnostics")]
         let lower_owner_live = lower_owner_reference.is_some();
-        let lead = lower_owner_reference.or_else(|| {
+        let Some(lead) = lower_owner_reference.or_else(|| {
             candidates
                 .iter()
                 .min_by(|left, right| {
-                    left.2.total_cmp(&right.2).then_with(|| {
-                        carrier_path_key_order(left.0.observation.key, right.0.observation.key)
+                    left.3.total_cmp(&right.3).then_with(|| {
+                        carrier_path_key_order(left.1.observation.key, right.1.observation.key)
                     })
                 })
-                .map(|candidate| (candidate.0, candidate.1, candidate.2))
-        })?;
+                .map(|candidate| (candidate.1, candidate.2, candidate.3))
+        }) else {
+            return (None, false, None);
+        };
         let lead_key = lead.0.observation.key;
         #[cfg(feature = "lab-diagnostics")]
         let lead_eta_ms = lead.2;
-        let admitted = candidates
-            .into_iter()
-            .filter_map(|(target, snapshot, eta_ms, external_flight, target_payload_bytes)| {
-                let key = target.observation.key;
-                let owns_lower_frontier =
-                    lower_owner == Some((key, target.observation.incarnation));
-                // Unqualified-frontier floor cap (RFC Section 15.1). While
-                // the direction has a qualified regular peer, an unqualified
-                // output takes neither the first-owner nor the frontier
-                // position, and its OriginalData flight is bounded by the cap
-                // instead of the exploration envelope. A sole live output
-                // cannot be capped, so the work-conserving gate below is
-                // unaffected.
-                let unqualified_frontier_cap = unqualified_frontier_flight_cap_bytes(
+        // First evaluate structural Product/native admission for every ready
+        // candidate so ECF knows which regular peers can actually accept work
+        // in this turn versus those that are Product- or writer-blocked.
+        let mut structurally_admitted = SmallVec::<[_; 16]>::new();
+        for &(
+            target_index,
+            target,
+            snapshot,
+            eta_ms,
+            external_flight,
+            target_payload_bytes,
+            unqualified_rtt_capped,
+            guard1_capped,
+        ) in &candidates
+        {
+            let key = target.observation.key;
+            let owns_lower_frontier = lower_owner == Some((key, target.observation.incarnation));
+            let unqualified_frontier_cap = unqualified_frontier_flight_cap_bytes(
+                lane,
+                target.observation.product_assignment_qualified,
+                has_qualified_regular_peer,
+                mux_limits,
+            );
+            let position = if owns_lower_frontier
+                && frontier_state.owner_has_live_contiguous_frontier()
+                && unqualified_frontier_cap.is_none()
+            {
+                BulkCandidatePosition::ContiguousFrontier
+            } else if lower_owner.is_none() && key == lead_key && unqualified_frontier_cap.is_none()
+            {
+                BulkCandidatePosition::FirstPath
+            } else {
+                BulkCandidatePosition::AdditionalPath
+            };
+            let original_flight_after_quantum = target
+                .observation
+                .original_data_in_flight_bytes
+                .saturating_add(target_payload_bytes as u64);
+            let exceeds_unqualified_frontier_cap = unqualified_frontier_cap
+                .is_some_and(|cap_bytes| original_flight_after_quantum > cap_bytes);
+            let admission_check = BulkProductResourceCheck {
+                candidate_snapshot: snapshot,
+                payload_bytes: target_payload_bytes,
+                mux_limits,
+                position,
+                stream_ordering_debt_bytes: external_flight,
+                product_assignment_qualified: target.observation.product_assignment_qualified,
+            };
+            let uses_contiguous_work_conserving_gate = single_live_path
+                && position != BulkCandidatePosition::AdditionalPath
+                && snapshot.active_latency_sensitive_flows == 0;
+            let suppression = if !original_data_assignment_has_product_headroom(snapshot) {
+                Some("product_window")
+            } else if lane.is_latency_sensitive() {
+                None
+            } else if unqualified_rtt_capped {
+                Some("unqualified_native_rtt_cap")
+            } else if uses_contiguous_work_conserving_gate {
+                (!bulk_contiguous_frontier_can_accept_enqueue(
+                    snapshot,
+                    target_payload_bytes,
+                    mux_limits,
+                ))
+                .then_some("carrier_enqueue_limit")
+            } else if exceeds_unqualified_frontier_cap {
+                Some("unqualified_frontier_cap")
+            } else {
+                bulk_product_candidate_resource_suppression(admission_check)
+            };
+            structurally_admitted.push((
+                target_index,
+                target,
+                snapshot,
+                eta_ms,
+                external_flight,
+                target_payload_bytes,
+                position,
+                suppression,
+                guard1_capped,
+            ));
+        }
+
+        let apply_ecf =
+            !allow_backup && !allow_stale && !single_live_regular_path && lane.is_bulk();
+        let ecf_regular_peers: SmallVec<[(usize, BulkEcfPeer); 16]> = if apply_ecf {
+            targets
+                .iter()
+                .enumerate()
+                .filter(|(_, target)| {
+                    target.product_admission_active
+                        && !target.observation.stale_for_original_data
+                        && !scheduler::path_is_backup(target.observation.snapshot)
+                        && !target.observation.snapshot.policy.expensive
+                        && scheduler::path_is_schedulable(target.observation.snapshot, lane)
+                })
+                .map(|(idx, target)| {
+                    let admitted_entry = structurally_admitted.iter().find(|entry| entry.0 == idx);
+                    let can_accept_now = admitted_entry.is_some_and(|entry| entry.7.is_none());
+                    let snapshot = admitted_entry
+                        .map(|entry| entry.2)
+                        .unwrap_or_else(|| response_completion_snapshot(target));
+                    let (has_bulk_rate_evidence, candidate_has_measured_rate) =
+                        if snapshot.tcp_peer_unconfirmed_bytes.is_some() {
+                            (
+                                target.observation.has_fresh_tcp_peer_rate
+                                    && (target.observation.product_assignment_qualified
+                                        || target.observation.has_sustained_tcp_peer_rate),
+                                target.observation.has_sustained_tcp_peer_rate,
+                            )
+                        } else {
+                            let bulk_ref = target.observation.product_assignment_qualified
+                                && target.observation.has_bulk_rate_evidence;
+                            let cand_measured = !snapshot.quic_in_startup
+                                && (bulk_ref
+                                    || (snapshot.underlay
+                                        == crate::protocol::UnderlayProtocol::Udp
+                                        && target.observation.has_bulk_rate_evidence
+                                        && !snapshot.app_limited
+                                        && snapshot.carrier_inflight_limit_bytes
+                                            >= bulk_quantum_bytes));
+                            (bulk_ref, cand_measured)
+                        };
+                    (
+                        idx,
+                        BulkEcfPeer {
+                            snapshot,
+                            has_bulk_rate_evidence,
+                            candidate_has_measured_rate,
+                            candidate_rate_expires_at: target.observation.ecf_rate_expires_at,
+                            is_ready: can_accept_now,
+                            custody_outstanding_bytes: target.observation.custody.outstanding_bytes,
+                            custody_progress_at: target.observation.custody.progress_at,
+                            custody_min_rtt: target.observation.custody.min_rtt,
+                        },
+                    )
+                })
+                .collect()
+        } else {
+            SmallVec::new()
+        };
+        let ecf_has_reference = ecf_regular_peers.len() > 1
+            && ecf_regular_peers.iter().any(|(_, peer)| {
+                peer.has_bulk_rate_evidence
+                    && (peer.is_ready
+                        || (peer.custody_outstanding_bytes > 0
+                            && peer.custody_progress_at.is_some()))
+            });
+
+        let mut any_ecf_suppressed = false;
+        let mut invoking_ecf_suppression: Option<BulkEcfSuppression> = None;
+        let mut admitted = SmallVec::<[_; 16]>::new();
+        for (
+            target_index,
+            target,
+            snapshot,
+            eta_ms,
+            external_flight,
+            target_payload_bytes,
+            position,
+            mut suppression,
+            guard1_capped,
+        ) in structurally_admitted
+        {
+            if suppression.is_none()
+                && ecf_has_reference
+                && !snapshot.policy.expensive
+                && let Some((_, candidate_peer)) = ecf_regular_peers
+                    .iter()
+                    .find(|(idx, _)| *idx == target_index)
+            {
+                let other_peers = ecf_regular_peers
+                    .iter()
+                    .filter(|(idx, _)| *idx != target_index)
+                    .map(|(_, peer)| peer);
+                let decision = bulk_ecf_candidate_decision(
+                    *candidate_peer,
+                    target_payload_bytes,
+                    other_peers,
+                    ecf.staged_backlog_bytes,
                     lane,
-                    target.observation.product_assignment_qualified,
-                    has_qualified_regular_peer,
                     mux_limits,
+                    ecf.now,
                 );
-                let position = if owns_lower_frontier
-                    && frontier_state.owner_has_live_contiguous_frontier()
-                    && unqualified_frontier_cap.is_none()
-                {
-                    BulkCandidatePosition::ContiguousFrontier
-                } else if lower_owner.is_none()
-                    && key == lead_key
-                    && unqualified_frontier_cap.is_none()
-                {
-                    BulkCandidatePosition::FirstPath
-                } else {
-                    BulkCandidatePosition::AdditionalPath
-                };
-                // Unqualified outputs beside a qualified regular peer are
-                // capped at `unqualified_frontier_cap` (`F`); all other bulk
-                // placement enforces the exact RFC Section 15.1 `W/P/E_i`
-                // envelope via `bulk_product_candidate_resource_suppression`,
-                // matching `request/scheduling.rs`.
-                let original_flight_after_quantum = target
-                    .observation
-                    .original_data_in_flight_bytes
-                    .saturating_add(target_payload_bytes as u64);
-                let exceeds_unqualified_frontier_cap = unqualified_frontier_cap
-                    .is_some_and(|cap_bytes| original_flight_after_quantum > cap_bytes);
-                // Exact Product resources govern admission; ETA is used only
-                // by the finite order below. A sole enqueueable contiguous
-                // output may use a work-conserving gate that still checks
-                // Product/native authority. If an absent output still owns
-                // lower bytes, this candidate remains an additional path and
-                // must fit the configured stream envelope. Once latency work
-                // is ready, deferring it cannot move it ahead of bytes already
-                // handed to an ordered carrier; publish it into the carrier's
-                // priority queue at the earliest opportunity.
-                let admission_check = BulkProductResourceCheck {
-                    candidate_snapshot: snapshot,
-                    payload_bytes: target_payload_bytes,
-                    mux_limits,
-                    position,
-                    stream_ordering_debt_bytes: external_flight,
-                    product_assignment_qualified: target
-                        .observation
-                        .product_assignment_qualified,
-                };
-                let uses_contiguous_work_conserving_gate = single_live_path
-                    && position != BulkCandidatePosition::AdditionalPath
-                    && snapshot.active_latency_sensitive_flows == 0;
-                let suppression = if !original_data_assignment_has_product_headroom(snapshot) {
-                    Some("product_window")
-                } else if lane.is_latency_sensitive() {
-                    None
-                } else if uses_contiguous_work_conserving_gate {
-                    (!bulk_contiguous_frontier_can_accept_enqueue(
-                        snapshot,
-                        target_payload_bytes,
-                        mux_limits,
-                    ))
-                    .then_some("carrier_enqueue_limit")
-                } else if exceeds_unqualified_frontier_cap {
-                    Some("unqualified_frontier_cap")
-                } else {
-                    bulk_product_candidate_resource_suppression(admission_check)
-                };
-                #[cfg(feature = "lab-diagnostics")]
+                if decision.suppressed {
+                    suppression = Some("ecf_completion_bound");
+                    any_ecf_suppressed = true;
+                    if invoking_writer
+                        .is_none_or(|caller| caller == ResponseAcquisitionOutputId::from(target))
+                    {
+                        BulkEcfSuppression::merge(&mut invoking_ecf_suppression, decision);
+                    }
+                }
+            }
+            #[cfg(feature = "lab-diagnostics")]
+            {
+                let key = target.observation.key;
                 lab_diagnostic(
                     "response_data_candidate_evaluated",
                     format_args!(
-                        "path_underlay={:?} path_id={} output_incarnation={} position={:?} lower_owner_underlay={:?} lower_owner_path_id={:?} lower_owner_incarnation={:?} lower_owner_live={} lead_underlay={:?} lead_path_id={} lead_incarnation={} eta_ms={:.3} lead_eta_ms={:.3} payload_bytes={} selected_payload_bytes={} original_flight={} external_flight={} native_flight={} native_queue={} carrier_limit={} data_level_limit={} active_flows={} active_latency_flows={} delivery_mbps={:.3} carrier_delivery_mbps={:.3} pacing_mbps={:.3} confidence_ppm={} app_limited={} durable_progress={} suppression={}",
+                        "path_underlay={:?} path_id={} output_incarnation={} position={:?} lower_owner_underlay={:?} lower_owner_path_id={:?} lower_owner_incarnation={:?} lower_owner_live={} lead_underlay={:?} lead_path_id={} lead_incarnation={} eta_ms={:.3} lead_eta_ms={:.3} payload_bytes={} selected_payload_bytes={} original_flight={} external_flight={} native_flight={} native_queue={} carrier_limit={} data_level_limit={} active_flows={} active_latency_flows={} delivery_mbps={:.3} carrier_delivery_mbps={:.3} pacing_mbps={:.3} confidence_ppm={} app_limited={} durable_progress={} tcp_sustained={} custody_out={} staged_backlog={} suppression={}",
                         key.underlay,
                         key.path_id.0,
                         target.observation.incarnation,
@@ -397,19 +661,25 @@ fn select_response_data_path_with_service(
                         (snapshot.confidence.clamp(0.0, 1.0) * 1_000_000.0).round() as u32,
                         snapshot.app_limited,
                         snapshot.has_durable_product_progress,
+                        target.observation.has_sustained_tcp_peer_rate,
+                        target.observation.custody.outstanding_bytes,
+                        ecf.staged_backlog_bytes,
                         suppression.unwrap_or("none"),
                     ),
                 );
-                suppression.is_none().then_some((
+            }
+            if suppression.is_none() {
+                admitted.push((
                     target,
                     snapshot,
                     eta_ms,
                     external_flight,
                     target_payload_bytes,
                     position,
-                ))
-            })
-            .collect::<SmallVec<[_; 16]>>();
+                    guard1_capped,
+                ));
+            }
+        }
 
         // The startup-flight bound limits acquisition resources; it does not
         // grant placement priority over a lower-completion qualified output.
@@ -418,14 +688,16 @@ fn select_response_data_path_with_service(
         // advisory hysteresis avoids changing ownership on measurement noise,
         // but a blocked or materially slower owner immediately yields to the
         // best structurally admitted candidate.
-        let best = admitted.iter().min_by(|left, right| {
+        let Some(best) = admitted.iter().min_by(|left, right| {
             left.2
                 .total_cmp(&right.2)
                 .then_with(|| left.3.cmp(&right.3))
                 .then_with(|| {
                     carrier_path_key_order(left.0.observation.key, right.0.observation.key)
                 })
-        })?;
+        }) else {
+            return (None, any_ecf_suppressed, invoking_ecf_suppression);
+        };
         let selected = lower_owner
             .and_then(|(owner_key, owner_incarnation)| {
                 admitted.iter().find(|candidate| {
@@ -440,28 +712,45 @@ fn select_response_data_path_with_service(
             })
             .unwrap_or(best);
 
-        Some(ResponseDataPathSelection {
-            target: selected.0.clone(),
-            payload_bytes: selected.4,
-            position: selected.5,
-        })
+        (
+            Some(ResponseDataPathSelection {
+                target: selected.0.clone(),
+                payload_bytes: selected.4,
+                position: selected.5,
+                guard1_capped: selected.6,
+            }),
+            false,
+            None,
+        )
     };
 
     // Ready is a writer opportunity, not a change in structural placement
     // eligibility. Temporary pressure on a non-stale output cannot reactivate
     // a stale owner; retain fallback only when no non-stale output is live.
-    select(false, false)
-        .or_else(|| select(true, false))
-        .or_else(|| {
-            (!has_nonstale_live_path)
-                .then(|| select(false, true))
-                .flatten()
-        })
-        .or_else(|| {
-            (!has_nonstale_live_path)
-                .then(|| select(true, true))
-                .flatten()
-        })
+    // Likewise, if ECF withheld a ready regular candidate specifically to wait
+    // for a faster progressing regular peer, do not spill onto backup paths;
+    // return suppression metadata ONLY when the invoking writer itself was
+    // ECF-suppressed so non-suppressed writers retain their normal wakes.
+    match select(false, false) {
+        (Some(selection), _, _) => return Some(selection),
+        (None, true, suppression) => {
+            *ecf_suppression_out = suppression;
+            return None;
+        }
+        (None, false, _) => {}
+    }
+    if let (Some(selection), _, _) = select(true, false) {
+        return Some(selection);
+    }
+    if !has_nonstale_live_path {
+        if let (Some(selection), _, _) = select(false, true) {
+            return Some(selection);
+        }
+        if let (Some(selection), _, _) = select(true, true) {
+            return Some(selection);
+        }
+    }
+    None
 }
 
 pub(super) fn response_completion_snapshot(
@@ -583,12 +872,14 @@ pub(super) fn select_response_frame_path_for_extent<'a>(
                         .contains(&(target.observation.key, target.observation.incarnation))
             })
             .filter_map(|target| {
-                let score = scheduler::score_path(
-                    response_completion_snapshot(target),
-                    lane,
-                    payload_bytes,
-                )?;
-                Some((target, score.eta_ms))
+                let snapshot = response_completion_snapshot(target);
+                let score = scheduler::score_path(snapshot, lane, payload_bytes)?;
+                let extra_loss_ms = if reinjection_cause.is_some() {
+                    scheduler::ordered_quantum_loss_reinjection_penalty_ms(snapshot, payload_bytes)
+                } else {
+                    0.0
+                };
+                Some((target, score.eta_ms + extra_loss_ms))
             });
 
         if answers_requester

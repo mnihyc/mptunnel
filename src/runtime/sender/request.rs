@@ -1190,6 +1190,64 @@ impl RequestSenderService {
         ready: &[RelayPathInstance],
         observed_at: Instant,
     ) -> RequestPreparedRecoveryObservation {
+        self.next_prepared_recovery_with_custody(
+            context,
+            remotes,
+            send_stream,
+            sender_queue,
+            authoritative_ack,
+            lane,
+            inputs,
+            ready,
+            observed_at,
+            false,
+        )
+    }
+
+    /// Revalidates prepared recovery inside `ControllerActivationFence` using
+    /// only pre-fence cached carrier custody so Quinn `conn.state` is never
+    /// acquired beneath Product/fence locks.
+    #[allow(clippy::too_many_arguments)]
+    fn next_prepared_recovery_cached(
+        &mut self,
+        context: &ClientPathContext,
+        remotes: &ReliableRelayRemoteSet,
+        send_stream: &ReliableSendStream,
+        sender_queue: &ReliableRelaySenderQueue,
+        authoritative_ack: &AuthoritativeStreamAckSnapshot,
+        lane: TrafficClass,
+        inputs: &RequestRelayNativeInputs,
+        ready: &[RelayPathInstance],
+        observed_at: Instant,
+    ) -> RequestPreparedRecoveryObservation {
+        self.next_prepared_recovery_with_custody(
+            context,
+            remotes,
+            send_stream,
+            sender_queue,
+            authoritative_ack,
+            lane,
+            inputs,
+            ready,
+            observed_at,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn next_prepared_recovery_with_custody(
+        &mut self,
+        context: &ClientPathContext,
+        remotes: &ReliableRelayRemoteSet,
+        send_stream: &ReliableSendStream,
+        sender_queue: &ReliableRelaySenderQueue,
+        authoritative_ack: &AuthoritativeStreamAckSnapshot,
+        lane: TrafficClass,
+        inputs: &RequestRelayNativeInputs,
+        ready: &[RelayPathInstance],
+        observed_at: Instant,
+        use_cached_custody: bool,
+    ) -> RequestPreparedRecoveryObservation {
         let live = remotes.path_instances();
         let (covered, next_deadline) = self.multipath.live_copy_coverage(&live, observed_at);
         let mut result = RequestPreparedRecoveryObservation {
@@ -1224,6 +1282,7 @@ impl RequestSenderService {
                 observed_at,
                 range,
                 true,
+                use_cached_custody,
             );
             result.next_deadline = result
                 .next_deadline
@@ -1270,6 +1329,7 @@ impl RequestSenderService {
             observed_at,
             range,
             false,
+            use_cached_custody,
         );
         result.candidate = ordinary.candidate;
         result.next_deadline = result
@@ -1296,6 +1356,7 @@ impl RequestSenderService {
         observed_at: Instant,
         mut range: OffsetRange,
         credit_frontier: bool,
+        use_cached_custody: bool,
     ) -> RequestPreparedRecoveryObservation {
         let live = remotes.path_instances();
         let mut result = RequestPreparedRecoveryObservation::default();
@@ -1378,21 +1439,25 @@ impl RequestSenderService {
                 let owner_custody = custody_mark
                     .filter(|mark| mark.instance == owner.path_instance_id)
                     .and_then(|mark| {
-                        remotes
+                        let stream = &remotes
                             .paths
                             .iter()
                             .find(|remote| remote.instance() == owner)?
-                            .stream
-                            .carrier_custody(mark.instance)?
-                            .project(
-                                timing.assignment_at,
-                                mark.fifo_end,
-                                reliable_data_retransmission_interval(
-                                    Some(owner.key.underlay),
-                                    owner_timing,
-                                ),
-                                observed_at,
-                            )
+                            .stream;
+                        let custody = if use_cached_custody {
+                            stream.cached_carrier_custody(mark.instance)?
+                        } else {
+                            stream.carrier_custody(mark.instance)?
+                        };
+                        custody.project(
+                            timing.assignment_at,
+                            mark.fifo_end,
+                            reliable_data_retransmission_interval(
+                                Some(owner.key.underlay),
+                                owner_timing,
+                            ),
+                            observed_at,
+                        )
                     });
                 let effective_custody = owner_custody.filter(|custody| {
                     ordered_custody_bulk_regime(lane, sender_queue.data_bytes())
@@ -1472,21 +1537,25 @@ impl RequestSenderService {
             let owner_custody = custody_mark
                 .filter(|mark| !credit_frontier && mark.instance == owner.path_instance_id)
                 .and_then(|mark| {
-                    remotes
+                    let stream = &remotes
                         .paths
                         .iter()
                         .find(|remote| remote.instance() == owner)?
-                        .stream
-                        .carrier_custody(mark.instance)?
-                        .project(
-                            timing.assignment_at,
-                            mark.fifo_end,
-                            reliable_data_retransmission_interval(
-                                Some(owner.key.underlay),
-                                model.original_path_timing,
-                            ),
-                            observed_at,
-                        )
+                        .stream;
+                    let custody = if use_cached_custody {
+                        stream.cached_carrier_custody(mark.instance)?
+                    } else {
+                        stream.carrier_custody(mark.instance)?
+                    };
+                    custody.project(
+                        timing.assignment_at,
+                        mark.fifo_end,
+                        reliable_data_retransmission_interval(
+                            Some(owner.key.underlay),
+                            model.original_path_timing,
+                        ),
+                        observed_at,
+                    )
                 });
             let deadline = match owner_custody.filter(|custody| {
                 ordered_custody_bulk_regime(lane, sender_queue.data_bytes())
@@ -1505,9 +1574,15 @@ impl RequestSenderService {
                                 .iter()
                                 .find(|remote| remote.instance() == target.instance)
                                 .and_then(|remote| {
-                                    remote
-                                        .stream
-                                        .carrier_custody(target.instance.path_instance_id)
+                                    if use_cached_custody {
+                                        remote.stream.cached_carrier_custody(
+                                            target.instance.path_instance_id,
+                                        )
+                                    } else {
+                                        remote
+                                            .stream
+                                            .carrier_custody(target.instance.path_instance_id)
+                                    }
                                 })
                                 .and_then(|fifo| {
                                     fifo.append_completion(flight_interval_bytes(

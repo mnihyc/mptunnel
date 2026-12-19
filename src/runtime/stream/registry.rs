@@ -2259,10 +2259,10 @@ impl ServerReliableStreamRegistry {
         // One registry slot cannot represent both directions. Preserve local
         // sender authority for future attachments; peer hints still update each
         // live binding's independent peer slot below.
-        // For NativeMode QUIC paths, live bindings already treat path metrics
-        // as diagnostics-only (never altering scheduling or waking outputs);
-        // keep the registry slot updated without fanning out across all active
-        // streams on every QUIC metrics tick once an initial entry is present.
+        // For NativeMode QUIC paths, routine rate/RTT polls remain diagnostics-only
+        // on live bindings, but local native loss transitions propagate so ECF
+        // ordered-quantum loss pricing sees live carrier loss on already-open
+        // response streams without per-tick fanout on clean links.
         let native_quic_diagnostics_only = underlay == UnderlayProtocol::Udp
             && registered_path
                 .apply_authority
@@ -2270,7 +2270,10 @@ impl ServerReliableStreamRegistry {
                 .native_scheduling_shape
                 .is_some();
         let skip_binding_broadcast = previous.is_some_and(|prev| {
-            (native_quic_diagnostics_only && prev.source == source)
+            (native_quic_diagnostics_only
+                && prev.source == source
+                && (source != ServerPathMetricsSource::LocalSender
+                    || !super::response::server_path_metrics_loss_changed(prev, entry)))
                 || super::response::server_path_metrics_entries_scheduling_equivalent(prev, entry)
         });
         if source == ServerPathMetricsSource::LocalSender

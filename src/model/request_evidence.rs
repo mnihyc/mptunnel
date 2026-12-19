@@ -17,7 +17,21 @@ pub(crate) struct RequestPathRateEvidence {
     pending_bytes: u64,
     pending_first_sent_at: Instant,
     pending_latest_sent_at: Instant,
+    /// Bytes delivered after `previous_window_acked_at` whose send time
+    /// preceded `post_boundary_min_sent_at` (draining prior pipelined flight).
+    /// Folded into the completed causal window alongside `pending_bytes` without
+    /// advancing `previous_window_acked_at`, preserving the exact invariant
+    /// `ack_elapsed = acked_at - previous_window_acked_at >= RTT`.
+    pre_boundary_bytes: u64,
+    pre_boundary_last_acked_at: Option<Instant>,
+    interval_first_sent_at: Option<Instant>,
+    interval_latest_sent_at: Option<Instant>,
     previous_window_acked_at: Option<Instant>,
+    /// Causal send-time floor for the next post-boundary window. Kept locked to
+    /// `previous_window_acked_at` until post-boundary bytes reach the coverage
+    /// floor so continuous pipelined flights neither self-poison nor break the
+    /// causal elapsed-time bound.
+    post_boundary_min_sent_at: Option<Instant>,
     successor_boundary_epoch: Option<(Instant, Instant)>,
 }
 
@@ -99,9 +113,18 @@ impl RequestPathRateEvidence {
             pending_bytes: 0,
             pending_first_sent_at: first_sent_at,
             pending_latest_sent_at: first_sent_at,
+            pre_boundary_bytes: 0,
+            pre_boundary_last_acked_at: None,
+            interval_first_sent_at: None,
+            interval_latest_sent_at: None,
             previous_window_acked_at: None,
+            post_boundary_min_sent_at: None,
             successor_boundary_epoch: None,
         }
+    }
+
+    pub(crate) fn exact_attributed_bytes(&self) -> u64 {
+        self.exact_attributed_bytes
     }
 
     pub(crate) fn observe(
@@ -114,7 +137,55 @@ impl RequestPathRateEvidence {
         require_post_boundary_send: bool,
     ) -> RequestPathRateEvidenceUpdate {
         self.exact_attributed_bytes = self.exact_attributed_bytes.saturating_add(bytes);
+        let coverage_floor_bytes = coverage_floor_bytes.max(PATH_OPEN_SCORE_BYTES as u64);
+        if require_post_boundary_send
+            && let Some(min_sent_at) = self.post_boundary_min_sent_at
+            && first_sent_at < min_sent_at
+        {
+            // Bytes sent before the causal send-time floor belong to the prior
+            // pipelined flight draining across `[previous_window_acked_at, acked_at]`.
+            // Count their delivered bytes and send span in the open interval
+            // without shifting `previous_window_acked_at` or `post_boundary_min_sent_at`
+            // so the causal invariant `pending_first_sent_at >= previous_window_acked_at`
+            // (and therefore `ack_elapsed >= RTT`) can never be violated by
+            // loss repair or ACK coalescing.
+            self.pre_boundary_bytes = self.pre_boundary_bytes.saturating_add(bytes);
+            self.pre_boundary_last_acked_at = Some(
+                self.pre_boundary_last_acked_at
+                    .map_or(acked_at, |latest| latest.max(acked_at)),
+            );
+            self.interval_first_sent_at = Some(
+                self.interval_first_sent_at
+                    .map_or(first_sent_at, |earliest| earliest.min(first_sent_at)),
+            );
+            self.interval_latest_sent_at = Some(
+                self.interval_latest_sent_at
+                    .map_or(latest_sent_at, |latest| latest.max(latest_sent_at)),
+            );
+            return if bytes >= coverage_floor_bytes {
+                RequestPathRateEvidenceUpdate::Proven {
+                    sample: None,
+                    first_window: false,
+                }
+            } else {
+                RequestPathRateEvidenceUpdate::Pending
+            };
+        }
         if self.pending_bytes == 0 {
+            if self.pre_boundary_bytes > 0
+                && self
+                    .pre_boundary_last_acked_at
+                    .is_some_and(|last_pre_ack| first_sent_at >= last_pre_ack)
+            {
+                // All trailing pre-boundary flight drained before this new
+                // post-boundary burst was sent (idle gap between bursts).
+                // Drop stale pre-idle bytes/timestamps so idle silence is
+                // never charged into the post-idle rate sample.
+                self.pre_boundary_bytes = 0;
+                self.pre_boundary_last_acked_at = None;
+                self.interval_first_sent_at = None;
+                self.interval_latest_sent_at = None;
+            }
             self.pending_first_sent_at = first_sent_at;
             self.pending_latest_sent_at = latest_sent_at;
         } else {
@@ -122,28 +193,50 @@ impl RequestPathRateEvidence {
             self.pending_latest_sent_at = self.pending_latest_sent_at.max(latest_sent_at);
         }
         self.pending_bytes = self.pending_bytes.saturating_add(bytes);
-        let coverage_floor_bytes = coverage_floor_bytes.max(PATH_OPEN_SCORE_BYTES as u64);
         if self.pending_bytes < coverage_floor_bytes {
             return RequestPathRateEvidenceUpdate::Pending;
         }
 
-        let sample_bytes = self.pending_bytes;
+        let pre_bytes = self.pre_boundary_bytes;
+        let sample_bytes = pre_bytes.saturating_add(self.pending_bytes);
         let first_window = self.previous_window_acked_at.is_none();
-        let sample_started_at = self
-            .previous_window_acked_at
-            .unwrap_or(self.pending_first_sent_at);
-        // A later staged window is causal only when every sampled byte was sent
-        // at or after the ACK that starts the interval. Charging the full
-        // ACK-to-ACK gap is conservative when the sender was briefly idle.
+        let causal_send_floor = self
+            .post_boundary_min_sent_at
+            .or(self.previous_window_acked_at);
         let ack_clocked = first_window
             || !require_post_boundary_send
-            || self.pending_first_sent_at >= sample_started_at;
+            || causal_send_floor.is_some_and(|floor| self.pending_first_sent_at >= floor);
+        // When prior pipelined bytes drained during `[previous_window_acked_at,
+        // acked_at]`, the delivery interval begins at `previous_window_acked_at`
+        // (guaranteed <= `pending_first_sent_at`, hence `ack_elapsed >= RTT`).
+        // When no pre-boundary bytes arrived, all sampled bytes were sent at or
+        // after `pending_first_sent_at`, so advancing past an idle gap to
+        // `pending_first_sent_at` keeps `ack_elapsed >= RTT` without charging
+        // idle silence to the post-idle flight.
+        let sample_started_at = match self.previous_window_acked_at {
+            None => self.pending_first_sent_at,
+            Some(previous) if pre_bytes > 0 => previous,
+            Some(previous) => previous.max(self.pending_first_sent_at),
+        };
+        let all_first_sent_at = self
+            .interval_first_sent_at
+            .map_or(self.pending_first_sent_at, |earliest| {
+                earliest.min(self.pending_first_sent_at)
+            });
+        let all_latest_sent_at = self
+            .interval_latest_sent_at
+            .map_or(self.pending_latest_sent_at, |latest| {
+                latest.max(self.pending_latest_sent_at)
+            });
         self.pending_bytes = 0;
+        self.pre_boundary_bytes = 0;
+        self.pre_boundary_last_acked_at = None;
+        self.interval_first_sent_at = None;
+        self.interval_latest_sent_at = None;
         self.previous_window_acked_at = Some(acked_at);
+        self.post_boundary_min_sent_at = Some(acked_at);
         let ack_elapsed = acked_at.saturating_duration_since(sample_started_at);
-        let send_elapsed = self
-            .pending_latest_sent_at
-            .saturating_duration_since(self.pending_first_sent_at);
+        let send_elapsed = all_latest_sent_at.saturating_duration_since(all_first_sent_at);
         // Product ACKs can arrive in compressed batches. Use the slower of the
         // send and ACK clocks so ACK timing alone cannot claim a rate above the
         // observed sender rate.
@@ -163,7 +256,12 @@ impl RequestPathRateEvidence {
 
     pub(crate) fn seed_ack_boundary(&mut self, acked_at: Instant) {
         self.pending_bytes = 0;
+        self.pre_boundary_bytes = 0;
+        self.pre_boundary_last_acked_at = None;
+        self.interval_first_sent_at = None;
+        self.interval_latest_sent_at = None;
         self.previous_window_acked_at = Some(acked_at);
+        self.post_boundary_min_sent_at = Some(acked_at);
     }
 
     /// Starts acquisition after one expired published Product epoch exactly

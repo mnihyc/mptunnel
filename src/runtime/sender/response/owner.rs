@@ -26,6 +26,11 @@ pub(in crate::runtime) struct SharedResponseProduct(Arc<Inner>);
 pub(in crate::runtime) struct WeakSharedResponseProduct(Weak<Inner>);
 
 impl WeakSharedResponseProduct {
+    #[cfg(test)]
+    pub(in crate::runtime) fn empty() -> Self {
+        Self(Weak::new())
+    }
+
     pub(in crate::runtime) fn upgrade(&self) -> Option<SharedResponseProduct> {
         self.0.upgrade().map(SharedResponseProduct)
     }

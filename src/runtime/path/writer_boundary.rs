@@ -92,7 +92,7 @@ impl ReliableWriterBoundary {
 
     /// The armer's half of the race described on this type: called only after
     /// the mark was enrolled. `SeqCst` loads.
-    pub(in crate::runtime::path) fn is_ready_for(&self, instance: CarrierPathInstanceId) -> bool {
+    pub(in crate::runtime) fn is_ready_for(&self, instance: CarrierPathInstanceId) -> bool {
         let generation = self.generation.load(Ordering::SeqCst);
         generation & 1 != 0
             && self.instance.load(Ordering::Acquire) == instance.as_u64()

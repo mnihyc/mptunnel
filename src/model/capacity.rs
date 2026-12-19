@@ -265,7 +265,8 @@ pub(crate) fn adaptive_reliable_relay_chunk_bytes_with_frame_limit(
 /// bulk output (RFC Section 15.1): `E_i = min(P_i, max(I_0, F + N_max))`,
 /// where `F` is the configured qualification floor
 /// (`reliable_path_startup_sample_limit_bytes`) and `N_max` is the maximum
-/// atomic Product quantum (`reliable_relay_buffer_len`). Native windows,
+/// atomic Product service quantum (`reliable_bulk_carrier_feed_quantum_bytes`,
+/// 64 KiB by default — not the 512 KiB relay staging buffer). Native windows,
 /// native send credit, pacing, connection-wide QUIC limits, delivery-rate
 /// evidence, and Product debt cannot enlarge this Product envelope; native
 /// admission remains independently enforced below it.
@@ -275,7 +276,7 @@ pub(crate) fn reliable_bulk_unproven_exploration_limit_bytes(
 ) -> u64 {
     let product_limit = reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes;
     let qualification_floor = reliable_path_startup_sample_limit_bytes(mux_limits);
-    let max_atomic_quantum = reliable_relay_buffer_len(mux_limits) as u64;
+    let max_atomic_quantum = reliable_bulk_carrier_feed_quantum_bytes(mux_limits) as u64;
     qualification_floor
         .saturating_add(max_atomic_quantum)
         .max(PATH_OPEN_SCORE_BYTES as u64)

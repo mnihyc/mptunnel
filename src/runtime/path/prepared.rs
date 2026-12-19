@@ -772,6 +772,11 @@ pub(in crate::runtime) struct PreparedOriginalRegistration {
     // Intrusive slot indices inside `self.commands.prepared_marks()`.
     sole_mark_slot: AtomicUsize,
     watch_mark_slot: AtomicUsize,
+    /// When nonzero, this writer is parked under ECF suppression and only needs
+    /// steady-state bulk backlog notifications once `data_bytes >= threshold`
+    /// (`u64::MAX` means backlog growth within the reorder window cannot
+    /// unblock this path). Cleared on every claim start and deferred-wait exit.
+    ecf_backlog_wake_threshold: AtomicU64,
     #[cfg(test)]
     reoffers: std::sync::atomic::AtomicUsize,
 }
@@ -814,6 +819,7 @@ impl PreparedOriginalRegistration {
             this: Weak::<Self>::clone(this),
             sole_mark_slot: AtomicUsize::new(UNENROLLED_MARK_SLOT),
             watch_mark_slot: AtomicUsize::new(UNENROLLED_MARK_SLOT),
+            ecf_backlog_wake_threshold: AtomicU64::new(0),
             #[cfg(test)]
             reoffers: std::sync::atomic::AtomicUsize::new(0),
         });
@@ -842,6 +848,7 @@ impl PreparedOriginalRegistration {
             this: Weak::<Self>::clone(this),
             sole_mark_slot: AtomicUsize::new(UNENROLLED_MARK_SLOT),
             watch_mark_slot: AtomicUsize::new(UNENROLLED_MARK_SLOT),
+            ecf_backlog_wake_threshold: AtomicU64::new(0),
             #[cfg(test)]
             reoffers: std::sync::atomic::AtomicUsize::new(0),
         });
@@ -899,6 +906,28 @@ impl PreparedOriginalRegistration {
 
     pub(in crate::runtime) fn is_deferred_waiting(&self) -> bool {
         self.state.load(Ordering::Acquire) & DEFERRED_WAIT != 0
+    }
+
+    /// Arms steady-state ECF backlog filtering while this registration sleeps
+    /// on an ECF-suppressed wait. Structural/recovery/terminal events still
+    /// notify unconditionally.
+    pub(in crate::runtime) fn arm_ecf_suppression(&self, unblock_backlog_bytes: Option<u64>) {
+        let threshold = unblock_backlog_bytes.map_or(u64::MAX, |bytes| bytes.max(1));
+        self.ecf_backlog_wake_threshold
+            .store(threshold, Ordering::Release);
+    }
+
+    pub(in crate::runtime) fn clear_ecf_suppression(&self) {
+        self.ecf_backlog_wake_threshold.store(0, Ordering::Release);
+    }
+
+    pub(in crate::runtime) fn is_ecf_suppressed(&self) -> bool {
+        self.ecf_backlog_wake_threshold.load(Ordering::Acquire) != 0
+    }
+
+    pub(in crate::runtime) fn should_notify_for_steady_backlog(&self, data_bytes: u64) -> bool {
+        let threshold = self.ecf_backlog_wake_threshold.load(Ordering::Acquire);
+        threshold == 0 || data_bytes >= threshold
     }
 
     /// Under the Product lock: whether this registration answers for the
@@ -1006,6 +1035,13 @@ impl PreparedOriginalRegistration {
     /// legal under that lock, which orders it before any later nomination.
     pub(in crate::runtime) fn discharge_sole_notice(&self) {
         self.discharge_marks(SOLE);
+    }
+
+    /// Under the Product lock: this registration is parking in ECF suppression
+    /// (ignoring `work_changed`) and therefore cannot answer as the active
+    /// recovery watcher for subsequent commits on sibling writers.
+    pub(in crate::runtime) fn discharge_recovery_watch(&self) {
+        self.discharge_marks(WATCH);
     }
 
     /// Under the Product lock: neither queued source nor retained data is
@@ -1210,6 +1246,7 @@ impl PreparedOriginalWork {
         registration
             .state
             .fetch_and(!NOTIFIED_AGAIN, Ordering::AcqRel);
+        registration.clear_ecf_suppression();
         let claim = match &registration.source {
             PreparedOriginalSource::Request {
                 product,
@@ -1275,6 +1312,7 @@ impl PreparedOriginalWork {
         registration
             .state
             .fetch_and(!NOTIFIED_AGAIN, Ordering::AcqRel);
+        registration.clear_ecf_suppression();
         registration.release_marks(SOLE | WATCH);
         let mut wait = Box::pin(
             registration
@@ -1306,6 +1344,7 @@ impl PreparedOriginalWork {
         impl Drop for DeferredWaitGuard {
             fn drop(&mut self) {
                 if let Some(registration) = self.registration.upgrade() {
+                    registration.clear_ecf_suppression();
                     registration
                         .state
                         .fetch_and(!DEFERRED_WAIT, Ordering::AcqRel);
@@ -1346,6 +1385,7 @@ impl PreparedOriginalWork {
 impl Drop for PreparedOriginalWork {
     fn drop(&mut self) {
         if let Some(registration) = self.registration.upgrade() {
+            registration.clear_ecf_suppression();
             let previous = registration.state.swap(0, Ordering::AcqRel);
             if previous & (SOLE | WATCH) != 0 {
                 registration
@@ -1807,5 +1847,43 @@ mod writer_marks_tests {
         drop(a);
         assert_eq!(marks.enrolled_for_test(), (0, 0));
         assert_marks_invariants(&marks);
+    }
+
+    #[test]
+    fn prepared_original_work_drop_clears_ecf_suppression() {
+        let (commands, mut receivers) =
+            crate::runtime::path::commands::reliable_path_command_channels(8);
+        let peers = Arc::new(PreparedOriginalPeers::default());
+        let instance = ResponseAcquisitionOutputId {
+            key: crate::model::path::CarrierPathKey {
+                underlay: crate::protocol::UnderlayProtocol::Udp,
+                path_id: crate::protocol::PathId(1),
+            },
+            incarnation: 1,
+            path_instance_id: CarrierPathInstanceId::from_raw(1),
+        };
+        let registration = PreparedOriginalRegistration::new_response(
+            WeakSharedResponseProduct::empty(),
+            StreamId(1),
+            instance,
+            commands,
+            TrafficClass::Throughput,
+            &peers,
+        );
+        registration.arm_ecf_suppression(Some(1024 * 1024));
+        assert!(registration.is_ecf_suppressed());
+        registration.notify();
+        let command =
+            crate::runtime::path::commands::try_recv_reliable_path_command(&mut receivers)
+                .expect("prepared original notice queued");
+        assert!(matches!(
+            command,
+            crate::runtime::path::commands::ReliablePathCommand::PreparedOriginal(_)
+        ));
+        drop(command);
+        assert!(
+            !registration.is_ecf_suppressed(),
+            "dropping PreparedOriginalWork must defensively clear ECF suppression"
+        );
     }
 }

@@ -1205,6 +1205,9 @@ fn tcp_peer_service_only_sent_advanced(
                     .sent_bytes
                     .saturating_sub(cached_custody.delivered_bytes)
                 && prev.rate_bps == next.rate_bps
+                && prev.app_limited == next.app_limited
+                && prev.sustained == next.sustained
+                && prev.rate_observed_at == next.rate_observed_at
                 && next.outstanding_bytes
                     == custody.sent_bytes.saturating_sub(custody.delivered_bytes)
         }
@@ -1215,17 +1218,41 @@ fn tcp_peer_service_only_sent_advanced(
 /// Both sides of the command channel refer to the same physical writer.
 /// Keep the cold custody record and its hot projections in a single publication.
 /// Only the sent cursor can advance independently, while work stays outstanding.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct TcpPeerServicePublication {
     cached: RwLock<TcpPeerServiceValue>,
     #[cfg(test)]
     changed: watch::Sender<()>,
     changed_notify: Arc<Notify>,
+    epoch: Instant,
     version: AtomicU64,
     instance: AtomicU64,
     sent: AtomicU64,
     delivered: AtomicU64,
     rate_bits: AtomicU64,
+    rate_observed_at_nanos: AtomicU64,
+    app_limited: AtomicBool,
+    sustained: AtomicBool,
+}
+
+impl Default for TcpPeerServicePublication {
+    fn default() -> Self {
+        Self {
+            cached: RwLock::new(None),
+            #[cfg(test)]
+            changed: watch::Sender::new(()),
+            changed_notify: Arc::new(Notify::new()),
+            epoch: Instant::now(),
+            version: AtomicU64::new(0),
+            instance: AtomicU64::new(0),
+            sent: AtomicU64::new(0),
+            delivered: AtomicU64::new(0),
+            rate_bits: AtomicU64::new(0),
+            rate_observed_at_nanos: AtomicU64::new(0),
+            app_limited: AtomicBool::new(false),
+            sustained: AtomicBool::new(false),
+        }
+    }
 }
 
 impl TcpPeerServicePublication {
@@ -1245,13 +1272,20 @@ impl TcpPeerServicePublication {
             }
         }
 
-        let rate_bits = snapshot
-            .filter(|s| {
-                s.outstanding_bytes == custody.sent_bytes.saturating_sub(custody.delivered_bytes)
-                    && s.rate_bps.is_finite()
-                    && s.rate_bps > 0.0
-            })
-            .map_or(0, |s| s.rate_bps.to_bits());
+        let valid_snapshot = snapshot.filter(|s| {
+            s.outstanding_bytes == custody.sent_bytes.saturating_sub(custody.delivered_bytes)
+                && s.rate_bps.is_finite()
+                && s.rate_bps > 0.0
+        });
+        let rate_bits = valid_snapshot.map_or(0, |s| s.rate_bps.to_bits());
+        // Store nanoseconds relative to `self.epoch` (+1 sentinel) for exact
+        // lock-free `Instant` round-tripping; backdated synthetic test instants
+        // store 0 and fall back cleanly to `self.observe()`.
+        let rate_observed_at_nanos = valid_snapshot
+            .and_then(|s| s.rate_observed_at.checked_duration_since(self.epoch))
+            .and_then(|d| u64::try_from(d.as_nanos()).ok())
+            .and_then(|n| n.checked_add(1))
+            .unwrap_or(0);
         {
             let mut cache = self.cached.write().expect("tcp peer service cache");
             let previous = self.version.load(Ordering::Relaxed);
@@ -1265,6 +1299,12 @@ impl TcpPeerServicePublication {
             self.delivered
                 .store(custody.delivered_bytes, Ordering::Release);
             self.rate_bits.store(rate_bits, Ordering::Release);
+            self.rate_observed_at_nanos
+                .store(rate_observed_at_nanos, Ordering::Release);
+            self.app_limited
+                .store(snapshot.is_some_and(|s| s.app_limited), Ordering::Release);
+            self.sustained
+                .store(snapshot.is_some_and(|s| s.sustained), Ordering::Release);
             self.version
                 .store(previous.wrapping_add(2), Ordering::Release);
         }
@@ -1301,10 +1341,20 @@ impl TcpPeerServicePublication {
             let rate = self.rate_bits.load(Ordering::Acquire);
             let sent = self.sent.load(Ordering::Acquire);
             let delivered = self.delivered.load(Ordering::Acquire);
-            if rate != 0 && self.version.load(Ordering::Acquire) == version {
+            let rate_observed_nanos = self.rate_observed_at_nanos.load(Ordering::Acquire);
+            let app_limited = self.app_limited.load(Ordering::Acquire);
+            let sustained = self.sustained.load(Ordering::Acquire);
+            if rate != 0
+                && rate_observed_nanos != 0
+                && self.version.load(Ordering::Acquire) == version
+            {
                 return Some(super::tcp::peer_service::TcpPeerServiceSnapshot {
                     rate_bps: f64::from_bits(rate),
                     outstanding_bytes: sent.saturating_sub(delivered),
+                    app_limited,
+                    sustained,
+                    rate_observed_at: self.epoch
+                        + std::time::Duration::from_nanos(rate_observed_nanos - 1),
                 });
             }
         }
@@ -1806,6 +1856,24 @@ impl ReliablePathCommandSender {
             .or_else(|| {
                 self.native_commitment()
                     .and_then(|commitment| commitment.carrier_custody())
+            })
+    }
+
+    /// Lock-hierarchy-safe custody read for scheduling inside Product or
+    /// `ControllerActivationFence`: reads published TCP peer service or the
+    /// QUIC FIFO custody refreshed during pre-fence `NativeOperationCommitment::capture()`,
+    /// without locking Quinn `conn.state`.
+    pub(in crate::runtime) fn cached_carrier_custody(
+        &self,
+        instance: CarrierPathInstanceId,
+    ) -> Option<super::custody::CarrierCustody> {
+        self.metrics
+            .peer_service
+            .observe(instance)
+            .map(|(_, _, custody)| custody)
+            .or_else(|| {
+                self.native_commitment()
+                    .and_then(|commitment| commitment.cached_carrier_custody())
             })
     }
 

@@ -463,6 +463,56 @@ impl ServerResponseSenderService {
         ready: &[ResponseAcquisitionOutputId],
         observed_at: Instant,
     ) -> ResponsePreparedRecoveryObservation {
+        self.next_prepared_recovery_with_custody(
+            binding,
+            send_stream,
+            authoritative_ack,
+            lane,
+            targets,
+            ready,
+            observed_at,
+            false,
+        )
+    }
+
+    /// Revalidates prepared recovery inside `ControllerActivationFence` using
+    /// only pre-fence cached carrier custody so Quinn `conn.state` is never
+    /// acquired beneath Product/fence locks.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn next_prepared_recovery_cached(
+        &self,
+        binding: &ResponseStreamBinding,
+        send_stream: &ReliableSendStream,
+        authoritative_ack: &AuthoritativeStreamAckSnapshot,
+        lane: TrafficClass,
+        targets: &[ResponseSenderPathTarget],
+        ready: &[ResponseAcquisitionOutputId],
+        observed_at: Instant,
+    ) -> ResponsePreparedRecoveryObservation {
+        self.next_prepared_recovery_with_custody(
+            binding,
+            send_stream,
+            authoritative_ack,
+            lane,
+            targets,
+            ready,
+            observed_at,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn next_prepared_recovery_with_custody(
+        &self,
+        binding: &ResponseStreamBinding,
+        send_stream: &ReliableSendStream,
+        authoritative_ack: &AuthoritativeStreamAckSnapshot,
+        lane: TrafficClass,
+        targets: &[ResponseSenderPathTarget],
+        ready: &[ResponseAcquisitionOutputId],
+        observed_at: Instant,
+        use_cached_custody: bool,
+    ) -> ResponsePreparedRecoveryObservation {
         let scope = OffsetRange {
             start: send_stream.data_ack_frontier(),
             end: send_stream.next_offset(),
@@ -503,6 +553,7 @@ impl ServerResponseSenderService {
                 true,
                 next_deadline,
                 &mut target_copy_debts,
+                use_cached_custody,
             );
             if exceptional.candidate.is_some() {
                 return exceptional;
@@ -542,6 +593,7 @@ impl ServerResponseSenderService {
             false,
             next_deadline,
             &mut target_copy_debts,
+            use_cached_custody,
         );
         if exceptional_attempted {
             observation.refusal = None;
@@ -564,6 +616,7 @@ impl ServerResponseSenderService {
         credit_frontier: bool,
         next_deadline: Option<Instant>,
         target_copy_debts: &mut Option<SmallVec<[usize; 4]>>,
+        use_cached_custody: bool,
     ) -> ResponsePreparedRecoveryObservation {
         let mux_limits = binding.mux_limits();
         let mut result = ResponsePreparedRecoveryObservation {
@@ -653,7 +706,12 @@ impl ServerResponseSenderService {
             // owner has delivered or stalled. Credit-frontier repair keeps
             // its own fallback authority.
             let owner_custody = custody_mark.filter(|_| !credit_frontier).and_then(|mark| {
-                binding.output_carrier_custody(owner, mark)?.project(
+                let custody = if use_cached_custody {
+                    binding.output_cached_carrier_custody(owner, mark)?
+                } else {
+                    binding.output_carrier_custody(owner, mark)?
+                };
+                custody.project(
                     timing.assignment_at,
                     mark.fifo_end,
                     reliable_data_retransmission_interval(Some(owner.key.underlay), owner_snapshot),
@@ -813,21 +871,24 @@ impl ServerResponseSenderService {
                         (OrderedCarrierCustody::Progressing { .. }, Some(target))
                             if ordered_custody_owns_repair(owner.key.underlay) =>
                         {
-                            binding
-                                .output_fifo_custody(ServerReinjectionOutputIdentity {
-                                    key: target.observation.key,
-                                    incarnation: target.observation.incarnation,
-                                })
-                                .and_then(|fifo| {
-                                    fifo.append_completion(flight_interval_bytes(
-                                        scored.start,
-                                        scored.end,
-                                    )
-                                        as u64)
-                                })
-                                .zip(completion)
-                                .map(|(fifo, eta)| fifo.max(eta))
-                                .or(completion)
+                            let target_id = ServerReinjectionOutputIdentity {
+                                key: target.observation.key,
+                                incarnation: target.observation.incarnation,
+                            };
+                            let fifo = if use_cached_custody {
+                                binding.output_cached_fifo_custody(target_id)
+                            } else {
+                                binding.output_fifo_custody(target_id)
+                            };
+                            fifo.and_then(|fifo| {
+                                fifo.append_completion(flight_interval_bytes(
+                                    scored.start,
+                                    scored.end,
+                                ) as u64)
+                            })
+                            .zip(completion)
+                            .map(|(fifo, eta)| fifo.max(eta))
+                            .or(completion)
                         }
                         _ => completion,
                     };

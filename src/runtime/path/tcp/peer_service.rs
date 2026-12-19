@@ -15,6 +15,34 @@ use std::time::{Duration, Instant};
 pub(in crate::runtime) struct TcpPeerServiceSnapshot {
     pub(in crate::runtime) rate_bps: f64,
     pub(in crate::runtime) outstanding_bytes: u64,
+    /// True while `rate_bps` has only been observed from demand-limited
+    /// exchanges (e.g. a small handshake or request header) rather than
+    /// backlogged bulk service.
+    pub(in crate::runtime) app_limited: bool,
+    /// True once backlogged non-app-limited bulk service has exited slow-start
+    /// growth — either via BBR's `full_bw` plateau (3 consecutive
+    /// non-app-limited rounds without >= 25% bandwidth growth) or via RFC 9406
+    /// HyStart++ round-minimum delay inflation (`round_min_rtt >= min_rtt +
+    /// max(min_rtt / 4, 10 ms)` after at least one completed non-app-limited
+    /// round) — so `rate_bps` reflects settled carrier capacity rather than an
+    /// exponentially ramping IW10 slow-start sample.
+    pub(in crate::runtime) sustained: bool,
+    /// Monotonic instant when `rate_bps` was last updated by a valid receipt.
+    /// Consumers enforce `TCP_PEER_SERVICE_RATE_FRESHNESS_HORIZON` (10 s) so a
+    /// recovered carrier can never remain blackholed by a stale low-rate sample.
+    pub(in crate::runtime) rate_observed_at: Instant,
+}
+
+impl TcpPeerServiceSnapshot {
+    pub(in crate::runtime) fn is_rate_fresh_at(self, now: Instant) -> bool {
+        now.saturating_duration_since(self.rate_observed_at)
+            < TCP_PEER_SERVICE_RATE_FRESHNESS_HORIZON
+    }
+
+    pub(in crate::runtime) fn rate_expires_at(self) -> Option<Instant> {
+        self.rate_observed_at
+            .checked_add(TCP_PEER_SERVICE_RATE_FRESHNESS_HORIZON)
+    }
 }
 
 #[cfg(test)]
@@ -43,6 +71,24 @@ const SERVICE_HISTORY_ROUNDS: usize = 10;
 // The BBR min-RTT memory horizon, not its native ProbeRTT algorithm. A higher
 // sample needs an owned drain; elapsed time alone cannot promote queued RTT.
 const MIN_RTT_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Wall-clock freshness horizon for `TcpPeerService` capacity and `sustained`
+/// state, aligned with BBR's 10 s path-characteristic refresh window so an
+/// ECF-suppressed or idle carrier automatically expires stale low-rate samples
+/// and re-probes after link recovery.
+pub(in crate::runtime) const TCP_PEER_SERVICE_RATE_FRESHNESS_HORIZON: Duration =
+    MIN_RTT_REFRESH_INTERVAL;
+
+// BBR startup full-bandwidth plateau detector (draft-ietf-ccwg-bbr §4.3.1.2)
+// paired with RFC 9406 HyStart++ round-minimum delay exit (§4.2): while
+// non-app-limited delivery rate grows by >= 25% per round without standing
+// queue inflation, TCP is still ramping through slow start; three consecutive
+// non-app-limited rounds without 25% growth, or a subsequent backlogged round
+// whose minimum RTT stays >= max(min_rtt / 4, 10 ms) above `min_rtt`, confirms
+// that the bottleneck pipe is saturated.
+const FULL_BW_GROWTH_FACTOR: f64 = 1.25;
+const FULL_BW_PLATEAU_ROUNDS: u64 = 3;
+const HYSTART_MIN_DELAY_INFLATION: Duration = Duration::from_millis(10);
 
 // Supply above one measured pipe (rate x min RTT). A burst after idleness
 // keeps BBR's cwnd gain of 2: the burst finishes on the carriers it started
@@ -86,12 +132,33 @@ pub(in crate::runtime) struct TcpPeerService {
     unloaded_start: Option<u64>,
     round_end: u64,
     rate_bps: f64,
+    rate_observed_at: Option<Instant>,
+    has_non_app_limited_rate: bool,
+    /// BBR-style startup full-bandwidth plateau tracker: records the peak
+    /// non-app-limited delivery rate and consecutive completed packet-timed
+    /// rounds without >= 25% growth. Persists across short idle gaps (< 10 s)
+    /// and clears on wall-clock expiry (`TCP_PEER_SERVICE_RATE_FRESHNESS_HORIZON`)
+    /// or when a post-recovery sample breaks out above `1.25 * full_bw_bps`.
+    full_bw_bps: f64,
+    full_bw_plateau_rounds: u64,
+    full_bw_next_round_delivered: u64,
+    full_bw_round_max_bps: f64,
+    full_bw_round_min_rtt: Option<Duration>,
+    full_bw_round_has_non_app_limited: bool,
+    full_bw_grew_this_round: bool,
     pace_bps: f64,
     confirmed_marker_at: Option<Instant>,
     rounds: VecDeque<ServiceRound>,
     round_count: u64,
     /// `round_count` when the current busy period began after idleness.
     busy_round_start: u64,
+    /// `round_count` anchor for `pipe_gain()` supply-window stepdown. Matches
+    /// `busy_round_start` in normal backlogged service, and re-anchors once on
+    /// the first non-app-limited delivery after Guard-1 `app_limited` probe
+    /// rounds so startup doubling still receives `SUSTAINED_BUSY_ROUNDS` of
+    /// `PEER_BURST_PIPE_GAIN` (2.0x) without delaying `custody().sustained` or
+    /// prolonging `2.0x` gain during steady-state or paced traffic.
+    supply_busy_round_start: u64,
     rate_rounds: VecDeque<(u64, f64)>,
     source_backlogged: bool,
     aggregation_start: Option<Instant>,
@@ -127,11 +194,21 @@ impl TcpPeerService {
             unloaded_start: None,
             round_end: 0,
             rate_bps: 0.0,
+            rate_observed_at: None,
+            has_non_app_limited_rate: false,
+            full_bw_bps: 0.0,
+            full_bw_plateau_rounds: 0,
+            full_bw_next_round_delivered: 0,
+            full_bw_round_max_bps: 0.0,
+            full_bw_round_min_rtt: None,
+            full_bw_round_has_non_app_limited: false,
+            full_bw_grew_this_round: false,
             pace_bps: 0.0,
             confirmed_marker_at: None,
             rounds: VecDeque::new(),
             round_count: 0,
             busy_round_start: 0,
+            supply_busy_round_start: 0,
             rate_rounds: VecDeque::new(),
             source_backlogged: false,
             aggregation_start: None,
@@ -164,6 +241,51 @@ impl TcpPeerService {
                 <= self.window
     }
 
+    fn rate_expired_at(&self, now: Instant) -> bool {
+        self.rate_observed_at.is_some_and(|at| {
+            now.saturating_duration_since(at) >= TCP_PEER_SERVICE_RATE_FRESHNESS_HORIZON
+        })
+    }
+
+    fn is_bottleneck_delay_inflated(&self, rtt: Duration) -> bool {
+        let Some(min_rtt) = self.min_rtt else {
+            return false;
+        };
+        let threshold = (min_rtt / 4).max(HYSTART_MIN_DELAY_INFLATION);
+        rtt >= min_rtt.saturating_add(threshold)
+    }
+
+    fn close_full_bw_round(&mut self) {
+        if !self.full_bw_round_has_non_app_limited {
+            self.full_bw_round_max_bps = 0.0;
+            self.full_bw_round_min_rtt = None;
+            self.full_bw_grew_this_round = false;
+            return;
+        }
+        let prev_full_bw = self.full_bw_bps;
+        let round_bw = self.full_bw_round_max_bps;
+        let delay_inflated = prev_full_bw > 0.0
+            && self
+                .full_bw_round_min_rtt
+                .is_some_and(|round_min_rtt| self.is_bottleneck_delay_inflated(round_min_rtt));
+        if prev_full_bw == 0.0 || round_bw >= prev_full_bw * FULL_BW_GROWTH_FACTOR {
+            self.full_bw_bps = prev_full_bw.max(round_bw);
+            self.full_bw_plateau_rounds = if delay_inflated {
+                self.full_bw_plateau_rounds.max(FULL_BW_PLATEAU_ROUNDS)
+            } else {
+                0
+            };
+        } else if delay_inflated {
+            self.full_bw_plateau_rounds = self.full_bw_plateau_rounds.max(FULL_BW_PLATEAU_ROUNDS);
+        } else if !self.full_bw_grew_this_round {
+            self.full_bw_plateau_rounds = self.full_bw_plateau_rounds.saturating_add(1);
+        }
+        self.full_bw_round_max_bps = 0.0;
+        self.full_bw_round_min_rtt = None;
+        self.full_bw_round_has_non_app_limited = false;
+        self.full_bw_grew_this_round = false;
+    }
+
     pub(in crate::runtime) fn record_written(&mut self, frame: &Frame, now: Instant) {
         if let Frame::StreamData { payload, .. } = frame {
             if self.sent == self.delivered {
@@ -177,6 +299,11 @@ impl TcpPeerService {
                 {
                     self.pace_bps = 0.0;
                     self.busy_round_start = self.round_count;
+                    self.supply_busy_round_start = self.round_count;
+                    self.full_bw_round_max_bps = 0.0;
+                    self.full_bw_round_min_rtt = None;
+                    self.full_bw_round_has_non_app_limited = false;
+                    self.full_bw_grew_this_round = false;
                 }
                 self.unloaded_start = Some(self.sent);
                 self.first_sent_at = Some(now);
@@ -223,8 +350,15 @@ impl TcpPeerService {
             delivered: self.delivered,
             delivered_at: self.delivered_at.unwrap_or(now),
             first_sent_at: self.first_sent_at.unwrap_or(now),
+            // A sub-quantum paced write on a non-full pipe (`outstanding < quantum`)
+            // cannot saturate a carrier bottleneck and must stay `app_limited` so
+            // low-rate paced streams (e.g., 1 KiB interactive/media flows) never
+            // trigger BBR `full_bw` plateaus or HyStart++ delay exit at sub-Mbps
+            // rates on clean high-bandwidth links.
             app_limited: self.rtt_refresh.is_some()
-                || (!self.source_backlogged && self.allows_handoff()),
+                || (self.allows_handoff()
+                    && !(self.source_backlogged
+                        && self.sent.saturating_sub(self.delivered) >= self.quantum)),
             unloaded: self
                 .unloaded_start
                 .take()
@@ -298,6 +432,7 @@ impl TcpPeerService {
                 ),
             );
         }
+        let rate_expired = self.rate_expired_at(marker.sent_at);
         let elapsed = now.saturating_duration_since(marker.delivered_at).max(
             marker
                 .sent_at
@@ -315,7 +450,63 @@ impl TcpPeerService {
         }
         // A low demand-limited observation is not a capacity decrease. Do not
         // expire the last capacity merely because many small exchanges finish.
-        // A later backlogged observation applies the finite flight horizon.
+        // A later backlogged observation (or higher post-expiry observation)
+        // clears stale wall-clock-expired history so a recovered carrier never
+        // remains stuck at a stale low rate or stale `sustained` plateau.
+        if rate_expired && (!marker.app_limited || sample >= self.rate_bps) {
+            self.rate_rounds.clear();
+            self.rate_bps = 0.0;
+            self.has_non_app_limited_rate = false;
+            self.supply_busy_round_start = self.round_count.saturating_sub(1);
+            self.full_bw_bps = 0.0;
+            self.full_bw_plateau_rounds = 0;
+            self.full_bw_next_round_delivered = marker.end;
+            self.full_bw_round_max_bps = 0.0;
+            self.full_bw_round_min_rtt = None;
+            self.full_bw_round_has_non_app_limited = false;
+            self.full_bw_grew_this_round = false;
+        }
+        // Packet-timed BBR full-bandwidth round tracking (draft-ietf-ccwg-bbr
+        // §4.3.1.2): a new delivery round starts only once `marker.delivered`
+        // reaches `full_bw_next_round_delivered` (preventing multiple 64 KiB
+        // frames in the same RTT from double-counting rounds or ratcheting
+        // `full_bw_bps` mid-flight).
+        if marker.delivered >= self.full_bw_next_round_delivered {
+            self.close_full_bw_round();
+            self.full_bw_next_round_delivered = marker.end;
+        }
+        if !marker.app_limited {
+            if !self.has_non_app_limited_rate {
+                self.supply_busy_round_start = self.round_count.saturating_sub(1);
+                self.has_non_app_limited_rate = true;
+            }
+            self.full_bw_round_has_non_app_limited = true;
+            self.full_bw_round_max_bps = self.full_bw_round_max_bps.max(sample);
+            self.full_bw_round_min_rtt = Some(
+                self.full_bw_round_min_rtt
+                    .map_or(rtt, |min_rtt| min_rtt.min(rtt)),
+            );
+        } else if self.full_bw_bps > 0.0
+            && sample >= self.full_bw_bps * FULL_BW_GROWTH_FACTOR
+            && !self.is_bottleneck_delay_inflated(rtt)
+        {
+            // An app-limited rate is a conservative lower bound on true
+            // capacity: if a recovered carrier already exceeds 1.25x its old
+            // plateau before wall-clock expiry, clear the stale plateau
+            // immediately so refreshing `rate_observed_at` cannot prolong
+            // ECF suppression at `sustained = true`.
+            self.supply_busy_round_start = self.round_count.saturating_sub(1);
+            self.full_bw_bps = sample;
+            self.full_bw_plateau_rounds = 0;
+            self.full_bw_grew_this_round = true;
+        }
+        if self.sent == marker.end && self.full_bw_round_has_non_app_limited {
+            // All bytes written for the current round have drained; evaluate
+            // the completed round once immediately without waiting for a later
+            // burst to start the next round.
+            self.close_full_bw_round();
+            self.full_bw_next_round_delivered = marker.end;
+        }
         if !marker.app_limited || sample >= self.rate_bps {
             while self.rate_rounds.front().is_some_and(|(round, _)| {
                 self.round_count.saturating_sub(*round) >= SERVICE_HISTORY_ROUNDS as u64
@@ -334,6 +525,7 @@ impl TcpPeerService {
                 .iter()
                 .map(|(_, rate)| *rate)
                 .fold(0.0, f64::max);
+            self.rate_observed_at = Some(now);
         }
         let rate = self.rate_bps;
         // Custody pace is how fast this FIFO drains now, not its capacity: a
@@ -372,11 +564,7 @@ impl TcpPeerService {
             .map(|round| round.extra_acked)
             .max()
             .unwrap_or(0);
-        let gain = if self.sustained() {
-            PEER_SUSTAINED_PIPE_GAIN
-        } else {
-            PEER_BURST_PIPE_GAIN
-        };
+        let gain = self.pipe_gain();
         let pipe = (rate * self.min_rtt.unwrap().as_secs_f64() / 8.0 * gain).ceil() as u64;
         self.window = pipe.saturating_add(extra).clamp(self.floor, self.ceiling);
         #[cfg(feature = "lab-diagnostics")]
@@ -478,9 +666,14 @@ impl TcpPeerService {
     }
 
     pub(in crate::runtime) fn snapshot(&self) -> Option<TcpPeerServiceSnapshot> {
+        let rate_observed_at = self.rate_observed_at?;
+        let sustained = self.full_bw_plateau_rounds >= FULL_BW_PLATEAU_ROUNDS;
         (self.rate_bps > 0.0).then_some(TcpPeerServiceSnapshot {
             rate_bps: self.rate_bps,
             outstanding_bytes: self.sent - self.delivered,
+            app_limited: !self.has_non_app_limited_rate,
+            sustained,
+            rate_observed_at,
         })
     }
 
@@ -501,6 +694,24 @@ impl TcpPeerService {
     /// restart; standing queue and duplicate repair now cost real service.
     fn sustained(&self) -> bool {
         self.round_count.saturating_sub(self.busy_round_start) >= SUSTAINED_BUSY_ROUNDS
+    }
+
+    /// Supply pipe gain for the peer-prefix window: grants `SUSTAINED_BUSY_ROUNDS`
+    /// (4) rounds of `PEER_BURST_PIPE_GAIN` (2.0x) from `supply_busy_round_start`
+    /// (re-anchored once on the first non-app-limited delivery after Guard-1
+    /// `app_limited` probe rounds), then steps down promptly to
+    /// `PEER_SUSTAINED_PIPE_GAIN` (1.25x) in exact lockstep with `round_count`
+    /// so steady-state and paced flows never accumulate bloated standing queues.
+    fn pipe_gain(&self) -> f64 {
+        if self
+            .round_count
+            .saturating_sub(self.supply_busy_round_start)
+            >= SUSTAINED_BUSY_ROUNDS
+        {
+            PEER_SUSTAINED_PIPE_GAIN
+        } else {
+            PEER_BURST_PIPE_GAIN
+        }
     }
 
     /// The carrier's native sampler saw its socket retransmit.

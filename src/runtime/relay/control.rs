@@ -261,6 +261,11 @@ pub(in crate::runtime) fn publish_prepared_request_work(
             changed = true;
         }
     }
+    if membership_changed || registrations_changed || policy_changed {
+        for registration in &prepared.registrations {
+            registration.clear_ecf_suppression();
+        }
+    }
     if changed {
         let data_bytes = product.sender_queue.data_bytes();
         let targeted = if prepared.claims_active
@@ -282,14 +287,20 @@ pub(in crate::runtime) fn publish_prepared_request_work(
                 winner_pos
                     .and_then(|pos| {
                         let reg = &regs[pos];
-                        (reg.is_writer_ready() && reg.is_tcp_writer_unloaded()).then_some(reg)
+                        (reg.is_writer_ready()
+                            && reg.is_tcp_writer_unloaded()
+                            && !reg.is_ecf_suppressed())
+                        .then_some(reg)
                     })
                     .or_else(|| {
                         let start = winner_pos.map_or(0, |pos| pos + 1);
                         let len = regs.len();
                         (0..len).find_map(|offset| {
                             let reg = &regs[(start + offset) % len];
-                            (reg.is_writer_ready() && reg.is_tcp_writer_unloaded()).then_some(reg)
+                            (reg.is_writer_ready()
+                                && reg.is_tcp_writer_unloaded()
+                                && !reg.is_ecf_suppressed())
+                            .then_some(reg)
                         })
                     })
             })
@@ -327,9 +338,17 @@ pub(in crate::runtime) fn publish_prepared_request_work(
                 .or_else(|| {
                     prepared.last_original_winner.and_then(|winner| {
                         prepared.registrations.iter().find(|reg| {
-                            reg.request_instance() == Some(winner) && reg.is_writer_ready()
+                            reg.request_instance() == Some(winner)
+                                && reg.is_writer_ready()
+                                && !reg.is_ecf_suppressed()
                         })
                     })
+                })
+                .or_else(|| {
+                    prepared
+                        .registrations
+                        .iter()
+                        .find(|reg| reg.is_writer_ready() && !reg.is_ecf_suppressed())
                 })
                 .or_else(|| {
                     prepared
@@ -349,11 +368,23 @@ pub(in crate::runtime) fn publish_prepared_request_work(
             prepared.work_changed.notify_waiters();
             // Recovery also needs a notice on a newly attached writer after the
             // source becomes quiet; the existing registration coalesces notices.
+            let steady_bulk_backlog = prepared.claims_active
+                && request_lane == TrafficClass::Throughput
+                && !policy_changed
+                && !membership_changed
+                && !registrations_changed
+                && data_bytes > 0
+                && product.last_send_ack.gaps().is_empty()
+                && product.send_stream.next_offset() < product.send_stream.peer_max_offset();
             if prepared.claims_active
                 && (data_bytes > 0 || product.send_stream.reinjection_bytes() > 0)
             {
                 for registration in &prepared.registrations {
-                    registration.notify();
+                    if !steady_bulk_backlog
+                        || registration.should_notify_for_steady_backlog(data_bytes as u64)
+                    {
+                        registration.notify();
+                    }
                 }
             }
         }
@@ -1612,6 +1643,12 @@ where
                     request_lane,
                     stream_id,
                 ) {
+                    for registration in &product.prepared.registrations {
+                        if registration.is_ecf_suppressed() {
+                            registration.clear_ecf_suppression();
+                            registration.notify();
+                        }
+                    }
                     request_recovery_dirty = true;
                     prepared_work_changed = true;
                     cached_source_admission = None;
@@ -4068,6 +4105,12 @@ where
                                     offset,
                                     payload_bytes,
                                 ) {
+                                    for registration in &product_guard.prepared.registrations {
+                                        if registration.is_ecf_suppressed() {
+                                            registration.clear_ecf_suppression();
+                                            registration.notify();
+                                        }
+                                    }
                                     state.progress.sender_retry_at = None;
                                     request_recovery_dirty = true;
                                     prepared_work_changed = true;
@@ -4309,6 +4352,14 @@ where
                                                     ranges,
                                                 )?;
                                                 send_buffer_reservation.release(ack_outcome.released_bytes);
+                                                if ack_outcome.staleness_changed {
+                                                    for registration in &product.prepared.registrations {
+                                                        if registration.is_ecf_suppressed() {
+                                                            registration.clear_ecf_suppression();
+                                                            registration.notify();
+                                                        }
+                                                    }
+                                                }
                                                 request_recovery_dirty |= ack_outcome.has_new_facts;
                                                 ack_facts_changed |= ack_outcome.has_new_facts;
                                             }

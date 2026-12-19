@@ -152,6 +152,13 @@ pub(in crate::runtime) struct NativeFifoCustody {
     sample_bytes: u64,
     sample_busy: Duration,
     pace_bps: f64,
+    /// Last native observation cached so lock-hierarchy-sensitive callers
+    /// inside `ControllerActivationFence` can read custody without touching
+    /// Quinn's `conn.state` mutex.
+    observed: bool,
+    last_acked_at: Option<Instant>,
+    last_min_rtt: Option<Duration>,
+    last_lost_at: Option<Instant>,
 }
 
 impl NativeFifoCustody {
@@ -234,14 +241,35 @@ impl NativeFifoCustody {
         if self.fifo_position() == self.delivered {
             self.busy_since = None;
         }
+        self.observed = true;
+        self.last_acked_at = delivery.acked_at;
+        self.last_min_rtt = min_rtt;
+        self.last_lost_at = delivery.lost_at;
+        self.snapshot()
+    }
+
+    /// Returns the most recently observed custody without querying Quinn
+    /// `conn.state` (safe to call under `ControllerActivationFence` / Product locks).
+    pub(in crate::runtime) fn cached_custody(&self) -> Option<CarrierCustody> {
+        self.observed.then(|| self.snapshot())
+    }
+
+    /// Invalidates cached custody when the underlying native send stream or
+    /// connection becomes unobservable / terminated so dead streams never
+    /// masquerade as progressing custody in in-fence scheduling or recovery.
+    pub(in crate::runtime) fn clear_observed(&mut self) {
+        self.observed = false;
+    }
+
+    fn snapshot(&self) -> CarrierCustody {
         CarrierCustody {
             sent_bytes: self.fifo_position(),
             delivered_bytes: self.delivered,
-            progress_at: delivery.acked_at.max(self.busy_since),
+            progress_at: self.last_acked_at.max(self.busy_since),
             confirmed_marker_at: None,
             pace_bps: self.pace_bps,
-            min_rtt,
-            native_repair_at: delivery.lost_at,
+            min_rtt: self.last_min_rtt,
+            native_repair_at: self.last_lost_at,
             sustained: true,
         }
     }

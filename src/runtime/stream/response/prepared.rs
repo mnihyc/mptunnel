@@ -1,7 +1,7 @@
 //! Detached native observations for an imminent response Original claim.
 
 use super::snapshot::{
-    server_bulk_output_snapshot_at, server_native_bulk_output_snapshot_at,
+    server_bulk_output_snapshot_with_peer_service_at, server_native_bulk_output_snapshot_at,
     server_sender_path_target_at,
 };
 use super::{ResponseAcquisitionOutputId, ResponseStreamBinding, ResponseStreamOutputs};
@@ -256,6 +256,7 @@ impl ResponseStreamBinding {
             .lock()
             .expect("server response ingress lock");
         let now = Instant::now();
+        let multipath = outputs.entries.len() > 1;
         let mut targets = Vec::with_capacity(outputs.entries.len());
         for (entry, shape) in outputs
             .entries
@@ -267,6 +268,9 @@ impl ResponseStreamBinding {
             }
             let native = entry.key.underlay == UnderlayProtocol::Udp
                 && entry.commands.native_rate_authority().is_some();
+            let peer_service = (entry.key.underlay == UnderlayProtocol::Tcp)
+                .then(|| entry.commands.tcp_peer_service(entry.path_instance_id))
+                .flatten();
             let snapshot = if native {
                 server_native_bulk_output_snapshot_at(
                     entry,
@@ -276,18 +280,35 @@ impl ResponseStreamBinding {
                     shape,
                 )
             } else {
-                server_bulk_output_snapshot_at(
+                server_bulk_output_snapshot_with_peer_service_at(
                     entry,
                     outputs.data_level_queue_bytes,
                     lane,
                     self.mux_limits,
+                    peer_service,
                     now,
                 )
             };
-            let mut target =
-                server_sender_path_target_at(entry, snapshot, lane, self.mux_limits, ingress, now);
+            let mut target = server_sender_path_target_at(
+                entry,
+                snapshot,
+                peer_service,
+                multipath,
+                lane,
+                self.mux_limits,
+                ingress,
+                now,
+            );
             if native {
                 target.native_authority_stamp = shape.map(|shape| shape.stamp());
+                target.observation.has_bulk_rate_evidence = shape.is_some_and(|shape| {
+                    let scope = shape.stamp().scope();
+                    scope.carrier_instance_id() == entry.path_instance_id
+                        && scope.direction() == crate::protocol::PathMetricDirection::ServerToClient
+                        && shape.basis()
+                            == crate::model::carrier_rate_authority::CarrierRateAuthorityBasis::NativeOperational
+                        && shape.finite_rate_bps().is_some()
+                });
             }
             targets.push(target);
         }

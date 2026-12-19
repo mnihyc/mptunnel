@@ -89,7 +89,7 @@ pub(super) fn choose_observed_ordinary_data_path(
     let has_qualified_regular_peer =
         request_has_qualified_regular_peer(observation, lane, request_state);
     let exceeds_unqualified_frontier_cap =
-        |path: &RequestRelayPathObservation, snapshot: PathSnapshot| {
+        |path: &RequestRelayPathObservation, snapshot: PathSnapshot, candidate_payload: usize| {
             request_exceeds_unqualified_frontier_cap(
                 unqualified_frontier_flight_cap_bytes(
                     lane,
@@ -100,7 +100,7 @@ pub(super) fn choose_observed_ordinary_data_path(
                     observation.mux_limits,
                 ),
                 snapshot.data_level_bytes_in_flight,
-                payload_bytes,
+                candidate_payload,
             )
         };
     let choose = |allow_backup: bool, prefer_avoiding: bool| {
@@ -111,6 +111,7 @@ pub(super) fn choose_observed_ordinary_data_path(
             .filter(|(_, path)| !prefer_avoiding || !avoid_instances.contains(&path.instance))
             .filter(|(_, path)| allowed(path))
             .filter_map(|(position, path)| {
+                let candidate_payload = path.sized_payload_bytes.unwrap_or(payload_bytes);
                 let mut snapshot = request_original_data_authority_snapshot(
                     observation,
                     path.instance,
@@ -120,7 +121,7 @@ pub(super) fn choose_observed_ordinary_data_path(
                     path.output.load_owned,
                 )?;
                 if !original_data_assignment_has_product_headroom(snapshot)
-                    || exceeds_unqualified_frontier_cap(path, snapshot)
+                    || exceeds_unqualified_frontier_cap(path, snapshot, candidate_payload)
                 {
                     return None;
                 }
@@ -137,7 +138,7 @@ pub(super) fn choose_observed_ordinary_data_path(
                             snapshot.active_latency_sensitive_flows.saturating_add(1);
                     }
                 }
-                let score = scheduler::score_path(snapshot, lane, payload_bytes)?;
+                let score = scheduler::score_path(snapshot, lane, candidate_payload)?;
                 Some((
                     path.instance,
                     score.eta_ms,
@@ -175,8 +176,9 @@ pub(super) fn choose_observed_ordinary_data_path(
                 ) else {
                     return false;
                 };
+                let candidate_payload = path.sized_payload_bytes.unwrap_or(payload_bytes);
                 original_data_assignment_has_product_headroom(snapshot)
-                    && !exceeds_unqualified_frontier_cap(path, snapshot)
+                    && !exceeds_unqualified_frontier_cap(path, snapshot, candidate_payload)
                     && (allow_backup || !scheduler::path_is_backup(snapshot))
             })
     };
@@ -323,7 +325,7 @@ impl<'a> RequestSchedulingState<'a> {
 /// The cap applies to throughput-class placement only, and without exact
 /// request state no output's qualification is known. Both cases report no
 /// peer, which leaves every candidate uncapped.
-fn request_has_qualified_regular_peer(
+pub(super) fn request_has_qualified_regular_peer(
     observation: &RequestRelaySchedulingObservation,
     lane: TrafficClass,
     request_state: Option<RequestSchedulingState<'_>>,
@@ -795,7 +797,7 @@ fn choose_request_ack_clock_measurement_with_rates_impl(
                 let proof_fresh = path.fresh_proof.is_some();
                 let candidate_bulk_evidence = path.has_bulk_model_evidence;
                 let candidate_native_carrier_rate_evidence =
-                    path.has_fresh_native_carrier_rate_evidence;
+                    path.native_rate_proof_expires_at.is_some();
                 let snapshot = relay_path_snapshot_for_bulk_choice(
                     observation,
                     path.instance(),
@@ -878,7 +880,7 @@ fn choose_request_ack_clock_measurement_with_rates_impl(
         // subflow capacity. MPP Data ACK calibration remains only the fallback
         // when the native TCP measurement is unavailable.
         .filter(|(_, path)| {
-            !path.has_fresh_native_carrier_rate_evidence
+            path.native_rate_proof_expires_at.is_none()
                 || matches!(
                     request_state.operation,
                     Some(RequestAckClockOperation::Owner { candidate, .. })
@@ -1696,10 +1698,11 @@ fn choose_bulk_relay_path_for_extent_with_mode(
             }
             continue;
         };
+        let candidate_payload_bytes = path.sized_payload_bytes.unwrap_or(payload_bytes);
         let scoring_payload_bytes = if lane.is_bulk() {
-            bulk_scheduling_horizon_bytes(payload_bytes, mux_limits)
+            bulk_scheduling_horizon_bytes(candidate_payload_bytes, mux_limits)
         } else {
-            payload_bytes
+            candidate_payload_bytes
         };
         let Some(score) = scheduler::score_path(snapshot, lane, scoring_payload_bytes) else {
             #[cfg(feature = "lab-diagnostics")]
@@ -1826,7 +1829,7 @@ fn choose_bulk_relay_path_for_extent_with_mode(
             }
             let admission_check = BulkProductResourceCheck {
                 candidate_snapshot: snapshot,
-                payload_bytes,
+                payload_bytes: candidate_payload_bytes,
                 mux_limits,
                 position,
                 stream_ordering_debt_bytes: admission_ordering_debt,
@@ -1837,7 +1840,7 @@ fn choose_bulk_relay_path_for_extent_with_mode(
                 request_state
                     .and_then(|request| request.original_data_in_flight_bytes(path.instance()))
                     .unwrap_or(snapshot.data_level_bytes_in_flight),
-                payload_bytes,
+                candidate_payload_bytes,
             ) {
                 Some("unqualified_frontier_cap")
             } else {
@@ -1993,13 +1996,13 @@ fn choose_bulk_relay_path_for_extent_with_mode(
         let owner_hysteresis_keeps_lead = shadow_is_best
             && old_lead_candidate
                 .as_ref()
-                .is_some_and(|(_, old_eta_ms, old_snapshot)| {
+                .is_some_and(|(old_pos, old_eta_ms, old_snapshot)| {
                     relay_path_within_adaptive_lead_hysteresis(
                         *old_eta_ms,
                         *old_snapshot,
                         shadow.eta_ms,
                         shadow.snapshot,
-                        payload_bytes,
+                        paths[*old_pos].sized_payload_bytes.unwrap_or(payload_bytes),
                     )
                 });
         let outcome = if !shadow_is_best {
@@ -2021,7 +2024,7 @@ fn choose_bulk_relay_path_for_extent_with_mode(
     }
     if let Some((best_position, best_eta_ms, _, best_snapshot)) = best {
         let (position, _, _) = old_lead_candidate
-            .filter(|(_, old_eta_ms, old_snapshot)| {
+            .filter(|(old_pos, old_eta_ms, old_snapshot)| {
                 quic_unused_credit_order(best_eta_ms, best_snapshot, *old_eta_ms, *old_snapshot)
                     != Ordering::Less
                     && relay_path_within_adaptive_lead_hysteresis(
@@ -2029,7 +2032,7 @@ fn choose_bulk_relay_path_for_extent_with_mode(
                         *old_snapshot,
                         best_eta_ms,
                         best_snapshot,
-                        payload_bytes,
+                        paths[*old_pos].sized_payload_bytes.unwrap_or(payload_bytes),
                     )
             })
             .unwrap_or((best_position, best_eta_ms, best_snapshot));
@@ -2255,7 +2258,7 @@ pub(super) fn request_original_data_authority_snapshot(
         let durable_shared_capacity_rate_bps = (path.has_bulk_model_evidence
             && snapshot.rate_scope == PathRateScope::PathCapacity)
             .then_some(snapshot.delivery_rate_bps);
-        let has_fresh_native_capacity = path.has_fresh_native_carrier_rate_evidence
+        let has_fresh_native_capacity = path.native_rate_proof_expires_at.is_some()
             && snapshot.rate_scope == PathRateScope::PathCapacity;
         if !has_fresh_native_capacity
             && qualified_local_product_rate.is_none()
@@ -2340,8 +2343,10 @@ pub(super) fn request_original_data_authority_snapshot(
                 .outstanding_bytes
                 .saturating_add(path.output.carrier_pending_bytes.unwrap_or(0)),
         );
-        snapshot.delivery_rate_bps = service.rate_bps;
-        snapshot.rate_scope = PathRateScope::PathCapacity;
+        if service.is_rate_fresh_at(observation.observed_at) {
+            snapshot.delivery_rate_bps = service.rate_bps;
+            snapshot.rate_scope = PathRateScope::PathCapacity;
+        }
     }
     // Product authority is the configured exact-output resource envelope.
     // Native C/R evidence remains available for ranking and acquisition, but
@@ -2355,23 +2360,40 @@ pub(super) fn request_original_data_authority_snapshot(
     Some(snapshot)
 }
 
-fn request_snapshot_has_fresh_completion_rate(
+pub(super) fn request_snapshot_has_fresh_completion_rate(
     path: &RequestRelayPathObservation,
     snapshot: PathSnapshot,
     request_state: Option<RequestSchedulingState<'_>>,
     authority_at: Instant,
 ) -> bool {
+    request_completion_rate_validity(path, snapshot, request_state, authority_at).is_some()
+}
+
+pub(super) fn request_completion_rate_validity(
+    path: &RequestRelayPathObservation,
+    snapshot: PathSnapshot,
+    request_state: Option<RequestSchedulingState<'_>>,
+    authority_at: Instant,
+) -> Option<crate::model::admission::CompletionRateValidity> {
+    use crate::model::admission::CompletionRateValidity;
     match snapshot.rate_scope {
         PathRateScope::PathCapacity => {
-            path.has_fresh_native_carrier_rate_evidence
-                && snapshot.carrier_delivery_rate_bps.is_some()
+            snapshot.carrier_delivery_rate_bps?;
+            // Startup shapes supply no measured carrier rate. A matching
+            // operational shape follows its activation, even without a probe.
+            if snapshot.underlay == UnderlayProtocol::Udp && path.native_authority_stamp.is_some() {
+                Some(CompletionRateValidity::Activation)
+            } else {
+                path.native_rate_proof_expires_at
+                    .filter(|&end| authority_at < end)
+                    .map(CompletionRateValidity::Until)
+            }
         }
         PathRateScope::PerFlowGoodput => {
-            snapshot.product_progress_rate_bps.is_some()
-                && request_state
-                    .and_then(|request| request.product_rate_epoch(path.instance(), authority_at))
-                    .and_then(|epoch| epoch.qualified_completion_rate_at(authority_at))
-                    .is_some()
+            snapshot.product_progress_rate_bps?;
+            let epoch = request_state?.product_rate_epoch(path.instance(), authority_at)?;
+            epoch.qualified_completion_rate_at(authority_at)?;
+            Some(CompletionRateValidity::Until(epoch.expires_at))
         }
     }
 }

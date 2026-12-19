@@ -95,6 +95,7 @@ impl NativeControllerIdentity {
 }
 
 /// Classification of one coherent native-controller operational observation.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum NativeControllerObservationKind {
     /// No valid operational rate is present in this read. This is never an
@@ -107,6 +108,7 @@ pub(crate) enum NativeControllerObservationKind {
 ///
 /// All fields come from one scoped borrow of the exact active controller.
 /// Diagnostic ACK cursors are not consumed by this snapshot.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) struct NativeControllerAuthoritySnapshot {
     activation: quinn::congestion::ControllerActivation,
@@ -115,6 +117,7 @@ pub(crate) struct NativeControllerAuthoritySnapshot {
     operational_rate_bps: Option<NonZeroU64>,
 }
 
+#[cfg(test)]
 impl NativeControllerAuthoritySnapshot {
     pub(crate) fn activation(self) -> quinn::congestion::ControllerActivation {
         self.activation
@@ -154,6 +157,7 @@ pub(crate) struct NativeControllerShapeSnapshot {
     operational_rate_bps: Option<NonZeroU64>,
     pacing_rate_bps: Option<NonZeroU64>,
     app_limited: bool,
+    in_startup: bool,
 }
 
 impl NativeControllerShapeSnapshot {
@@ -195,6 +199,10 @@ impl NativeControllerShapeSnapshot {
 
     pub(crate) fn app_limited(self) -> bool {
         self.app_limited
+    }
+
+    pub(crate) fn in_startup(self) -> bool {
+        self.in_startup
     }
 }
 
@@ -683,6 +691,7 @@ impl InstrumentedController {
         self.path_telemetry.clone()
     }
 
+    #[cfg(test)]
     pub(super) fn native_authority_snapshot(&self) -> Option<NativeControllerAuthoritySnapshot> {
         let activation = self.native_activation?;
         let controller = self.native_controller_identity();
@@ -750,6 +759,7 @@ impl InstrumentedController {
             )
             .and_then(NonZeroU64::new),
             app_limited,
+            in_startup: self.inner.in_startup(),
         })
     }
 
@@ -1210,6 +1220,10 @@ impl quinn::congestion::Controller for InstrumentedController {
 
     fn latest_bandwidth_sample(&self) -> Option<quinn::congestion::BandwidthSample> {
         self.inner.latest_bandwidth_sample()
+    }
+
+    fn in_startup(&self) -> bool {
+        self.inner.in_startup()
     }
 
     fn pacing_rate(&self) -> Option<u64> {

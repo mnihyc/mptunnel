@@ -17,10 +17,7 @@ use crate::model::carrier_rate_authority::{
 };
 use crate::model::service_rate::{DirectionalServiceRate, ServiceRateModelError};
 use crate::transport::RateHint;
-use crate::transport::quic::{
-    NativeControllerAuthoritySnapshot, NativeControllerObservationKind,
-    NativeControllerShapeSnapshot,
-};
+use crate::transport::quic::NativeControllerShapeSnapshot;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -40,6 +37,7 @@ pub(in crate::runtime) enum NativeCarrierRateAuthorityRuntimeError {
     TransportTerminal(quinn::congestion::ControllerActivationTerminal),
     TransportSourceChanged,
     SchedulingShapeUnavailable,
+    #[cfg(test)]
     MalformedTransportSource,
     Input(NativeCarrierRateInputError),
     Startup(ServiceRateModelError),
@@ -129,6 +127,7 @@ pub(in crate::runtime) struct NativeCarrierSchedulingShapeSnapshot {
     current_mtu: u16,
     pacing_rate_bps: Option<u64>,
     app_limited: bool,
+    in_startup: bool,
 }
 
 impl NativeCarrierRateDecisionSnapshot {
@@ -203,6 +202,10 @@ impl NativeCarrierSchedulingShapeSnapshot {
     pub(in crate::runtime) fn app_limited(self) -> bool {
         self.app_limited
     }
+
+    pub(in crate::runtime) fn in_startup(self) -> bool {
+        self.in_startup
+    }
 }
 
 impl NativeCarrierRatePublication {
@@ -221,9 +224,9 @@ impl NativeCarrierRatePublication {
 
 /// One connection-local native scheduling-rate authority.
 ///
-/// Lock order is always Quinn activation fence, then coordinator mutex. A
-/// transport source read happens before taking the fence and is never repeated
-/// while the fence is held.
+/// Lock order is always Quinn activation fence, then coordinator mutex, then
+/// the leaf `scheduling_shape` mutex. A transport source read happens before
+/// taking the fence and is never repeated while the fence is held.
 #[derive(Debug)]
 pub(in crate::runtime) struct NativeCarrierRateAuthorityHandle {
     coordinator: Mutex<NativeCarrierRateAuthority>,
@@ -258,6 +261,7 @@ struct CoherentNativeCarrierShape {
     current_mtu: u16,
     pacing_rate_bps: Option<u64>,
     app_limited: bool,
+    in_startup: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,6 +275,7 @@ struct ValidatedNativeCarrierShape {
     current_mtu: u16,
     pacing_rate_bps: Option<u64>,
     app_limited: bool,
+    in_startup: bool,
 }
 
 #[derive(Debug)]
@@ -343,6 +348,7 @@ impl ValidatedNativeCarrierShape {
             current_mtu: shape.current_mtu,
             pacing_rate_bps: shape.pacing_rate_bps,
             app_limited: shape.app_limited,
+            in_startup: shape.in_startup,
         }
     }
 
@@ -361,6 +367,7 @@ impl ValidatedNativeCarrierShape {
             current_mtu: self.current_mtu,
             pacing_rate_bps: self.pacing_rate_bps,
             app_limited: self.app_limited,
+            in_startup: self.in_startup,
         }
     }
 }
@@ -383,6 +390,7 @@ enum NativeCarrierTransportFenceState {
     Terminal(quinn::congestion::ControllerActivationTerminal),
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 struct BoundCoherentNativeCarrierSource {
     owner: Arc<()>,
@@ -407,21 +415,6 @@ impl NativeCarrierRateTransportSource {
         }
     }
 
-    fn capture(
-        &self,
-    ) -> Result<BoundCoherentNativeCarrierSource, NativeCarrierRateAuthorityRuntimeError> {
-        let connection = self
-            .connection
-            .as_ref()
-            .ok_or(NativeCarrierRateAuthorityRuntimeError::TransportSourceUnavailable)?;
-        Ok(BoundCoherentNativeCarrierSource {
-            owner: self.owner.clone(),
-            source: CoherentNativeCarrierSource::from_transport(
-                connection.native_controller_authority_snapshot(),
-            )?,
-        })
-    }
-
     fn capture_shape(
         &self,
     ) -> Result<BoundCoherentNativeCarrierShape, NativeCarrierRateAuthorityRuntimeError> {
@@ -437,6 +430,7 @@ impl NativeCarrierRateTransportSource {
         })
     }
 
+    #[cfg(test)]
     fn require_owner(
         &self,
         source: &BoundCoherentNativeCarrierSource,
@@ -539,23 +533,6 @@ impl NativeCarrierRateTransportSource {
 }
 
 impl CoherentNativeCarrierSource {
-    fn from_transport(
-        source: NativeControllerAuthoritySnapshot,
-    ) -> Result<Self, NativeCarrierRateAuthorityRuntimeError> {
-        let operational_rate_bps = match (source.kind(), source.operational_rate_bps()) {
-            (NativeControllerObservationKind::Absent, None) => None,
-            (NativeControllerObservationKind::Valid, Some(rate)) => Some(u128::from(rate.get())),
-            _ => return Err(NativeCarrierRateAuthorityRuntimeError::MalformedTransportSource),
-        };
-        Ok(Self {
-            activation: source.activation().opaque_serial(),
-            controller: source.controller().opaque_serial(),
-            // The transport snapshot is already in bits/s. Do not multiply it
-            // again at this adapter boundary.
-            operational_rate_bps,
-        })
-    }
-
     fn checked_source(
         self,
         scope: CarrierRateAuthorityScope,
@@ -617,6 +594,7 @@ impl CoherentNativeCarrierShape {
             current_mtu: shape.current_mtu(),
             pacing_rate_bps: shape.pacing_rate_bps().map(std::num::NonZeroU64::get),
             app_limited: shape.app_limited(),
+            in_startup: shape.in_startup(),
         })
     }
 
@@ -652,6 +630,7 @@ impl CoherentNativeCarrierShape {
             current_mtu,
             pacing_rate_bps,
             app_limited,
+            in_startup: false,
         })
     }
 }
@@ -919,8 +898,13 @@ impl NativeCarrierRateAuthorityHandle {
         *self.accepted_change.borrow()
     }
 
-    /// Capture expected G, read one coherent transport source without either
+    /// Capture expected G, read one coherent transport shape+source without either
     /// runtime lock held, then compare/apply under fence -> coordinator order.
+    /// When the central revision `G` advances (`Applied`), atomically update
+    /// `self.scheduling_shape` with that exact coherent shape inside the same
+    /// critical section so concurrent `scheduling_shape_snapshot` readers never
+    /// observe a `G1 -> G2` `TransportSourceChanged` blackout window between
+    /// `refresh()` and the background metrics cadence task.
     pub(in crate::runtime) fn refresh(
         &self,
     ) -> Result<NativeCarrierRatePublication, NativeCarrierRateAuthorityRuntimeError> {
@@ -934,25 +918,25 @@ impl NativeCarrierRateAuthorityHandle {
                 coordinator.capture_publication_ticket()?,
             )
         };
-        let source = self.transport.capture()?;
-        self.refresh_checked(scope, ticket, source)
+        let bound_shape = self.transport.capture_shape()?;
+        self.refresh_checked_shape(scope, ticket, bound_shape)
     }
 
-    fn refresh_checked(
+    fn refresh_checked_shape(
         &self,
         scope: CarrierRateAuthorityScope,
         ticket: NativeCarrierRatePublicationTicket,
-        source: BoundCoherentNativeCarrierSource,
+        bound_shape: BoundCoherentNativeCarrierShape,
     ) -> Result<NativeCarrierRatePublication, NativeCarrierRateAuthorityRuntimeError> {
-        self.transport.require_owner(&source)?;
-        let source = source.source;
-        let checked_source = source.checked_source(scope)?;
+        self.transport.require_shape_owner(&bound_shape)?;
+        let shape = bound_shape.shape;
+        let checked_source = shape.source.checked_source(scope)?;
         let publication = self.transport.with_current(|state| match state {
             NativeCarrierTransportFenceState::Live(current) => {
-                if current != source.activation {
+                if current != shape.source.activation {
                     return Err(NativeCarrierRateAuthorityRuntimeError::TransportSourceChanged);
                 }
-                self.compare_apply_locked(scope, ticket, checked_source, current)
+                self.compare_apply_locked(scope, ticket, checked_source, current, Some(shape))
             }
             NativeCarrierTransportFenceState::Uninitialized => {
                 Err(NativeCarrierRateAuthorityRuntimeError::TransportUninitialized)
@@ -977,6 +961,7 @@ impl NativeCarrierRateAuthorityHandle {
         ticket: NativeCarrierRatePublicationTicket,
         source: NativeCarrierRateSourceSnapshot,
         current_activation: u64,
+        coherent_shape: Option<CoherentNativeCarrierShape>,
     ) -> Result<NativeCarrierRatePublication, NativeCarrierRateAuthorityRuntimeError> {
         let current = NativeCarrierTransportCurrent::checked_from_raw(scope, current_activation)?;
         let mut coordinator = self
@@ -984,6 +969,14 @@ impl NativeCarrierRateAuthorityHandle {
             .lock()
             .map_err(|_| NativeCarrierRateAuthorityRuntimeError::CoordinatorPoisoned)?;
         let transition = coordinator.compare_apply(ticket, source, current)?;
+        if transition == CarrierRateAuthorityTransition::Applied
+            && let Some(shape) = coherent_shape
+        {
+            self.scheduling_shape
+                .lock()
+                .map_err(|_| NativeCarrierRateAuthorityRuntimeError::CoordinatorPoisoned)?
+                .replace(coordinator.stamp(), shape);
+        }
         let snapshot = coordinator.snapshot();
         Ok(NativeCarrierRatePublication {
             transition,
@@ -1149,6 +1142,7 @@ impl NativeCarrierRateAuthorityHandle {
                 current_mtu: 1200,
                 pacing_rate_bps: None,
                 app_limited: true,
+                in_startup: false,
             },
         );
         let (accepted_change, _) = watch::channel(coordinator.stamp());
@@ -1313,9 +1307,32 @@ impl NativeCarrierRateAuthorityHandle {
             ticket,
             source.checked_source(scope)?,
             current_activation,
+            None,
         )?;
         self.publish_accepted_change(publication);
         Ok(publication)
+    }
+
+    #[cfg(test)]
+    fn refresh_shape_at_activation_for_test(
+        &self,
+        shape: CoherentNativeCarrierShape,
+        current_activation: u64,
+    ) -> Result<NativeCarrierRatePublication, NativeCarrierRateAuthorityRuntimeError> {
+        self.transport
+            .set_current_activation_for_test(current_activation)?;
+        let (scope, ticket) = {
+            let coordinator = self
+                .coordinator
+                .lock()
+                .map_err(|_| NativeCarrierRateAuthorityRuntimeError::CoordinatorPoisoned)?;
+            (
+                coordinator.stamp().scope(),
+                coordinator.capture_publication_ticket()?,
+            )
+        };
+        let bound_shape = self.transport.bind_shape_for_test(shape);
+        self.refresh_checked_shape(scope, ticket, bound_shape)
     }
 
     #[cfg(test)]

@@ -80,6 +80,24 @@ impl SendStreamObserver {
         })
     }
 
+    /// Return both native packetization progress and peer acknowledgement
+    /// custody under one connection lock, allowing pre-fence capture without
+    /// acquiring `conn.state` again inside `ControllerActivationFence`.
+    pub fn snapshot_and_custody(
+        &self,
+    ) -> Result<(SendStreamProgress, SendStreamCustody), SendStreamObservationError> {
+        let mut state = self.conn.state.lock("send_stream_snapshot_and_custody");
+        let progress = progress(&mut state, self.stream)?;
+        let delivery = delivery(&mut state, self.stream)?;
+        Ok((
+            progress,
+            SendStreamCustody {
+                delivery,
+                min_rtt: state.inner.min_rtt(),
+            },
+        ))
+    }
+
     /// Per-stream lock-free monotonic revision bumped on native packet-loss
     /// detection (`lost_at`), stream finish/stop/reset, or connection
     /// termination. Losses on other streams of the same connection never bump

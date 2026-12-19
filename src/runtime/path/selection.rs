@@ -71,11 +71,19 @@ pub(in crate::runtime) struct RequestRelayPathObservation {
     /// and service evidence belong to the live observation above.
     pub(in crate::runtime) initial_rate: Option<RateHint>,
     pub(in crate::runtime) has_bulk_model_evidence: bool,
-    pub(in crate::runtime) has_fresh_native_carrier_rate_evidence: bool,
+    /// Only present for a fresh native sample validated against this attachment.
+    pub(in crate::runtime) native_rate_proof_expires_at: Option<Instant>,
     pub(in crate::runtime) fresh_proof: Option<RelayPathProofEpoch>,
     /// Exact central Native token captured with the scheduling shape.
     pub(in crate::runtime) native_authority_stamp: Option<CarrierRateAuthorityStamp>,
     pub(in crate::runtime) native_authority_unavailable: bool,
+    /// Optional per-candidate sliced payload quantum (<= the prepared frame's
+    /// payload) when Guard-1 cold-path 1-RTT native quantum sizing narrows an
+    /// unqualified multi-path QUIC (`0.9 * cwnd`) or higher-RTT TCP
+    /// (`floor(0.9 * PATH_OPEN_SCORE_BYTES) + delivered_bytes`, capped by
+    /// `0.9 * cwnd`) candidate (RFC Section 15.1).
+    pub(in crate::runtime) sized_payload_bytes: Option<usize>,
+    pub(in crate::runtime) guard1_ramp_limited: bool,
     pub(in crate::runtime) config_ordinal: usize,
     pub(in crate::runtime) member_ordinal: u16,
 }
@@ -220,14 +228,43 @@ impl ClientPathContext {
             &self.udp_paths,
             &udp,
         );
+        let no_bulk_delivery_yet = self
+            .tcp_paths
+            .iter()
+            .chain(self.udp_paths.iter())
+            .all(|path| path.metadata.initial_rate == crate::transport::RateHint::Unknown)
+            && self.tcp_paths.iter().enumerate().all(|(index, path)| {
+                !super::model::bulk_candidate_has_bulk_rate_evidence(
+                    path,
+                    tcp.get(index).copied().unwrap_or_default(),
+                )
+            })
+            && self.udp_paths.iter().enumerate().all(|(index, path)| {
+                !super::model::bulk_candidate_has_bulk_rate_evidence(
+                    path,
+                    udp.get(index).copied().unwrap_or_default(),
+                )
+            });
         let joined = |key| {
             health
                 .path_record(key)
                 .is_some_and(|record| record.can_open_on_current_carrier(now))
         };
-        if evidence_free_startup && lane.is_latency_sensitive() {
+        let use_initial_open_cost =
+            lane.is_latency_sensitive() && (evidence_free_startup || no_bulk_delivery_yet);
+        let class_idx = |snapshot: scheduler::PathSnapshot| {
+            (usize::from(scheduler::path_is_backup(snapshot)) << 1)
+                | usize::from(snapshot.policy.expensive)
+        };
+        let mut min_open_cost = [None::<f64>; 4];
+        if use_initial_open_cost {
             for candidate in candidates.iter_mut().filter(|c| joined(c.key)) {
-                candidate.eta_ms = scheduler::initial_open_cost_ms(candidate.snapshot, lane);
+                let cost = scheduler::initial_open_cost_ms(candidate.snapshot, lane);
+                candidate.eta_ms = cost;
+                if cost.is_finite() {
+                    let slot = &mut min_open_cost[class_idx(candidate.snapshot)];
+                    *slot = Some(slot.map_or(cost, |cur| cur.min(cost)));
+                }
             }
         }
         candidates.sort_by(|left, right| {
@@ -242,11 +279,21 @@ impl ClientPathContext {
                         .cmp(&right.snapshot.policy.expensive)
                 })
                 .then_with(|| right_live.cmp(&left_live));
-            let ranked = if evidence_free_startup {
+            let ranked = if evidence_free_startup || use_initial_open_cost {
                 common
                     .then_with(|| {
-                        if lane.is_latency_sensitive() && left_live && right_live {
-                            left.eta_ms.total_cmp(&right.eta_ms)
+                        if use_initial_open_cost && left_live && right_live {
+                            let slot_min = min_open_cost[class_idx(left.snapshot)];
+                            let left_slower = slot_min.is_some_and(|min| left.eta_ms > min * 1.25);
+                            let right_slower =
+                                slot_min.is_some_and(|min| right.eta_ms > min * 1.25);
+                            left_slower.cmp(&right_slower).then_with(|| {
+                                if left_slower {
+                                    left.eta_ms.total_cmp(&right.eta_ms)
+                                } else {
+                                    std::cmp::Ordering::Equal
+                                }
+                            })
                         } else {
                             std::cmp::Ordering::Equal
                         }
@@ -963,10 +1010,12 @@ impl ClientPathContext {
                     shared_snapshot: None,
                     initial_rate: None,
                     has_bulk_model_evidence: false,
-                    has_fresh_native_carrier_rate_evidence: false,
+                    native_rate_proof_expires_at: None,
                     fresh_proof: None,
                     native_authority_stamp: None,
                     native_authority_unavailable,
+                    sized_payload_bytes: None,
+                    guard1_ramp_limited: false,
                     config_ordinal: self.relay_path_config_ordinal(key),
                     member_ordinal: self.relay_path_member_ordinal(key),
                 };
@@ -1031,6 +1080,7 @@ impl ClientPathContext {
                         .congestion_window()
                         .max(u64::from(shape.current_mtu()));
                     snapshot.app_limited = shape.app_limited();
+                    snapshot.quic_in_startup = shape.in_startup();
                 }
                 RequestRelayPathObservation {
                     output: RequestRelayOutputObservation::default(),
@@ -1039,19 +1089,21 @@ impl ClientPathContext {
                     initial_rate: Some(path.metadata.initial_rate),
                     has_bulk_model_evidence: qualified
                         && bulk_candidate_has_bulk_rate_evidence(path, observation),
-                    has_fresh_native_carrier_rate_evidence: qualified
-                        && fresh_proof.is_some()
-                        && proof.is_some_and(|proof| {
+                    native_rate_proof_expires_at: fresh_proof
+                        .filter(|proof| {
                             bulk_candidate_has_fresh_native_carrier_rate_evidence(
                                 path,
                                 observation,
                                 proof.attached_at,
                                 now,
                             )
-                        }),
+                        })
+                        .and(observation.carrier_bulk_proof_expires_at),
                     fresh_proof,
                     native_authority_stamp,
                     native_authority_unavailable: false,
+                    sized_payload_bytes: None,
+                    guard1_ramp_limited: false,
                     config_ordinal: self.relay_path_config_ordinal(key),
                     member_ordinal: self.relay_path_member_ordinal(key),
                 }
@@ -1157,18 +1209,21 @@ impl ClientPathContext {
             shared_snapshot: Some(snapshot),
             initial_rate: Some(path.metadata.initial_rate),
             has_bulk_model_evidence: bulk_candidate_has_bulk_rate_evidence(path, observation),
-            has_fresh_native_carrier_rate_evidence: fresh_proof.is_some()
-                && proof.is_some_and(|proof| {
+            native_rate_proof_expires_at: fresh_proof
+                .filter(|proof| {
                     bulk_candidate_has_fresh_native_carrier_rate_evidence(
                         path,
                         observation,
                         proof.attached_at,
                         now,
                     )
-                }),
+                })
+                .and(observation.carrier_bulk_proof_expires_at),
             fresh_proof,
             native_authority_stamp: None,
             native_authority_unavailable: false,
+            sized_payload_bytes: None,
+            guard1_ramp_limited: false,
             config_ordinal: self.relay_path_config_ordinal(instance.key),
             member_ordinal: self.relay_path_member_ordinal(instance.key),
         })

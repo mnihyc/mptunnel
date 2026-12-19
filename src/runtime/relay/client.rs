@@ -910,6 +910,7 @@ pub(super) struct ClientStreamAckOutcome {
     /// Exact replay can refresh idle progress without invalidating recovery.
     /// New negative evidence still matters when it releases no source bytes.
     pub(super) has_new_facts: bool,
+    pub(super) staleness_changed: bool,
 }
 
 /// Commits every fact and per-ACK effect of one peer ACK. The caller retains
@@ -941,6 +942,7 @@ pub(super) fn apply_client_stream_ack(
         return Ok(ClientStreamAckOutcome {
             released_bytes: 0,
             has_new_facts: false,
+            staleness_changed: false,
         });
     }
     #[cfg(not(feature = "lab-diagnostics"))]
@@ -972,7 +974,7 @@ pub(super) fn apply_client_stream_ack(
     let data_ack_progress_paths = ack_outcome.data_ack_progress_paths;
     let ack = ack_outcome.mux;
     sender_queue.release_normalized_acked_reinjections(normalized_ranges);
-    update_request_path_staleness(
+    let staleness_changed = update_request_path_staleness(
         state,
         last_send_ack,
         sender,
@@ -1013,6 +1015,7 @@ pub(super) fn apply_client_stream_ack(
     Ok(ClientStreamAckOutcome {
         released_bytes: ack.released_bytes,
         has_new_facts: true,
+        staleness_changed,
     })
 }
 

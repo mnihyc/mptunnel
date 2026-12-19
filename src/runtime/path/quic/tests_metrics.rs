@@ -122,6 +122,33 @@ fn controller_publication_cursor_tracks_path_epoch_and_operational_bandwidth() {
         !cursor.changed(metrics),
         "zero is normalized to unavailable"
     );
+
+    // Uniform 0.1% (1_000 ppm) loss buckets: None vs Some(0) vs 1..=1_000
+    // (bucket 1) vs 1_001..=2_000 (bucket 2).
+    metrics.loss_ppm = Some(0);
+    assert!(cursor.changed(metrics), "None -> Some(0) must publish");
+    metrics.loss_ppm = Some(1);
+    assert!(
+        cursor.changed(metrics),
+        "0 -> 1 ppm (bucket 1) must publish"
+    );
+    metrics.loss_ppm = Some(1_000);
+    assert!(
+        !cursor.changed(metrics),
+        "1 -> 1_000 ppm remains inside uniform bucket 1"
+    );
+    metrics.loss_ppm = Some(1_001);
+    assert!(
+        cursor.changed(metrics),
+        "1_000 -> 1_001 ppm crosses into uniform bucket 2"
+    );
+    metrics.loss_ppm = Some(2_000);
+    assert!(
+        !cursor.changed(metrics),
+        "1_001 -> 2_000 ppm remains inside uniform bucket 2"
+    );
+    metrics.loss_ppm = Some(0);
+    assert!(cursor.changed(metrics), "loss clearance to 0 must publish");
 }
 
 #[test]

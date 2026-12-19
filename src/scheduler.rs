@@ -31,6 +31,37 @@ pub(crate) fn initial_open_cost_ms(path: PathSnapshot, lane: TrafficClass) -> f6
     policy::initial_open_cost_ms(path.completion(), lane)
 }
 
+#[inline]
+pub(crate) fn ecf_latency_floor_ms(
+    path: PathSnapshot,
+    lane: TrafficClass,
+    payload_bytes: usize,
+) -> Option<f64> {
+    policy::ecf_latency_floor_ms(path.completion(), lane, payload_bytes)
+}
+
+#[inline]
+pub(crate) fn ecf_marginal_completion_ms(
+    path: PathSnapshot,
+    lane: TrafficClass,
+    payload_bytes: usize,
+) -> Option<f64> {
+    policy::ecf_marginal_completion_ms(path.completion(), lane, payload_bytes)
+}
+
+#[inline]
+pub(crate) fn ordered_quantum_loss_reinjection_penalty_ms(
+    path: PathSnapshot,
+    payload_bytes: usize,
+) -> f64 {
+    policy::ordered_quantum_additional_loss_penalty_ms(path.completion(), payload_bytes)
+}
+
+#[inline]
+pub(crate) fn effective_path_rate_bps(path: PathSnapshot, lane: TrafficClass) -> f64 {
+    policy::effective_path_rate_bps(path.completion(), lane)
+}
+
 pub fn choose_path(
     paths: &[PathSnapshot],
     lane: TrafficClass,

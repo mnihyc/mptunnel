@@ -123,6 +123,13 @@ impl RequestPathState {
         self.product_qualification.qualified()
     }
 
+    pub(in crate::runtime) fn exact_attributed_acked_bytes(&self) -> u64 {
+        self.product_qualification.verified_bytes().max(
+            self.rate_evidence
+                .map_or(0, |evidence| evidence.exact_attributed_bytes()),
+        )
+    }
+
     #[cfg(test)]
     pub(in crate::runtime) fn product_qualification_deficit_bytes(&self) -> Option<u64> {
         self.product_qualification.deficit_bytes()

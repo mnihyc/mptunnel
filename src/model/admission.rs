@@ -3,13 +3,19 @@
 #[cfg(feature = "lab-diagnostics")]
 use crate::lab_diagnostics::lab_diagnostic;
 use crate::model::capacity::{
-    MAX_RELIABLE_SERVICE_QUANTUM_BYTES, RELIABLE_PIPE_WINDOW_BDPS, reliable_bulk_product_windows,
+    MAX_RELIABLE_SERVICE_QUANTUM_BYTES, PATH_OPEN_SCORE_BYTES, RELIABLE_PIPE_WINDOW_BDPS,
+    TRANSPORT_MSS_BYTES, reliable_bulk_carrier_feed_quantum_bytes, reliable_bulk_product_windows,
     reliable_bulk_unproven_exploration_limit_bytes,
 };
 use crate::model::path::RelayPathKey;
+use crate::model::timing::peer_pto_from_snapshot;
 use crate::mux::MuxLimits;
-use crate::scheduler::{PathSnapshot, path_is_backup};
+use crate::scheduler::{
+    PathSnapshot, TrafficClass, ecf_latency_floor_ms, ecf_marginal_completion_ms,
+    effective_path_rate_bps, path_is_backup,
+};
 use smallvec::SmallVec;
+use std::time::{Duration, Instant};
 
 // Decisions in this module never mutate a path or enqueue carrier work.
 
@@ -408,6 +414,452 @@ fn bulk_candidate_within_stream_product_resource(
     committed.is_some_and(|committed| {
         committed <= reliable_bulk_product_windows(mux_limits).stream_resource_limit_bytes
     })
+}
+
+/// Minimum positive timer step for an ECF crossing wake so floating-point
+/// rounding can never arm an already-due wake deadline.
+const ECF_MIN_WAKE_STEP: Duration = Duration::from_millis(1);
+
+/// Lifetime of a positive scheduling observation. Native activation is
+/// revalidated against its exact controller revision. A timed sample also
+/// needs a wake at its producer's absolute deadline, even without events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompletionRateValidity {
+    Activation,
+    Until(Instant),
+}
+
+impl CompletionRateValidity {
+    pub(crate) fn expires_at(self) -> Option<Instant> {
+        match self {
+            Self::Activation => None,
+            Self::Until(at) => Some(at),
+        }
+    }
+}
+
+/// One live regular output participating in Earliest Completion First (ECF)
+/// bulk placement comparison (RFC Section 15.1).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BulkEcfPeer {
+    pub(crate) snapshot: PathSnapshot,
+    /// Qualified bulk capacity authority: allows this peer to serve as an ECF
+    /// suppressing reference for slower candidates.
+    pub(crate) has_bulk_rate_evidence: bool,
+    /// Non-app-limited sustained delivery-rate evidence (e.g., sustained
+    /// `tcp_peer_service` past IW10 slow start, or non-app-limited QUIC/product
+    /// bulk rate): controls whether ECF evaluates this peer's own candidate ETA
+    /// via `ecf_marginal_completion_ms` (vs. `ecf_latency_floor_ms`), kept
+    /// independent from `has_bulk_rate_evidence` so an unqualified QUIC path
+    /// cannot suppress peers and a newly-qualified TCP path still ramping out of
+    /// slow start is not self-suppressed by its early ramp rate.
+    pub(crate) candidate_has_measured_rate: bool,
+    /// Earliest expiry used for the candidate or its reference price.
+    pub(crate) candidate_rate_expires_at: Option<Instant>,
+    pub(crate) is_ready: bool,
+    pub(crate) custody_outstanding_bytes: u64,
+    pub(crate) custody_progress_at: Option<Instant>,
+    pub(crate) custody_min_rtt: Option<Duration>,
+}
+
+/// Result of comparing one ready bulk candidate against faster regular peers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct BulkEcfDecision {
+    pub(crate) suppressed: bool,
+    /// Exact future wake instant at which continued silence on the faster
+    /// reference would make this candidate admissible if no earlier structural
+    /// change, backlog growth, or lifecycle event wakes the sender.
+    pub(crate) crossing_deadline: Option<Instant>,
+    /// Minimum staged backlog (bytes) at which backlog drain across faster
+    /// peers would unblock this candidate (`None` if even the full reorder
+    /// envelope cannot unblock it).
+    pub(crate) unblock_backlog_bytes: Option<u64>,
+}
+
+/// Aggregated ECF suppression wake metadata across all ready regular
+/// candidates withheld in one selection pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BulkEcfSuppression {
+    pub(crate) wake_deadline: Instant,
+    /// Minimum staged backlog threshold across withheld candidates (`None` if
+    /// no candidate can unblock via backlog growth within the reorder window).
+    pub(crate) unblock_backlog_bytes: Option<u64>,
+}
+
+impl BulkEcfSuppression {
+    pub(crate) fn merge(current: &mut Option<Self>, decision: BulkEcfDecision) {
+        let Some(deadline) = decision.crossing_deadline else {
+            return;
+        };
+        match current {
+            Some(existing) => {
+                existing.wake_deadline = existing.wake_deadline.min(deadline);
+                existing.unblock_backlog_bytes = match (
+                    existing.unblock_backlog_bytes,
+                    decision.unblock_backlog_bytes,
+                ) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+            }
+            None => {
+                *current = Some(Self {
+                    wake_deadline: deadline,
+                    unblock_backlog_bytes: decision.unblock_backlog_bytes,
+                });
+            }
+        }
+    }
+}
+
+/// Result of Guard 1 single-RTT sizing for an unqualified bulk path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnqualifiedSingleRttQuantum {
+    pub(crate) payload_bytes: usize,
+    /// The local ramp is tighter than any observed native TCP budget and
+    /// below a service quantum. Such a probe alone cannot establish backlog.
+    pub(crate) guard1_ramp_limited: bool,
+}
+
+/// Bound a bulk probe on an unqualified output with regular alternatives
+/// (RFC Section 15.1). The budget estimates useful payload in one flight.
+/// Framing, packetization and the feedback path decide actual elapsed time.
+///
+/// QUIC uses the native congestion limit. A TCP carrier behind a faster
+/// observed peer also uses a delivery-based ramp until sustained service.
+/// With a single flow preserve physical custody across early logical repair.
+/// Shared outputs limit the contribution of sibling traffic to the charge.
+/// A tail smaller than a model MSS is eligible when it fits in full.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn unqualified_native_single_rtt_quantum_bytes(
+    snapshot: PathSnapshot,
+    original_data_in_flight_bytes: u64,
+    native_flight_bytes: Option<u64>,
+    delivered_bytes: u64,
+    payload_bytes: usize,
+    single_live_path: bool,
+    lane: TrafficClass,
+    product_assignment_qualified: bool,
+    has_faster_observed_regular_peer: bool,
+    has_sustained_measured_rate: bool,
+    mux_limits: MuxLimits,
+) -> Option<UnqualifiedSingleRttQuantum> {
+    if single_live_path || !lane.is_bulk() || product_assignment_qualified || payload_bytes == 0 {
+        return Some(UnqualifiedSingleRttQuantum {
+            payload_bytes,
+            guard1_ramp_limited: false,
+        });
+    }
+    let (single_rtt_budget, effective_flight, guard1_ramp_limited) = match snapshot.underlay {
+        crate::protocol::UnderlayProtocol::Udp => {
+            if snapshot.carrier_inflight_limit_bytes == 0 {
+                return Some(UnqualifiedSingleRttQuantum {
+                    payload_bytes,
+                    guard1_ramp_limited: false,
+                });
+            }
+            // Allow framing headroom. Native ACKs can release this budget
+            // before logical confirmation. Product credit remains independent.
+            let budget = (snapshot.carrier_inflight_limit_bytes.saturating_mul(9) / 10)
+                .max(TRANSPORT_MSS_BYTES as u64);
+            let flight = if snapshot.active_flows <= 1 {
+                native_flight_bytes.unwrap_or(original_data_in_flight_bytes)
+            } else {
+                native_flight_bytes.map_or(original_data_in_flight_bytes, |native| {
+                    original_data_in_flight_bytes.min(native)
+                })
+            };
+            (budget, flight, false)
+        }
+        crate::protocol::UnderlayProtocol::Tcp => {
+            if !has_faster_observed_regular_peer || has_sustained_measured_rate {
+                return Some(UnqualifiedSingleRttQuantum {
+                    payload_bytes,
+                    guard1_ramp_limited: false,
+                });
+            }
+            // The common scoring window is a byte allowance. Actual TCP
+            // segment counts depend on the socket and the framing overhead.
+            let iw10_payload_budget = ((PATH_OPEN_SCORE_BYTES as u64).saturating_mul(9) / 10)
+                .max(TRANSPORT_MSS_BYTES as u64);
+            let ramp_budget = iw10_payload_budget.saturating_add(delivered_bytes);
+            let native_cwnd_budget = (snapshot.carrier_inflight_limit_bytes > 0).then(|| {
+                (snapshot.carrier_inflight_limit_bytes.saturating_mul(9) / 10)
+                    .max(TRANSPORT_MSS_BYTES as u64)
+            });
+            let bulk_quantum = MAX_RELIABLE_SERVICE_QUANTUM_BYTES
+                .min(mux_limits.max_payload_bytes)
+                .max(TRANSPORT_MSS_BYTES) as u64;
+            let (budget, ramp_limited) = match native_cwnd_budget {
+                Some(cwnd_budget) if cwnd_budget <= ramp_budget => (cwnd_budget, false),
+                _ => (ramp_budget, ramp_budget < bulk_quantum),
+            };
+            let flight = if snapshot.active_flows <= 1 {
+                native_flight_bytes.map_or(original_data_in_flight_bytes, |tcp_out| {
+                    original_data_in_flight_bytes.max(tcp_out)
+                })
+            } else {
+                original_data_in_flight_bytes
+            };
+            (budget, flight, ramp_limited)
+        }
+    };
+    let remaining = single_rtt_budget.saturating_sub(effective_flight);
+    let min_useful = (TRANSPORT_MSS_BYTES.min(payload_bytes)) as u64;
+    if effective_flight > 0 && remaining < min_useful {
+        return None;
+    }
+    let sized = usize::try_from(remaining.max(min_useful)).unwrap_or(payload_bytes);
+    Some(UnqualifiedSingleRttQuantum {
+        payload_bytes: sized.min(payload_bytes).max(1),
+        guard1_ramp_limited,
+    })
+}
+
+/// Evaluates Lim et al. Earliest Completion First (ECF) admission for one
+/// ready bulk regular candidate against all live non-stale regular peers
+/// (RFC Section 15.1).
+///
+/// A non-ready faster peer participates only when it has an active carrier
+/// custody liveness clock (`custody_outstanding_bytes > 0` and
+/// `custody_progress_at.is_some()`) and has not exceeded its recovery interval
+/// (`Stalled`). Elapsed silence beyond `min_rtt` ages the reference's ETA
+/// linearly and produces an exact finite `crossing_deadline`, guaranteeing
+/// deadlock-free failover without polling.
+pub(crate) fn bulk_ecf_candidate_decision<'a>(
+    candidate: BulkEcfPeer,
+    candidate_payload_bytes: usize,
+    peers: impl IntoIterator<Item = &'a BulkEcfPeer>,
+    staged_backlog_bytes: u64,
+    lane: TrafficClass,
+    mux_limits: MuxLimits,
+    now: Instant,
+) -> BulkEcfDecision {
+    if !lane.is_bulk()
+        || candidate_payload_bytes == 0
+        || candidate
+            .candidate_rate_expires_at
+            .is_some_and(|at| at <= now)
+    {
+        return BulkEcfDecision::default();
+    }
+    let Some(candidate_eta_ms) = (if candidate.candidate_has_measured_rate {
+        ecf_marginal_completion_ms(candidate.snapshot, lane, candidate_payload_bytes)
+    } else {
+        // A path that can suppress another must price the same quantum
+        // in either role. Its floor cannot exceed its own marginal price,
+        // so every ready-to-ready suppression follows a strictly lower
+        // price. Only a non-reference probe needs protection against the
+        // apparent reduction in loss cost when its native budget clips q.
+        let floor_quantum = if candidate.has_bulk_rate_evidence {
+            candidate_payload_bytes
+        } else {
+            reliable_bulk_carrier_feed_quantum_bytes(mux_limits).max(candidate_payload_bytes)
+        };
+        ecf_latency_floor_ms(candidate.snapshot, lane, floor_quantum)
+    }) else {
+        return BulkEcfDecision::default();
+    };
+    if !candidate_eta_ms.is_finite() {
+        return BulkEcfDecision::default();
+    }
+
+    struct Reference<'a> {
+        peer: &'a BulkEcfPeer,
+        base_ms: f64,
+        silence_ms: f64,
+        eta_ms: f64,
+        grace: Duration,
+    }
+
+    // Consume this decision's observation once. An input leaves the
+    // faster set on evidence expiry, a custody lapse, or when continued
+    // silence makes its completion no better than the candidate's.
+    let mut best: Option<Reference<'_>> = None;
+    let mut sum_faster_rate_bps = 0.0;
+    let mut sum_faster_bdp_bytes = 0u64;
+    let mut next_change = candidate.candidate_rate_expires_at;
+    for peer in peers {
+        if !peer.has_bulk_rate_evidence
+            || peer.candidate_rate_expires_at.is_some_and(|at| at <= now)
+        {
+            continue;
+        }
+        let has_active_custody =
+            peer.custody_outstanding_bytes > 0 && peer.custody_progress_at.is_some();
+        if !peer.is_ready && !has_active_custody {
+            // Never allow an unmonitored non-ready peer without a finite
+            // liveness clock to suppress a ready candidate.
+            continue;
+        }
+        let srtt_raw = peer.snapshot.peer_timing().srtt_ms();
+        if !srtt_raw.is_finite() {
+            continue;
+        }
+        let srtt_ms = srtt_raw.max(1.0);
+        let grace = peer
+            .custody_min_rtt
+            .or_else(|| Duration::try_from_secs_f64(srtt_ms / 1000.0).ok())
+            .unwrap_or(ECF_MIN_WAKE_STEP)
+            .max(ECF_MIN_WAKE_STEP);
+        let recovery_interval = peer_pto_from_snapshot(Some(peer.snapshot));
+        let (silence_ms, lapses_at) = if has_active_custody {
+            let progress_at = peer.custody_progress_at.expect("checked Some");
+            let lapses_at = progress_at.checked_add(recovery_interval);
+            if lapses_at.is_some_and(|deadline| now >= deadline) {
+                // Carrier custody has already lapsed (Stalled); exclude even
+                // if the peer's writer appears idle so it cannot livelock ECF.
+                continue;
+            }
+            let silence = if !peer.is_ready {
+                now.saturating_duration_since(progress_at)
+                    .saturating_sub(grace)
+                    .as_secs_f64()
+                    * 1000.0
+            } else {
+                0.0
+            };
+            (silence, lapses_at)
+        } else {
+            (0.0, None)
+        };
+        let Some(base_ms) =
+            ecf_marginal_completion_ms(peer.snapshot, lane, candidate_payload_bytes)
+        else {
+            continue;
+        };
+        if !base_ms.is_finite() {
+            continue;
+        }
+        let eta_ms = base_ms + silence_ms;
+        if eta_ms >= candidate_eta_ms {
+            continue;
+        }
+        let rate = effective_path_rate_bps(peer.snapshot, lane).max(1.0);
+        sum_faster_rate_bps += rate;
+        sum_faster_bdp_bytes =
+            sum_faster_bdp_bytes.saturating_add(bulk_rate_bdp_bytes(rate, srtt_ms));
+        let exit_at = if peer.is_ready {
+            None
+        } else {
+            Duration::try_from_secs_f64((candidate_eta_ms - base_ms) / 1000.0)
+                .ok()
+                .and_then(|gap| {
+                    peer.custody_progress_at?
+                        .checked_add(grace.saturating_add(gap))
+                })
+        };
+        next_change = [
+            next_change,
+            peer.candidate_rate_expires_at,
+            lapses_at,
+            exit_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+
+        if best.as_ref().is_none_or(|current| eta_ms < current.eta_ms) {
+            best = Some(Reference {
+                peer,
+                base_ms,
+                silence_ms,
+                eta_ms,
+                grace,
+            });
+        }
+    }
+    let Some(best_ref) = best else {
+        return BulkEcfDecision::default();
+    };
+    let best_ref_timing = best_ref.peer.snapshot.peer_timing();
+    let candidate_timing = candidate.snapshot.peer_timing();
+    // Require a clear margin of at least one fast one-way propagation time (or
+    // faster-peer RTT variation) beyond the candidate's own RTT variation
+    // already included in `candidate_eta_ms`, so transient jitter bursts on a
+    // clean equal-RTT sibling path cannot eat the hysteresis margin and cause
+    // false ECF suppression on low staged backlog.
+    let best_ref_hysteresis_ms = best_ref_timing
+        .rttvar_ms()
+        .max(best_ref_timing.srtt_ms().max(1.0) / 2.0)
+        + candidate_timing.rttvar_ms().max(0.0);
+    // Bound the queued follow-up backlog lookahead by a scale-invariant
+    // horizon: at least `bulk_scheduling_horizon_bytes` (1 MiB default),
+    // two aggregate faster-peer BDPs (one BBR startup pipe), and — when the
+    // candidate has a settled rate measurement — one candidate one-way BDP
+    // (`R_cand * (SRTT_cand / 2)`), capped by the stream reorder envelope.
+    // Using the candidate's own one-way BDP weights the cross-path horizon by
+    // `R_cand / sum_faster_rate`: high-bandwidth higher-RTT peers (e.g.
+    // 1 Gbps / 100 ms alongside 1 Gbps / 10 ms) aggregate cleanly at any link
+    // scale, while slow high-RTT peers (e.g. 20 Mbps / 200 ms behind
+    // 150 Mbps / 40 ms) do not cancel `SRTT_cand / 2` out of the ECF test.
+    let reorder_envelope = bulk_reorder_window_bytes(candidate_payload_bytes, mux_limits) as u64;
+    let scheduling_horizon =
+        bulk_scheduling_horizon_bytes(candidate_payload_bytes, mux_limits) as u64;
+    let candidate_one_way_bdp_bytes = if candidate.candidate_has_measured_rate {
+        let candidate_rate_bps = effective_path_rate_bps(candidate.snapshot, lane).max(1.0);
+        bulk_rate_bdp_bytes(
+            candidate_rate_bps,
+            candidate_timing.srtt_ms().max(1.0) / 2.0,
+        )
+    } else {
+        0
+    };
+    let ecf_backlog_horizon = scheduling_horizon
+        .max(sum_faster_bdp_bytes.saturating_mul(2))
+        .max(candidate_one_way_bdp_bytes)
+        .min(reorder_envelope);
+    let followup_bytes = staged_backlog_bytes
+        .min(ecf_backlog_horizon)
+        .saturating_sub(candidate_payload_bytes as u64);
+    let backlog_drain_ms = (followup_bytes as f64) * 8.0 / sum_faster_rate_bps.max(1.0) * 1000.0;
+    let t_fast_base_ms = best_ref.base_ms + backlog_drain_ms + best_ref_hysteresis_ms;
+
+    let t_fast_now_ms = t_fast_base_ms + best_ref.silence_ms;
+    if candidate_eta_ms <= t_fast_now_ms {
+        return BulkEcfDecision::default();
+    }
+
+    let backlog_gap_ms = (candidate_eta_ms
+        - (best_ref.base_ms + best_ref.silence_ms + best_ref_hysteresis_ms))
+        .max(0.0);
+    let required_followup = ((backlog_gap_ms / 1000.0) * sum_faster_rate_bps.max(1.0) / 8.0).ceil();
+    let unblock_backlog_bytes = if required_followup.is_finite() {
+        let needed_followup = required_followup.clamp(0.0, u64::MAX as f64) as u64;
+        let needed_total = (candidate_payload_bytes as u64)
+            .saturating_add(needed_followup)
+            .max(staged_backlog_bytes.saturating_add(1));
+        (needed_total <= ecf_backlog_horizon).then_some(needed_total)
+    } else {
+        None
+    };
+
+    let min_wake = now.checked_add(ECF_MIN_WAKE_STEP).unwrap_or(now);
+    let crossing = if best_ref.peer.is_ready {
+        // A local failure after this comparison cannot turn the planned
+        // winner into an indefinite reason to park a ready writer.
+        now.checked_add(best_ref.grace)
+    } else {
+        Duration::try_from_secs_f64(((candidate_eta_ms - t_fast_base_ms) / 1000.0).max(0.0))
+            .ok()
+            .and_then(|gap| {
+                best_ref
+                    .peer
+                    .custody_progress_at?
+                    .checked_add(best_ref.grace.saturating_add(gap))
+            })
+    };
+    let Some(deadline) = crossing.into_iter().chain(next_change).min() else {
+        // No representable wake means no authority to suppress service.
+        return BulkEcfDecision::default();
+    };
+    let crossing_deadline = Some(deadline.max(min_wake));
+
+    BulkEcfDecision {
+        suppressed: true,
+        crossing_deadline,
+        unblock_backlog_bytes,
+    }
 }
 
 /// Structural/configured resource admission for one ordinary Product action.

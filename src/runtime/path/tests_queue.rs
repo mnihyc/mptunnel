@@ -18,6 +18,9 @@ async fn tcp_peer_service_publication_wakes_before_poll_and_fences_incarnations(
     let sample = crate::runtime::path::tcp::peer_service::TcpPeerServiceSnapshot {
         rate_bps: 100_000_000.0,
         outstanding_bytes: 524_288,
+        app_limited: false,
+        sustained: true,
+        rate_observed_at: std::time::Instant::now(),
     };
     let mut changes = commands.tcp_peer_service_changes();
     receiver.publish_tcp_peer_service(old, Some(sample), Default::default());
@@ -1743,6 +1746,7 @@ fn tcp_peer_service_silent_fifo_advance_preserves_feedback_and_owner() {
     let (commands, receiver) = reliable_path_command_channels(1);
     let id = CarrierPathInstanceId::from_raw(8302);
     let replacement = CarrierPathInstanceId::from_raw(8303);
+    let observed_at = std::time::Instant::now();
     let publish = |instance, sent, delivered| {
         let custody = CarrierCustody {
             sent_bytes: sent,
@@ -1752,6 +1756,9 @@ fn tcp_peer_service_silent_fifo_advance_preserves_feedback_and_owner() {
         let snapshot = TcpPeerServiceSnapshot {
             rate_bps: 1_000_000.0,
             outstanding_bytes: sent - delivered,
+            app_limited: false,
+            sustained: false,
+            rate_observed_at: observed_at,
         };
         receiver.publish_tcp_peer_service(instance, Some(snapshot), custody);
         assert_eq!(commands.carrier_fifo_position(instance), Some(sent));

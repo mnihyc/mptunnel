@@ -415,11 +415,7 @@ fn delayed_receipt_burst_adds_bounded_supply_and_old_peaks_age_by_flight() {
     }
     let peak_window = service.window;
     let peak_rate = service.rate_bps;
-    let gain = if service.sustained() {
-        PEER_SUSTAINED_PIPE_GAIN
-    } else {
-        PEER_BURST_PIPE_GAIN
-    };
+    let gain = service.pipe_gain();
     let pipe = (peak_rate * service.min_rtt.unwrap().as_secs_f64() / 8.0 * gain).ceil() as u64;
     assert!(
         peak_window > pipe,
@@ -788,4 +784,544 @@ fn custody_needs_fresh_service_after_an_idle_restart() {
         None,
         "a restarted window is not served at the previous burst's pace"
     );
+}
+
+#[test]
+fn snapshot_marks_small_idle_handshake_app_limited_until_backlogged_receipt() {
+    let mut service = TcpPeerService::new(MuxLimits::default());
+    let start = Instant::now();
+    // Small demand-limited exchange (e.g. SOCKS/HTTP header before bulk starts)
+    // sets an initial low rate_bps but MUST report app_limited = true so ECF
+    // never starves a fast TCP carrier behind an impaired peer.
+    service.record_written(
+        &Frame::StreamData {
+            stream_id: StreamId(1),
+            offset: 0,
+            payload: Bytes::from(vec![0u8; 64]),
+        },
+        start,
+    );
+    let marker = service.take_marker(PathId(0), start).expect("marker");
+    confirm(&mut service, &marker, start + Duration::from_millis(30));
+    let idle_snap = service.snapshot().expect("snapshot after handshake");
+    assert!(
+        idle_snap.app_limited,
+        "demand-limited handshake sample must remain app_limited"
+    );
+
+    // Three additional app-limited Guard-1 probe rounds must NOT advance
+    // `sustained` even though `round_count` crosses SUSTAINED_BUSY_ROUNDS = 4.
+    let mut probe_at = start + Duration::from_millis(30);
+    for i in 1..=3u64 {
+        service.record_written(
+            &Frame::StreamData {
+                stream_id: StreamId(1),
+                offset: i * 13_140,
+                payload: Bytes::from(vec![0u8; 13_140]),
+            },
+            probe_at,
+        );
+        let m = service
+            .take_marker(PathId(0), probe_at)
+            .expect("probe marker");
+        probe_at += Duration::from_millis(30);
+        confirm(&mut service, &m, probe_at);
+    }
+    let after_probes = service
+        .snapshot()
+        .expect("snapshot after app-limited probes");
+    assert!(after_probes.app_limited);
+    assert!(!after_probes.sustained);
+
+    // First non-app-limited bulk round clears `app_limited` and initializes
+    // BBR `full_bw` baseline, yet MUST NOT promote `sustained` until
+    // FULL_BW_PLATEAU_ROUNDS (3) additional non-growing rounds complete
+    // (4th constant-rate round overall).
+    let bulk_at = probe_at;
+    service.record_original_source_backlog(true);
+    let bulk_marker = write_quantum(&mut service, bulk_at);
+    confirm(
+        &mut service,
+        &bulk_marker,
+        bulk_at + Duration::from_millis(30),
+    );
+    let bulk_snap = service
+        .snapshot()
+        .expect("snapshot after first backlogged bulk");
+    assert!(
+        !bulk_snap.app_limited,
+        "backlogged bulk receipt must clear app_limited"
+    );
+    assert!(
+        !bulk_snap.sustained,
+        "first non-app-limited round after app-limited probes must not yet report sustained capacity"
+    );
+
+    let mut t = bulk_at + Duration::from_millis(30);
+    for round in 2..=4 {
+        service.record_original_source_backlog(true);
+        let m = write_quantum(&mut service, t);
+        t += Duration::from_millis(30);
+        confirm(&mut service, &m, t);
+        let snap = service.snapshot().expect("snapshot");
+        assert_eq!(
+            snap.sustained,
+            round >= 4,
+            "sustained must promote on exact 4th non-app-limited round (round={round})"
+        );
+    }
+
+    // An idle pause between bursts (e.g. seek or segment boundary) resets
+    // burst-gain pacing but MUST preserve settled `sustained` capacity maturity
+    // alongside `rate_bps` so ECF does not forget the carrier's measured rate.
+    let after_idle = t + Duration::from_secs(2);
+    service.record_original_source_backlog(false);
+    let post_idle = write_quantum(&mut service, after_idle);
+    let snap_idle = service.snapshot().expect("snapshot after idle write");
+    assert!(
+        snap_idle.sustained,
+        "settled sustained capacity maturity must persist across idle gaps"
+    );
+    confirm(
+        &mut service,
+        &post_idle,
+        after_idle + Duration::from_millis(30),
+    );
+    assert!(service.snapshot().unwrap().sustained);
+
+    // Exponential slow-start doubling (13.1 -> 26.3 -> 52.6 -> 105.1 -> 210.2 KB
+    // per RTT, as on 1500-MTU WAN TCP) MUST NOT trigger `sustained` prematurely
+    // while bandwidth is still growing >= 25% per round; once capacity plateaus
+    // across 3 consecutive non-app-limited rounds, `sustained` promotes cleanly.
+    let mut ramping = TcpPeerService::new(MuxLimits::default());
+    let mut rt = start;
+    for bytes in [13_140usize, 26_280, 52_560, 105_120, 210_240] {
+        ramping.record_original_source_backlog(true);
+        ramping.record_written(
+            &Frame::StreamData {
+                stream_id: StreamId(1),
+                offset: ramping.sent,
+                payload: Bytes::from(vec![0u8; bytes]),
+            },
+            rt,
+        );
+        let m = ramping.take_marker(PathId(1), rt).expect("ramp marker");
+        rt += Duration::from_millis(120);
+        confirm(&mut ramping, &m, rt);
+        assert!(
+            !ramping.snapshot().unwrap().sustained,
+            "slow-start doubling ({bytes} B/RTT) must not prematurely mark carrier sustained"
+        );
+    }
+    for plateau_round in 1..=3 {
+        ramping.record_original_source_backlog(true);
+        ramping.record_written(
+            &Frame::StreamData {
+                stream_id: StreamId(1),
+                offset: ramping.sent,
+                payload: Bytes::from(vec![0u8; 210_240]),
+            },
+            rt,
+        );
+        let m = ramping.take_marker(PathId(1), rt).expect("plateau marker");
+        rt += Duration::from_millis(120);
+        confirm(&mut ramping, &m, rt);
+        assert_eq!(
+            ramping.snapshot().unwrap().sustained,
+            plateau_round >= 3,
+            "plateau must promote sustained on exact 3rd non-growing round (round={plateau_round})"
+        );
+    }
+
+    // Wall-clock freshness horizon (10 s): a carrier that dipped to a low
+    // sustained rate and later recovered MUST expire its stale capacity after
+    // `TCP_PEER_SERVICE_RATE_FRESHNESS_HORIZON` rather than staying blackholed.
+    let stale_snap = ramping.snapshot().unwrap();
+    assert!(stale_snap.is_rate_fresh_at(rt + Duration::from_secs(9)));
+    assert!(!stale_snap.is_rate_fresh_at(rt + TCP_PEER_SERVICE_RATE_FRESHNESS_HORIZON));
+    let recovered_at = rt + TCP_PEER_SERVICE_RATE_FRESHNESS_HORIZON;
+    ramping.record_original_source_backlog(true);
+    ramping.record_written(
+        &Frame::StreamData {
+            stream_id: StreamId(1),
+            offset: ramping.sent,
+            payload: Bytes::from(vec![0u8; 65_536]),
+        },
+        recovered_at,
+    );
+    assert!(
+        !ramping.snapshot().unwrap().is_rate_fresh_at(recovered_at),
+        "snapshot must report stale past 10 s expiry so scheduler/ECF ignore stale low rate before re-probe"
+    );
+    let m_rec = ramping
+        .take_marker(PathId(1), recovered_at)
+        .expect("recovery probe");
+    confirm(
+        &mut ramping,
+        &m_rec,
+        recovered_at + Duration::from_millis(5),
+    );
+    let rec_snap = ramping.snapshot().expect("fresh recovered snapshot");
+    assert!(rec_snap.is_rate_fresh_at(recovered_at + Duration::from_millis(5)));
+    assert!(!rec_snap.sustained);
+    assert!(
+        rec_snap.rate_bps > 100_000_000.0,
+        "recovered carrier must immediately report its new higher rate, got {}",
+        rec_snap.rate_bps
+    );
+}
+
+#[test]
+fn multiframe_packet_timed_full_bw_never_double_counts_or_traps_pre_expiry_recovery() {
+    let mut service = TcpPeerService::new(MuxLimits::default());
+    let start = Instant::now();
+    let rtt = Duration::from_millis(120);
+
+    // 1. Multi-frame slow-start doubling across 64 KiB production chunks:
+    //    Round 1: 2 x 64 KiB, Round 2: 2 x 64 KiB (flat -> plateau = 1),
+    //    Round 3: 4 x 64 KiB (doubles +100% -> plateau resets 1 -> 0).
+    //    Multiple markers arriving 0.1 ms apart in the same RTT must NEVER
+    //    double-count rounds or trip `sustained = true` on the first chunk
+    //    of a doubling flight.
+    let write_chunks = |svc: &mut TcpPeerService, n: usize, at: Instant| -> Vec<Frame> {
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            svc.record_original_source_backlog(true);
+            let ts = at + Duration::from_micros(i as u64 * 100);
+            svc.record_written(
+                &Frame::StreamData {
+                    stream_id: StreamId(1),
+                    offset: svc.sent,
+                    payload: Bytes::from(vec![0u8; 65_536]),
+                },
+                ts,
+            );
+            out.push(svc.take_marker(PathId(1), ts).expect("chunk marker"));
+        }
+        out
+    };
+
+    // Baseline Round 1 (2 chunks)
+    let r1 = write_chunks(&mut service, 2, start);
+    let mut t = start + rtt;
+    for (i, m) in r1.iter().enumerate() {
+        confirm(&mut service, m, t + Duration::from_micros(i as u64 * 100));
+        assert!(!service.snapshot().unwrap().sustained);
+    }
+
+    // Flat Round 2 (2 chunks -> exactly 1 plateau round, NOT 2)
+    t += Duration::from_millis(1);
+    let r2 = write_chunks(&mut service, 2, t);
+    t += rtt;
+    for (i, m) in r2.iter().enumerate() {
+        confirm(&mut service, m, t + Duration::from_micros(i as u64 * 100));
+        assert!(
+            !service.snapshot().unwrap().sustained,
+            "single flat multi-frame round must not double-count into sustained"
+        );
+    }
+    assert_eq!(service.full_bw_plateau_rounds, 1);
+
+    // Doubling Round 3 (4 chunks -> first chunk has lower partial rate, yet
+    // must NOT trip plateau=2/3; round closes once with +100% peak -> plateau=0)
+    t += Duration::from_millis(1);
+    let r3 = write_chunks(&mut service, 4, t);
+    t += rtt;
+    for (i, m) in r3.iter().enumerate() {
+        confirm(&mut service, m, t + Duration::from_micros(i as u64 * 100));
+        assert!(
+            !service.snapshot().unwrap().sustained,
+            "doubling 4-frame round must not trip sustained at chunk {i}"
+        );
+    }
+    assert_eq!(
+        service.full_bw_plateau_rounds, 0,
+        "doubling round peak must reset plateau count to 0"
+    );
+
+    // Three consecutive flat ACK-clocked pipelined multi-frame rounds (4 x 64 KiB
+    // in flight continuously, writing 1 chunk as each chunk confirms) promote
+    // `sustained = true` on exact Round +3 while exercising the packet-timed
+    // `marker.delivered >= full_bw_next_round_delivered` boundary with `sent > marker.end`.
+    let mut next_flight = write_chunks(&mut service, 4, t + Duration::from_millis(1));
+    for plateau_idx in 1..=3 {
+        t += rtt + Duration::from_millis(1);
+        let mut upcoming = Vec::new();
+        for (i, m) in next_flight.iter().enumerate() {
+            let ack_at = t + Duration::from_micros(i as u64 * 100);
+            confirm(&mut service, m, ack_at);
+            if plateau_idx < 3 {
+                upcoming.extend(write_chunks(
+                    &mut service,
+                    1,
+                    ack_at + Duration::from_micros(10),
+                ));
+            }
+        }
+        if plateau_idx < 3 {
+            assert!(
+                !service.snapshot().unwrap().sustained,
+                "must stay unsustained before 3 completed flat rounds (idx={plateau_idx})"
+            );
+        }
+        next_flight = upcoming;
+    }
+    assert!(
+        service.snapshot().unwrap().sustained,
+        "3 completed multi-frame flat rounds must promote sustained = true"
+    );
+
+    // 2. Pre-expiry app-limited recovery breakout (MEDIUM-3):
+    //    Carrier settled at `sustained = true` (~17 Mbps); 8 s later (< 10 s
+    //    freshness horizon), an app-limited probe delivers 64 KiB in 10 ms
+    //    (~52 Mbps >= 1.25x plateau). Updating `rate_observed_at` MUST also
+    //    clear `sustained = false` immediately instead of prolonging stale
+    //    ECF suppression for another 10 s.
+    let pre_expiry_at = t + Duration::from_secs(8);
+    service.record_original_source_backlog(false);
+    service.record_written(
+        &Frame::StreamData {
+            stream_id: StreamId(1),
+            offset: service.sent,
+            payload: Bytes::from(vec![0u8; 65_536]),
+        },
+        pre_expiry_at,
+    );
+    let m_probe = service
+        .take_marker(PathId(1), pre_expiry_at)
+        .expect("pre-expiry recovery probe");
+    confirm(
+        &mut service,
+        &m_probe,
+        pre_expiry_at + Duration::from_millis(10),
+    );
+    let breakout_snap = service.snapshot().expect("breakout snapshot");
+    assert!(
+        !breakout_snap.sustained,
+        "pre-expiry app-limited probe exceeding 1.25x old full_bw must clear sustained immediately"
+    );
+    assert!(breakout_snap.rate_bps > 50_000_000.0);
+}
+
+#[test]
+fn app_limited_probes_anchor_supply_burst_pipe_gain_on_first_backlogged_delivery() {
+    let mut service = TcpPeerService::new(MuxLimits::default());
+    let start = Instant::now();
+    let rtt = Duration::from_millis(120);
+    let mut t = start;
+
+    // 1. Four app-limited Guard-1 probe rounds advance `sustained()` so
+    //    `custody().sustained` protects the active FIFO from duplicate
+    //    `head_race` copies, while the very first backlogged startup receipt
+    //    re-anchors `supply_busy_round_start` so startup doubling immediately
+    //    uses `PEER_BURST_PIPE_GAIN` (2.0x) instead of strangling at 1.25x.
+    let write_probe = |svc: &mut TcpPeerService, bytes: usize, at: Instant| -> Frame {
+        svc.record_original_source_backlog(false);
+        svc.record_written(
+            &Frame::StreamData {
+                stream_id: StreamId(1),
+                offset: svc.sent,
+                payload: Bytes::from(vec![0u8; bytes]),
+            },
+            at,
+        );
+        svc.take_marker(PathId(1), at).expect("probe marker")
+    };
+    let mut pending = write_probe(&mut service, 13_140, t);
+    for _ in 0..SUSTAINED_BUSY_ROUNDS {
+        // Overlap next probe before confirming previous so `sent > delivered`.
+        let next = write_probe(&mut service, 13_140, t + Duration::from_millis(60));
+        t += rtt;
+        confirm(&mut service, &pending, t);
+        pending = next;
+    }
+    t += Duration::from_millis(60);
+    confirm(&mut service, &pending, t);
+    assert!(
+        service.sustained(),
+        "continuous rounds still arm custody().sustained against duplicate head_race"
+    );
+
+    // 2. Backlogged startup receives `SUSTAINED_BUSY_ROUNDS` (4) `round_count`
+    //    advances of `PEER_BURST_PIPE_GAIN` (2.0x) anchored at the first
+    //    non-app-limited delivery, then steps down promptly on round 4 to
+    //    `PEER_SUSTAINED_PIPE_GAIN` (1.25x) so steady-state and paced traffic
+    //    cannot accumulate standing FIFO queues beyond 1.25x BDP.
+    let write_backlogged_one = |svc: &mut TcpPeerService, bytes: usize, at: Instant| -> Frame {
+        svc.record_original_source_backlog(true);
+        svc.record_written(
+            &Frame::StreamData {
+                stream_id: StreamId(1),
+                offset: svc.sent,
+                payload: Bytes::from(vec![0u8; bytes]),
+            },
+            at,
+        );
+        svc.take_marker(PathId(1), at).expect("backlogged marker")
+    };
+    for (idx, &bytes) in [131_072usize, 262_144, 524_288].iter().enumerate() {
+        let send_at = t + Duration::from_millis(1);
+        let marker = write_backlogged_one(&mut service, bytes, send_at);
+        t = send_at + rtt;
+        confirm(&mut service, &marker, t);
+        assert_eq!(
+            service.pipe_gain(),
+            PEER_BURST_PIPE_GAIN,
+            "backlogged round {} (< SUSTAINED_BUSY_ROUNDS) must retain 2.0x pipe gain",
+            idx + 1
+        );
+    }
+    let startup_window = service.window;
+    let bdp = (service.rate_bps * rtt.as_secs_f64() / 8.0).ceil() as u64;
+    assert!(
+        startup_window >= bdp * 2,
+        "2.0x startup gain must open window >= 2*BDP (window={startup_window}, bdp={bdp})"
+    );
+
+    // 3. Round 4 reaches `SUSTAINED_BUSY_ROUNDS` (even if the 4th round is
+    //    app-limited/paced, matching steady-state interactive-under-load) and
+    //    steps `pipe_gain` down cleanly to 1.25x (`PEER_SUSTAINED_PIPE_GAIN`).
+    let send_at = t + Duration::from_millis(1);
+    let paced_marker = write_probe(&mut service, 65_536, send_at);
+    t = send_at + rtt;
+    confirm(&mut service, &paced_marker, t);
+    assert_eq!(
+        service.pipe_gain(),
+        PEER_SUSTAINED_PIPE_GAIN,
+        "round 4 (including paced/app-limited traffic) must step down cleanly to 1.25x pipe gain"
+    );
+}
+
+#[test]
+fn round_minimum_delay_inflation_exits_startup_while_transient_in_round_burst_does_not() {
+    let mut service = TcpPeerService::new(MuxLimits::default());
+    let mut t = Instant::now();
+    let min_rtt = Duration::from_millis(200);
+
+    let write_frame = |svc: &mut TcpPeerService, bytes: usize, backlogged: bool, at: Instant| {
+        svc.record_original_source_backlog(backlogged);
+        svc.record_written(
+            &Frame::StreamData {
+                stream_id: StreamId(1),
+                offset: svc.sent,
+                payload: Bytes::from(vec![0u8; bytes]),
+            },
+            at,
+        );
+        svc.take_marker(PathId(1), at).expect("marker")
+    };
+
+    // Round 1 (clean 200 ms RTT, backlogged): establishes full_bw_bps > 0 and min_rtt = 200 ms.
+    let m1 = write_frame(&mut service, 65_536, true, t);
+    t += min_rtt;
+    confirm(&mut service, &m1, t);
+    assert!(
+        !service.snapshot().expect("snapshot").sustained,
+        "first backlogged round must not exit startup"
+    );
+
+    // Round 2 (clean start + transient mid-round burst spike):
+    // First marker sees clean 205 ms RTT, second marker in the SAME round sees
+    // 280 ms (1.40x min_rtt) burst queueing. Because the round's MINIMUM RTT is
+    // 205 ms (< 250 ms), local round-minimum delay test must NOT false-trigger.
+    let send_a = t + Duration::from_millis(1);
+    let m2a = write_frame(&mut service, 65_536, true, send_a);
+    let m2b = write_frame(
+        &mut service,
+        65_536,
+        true,
+        send_a + Duration::from_millis(2),
+    );
+    confirm(&mut service, &m2a, send_a + Duration::from_millis(205));
+    confirm(&mut service, &m2b, send_a + Duration::from_millis(282));
+    t = send_a + Duration::from_millis(282);
+    assert!(
+        !service.snapshot().expect("snapshot").sustained,
+        "transient in-round burst spike with clean round-min RTT must not false-exit startup"
+    );
+
+    // Round 3 (genuine bottleneck saturation): EVERY non-app-limited marker in
+    // the round experiences >= 1.25x min_rtt (290..310 ms vs 200 ms min_rtt).
+    // Even if delivery rate grows >= 1.25x (e.g. a sibling draining on a shared
+    // 20 Mbps bottleneck), sustained must flip true immediately on round close.
+    let send_b = t + Duration::from_millis(1);
+    let m3a = write_frame(&mut service, 131_072, true, send_b);
+    let m3b = write_frame(
+        &mut service,
+        131_072,
+        true,
+        send_b + Duration::from_millis(2),
+    );
+    confirm(&mut service, &m3a, send_b + Duration::from_millis(290));
+    confirm(&mut service, &m3b, send_b + Duration::from_millis(312));
+    t = send_b + Duration::from_millis(312);
+    assert!(
+        service.snapshot().expect("snapshot").sustained,
+        "round whose minimum RTT stays >= min_rtt + max(min_rtt/4, 10 ms) must mark sustained"
+    );
+
+    // An app-limited high-rate sample while RTT is still bottleneck-inflated
+    // must NOT clear sustained.
+    let send_c = t + Duration::from_millis(1);
+    let m4 = write_frame(&mut service, 524_288, false, send_c);
+    t = send_c + Duration::from_millis(290);
+    confirm(&mut service, &m4, t);
+    assert!(
+        service.snapshot().expect("snapshot").sustained,
+        "app-limited sample with bottleneck-inflated RTT must not clear sustained"
+    );
+
+    // Once the link genuinely recovers (clean unloaded RTT + >= 1.25x rate breakout),
+    // sustained clears so the carrier can ramp again.
+    let send_d = t + Duration::from_millis(1);
+    let m5 = write_frame(&mut service, 1_048_576, true, send_d);
+    t = send_d + Duration::from_millis(205);
+    confirm(&mut service, &m5, t);
+    assert!(
+        !service.snapshot().expect("snapshot").sustained,
+        "clean-RTT >= 1.25x capacity breakout must clear stale sustained plateau"
+    );
+}
+
+#[test]
+fn paced_sub_quantum_writes_stay_app_limited_and_never_promote_sustained() {
+    let mut service = TcpPeerService::new(MuxLimits::default());
+    let start = Instant::now();
+
+    // Reproduces t12_light1024: paced 1 KiB..12 KiB chunks with another small
+    // chunk still staged (`source_backlogged = true`) on a clean 20 ms link
+    // (`outstanding << window = 512 KiB` and `outstanding < quantum = 64 KiB`).
+    // Even across 6 consecutive rounds and transient +12 ms scheduling jitter,
+    // sub-quantum paced writes must stay `app_limited` and never promote
+    // `sustained = true` at sub-Mbps rates.
+    let mut t = start;
+    for round in 0..6u64 {
+        let rtt = if round == 2 {
+            Duration::from_millis(32) // transient jitter > min_rtt + 10 ms
+        } else {
+            Duration::from_millis(20)
+        };
+        service.record_original_source_backlog(true);
+        service.record_written(
+            &Frame::StreamData {
+                stream_id: StreamId(1),
+                offset: service.sent,
+                payload: Bytes::from(vec![0x5au8; 12 * 1024]),
+            },
+            t,
+        );
+        let marker = service.take_marker(PathId(2), t).expect("paced marker");
+        t += rtt;
+        confirm(&mut service, &marker, t);
+        let snap = service.snapshot().expect("snapshot after paced write");
+        assert!(
+            snap.app_limited,
+            "sub-quantum paced write (round={round}) must remain app_limited"
+        );
+        assert!(
+            !snap.sustained,
+            "sub-quantum paced write (round={round}) must never promote sustained capacity"
+        );
+        t += Duration::from_millis(5);
+    }
 }

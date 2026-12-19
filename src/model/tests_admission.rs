@@ -8,7 +8,7 @@ fn bulk_evidence(qualified: bool) -> BulkAdmissionEvidence {
 }
 use crate::model::capacity::{
     PATH_OPEN_SCORE_BYTES, reliable_bulk_carrier_feed_quantum_bytes,
-    reliable_path_startup_sample_limit_bytes, reliable_relay_buffer_len,
+    reliable_path_startup_sample_limit_bytes,
 };
 use crate::protocol::{PathId, PathUsage, UnderlayProtocol};
 
@@ -171,7 +171,7 @@ fn global_discovery_keeps_second_same_underlay_structural_candidate() {
 
 #[test]
 fn same_underlay_candidate_with_sub_quantum_debt_still_gets_one_service_quantum() {
-    let payload_bytes = 512 * 1024;
+    let payload_bytes = 64 * 1024;
     let best = candidate(0, 1000.0, 80.0, 200.0);
     let mut alternate = candidate(1, 1001.0, 80.0, 200.0);
     alternate.snapshot.carrier_inflight_limit_bytes = payload_bytes as u64;
@@ -763,7 +763,7 @@ fn unqualified_additional_path_keeps_bounded_exploration_until_rate_is_qualified
     let payload = 64 * 1024;
 
     let expected_exploration = reliable_path_startup_sample_limit_bytes(mux_limits)
-        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .saturating_add(reliable_bulk_carrier_feed_quantum_bytes(mux_limits) as u64)
         .max(PATH_OPEN_SCORE_BYTES as u64)
         .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
     assert_eq!(
@@ -1937,7 +1937,7 @@ fn exact_low_product_p_caps_unqualified_and_qualified_assignment() {
 fn unqualified_path_can_fill_exploration_envelope_without_completion_authority() {
     let mux_limits = MuxLimits::default();
     let rfc_e = reliable_path_startup_sample_limit_bytes(mux_limits)
-        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .saturating_add(reliable_bulk_carrier_feed_quantum_bytes(mux_limits) as u64)
         .max(PATH_OPEN_SCORE_BYTES as u64)
         .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
     let lead = candidate(0, 100.0, 20.0, 80.0);
@@ -2051,7 +2051,7 @@ fn optional_measurement_uses_retained_completion_evidence_when_app_limited() {
 fn unqualified_native_acquisition_cannot_reuse_a_larger_product_window() {
     let mux_limits = MuxLimits::default();
     let rfc_e = reliable_path_startup_sample_limit_bytes(mux_limits)
-        .saturating_add(reliable_relay_buffer_len(mux_limits) as u64)
+        .saturating_add(reliable_bulk_carrier_feed_quantum_bytes(mux_limits) as u64)
         .max(PATH_OPEN_SCORE_BYTES as u64)
         .min(reliable_bulk_product_windows(mux_limits).per_output_product_limit_bytes);
     let lead = candidate(0, 900.0, 20.0, 30.0);
@@ -2587,7 +2587,7 @@ fn unqualified_additional_path_exploration_matches_rfc_15_1_independently_of_nat
     let product = reliable_bulk_product_windows(mux).per_output_product_limit_bytes;
     let quantum = reliable_bulk_carrier_feed_quantum_bytes(mux);
     let floor = reliable_path_startup_sample_limit_bytes(mux);
-    let max_quantum = reliable_relay_buffer_len(mux) as u64;
+    let max_quantum = reliable_bulk_carrier_feed_quantum_bytes(mux) as u64;
     let rfc_e = product.min(
         floor
             .saturating_add(max_quantum)
@@ -2595,7 +2595,7 @@ fn unqualified_additional_path_exploration_matches_rfc_15_1_independently_of_nat
     );
     assert_eq!(
         (product, quantum, floor, max_quantum, rfc_e),
-        (67_108_864, 65_536, 262_144, 524_288, 786_432)
+        (67_108_864, 65_536, 262_144, 65_536, 327_680)
     );
     for protocol in [UnderlayProtocol::Udp, UnderlayProtocol::Tcp] {
         let mut path = PathSnapshot::new(PathId(0), protocol, 100.0, mbps(500.0));
@@ -2652,4 +2652,2054 @@ fn unqualified_additional_path_exploration_matches_rfc_15_1_independently_of_nat
             );
         }
     }
+}
+
+#[test]
+fn ecf_suppresses_impaired_slow_path_and_ages_silently_to_crossing_deadline() {
+    let mux = MuxLimits::default();
+    let now = Instant::now();
+    let quantum = 64 * 1024;
+
+    // Fast path: 150 Mbps, 30 ms RTT, momentarily busy (!is_ready) with active
+    // progressing carrier custody.
+    let mut fast = PathSnapshot::new(PathId(0), UnderlayProtocol::Tcp, 30.0, mbps(150.0));
+    fast.data_level_bytes_in_flight = 512 * 1024;
+    let fast_peer = BulkEcfPeer {
+        snapshot: fast,
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: false,
+        custody_outstanding_bytes: 512 * 1024,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(30)),
+    };
+
+    // Slow impaired path: 200 ms RTT, 8% loss, 5 Mbps measured, ready now.
+    let mut slow = PathSnapshot::new(PathId(1), UnderlayProtocol::Udp, 200.0, mbps(5.0));
+    slow.loss_rate = 0.08;
+    let slow_candidate = BulkEcfPeer {
+        snapshot: slow,
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: None,
+    };
+
+    // Even with a full 2 MiB staged backlog, the fast path drains far faster
+    // than the slow path delivers one 64 KiB quantum.
+    let suppressed = bulk_ecf_candidate_decision(
+        slow_candidate,
+        quantum,
+        &[fast_peer],
+        2 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        suppressed.suppressed,
+        "slow impaired path must be suppressed while fast path is actively progressing"
+    );
+    let crossing = suppressed
+        .crossing_deadline
+        .expect("busy progressing fast peer must provide a finite crossing wake");
+    assert!(crossing > now);
+
+    // Once silence reaches the exact crossing deadline, failover admits `slow`.
+    let failover = bulk_ecf_candidate_decision(
+        slow_candidate,
+        quantum,
+        &[fast_peer],
+        2 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        crossing,
+    );
+    assert!(
+        !failover.suppressed,
+        "at or past the exact crossing deadline, ECF must admit the alternate path"
+    );
+
+    // An unmonitored non-ready peer without custody can never suppress a ready path.
+    let unmonitored_fast = BulkEcfPeer {
+        is_ready: false,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        ..fast_peer
+    };
+    let no_deadlock = bulk_ecf_candidate_decision(
+        slow_candidate,
+        quantum,
+        &[unmonitored_fast],
+        2 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        !no_deadlock.suppressed,
+        "non-ready peer without an active custody clock must not suppress a ready path"
+    );
+}
+
+#[test]
+fn ecf_admits_high_bdp_asymmetric_rtt_clean_path_for_sustained_aggregation() {
+    let mux = MuxLimits::default();
+    let now = Instant::now();
+    let quantum = 64 * 1024;
+
+    // 100 Mbps / 20 ms fast path at 1 BDP in flight.
+    let mut fast = PathSnapshot::new(PathId(0), UnderlayProtocol::Tcp, 20.0, mbps(100.0));
+    fast.data_level_bytes_in_flight = 250 * 1024;
+    let fast_peer = BulkEcfPeer {
+        snapshot: fast,
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: false,
+        custody_outstanding_bytes: 250 * 1024,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(20)),
+    };
+
+    // 100 Mbps / 120 ms clean high-RTT path already holding 1 BDP (1.5 MiB) in flight.
+    let mut high_rtt = PathSnapshot::new(PathId(1), UnderlayProtocol::Udp, 120.0, mbps(100.0));
+    high_rtt.data_level_bytes_in_flight = 1_500 * 1024;
+    let high_rtt_candidate = BulkEcfPeer {
+        snapshot: high_rtt,
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 1_500 * 1024,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(120)),
+    };
+
+    // With 2 MiB staged during sustained download, both paths aggregate at full rate.
+    let sustained = bulk_ecf_candidate_decision(
+        high_rtt_candidate,
+        quantum,
+        &[fast_peer],
+        2 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        !sustained.suppressed,
+        "clean 100M/120ms path at 1 BDP in flight must aggregate during sustained bulk transfer"
+    );
+
+    // With only a small 128 KiB tail staged, fast path finishes in ~20 ms vs ~80 ms.
+    let small_tail = bulk_ecf_candidate_decision(
+        high_rtt_candidate,
+        quantum,
+        &[fast_peer],
+        128 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        small_tail.suppressed,
+        "small tail must stay on the 20 ms path instead of stalling on the 120 ms path"
+    );
+}
+
+#[test]
+fn unqualified_native_single_rtt_quantum_bounds_cold_quic_without_affecting_sole_or_wide_paths() {
+    let mux = MuxLimits::default();
+    let mut cold_quic = PathSnapshot::new(PathId(0), UnderlayProtocol::Udp, 40.0, mbps(10.0));
+    cold_quic.carrier_inflight_limit_bytes = 14_520;
+
+    let q = |bytes, guard1_ramp_limited| {
+        Some(UnqualifiedSingleRttQuantum {
+            payload_bytes: bytes,
+            guard1_ramp_limited,
+        })
+    };
+
+    // Multi-path unqualified cold QUIC gets one 1-RTT chunk (~90% of cwnd = 13,068 B).
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            cold_quic,
+            0,
+            None,
+            0,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            false,
+            false,
+            false,
+            mux,
+        ),
+        q(13_068, false)
+    );
+    // While that 1-RTT chunk is in flight unacknowledged, wait for its ACK.
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            cold_quic,
+            13_068,
+            None,
+            0,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            false,
+            false,
+            false,
+            mux,
+        ),
+        None
+    );
+    // Native QUIC ACK clears native flight while delayed MPP Data-ACK still
+    // leaves 13,068 B in original flight and cwnd doubles to 29,040 B:
+    // effective flight = min(13_068, 0) = 0 -> full RTT-2 doubling (26,136 B)!
+    let mut rtt2_quic = cold_quic;
+    rtt2_quic.carrier_inflight_limit_bytes = 29_040;
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            rtt2_quic,
+            13_068,
+            Some(0),
+            0,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            false,
+            false,
+            false,
+            mux,
+        ),
+        q(26_136, false),
+        "native QUIC ACK must immediately unlock RTT-2 slow-start growth even while MPP Data-ACK is delayed"
+    );
+    // While native QUIC flight still matches original flight, hold back.
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            cold_quic,
+            13_068,
+            Some(13_068),
+            0,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            false,
+            false,
+            false,
+            mux,
+        ),
+        None
+    );
+    // Physical QUIC backlog/queue exceeding budget on a single flow (`active_flows <= 1`)
+    // must withhold new waves even when logical `original_data_in_flight` is 0 or
+    // partially cleared by `head_race` (preventing stacking onto congested slow QUIC).
+    let mut congested_quic = cold_quic;
+    congested_quic.active_flows = 1;
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            congested_quic,
+            0,
+            Some(43_800),
+            0,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            false,
+            false,
+            false,
+            mux,
+        ),
+        None,
+        "sole-flow unqualified QUIC with 43.8 KiB physically queued must withhold stacking"
+    );
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            congested_quic,
+            5_456,
+            Some(61_935),
+            0,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            false,
+            false,
+            false,
+            mux,
+        ),
+        None,
+        "sole-flow unqualified QUIC with head_race-cleared logical flight must still respect physical flight"
+    );
+    // Concurrent multi-stream QUIC (`active_flows > 1`) keeps per-stream flight so
+    // a sibling stream's queued bytes cannot starve a newly-opened stream.
+    let mut multistream_quic = cold_quic;
+    multistream_quic.active_flows = 2;
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            multistream_quic,
+            0,
+            Some(43_800),
+            0,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            false,
+            false,
+            false,
+            mux,
+        ),
+        q(13_068, false),
+        "multi-stream unqualified QUIC must keep per-stream flight so sibling load never starves a new stream"
+    );
+    // Sole live path is never capped.
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            cold_quic,
+            13_068,
+            None,
+            0,
+            65_536,
+            true,
+            TrafficClass::Throughput,
+            false,
+            false,
+            false,
+            mux,
+        ),
+        q(65_536, false)
+    );
+    // Qualified output is never capped.
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            cold_quic,
+            13_068,
+            None,
+            0,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            true,
+            false,
+            false,
+            mux,
+        ),
+        q(65_536, false)
+    );
+    // Once cwnd grows to 96 KiB (budget = 88,473 B), a fresh 64 KiB quantum
+    // fits cleanly, remaining 1-RTT room slices the next quantum, and once
+    // 1-RTT budget is filled it withholds further stacking until ACKed.
+    cold_quic.carrier_inflight_limit_bytes = 96 * 1024;
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            cold_quic,
+            0,
+            None,
+            0,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            false,
+            false,
+            false,
+            mux,
+        ),
+        q(65_536, false)
+    );
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            cold_quic,
+            65_536,
+            None,
+            0,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            false,
+            false,
+            false,
+            mux,
+        ),
+        q(22_937, false)
+    );
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            cold_quic,
+            88_473,
+            None,
+            0,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            false,
+            false,
+            false,
+            mux,
+        ),
+        None
+    );
+}
+
+#[test]
+fn ecf_does_not_starve_startup_ramping_high_bdp_path_during_large_backlog() {
+    let mux = MuxLimits::default();
+    let now = Instant::now();
+    let quantum = 64 * 1024;
+
+    // 100 Mbps / 20 ms fast TCP peer actively draining a 16 MiB upload backlog.
+    let mut fast = PathSnapshot::new(PathId(0), UnderlayProtocol::Tcp, 20.0, mbps(100.0));
+    fast.data_level_bytes_in_flight = 640 * 1024;
+    let fast_peer = BulkEcfPeer {
+        snapshot: fast,
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 640 * 1024,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(20)),
+    };
+
+    // 100 Mbps / 120 ms clean QUIC peer that just qualified in BBR startup at
+    // 11.2 Mbps (marginal ETA ~107 ms > 1 MiB / 100 Mbps, which previously
+    // starved QUIC forever when ECF clamped staged backlog to 1 MiB).
+    let ramping_quic = PathSnapshot::new(PathId(1), UnderlayProtocol::Udp, 120.0, mbps(11.2));
+    let ramping_candidate = BulkEcfPeer {
+        snapshot: ramping_quic,
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: Some(Duration::from_millis(120)),
+    };
+
+    let bulk_decision = bulk_ecf_candidate_decision(
+        ramping_candidate,
+        quantum,
+        &[fast_peer],
+        16 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        !bulk_decision.suppressed,
+        "startup-ramping 120 ms clean path must not be starved during a 16 MiB backlog"
+    );
+
+    // Also verify high-speed scaling: 500 Mbps / 10 ms + 500 Mbps / 40 ms
+    // (1 MiB / 500 Mbps = 16.8 ms < 20 ms owd, so a 1 MiB cap starved 500 Mbps!).
+    let fast_500m = PathSnapshot::new(PathId(0), UnderlayProtocol::Tcp, 10.0, mbps(500.0));
+    let fast_500m_peer = BulkEcfPeer {
+        snapshot: fast_500m,
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 625 * 1024,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(10)),
+    };
+    let peer_500m_40ms = PathSnapshot::new(PathId(1), UnderlayProtocol::Udp, 40.0, mbps(500.0));
+    let candidate_500m_40ms = BulkEcfPeer {
+        snapshot: peer_500m_40ms,
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: Some(Duration::from_millis(40)),
+    };
+    let high_bw_bulk = bulk_ecf_candidate_decision(
+        candidate_500m_40ms,
+        quantum,
+        &[fast_500m_peer],
+        16 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        !high_bw_bulk.suppressed,
+        "500 Mbps / 40 ms clean peer must aggregate alongside 500 Mbps / 10 ms during sustained bulk"
+    );
+    let high_bw_tail = bulk_ecf_candidate_decision(
+        candidate_500m_40ms,
+        quantum,
+        &[fast_500m_peer],
+        512 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        high_bw_tail.suppressed,
+        "512 KiB tail (~8 ms at 500 Mbps) must stay on the 10 ms path instead of stalling on 40 ms"
+    );
+}
+
+#[test]
+fn ecf_prices_ordered_quantum_packet_loss_without_penalizing_clean_paths() {
+    let mux = MuxLimits::default();
+    let now = Instant::now();
+    let quantum = 64 * 1024;
+
+    // 150 Mbps / 30 ms clean primary path.
+    let fast = PathSnapshot::new(PathId(0), UnderlayProtocol::Tcp, 30.0, mbps(150.0));
+    let fast_peer = BulkEcfPeer {
+        snapshot: fast,
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 560 * 1024,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(30)),
+    };
+
+    // Severely lossy 20 Mbps / 200 ms / 8% loss path: a 64 KiB ordered frame
+    // spans ~55 packets, so expected recovery adds >1 full PTO (~340 ms),
+    // keeping it off an 8 MiB video segment that the 150 Mbps path finishes in ~460 ms.
+    let mut lossy = PathSnapshot::new(PathId(1), UnderlayProtocol::Udp, 200.0, mbps(20.0));
+    lossy.set_timing(crate::model::timing::PathTiming::startup(200.0, 10.0));
+    lossy.loss_rate = 0.08;
+    let lossy_candidate = BulkEcfPeer {
+        snapshot: lossy,
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: Some(Duration::from_millis(200)),
+    };
+    let seg_decision = bulk_ecf_candidate_decision(
+        lossy_candidate,
+        quantum,
+        &[fast_peer],
+        8 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        seg_decision.suppressed,
+        "severely lossy 20M/200ms/8% path must be suppressed on an 8 MiB segment vs 150M/30ms"
+    );
+
+    // Mild 1% loss / 50 Mbps / 100 ms path still aggregates during sustained 16 MiB bulk.
+    let mut mild = PathSnapshot::new(PathId(2), UnderlayProtocol::Udp, 100.0, mbps(50.0));
+    mild.set_timing(crate::model::timing::PathTiming::startup(100.0, 5.0));
+    mild.loss_rate = 0.01;
+    let mild_candidate = BulkEcfPeer {
+        snapshot: mild,
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: Some(Duration::from_millis(100)),
+    };
+    let mild_bulk = bulk_ecf_candidate_decision(
+        mild_candidate,
+        quantum,
+        &[fast_peer],
+        16 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        !mild_bulk.suppressed,
+        "50M/100ms/1% path should still aggregate during sustained 16 MiB bulk transfer"
+    );
+
+    // Verify N=1 packet identity: ordered-quantum floor on 1 MSS equals single-packet p/(1-p)*PTO.
+    let floor_1pkt =
+        crate::scheduler::ecf_latency_floor_ms(lossy, TrafficClass::Throughput, 1200).unwrap();
+    let floor_64k =
+        crate::scheduler::ecf_latency_floor_ms(lossy, TrafficClass::Throughput, quantum).unwrap();
+    assert!(
+        floor_64k > floor_1pkt + 200.0,
+        "64 KiB (~55 packets) at 8% loss must price multi-packet recovery delay far above 1 packet: 1pkt={floor_1pkt:.1}ms, 64k={floor_64k:.1}ms"
+    );
+    let clean = PathSnapshot::new(PathId(3), UnderlayProtocol::Udp, 200.0, mbps(20.0));
+    let clean_1pkt =
+        crate::scheduler::ecf_latency_floor_ms(clean, TrafficClass::Throughput, 1200).unwrap();
+    let clean_64k =
+        crate::scheduler::ecf_latency_floor_ms(clean, TrafficClass::Throughput, quantum).unwrap();
+    assert!(
+        (clean_64k - clean_1pkt).abs() < 1e-9,
+        "zero-loss path must incur zero ordered-quantum loss penalty"
+    );
+}
+
+#[test]
+fn ecf_unmeasured_faster_peer_never_suppresses_ready_candidate_during_large_backlog() {
+    let mux = MuxLimits::default();
+    let now = Instant::now();
+    let quantum = 64 * 1024;
+
+    // Low-RTT peer with NO measured bulk rate evidence (e.g. startup prior or
+    // expired Product epoch without tcp_peer_service): cannot prove it drains
+    // a 22 MiB backlog faster than a ready 120 ms peer.
+    let unmeasured_fast = PathSnapshot::new(PathId(0), UnderlayProtocol::Tcp, 25.0, mbps(0.35));
+    let unmeasured_peer = BulkEcfPeer {
+        snapshot: unmeasured_fast,
+        has_bulk_rate_evidence: false,
+        candidate_has_measured_rate: false,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 512 * 1024,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(25)),
+    };
+    let clean_120ms = PathSnapshot::new(PathId(1), UnderlayProtocol::Udp, 120.0, mbps(3.3));
+    let candidate = BulkEcfPeer {
+        snapshot: clean_120ms,
+        has_bulk_rate_evidence: false,
+        candidate_has_measured_rate: false,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: Some(Duration::from_millis(120)),
+    };
+    let decision = bulk_ecf_candidate_decision(
+        candidate,
+        quantum,
+        &[unmeasured_peer],
+        22 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        !decision.suppressed,
+        "an unmeasured peer with unknown rate must never suppress a ready candidate on a 22 MiB backlog"
+    );
+}
+
+#[test]
+fn ecf_marginal_completion_ms_shared_carrier_does_not_fabricate_queue_delay() {
+    // 100 Mbps / 50 ms shared carrier holding 1 full carrier BDP (625 KB) across 4 active bulk flows.
+    let mut shared = PathSnapshot::new(PathId(0), UnderlayProtocol::Tcp, 50.0, mbps(100.0));
+    shared.rate_scope = crate::scheduler::PathRateScope::PathCapacity;
+    shared.active_flows = 4;
+    shared.bytes_in_flight = 625_000;
+    shared.data_level_bytes_in_flight = 156_250; // 1/4 of carrier BDP = 1 flow BDP
+
+    let eta = crate::scheduler::ecf_marginal_completion_ms(shared, TrafficClass::Throughput, 1024)
+        .expect("finite marginal ETA");
+    // Expected: owd (25 ms) + 1 KiB / 25 Mbps (0.33 ms) ≈ 25.33 ms — NOT 25 + 150 ms fabricated queue!
+    assert!(
+        eta < 30.0,
+        "shared carrier at 1 carrier BDP across 4 flows must not fabricate (K-1)*SRTT queue delay: got {eta:.2}ms"
+    );
+}
+
+#[test]
+fn ecf_handles_nan_inf_and_carrier_loss_rate_cleanly() {
+    let mux = MuxLimits::default();
+    let now = Instant::now();
+    let quantum = 64 * 1024;
+
+    // NaN loss_rate must never trigger IEEE minNum(NaN, 0.9) = 0.9 penalty.
+    let mut nan_loss = PathSnapshot::new(PathId(0), UnderlayProtocol::Udp, 50.0, mbps(100.0));
+    nan_loss.loss_rate = f64::NAN;
+    let floor_nan =
+        crate::scheduler::ecf_latency_floor_ms(nan_loss, TrafficClass::Throughput, quantum)
+            .expect("NaN loss must be ignored cleanly");
+    assert!(
+        (floor_nan - 25.0).abs() < 1e-6,
+        "NaN loss must add 0 ms penalty, got {floor_nan}"
+    );
+
+    // Native QUIC carrier_loss_rate (8%) with datagram loss_rate == 0.0 must still price multi-packet loss.
+    let mut quic_carrier_loss =
+        PathSnapshot::new(PathId(1), UnderlayProtocol::Udp, 200.0, mbps(20.0));
+    quic_carrier_loss.loss_rate = 0.0;
+    quic_carrier_loss.carrier_loss_rate = Some(0.08);
+    let floor_quic = crate::scheduler::ecf_latency_floor_ms(
+        quic_carrier_loss,
+        TrafficClass::Throughput,
+        quantum,
+    )
+    .expect("carrier_loss_rate floor");
+    assert!(
+        floor_quic > 350.0,
+        "8% QUIC carrier_loss_rate on 64 KiB frame must price multi-round recovery (>350ms), got {floor_quic:.1}ms"
+    );
+
+    // Infinite srtt_ms on a peer must never panic `Duration::from_secs_f64`.
+    let mut inf_peer_snap = PathSnapshot::new(PathId(2), UnderlayProtocol::Tcp, 20.0, mbps(100.0));
+    inf_peer_snap.set_timing(crate::model::timing::PathTiming::startup(
+        f64::INFINITY,
+        0.0,
+    ));
+    let inf_peer = BulkEcfPeer {
+        snapshot: inf_peer_snap,
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: None,
+    };
+    let clean = PathSnapshot::new(PathId(3), UnderlayProtocol::Udp, 100.0, mbps(50.0));
+    let cand = BulkEcfPeer {
+        snapshot: clean,
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: Some(Duration::from_millis(100)),
+    };
+    let decision = bulk_ecf_candidate_decision(
+        cand,
+        quantum,
+        &[inf_peer],
+        1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(!decision.suppressed);
+}
+
+#[test]
+fn unqualified_native_single_rtt_quantum_never_throttles_cold_tcp_iw10() {
+    let mux = MuxLimits::default();
+    let mut cold_tcp = PathSnapshot::new(PathId(0), UnderlayProtocol::Tcp, 50.0, mbps(100.0));
+    cold_tcp.carrier_inflight_limit_bytes = 14_480;
+    // Without a qualified regular peer (e.g. cold TCP starting first), TCP must
+    // never be throttled below kernel slow-start.
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            cold_tcp,
+            0,
+            None,
+            0,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            false,
+            false,
+            false,
+            mux,
+        ),
+        Some(UnqualifiedSingleRttQuantum {
+            payload_bytes: 65_536,
+            guard1_ramp_limited: false,
+        }),
+        "cold TCP IW10 sockets must not be throttled below kernel slow-start"
+    );
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            cold_tcp,
+            14_480,
+            None,
+            0,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            false,
+            false,
+            false,
+            mux,
+        ),
+        Some(UnqualifiedSingleRttQuantum {
+            payload_bytes: 65_536,
+            guard1_ramp_limited: false,
+        }),
+        "cold TCP with in-flight IW10 bytes must still accept full bulk quantum"
+    );
+}
+
+#[test]
+fn ecf_excludes_stalled_custody_even_when_ready_and_folds_secondary_peer_deadline() {
+    let mux = MuxLimits::default();
+    let now = Instant::now();
+    let quantum = 64 * 1024;
+
+    // Stalled peer (custody lapsed 5s ago) marked `is_ready = true` must NOT
+    // suppress a ready candidate or cause a 1ms busy-spin livelock.
+    let stalled_fast = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(0), UnderlayProtocol::Tcp, 20.0, mbps(100.0)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 64 * 1024,
+        custody_progress_at: Some(now - Duration::from_secs(5)),
+        custody_min_rtt: Some(Duration::from_millis(20)),
+    };
+    let slow = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(1), UnderlayProtocol::Udp, 120.0, mbps(50.0)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: Some(Duration::from_millis(120)),
+    };
+    let stalled_decision = bulk_ecf_candidate_decision(
+        slow,
+        quantum,
+        &[stalled_fast],
+        256 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        !stalled_decision.suppressed,
+        "peer whose custody has already lapsed must be excluded even if is_ready=true"
+    );
+
+    // Multi-peer: best_ref has long remaining silence, while secondary faster
+    // peer is 5 ms away from lapsing. crossing_deadline must fold in the
+    // secondary peer's earlier lapse so failover is not delayed.
+    let primary_fast = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(2), UnderlayProtocol::Tcp, 20.0, mbps(50.0)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: false,
+        custody_outstanding_bytes: 128 * 1024,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(20)),
+    };
+    let secondary_near_lapse = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(3), UnderlayProtocol::Tcp, 30.0, mbps(200.0)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: false,
+        custody_outstanding_bytes: 128 * 1024,
+        custody_progress_at: Some(now - Duration::from_millis(45)),
+        custody_min_rtt: Some(Duration::from_millis(30)),
+    };
+    let slow_200ms = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(4), UnderlayProtocol::Udp, 200.0, mbps(20.0)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: Some(Duration::from_millis(200)),
+    };
+    let single_ref = bulk_ecf_candidate_decision(
+        slow_200ms,
+        quantum,
+        &[primary_fast],
+        512 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    let dual_ref = bulk_ecf_candidate_decision(
+        slow_200ms,
+        quantum,
+        &[primary_fast, secondary_near_lapse],
+        512 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(dual_ref.suppressed);
+    if let (Some(d1), Some(d2)) = (single_ref.crossing_deadline, dual_ref.crossing_deadline) {
+        assert!(
+            d2 <= d1,
+            "secondary near-lapse peer must tighten crossing_deadline: dual={d2:?} vs single={d1:?}"
+        );
+    }
+}
+
+#[test]
+fn ecf_per_flow_goodput_shared_carrier_and_interactive_penalty_and_symmetric_hysteresis() {
+    let mux = MuxLimits::default();
+    let now = Instant::now();
+    let quantum = 64 * 1024;
+
+    // 1. PerFlowGoodput on a shared carrier (K = 4 flows, 25 Mbps/flow,
+    //    100 Mbps carrier_delivery_rate_bps) holding 1 carrier BDP (625 KB)
+    //    must price carrier_work against carrier capacity, not single-flow rate.
+    let mut shared_pfg = PathSnapshot::new(PathId(10), UnderlayProtocol::Udp, 50.0, mbps(25.0));
+    shared_pfg.rate_scope = crate::scheduler::PathRateScope::PerFlowGoodput;
+    shared_pfg.carrier_delivery_rate_bps = Some(mbps(100.0));
+    shared_pfg.active_flows = 4;
+    shared_pfg.bytes_in_flight = 625_000;
+    shared_pfg.data_level_bytes_in_flight = 156_250;
+    let pfg_eta =
+        crate::scheduler::ecf_marginal_completion_ms(shared_pfg, TrafficClass::Throughput, 1024)
+            .expect("finite PerFlowGoodput marginal ETA");
+    assert!(
+        pfg_eta < 30.0,
+        "PerFlowGoodput shared carrier at 1 carrier BDP must not fabricate (K-1)*SRTT queue delay: got {pfg_eta:.2}ms"
+    );
+
+    // 2. Concurrent interactive latency probe on fast TCP (`active_latency_sensitive_flows = 1`)
+    //    must NOT add a PTO penalty to ECF latency floor and suppress TCP onto QUIC.
+    let mut tcp_with_interactive =
+        PathSnapshot::new(PathId(11), UnderlayProtocol::Tcp, 30.0, mbps(100.0));
+    tcp_with_interactive.active_flows = 2;
+    tcp_with_interactive.active_latency_sensitive_flows = 1;
+    let mut clean_quic = PathSnapshot::new(PathId(12), UnderlayProtocol::Udp, 30.0, mbps(100.0));
+    clean_quic.active_flows = 1;
+    let tcp_cand = BulkEcfPeer {
+        snapshot: tcp_with_interactive,
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: Some(Duration::from_millis(30)),
+    };
+    let quic_ref = BulkEcfPeer {
+        snapshot: clean_quic,
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: false,
+        custody_outstanding_bytes: 64 * 1024,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(30)),
+    };
+    let interactive_decision = bulk_ecf_candidate_decision(
+        tcp_cand,
+        quantum,
+        &[quic_ref],
+        64 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        !interactive_decision.suppressed,
+        "interactive probe on fast TCP must not cause ECF to suppress bulk TCP onto QUIC"
+    );
+
+    // 3. Equal-speed 30 ms dual links must NEVER false-suppress each other when
+    //    staged backlog dips to a single quantum, while a genuinely slow 200 ms
+    //    peer IS suppressed and reports a finite unblock_backlog_bytes threshold.
+    let peer_a = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(13), UnderlayProtocol::Tcp, 30.0, mbps(150.0)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: false,
+        custody_outstanding_bytes: 64 * 1024,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(30)),
+    };
+    let mut snap_b = PathSnapshot::new(PathId(14), UnderlayProtocol::Tcp, 34.0, mbps(140.0));
+    snap_b.set_timing(crate::model::timing::PathTiming::startup(34.0, 2.0));
+    let peer_b = BulkEcfPeer {
+        snapshot: snap_b,
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: Some(Duration::from_millis(34)),
+    };
+    let sym_decision = bulk_ecf_candidate_decision(
+        peer_b,
+        quantum,
+        &[peer_a],
+        quantum as u64,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        !sym_decision.suppressed,
+        "comparable 30ms vs 34ms peers must not false-suppress on low backlog"
+    );
+
+    let slow_200 = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(15), UnderlayProtocol::Tcp, 200.0, mbps(20.0)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: Some(Duration::from_millis(200)),
+    };
+    let asym_decision = bulk_ecf_candidate_decision(
+        slow_200,
+        quantum,
+        &[peer_a],
+        256 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(asym_decision.suppressed);
+    let threshold = asym_decision
+        .unblock_backlog_bytes
+        .expect("clean 200ms path vs 150M/30ms has a finite backlog unblock threshold within 16 MiB reorder window");
+    assert!(
+        threshold > 256 * 1024,
+        "unblock threshold {threshold} must exceed current 256 KiB backlog"
+    );
+    let unblocked = bulk_ecf_candidate_decision(
+        slow_200,
+        quantum,
+        &[peer_a],
+        threshold,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        !unblocked.suppressed,
+        "staged backlog reaching unblock_backlog_bytes ({threshold}) must immediately unblock candidate"
+    );
+}
+
+#[test]
+fn unqualified_additional_tcp_bounds_initial_probe_until_measured() {
+    let mux = MuxLimits::default();
+
+    let q = |bytes, guard1_ramp_limited| {
+        Some(UnqualifiedSingleRttQuantum {
+            payload_bytes: bytes,
+            guard1_ramp_limited,
+        })
+    };
+
+    // 1. A higher-RTT TCP output with ample native room. This fixture
+    //    acknowledges each complete allowance before the next offer.
+    //    The first three offers (`ramp_budget < bulk_quantum`
+    //    AND `ramp_budget < 0.9 * cwnd`) sets `guard1_ramp_limited = true`, even
+    //    when a smaller chunk (e.g., 8 KiB) fits uncut; once Round 4 reaches a
+    //    full bulk service quantum (`105,120 >= 65,536`), `guard1_ramp_limited`
+    //    clears so `TcpPeerService` measures real delivery capacity and BBR
+    //    `full_bw` plateau detection separates clean slow-start doubling from
+    //    bufferbloated/loopback slow links.
+    let mut pep_tcp = PathSnapshot::new(PathId(0), UnderlayProtocol::Tcp, 200.0, mbps(0.35));
+    pep_tcp.carrier_inflight_limit_bytes = 1_048_576;
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            pep_tcp,
+            0,
+            None,
+            0,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            false,
+            true,
+            false,
+            mux,
+        ),
+        q(13_140, true)
+    );
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            pep_tcp,
+            0,
+            None,
+            0,
+            8_192,
+            false,
+            TrafficClass::Throughput,
+            false,
+            true,
+            false,
+            mux,
+        ),
+        q(8_192, true),
+        "small 8 KiB frame inside Guard-1-throttled Round 1 must still report guard1_ramp_limited = true"
+    );
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            pep_tcp,
+            13_140,
+            None,
+            0,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            false,
+            true,
+            false,
+            mux,
+        ),
+        None,
+        "unproven additional TCP carrier must wait for first ACK after 1 IW10 probe"
+    );
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            pep_tcp,
+            0,
+            Some(13_140),
+            0,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            false,
+            true,
+            false,
+            mux,
+        ),
+        None,
+        "sole-flow raced TCP probe cleared logically by head_race must still wait while TcpPeerService physical flight stays unconfirmed"
+    );
+    // Concurrent multi-stream TCP (`active_flows > 1`): carrier-wide physical
+    // flight from an unsustained/app-limited sibling stream must NEVER starve
+    // a newly-opened unqualified bulk stream (`original_data_in_flight == 0`).
+    let mut shared_tcp = pep_tcp;
+    shared_tcp.active_flows = 2;
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            shared_tcp,
+            0,
+            Some(65_536),
+            0,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            false,
+            true,
+            false,
+            mux,
+        ),
+        q(13_140, true),
+        "concurrent multi-stream TCP must use per-stream original flight so sibling stream flight never starves a new stream"
+    );
+    // Exponential slow-start ramp on delivered bytes:
+    // 13.1 -> 26.3 -> 52.6 -> 105.1 KB (64 KiB + 39,584 B in Round 4),
+    // fitting strictly inside 10/20/40/80 MSS per RTT with zero spilled segments.
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            pep_tcp,
+            0,
+            None,
+            13_140,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            false,
+            true,
+            false,
+            mux,
+        ),
+        q(26_280, true)
+    );
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            pep_tcp,
+            0,
+            None,
+            39_420,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            false,
+            true,
+            false,
+            mux,
+        ),
+        q(52_560, true)
+    );
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            pep_tcp,
+            0,
+            None,
+            91_980,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            false,
+            true,
+            false,
+            mux,
+        ),
+        q(65_536, false),
+        "Round 4 (ramp_budget=105,120 >= 64 KiB bulk quantum) clears guard1_ramp_limited so TcpPeerService tracks real capacity and full_bw plateau"
+    );
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            pep_tcp,
+            65_536,
+            None,
+            91_980,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            false,
+            true,
+            false,
+            mux,
+        ),
+        q(13_140 + 91_980 - 65_536, false),
+        "Round 4 (105,120 B budget) must admit remaining 39,584 B after first 64 KiB frame"
+    );
+
+    // 2. Realistic 1500-MTU WAN cold IW10 / loss-congested narrow-cwnd TCP:
+    //    when native `0.9 * cwnd <= ramp_budget`, native TCP congestion control
+    //    is the binding limit (NOT Guard 1), so `guard1_ramp_limited = false`
+    //    and `TcpPeerService` stays backlogged to track congestion & full_bw!
+    let mut wan_tcp = PathSnapshot::new(PathId(1), UnderlayProtocol::Tcp, 200.0, mbps(0.35));
+    wan_tcp.carrier_inflight_limit_bytes = 14_480;
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            wan_tcp,
+            0,
+            None,
+            0,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            false,
+            true,
+            false,
+            mux,
+        ),
+        q(13_032, false)
+    );
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            wan_tcp,
+            13_032,
+            None,
+            0,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            false,
+            true,
+            false,
+            mux,
+        ),
+        None
+    );
+
+    // 3. Once sustained non-app-limited TCP peer service arrives, or on a
+    //    sole live TCP path, full bulk quanta are immediately allowed again.
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            pep_tcp,
+            65_536,
+            None,
+            0,
+            65_536,
+            false,
+            TrafficClass::Throughput,
+            false,
+            true,
+            true,
+            mux,
+        ),
+        q(65_536, false)
+    );
+    assert_eq!(
+        unqualified_native_single_rtt_quantum_bytes(
+            pep_tcp,
+            65_536,
+            None,
+            0,
+            65_536,
+            true,
+            TrafficClass::Throughput,
+            false,
+            true,
+            false,
+            mux,
+        ),
+        q(65_536, false)
+    );
+}
+
+#[test]
+fn ecf_does_not_starve_high_bw_higher_rtt_tcp_on_round1_iw10_rate() {
+    // Regression test for S2-CRITICAL-2:
+    // 100 Mbps / 120 ms TCP + 100 Mbps / 20 ms QUIC during a large bulk transfer.
+    // On Round 1, TCP's IW10 probe delivers 14,600 B in 120 ms = 0.973 Mbps,
+    // which is NOT sustained (`candidate_has_measured_rate = false`). ECF MUST
+    // evaluate TCP's latency floor (120 ms) rather than the fake 0.973 Mbps
+    // IW10 rate (which would give 648 ms ETA and permanently starve TCP!), so
+    // a 2 MiB backlog on 100 Mbps QUIC (20 ms + 167 ms = 187 ms > 120 ms)
+    // admits TCP cleanly so it ramps exponentially to full 100 Mbps capacity.
+    let mux = MuxLimits::default();
+    let now = Instant::now();
+    let fast_quic = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(0), UnderlayProtocol::Udp, 20.0, mbps(100.0)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: false,
+        custody_outstanding_bytes: 256 * 1024,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(20)),
+    };
+    let mut high_bw_tcp_snap =
+        PathSnapshot::new(PathId(1), UnderlayProtocol::Tcp, 120.0, mbps(0.973));
+    high_bw_tcp_snap.carrier_inflight_limit_bytes = 29_200;
+    let tcp_round1 = BulkEcfPeer {
+        snapshot: high_bw_tcp_snap,
+        has_bulk_rate_evidence: false,
+        candidate_has_measured_rate: false,
+        candidate_rate_expires_at: None, // Not sustained yet (Round 1 IW10)
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: None,
+    };
+    let decision = bulk_ecf_candidate_decision(
+        tcp_round1,
+        29_200,
+        &[fast_quic],
+        2 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        !decision.suppressed,
+        "100M/120ms TCP must NOT be starved by its Round-1 IW10 rate when 100M/20ms QUIC has 2 MiB backlog"
+    );
+
+    // Same for 1 Gbps / 30 ms TCP + 1 Gbps / 20 ms QUIC with 4 MiB backlog.
+    let gbps_quic = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(0), UnderlayProtocol::Udp, 20.0, mbps(1000.0)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: false,
+        custody_outstanding_bytes: 2_500_000,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(20)),
+    };
+    let gbps_tcp = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(1), UnderlayProtocol::Tcp, 30.0, mbps(3.89)),
+        has_bulk_rate_evidence: false,
+        candidate_has_measured_rate: false,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: None,
+    };
+    let gbps_decision = bulk_ecf_candidate_decision(
+        gbps_tcp,
+        29_200,
+        &[gbps_quic],
+        4 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        !gbps_decision.suppressed,
+        "1G/30ms TCP must NOT be starved by its Round-1 IW10 rate when 1G/20ms QUIC has 4 MiB backlog"
+    );
+
+    // Cross-path BDP horizon (`R_fast * SRTT_cand`): even if a clean 0%-loss
+    // higher-RTT TCP experiences a transient 350 ms IW10 RTT spike (rttvar 100 ms)
+    // behind a 100 Mbps / 20 ms QUIC peer, multi-MiB staged backlog (e.g. 8 MiB)
+    // must still admit TCP rather than deadlocking at 0 bytes behind 4*BDP_quic (1 MiB).
+    let mut spiked_tcp = PathSnapshot::new(PathId(1), UnderlayProtocol::Tcp, 350.0, mbps(100.0));
+    spiked_tcp.set_timing(crate::model::timing::PathTiming::tcp(
+        crate::model::timing::TransportTiming::new(350.0, 100.0),
+        crate::model::timing::PeerTiming::new(350.0, 100.0),
+    ));
+    let spiked_peer = BulkEcfPeer {
+        snapshot: spiked_tcp,
+        has_bulk_rate_evidence: false,
+        candidate_has_measured_rate: false,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: None,
+    };
+    let spiked_decision = bulk_ecf_candidate_decision(
+        spiked_peer,
+        65_536,
+        &[fast_quic],
+        8 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        !spiked_decision.suppressed,
+        "clean 0%-loss TCP with transient RTT spike must not deadlock behind 100M/20ms QUIC when 8 MiB is staged"
+    );
+
+    // Conversely, an impaired 8%-loss 200 ms QUIC path behind 100 Mbps / 30 ms
+    // TCP MUST remain suppressed even with 16 MiB staged because its ordered-
+    // quantum loss penalty (~693 ms) far exceeds one cross-path RTT (200 ms).
+    let fast_tcp = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(0), UnderlayProtocol::Tcp, 30.0, mbps(100.0)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: false,
+        custody_outstanding_bytes: 384 * 1024,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(30)),
+    };
+    let mut lossy_quic = PathSnapshot::new(PathId(1), UnderlayProtocol::Udp, 200.0, mbps(20.0));
+    lossy_quic.loss_rate = 0.08;
+    lossy_quic.carrier_loss_rate = Some(0.08);
+    let lossy_peer = BulkEcfPeer {
+        snapshot: lossy_quic,
+        has_bulk_rate_evidence: false,
+        candidate_has_measured_rate: false,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: None,
+    };
+    let lossy_decision = bulk_ecf_candidate_decision(
+        lossy_peer,
+        13_068,
+        &[fast_tcp],
+        16 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        lossy_decision.suppressed,
+        "8%-loss 200 ms QUIC must remain ECF-suppressed behind 100M/30ms TCP even under 16 MiB staged backlog"
+    );
+}
+
+#[test]
+fn ecf_uses_unqualified_candidate_measured_rate_without_granting_reference_authority() {
+    let mux = MuxLimits::default();
+    let now = Instant::now();
+    let quantum = 64 * 1024;
+
+    // Fast qualified primary peer: 150 Mbps, 40 ms RTT.
+    let fast_peer = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(0), UnderlayProtocol::Tcp, 40.0, mbps(150.0)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: false,
+        custody_outstanding_bytes: 512 * 1024,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(40)),
+    };
+
+    // Unqualified slow candidate (has_bulk_rate_evidence = false) that already
+    // observed a real non-app-limited 0.8 Mbps delivery rate (e.g. slow lossy
+    // QUIC after its 1st 17.7 KiB probe, or slow TCP after 1st 64 KiB ACK).
+    let mut slow_unqualified_snap =
+        PathSnapshot::new(PathId(1), UnderlayProtocol::Udp, 200.0, mbps(0.8));
+    slow_unqualified_snap.app_limited = false;
+    let slow_unqualified = BulkEcfPeer {
+        snapshot: slow_unqualified_snap,
+        has_bulk_rate_evidence: false,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: Some(Duration::from_millis(200)),
+    };
+
+    // As a CANDIDATE: ECF must use its measured 0.8 Mbps marginal completion
+    // (~755 ms for 64 KiB, ~277 ms for 17.7 KiB) rather than pretending it has
+    // infinite bandwidth (100 ms RTT/2), suppressing it even with 4 MiB staged.
+    let decision = bulk_ecf_candidate_decision(
+        slow_unqualified,
+        quantum,
+        &[fast_peer],
+        4 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        decision.suppressed,
+        "unqualified candidate with non-app-limited measured slow rate must be suppressed by ECF"
+    );
+
+    // As a REFERENCE PEER: an unqualified peer (has_bulk_rate_evidence = false)
+    // must STILL never suppress another candidate even if candidate_has_measured_rate = true.
+    let fast_unqualified_ref = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(2), UnderlayProtocol::Tcp, 10.0, mbps(500.0)),
+        has_bulk_rate_evidence: false,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 64 * 1024,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(10)),
+    };
+    let clean_cand = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(3), UnderlayProtocol::Udp, 120.0, mbps(50.0)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: Some(Duration::from_millis(120)),
+    };
+    let ref_decision = bulk_ecf_candidate_decision(
+        clean_cand,
+        quantum,
+        &[fast_unqualified_ref],
+        512 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        !ref_decision.suppressed,
+        "unqualified peer must never act as a suppressing ECF reference"
+    );
+
+    // Fix F2: scale-invariant ECF backlog horizon (`max(2 MiB, 4*BDP)`):
+    // even with a 24 MiB staged upload backlog on 100 Mbps / 30 ms TCP, a
+    // severely impaired 200 ms / 8% loss / 0.6 Mbps QUIC path must stay
+    // suppressed (with unblock_backlog_bytes = None) rather than leaking
+    // chunks because 24 MiB / 100 Mbps = 2s exceeds its 1s recovery time.
+    let fast_100 = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(4), UnderlayProtocol::Tcp, 30.0, mbps(100.0)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: false,
+        custody_outstanding_bytes: 512 * 1024,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(30)),
+    };
+    let mut severely_lossy_snap =
+        PathSnapshot::new(PathId(5), UnderlayProtocol::Udp, 200.0, mbps(0.6));
+    severely_lossy_snap.carrier_loss_rate = Some(0.08);
+    let severely_lossy = BulkEcfPeer {
+        snapshot: severely_lossy_snap,
+        has_bulk_rate_evidence: false,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: Some(Duration::from_millis(200)),
+    };
+    let large_ul = bulk_ecf_candidate_decision(
+        severely_lossy,
+        28_670,
+        &[fast_100],
+        24 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        large_ul.suppressed,
+        "severely lossy 200ms/8%/0.6Mbps path must remain suppressed even on a 24 MiB staged upload"
+    );
+    assert_eq!(
+        large_ul.unblock_backlog_bytes, None,
+        "unreachable backlog threshold past the scale-invariant ECF horizon must return None"
+    );
+
+    // Fix G1: an app-limited fast TCP carrier (e.g. 64 B handshake giving 0.017 Mbps
+    // before bulk data starts) has candidate_has_measured_rate = false, so a slower
+    // 20 Mbps / 100 ms / 8% loss QUIC peer MUST NEVER starve it via its app-limited rate.
+    let mut impaired_ref_snap =
+        PathSnapshot::new(PathId(6), UnderlayProtocol::Udp, 100.0, mbps(20.0));
+    impaired_ref_snap.carrier_loss_rate = Some(0.08);
+    let impaired_ref = BulkEcfPeer {
+        snapshot: impaired_ref_snap,
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: false,
+        custody_outstanding_bytes: 256 * 1024,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(100)),
+    };
+    let mut fast_tcp_app_limited_snap =
+        PathSnapshot::new(PathId(7), UnderlayProtocol::Tcp, 30.0, mbps(0.017));
+    fast_tcp_app_limited_snap.app_limited = true;
+    let fast_tcp_app_limited = BulkEcfPeer {
+        snapshot: fast_tcp_app_limited_snap,
+        has_bulk_rate_evidence: false,
+        candidate_has_measured_rate: false,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: Some(Duration::from_millis(30)),
+    };
+    let fast_tcp_decision = bulk_ecf_candidate_decision(
+        fast_tcp_app_limited,
+        14_600,
+        &[impaired_ref],
+        24 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        !fast_tcp_decision.suppressed,
+        "fast 30 ms TCP with app-limited handshake rate must NEVER be starved by 100 ms 8% loss QUIC"
+    );
+
+    // Fix G2: Guard 1 shrinking an app-limited 8%-loss QUIC probe to 13 KiB must NOT
+    // mask its full-quantum ordered-bulk loss cost against 150 Mbps / 30 ms TCP.
+    let fast_150 = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(8), UnderlayProtocol::Tcp, 30.0, mbps(150.0)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: false,
+        custody_outstanding_bytes: 512 * 1024,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(30)),
+    };
+    let mut lossy_100_snap = PathSnapshot::new(PathId(9), UnderlayProtocol::Udp, 100.0, mbps(20.0));
+    lossy_100_snap.carrier_loss_rate = Some(0.08);
+    lossy_100_snap.app_limited = true;
+    let lossy_100 = BulkEcfPeer {
+        snapshot: lossy_100_snap,
+        has_bulk_rate_evidence: false,
+        candidate_has_measured_rate: false,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: Some(Duration::from_millis(100)),
+    };
+    let shrunk_probe = bulk_ecf_candidate_decision(
+        lossy_100,
+        13_068,
+        &[fast_150],
+        24 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        shrunk_probe.suppressed,
+        "13 KiB Guard-1 probe on 100 ms / 8% loss QUIC must still be suppressed via full-quantum loss floor"
+    );
+}
+
+#[test]
+fn ecf_ramping_qualified_tcp_and_local_tcp_info_retrans_do_not_self_suppress_or_deadlock() {
+    let mux = MuxLimits::default();
+    let now = Instant::now();
+    let quantum = 64 * 1024;
+
+    // Fast 100 Mbps / 20 ms QUIC reference peer.
+    let fast_quic = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(0), UnderlayProtocol::Udp, 20.0, mbps(100.0)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: false,
+        custody_outstanding_bytes: 256 * 1024,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(20)),
+    };
+
+    // Case 1: Newly Product-qualified 120 ms TCP carrier still ramping out of
+    // IW10 slow start (`has_bulk_rate_evidence = true`, `candidate_has_measured_rate = false`,
+    // early ramp rate = 8.5 Mbps, standing flight = 256 KiB). ECF must use its
+    // latency floor (60 ms) rather than dividing 256 KiB by the early 8.5 Mbps
+    // slow-start rate (~385 ms), so it aggregates cleanly during sustained bulk.
+    let mut ramping_tcp_snap =
+        PathSnapshot::new(PathId(1), UnderlayProtocol::Tcp, 120.0, mbps(8.5));
+    ramping_tcp_snap.tcp_peer_unconfirmed_bytes = Some(256 * 1024);
+    ramping_tcp_snap.data_level_bytes_in_flight = 256 * 1024;
+    let ramping_tcp = BulkEcfPeer {
+        snapshot: ramping_tcp_snap,
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: false,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 256 * 1024,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(120)),
+    };
+    let ramp_decision = bulk_ecf_candidate_decision(
+        ramping_tcp,
+        quantum,
+        &[fast_quic],
+        8 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        !ramp_decision.suppressed,
+        "newly qualified TCP with candidate_has_measured_rate=false must use latency floor instead of slow-start rate"
+    );
+
+    // Case 2: Cold 120 ms TCP socket sees a single local-hop `TCP_INFO` TLP
+    // (`1 / 10` segments -> cumulative `loss_rate = 0.10`). Ordered-quantum
+    // loss penalty applies only to end-to-end UDP/QUIC loss telemetry, so
+    // TCP's cumulative local retransmit counter must never deadlock ECF.
+    let mut tlp_tcp_snap = PathSnapshot::new(PathId(2), UnderlayProtocol::Tcp, 120.0, mbps(100.0));
+    tlp_tcp_snap.set_timing(crate::model::timing::PathTiming::startup(120.0, 10.0));
+    tlp_tcp_snap.loss_rate = 0.10;
+    let tlp_tcp = BulkEcfPeer {
+        snapshot: tlp_tcp_snap,
+        has_bulk_rate_evidence: false,
+        candidate_has_measured_rate: false,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: Some(Duration::from_millis(120)),
+    };
+    let tlp_floor =
+        crate::scheduler::ecf_latency_floor_ms(tlp_tcp_snap, TrafficClass::Throughput, quantum)
+            .unwrap();
+    assert!(
+        (tlp_floor - 70.0).abs() < 1e-6,
+        "TCP ECF floor must ignore cumulative local TCP_INFO loss_rate: expected 70.0 ms, got {tlp_floor:.2} ms"
+    );
+    let tlp_decision = bulk_ecf_candidate_decision(
+        tlp_tcp,
+        quantum,
+        &[fast_quic],
+        8 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        !tlp_decision.suppressed,
+        "single local TCP_INFO TLP (loss_rate=0.10) must not deadlock 120 ms TCP under ECF"
+    );
+
+    // Control: the identical 10% loss on end-to-end UDP/QUIC MUST remain suppressed.
+    let mut lossy_quic_snap =
+        PathSnapshot::new(PathId(3), UnderlayProtocol::Udp, 120.0, mbps(100.0));
+    lossy_quic_snap.set_timing(crate::model::timing::PathTiming::startup(120.0, 10.0));
+    lossy_quic_snap.carrier_loss_rate = Some(0.10);
+    let lossy_quic = BulkEcfPeer {
+        snapshot: lossy_quic_snap,
+        has_bulk_rate_evidence: false,
+        candidate_has_measured_rate: false,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: Some(Duration::from_millis(120)),
+    };
+    let lossy_quic_decision = bulk_ecf_candidate_decision(
+        lossy_quic,
+        quantum,
+        &[fast_quic],
+        8 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        lossy_quic_decision.suppressed,
+        "end-to-end 10% UDP/QUIC packet loss must remain suppressed by ordered-quantum loss delay"
+    );
+
+    // Candidate measured-rate wall-clock expiry must bound ECF crossing_deadline
+    // so a recovered TCP carrier automatically wakes and re-probes even during
+    // a continuous faster-peer transfer.
+    let mut dipped_tcp_snap = PathSnapshot::new(PathId(4), UnderlayProtocol::Tcp, 40.0, mbps(2.0));
+    dipped_tcp_snap.set_timing(crate::model::timing::PathTiming::startup(40.0, 2.0));
+    let rate_exp = now + Duration::from_millis(50);
+    let dipped_tcp = BulkEcfPeer {
+        snapshot: dipped_tcp_snap,
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: Some(rate_exp),
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: Some(Duration::from_millis(40)),
+    };
+    let mut busy_quic = fast_quic;
+    busy_quic.is_ready = false;
+    busy_quic.custody_outstanding_bytes = 64 * 1024;
+    busy_quic.custody_progress_at = Some(now);
+    let exp_decision = bulk_ecf_candidate_decision(
+        dipped_tcp,
+        quantum,
+        &[busy_quic],
+        8 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(exp_decision.suppressed);
+    assert!(
+        exp_decision
+            .crossing_deadline
+            .is_some_and(|deadline| deadline <= rate_exp),
+        "ECF crossing deadline must be capped by candidate_rate_expires_at so stale low-rate TCP re-probes"
+    );
+
+    // Matched one-way horizon (`R_fast * SRTT_cand / 2`): a sustained slow
+    // 6.7 Mbps / 200 ms TCP carrier behind a 150 Mbps / 40 ms fast QUIC path
+    // (one-way 100 ms + 78 ms = 178 ms > fast 20 + 3.5 + 100 + 20 = 143.5 ms)
+    // is cleanly suppressed instead of receiving +0.5*SRTT_cand phantom margin.
+    let fast_150m_quic = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(5), UnderlayProtocol::Udp, 40.0, mbps(150.0)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: false,
+        custody_outstanding_bytes: 256 * 1024,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(40)),
+    };
+    let slow_200m_tcp = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(6), UnderlayProtocol::Tcp, 200.0, mbps(6.7)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: Some(Duration::from_millis(200)),
+    };
+    let slow_decision = bulk_ecf_candidate_decision(
+        slow_200m_tcp,
+        quantum,
+        &[fast_150m_quic],
+        8 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        slow_decision.suppressed,
+        "sustained 6.7 Mbps / 200 ms TCP carrier behind 150 Mbps / 40 ms QUIC must be suppressed under matched one-way ECF horizon"
+    );
+}
+
+#[test]
+fn equal_rtt_healthy_tcp_at_125pct_bdp_with_rttvar_is_not_false_suppressed_by_ecf() {
+    let mux = MuxLimits::default();
+    let quantum = reliable_bulk_carrier_feed_quantum_bytes(mux);
+    let now = Instant::now();
+
+    // Exact trace shape from interactive-clean-1tcp-1quic:
+    // Tcp:0 (min_rtt=42 ms, rttvar=14.5 ms, 67 Mbps) operating cleanly at its
+    // 1.25x BDP pipe window (440 KB in flight) alongside equal-RTT Udp:0
+    // (srtt=47.3 ms, rttvar=2.0 ms, 60.4 Mbps) on a 16 KB staged backlog.
+    let mut tcp_snap = PathSnapshot::new(PathId(0), UnderlayProtocol::Tcp, 42.0, mbps(67.0));
+    tcp_snap.set_timing(crate::model::timing::PathTiming::startup(42.0, 14.5));
+    tcp_snap.delivery_rate_bps = mbps(67.0);
+    tcp_snap.product_progress_rate_bps = Some(mbps(67.0));
+    tcp_snap.data_level_bytes_in_flight = 439_000;
+    tcp_snap.tcp_peer_unconfirmed_bytes = Some(439_000);
+    tcp_snap.has_durable_product_progress = true;
+    tcp_snap.confidence = 1.0;
+
+    let mut quic_snap = PathSnapshot::new(PathId(1), UnderlayProtocol::Udp, 47.3, mbps(60.4));
+    quic_snap.set_timing(crate::model::timing::PathTiming::startup(47.3, 2.0));
+    quic_snap.delivery_rate_bps = mbps(60.4);
+    quic_snap.product_progress_rate_bps = Some(mbps(60.4));
+    quic_snap.has_durable_product_progress = true;
+    quic_snap.confidence = 1.0;
+
+    let tcp_peer = BulkEcfPeer {
+        snapshot: tcp_snap,
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 439_000,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(42)),
+    };
+    let quic_peer = BulkEcfPeer {
+        snapshot: quic_snap,
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: false,
+        custody_outstanding_bytes: 256_000,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(42)),
+    };
+
+    let decision = bulk_ecf_candidate_decision(
+        tcp_peer,
+        quantum,
+        &[quic_peer],
+        16 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        !decision.suppressed,
+        "healthy equal-RTT TCP running at 1.25x BDP with transient rttvar must not be false-suppressed behind equal-RTT QUIC (decision={decision:?})"
+    );
+}
+
+#[test]
+fn unqualified_udp_guard1_respects_physical_bytes_in_flight_above_custody_outstanding() {
+    let mux = MuxLimits::default();
+    // Exact trace shape from wan1500-asym-fasttcp-slowquic-yt:
+    // 8%-loss 200 ms QUIC has cwnd=22,262 B and physical bytes_in_flight=22,098 B
+    // (including repairs/retransmits) while single-stream original_flight=2,822 B.
+    let mut lossy_quic = PathSnapshot::new(PathId(0), UnderlayProtocol::Udp, 200.0, mbps(1.0));
+    lossy_quic.carrier_inflight_limit_bytes = 22_262;
+    lossy_quic.bytes_in_flight = 22_098;
+    lossy_quic.carrier_loss_rate = Some(0.08);
+
+    let sized = unqualified_native_single_rtt_quantum_bytes(
+        lossy_quic,
+        2_822,
+        Some(22_098),
+        64 * 1024,
+        64 * 1024,
+        false,
+        TrafficClass::Throughput,
+        false,
+        true,
+        false,
+        mux,
+    );
+    assert!(
+        sized.is_none(),
+        "when physical UDP bytes_in_flight (22,098 B) already fills cwnd (22,262 B), Guard 1 must block stacking another frame (got {sized:?})"
+    );
+}
+
+#[test]
+fn ecf_candidate_one_way_bdp_suppresses_solo_20m_200ms_while_admitting_1g_100ms_aggregation() {
+    let mux = MuxLimits::default();
+    let quantum = reliable_bulk_carrier_feed_quantum_bytes(mux);
+    let now = Instant::now();
+
+    // 1. Solo sustained 20 Mbps / 200 ms TCP behind 300 Mbps / 40 ms QUIC on an
+    //    8 MiB segment: `candidate_one_way_bdp = 250 KB` (`<< 2 * BDP_fast = 3 MB`,
+    //    `> 2 MiB` scheduling horizon) so `SRTT_cand / 2` does NOT cancel out
+    //    (`t_fast = 120 ms < eta_cand = 126.2 ms`); ECF cleanly suppresses it.
+    let fast_quic = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(0), UnderlayProtocol::Udp, 40.0, mbps(300.0)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: false,
+        custody_outstanding_bytes: 1_500_000,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(40)),
+    };
+    let solo_slow_tcp = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(1), UnderlayProtocol::Tcp, 200.0, mbps(20.0)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: Some(Duration::from_millis(200)),
+    };
+    let slow_decision = bulk_ecf_candidate_decision(
+        solo_slow_tcp,
+        quantum,
+        &[fast_quic],
+        8 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        slow_decision.suppressed,
+        "solo sustained 20 Mbps / 200 ms TCP behind 300 Mbps / 40 ms QUIC must be suppressed without SRTT_cand/2 cancellation (decision={slow_decision:?})"
+    );
+
+    // 2. Scale-invariance: 1 Gbps / 100 ms clean peer alongside 1 Gbps / 10 ms
+    //    fast peer has candidate_one_way_bdp = 6.25 MB, so it aggregates cleanly
+    //    when 8 MiB backlog is staged.
+    let fast_1g = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(2), UnderlayProtocol::Udp, 10.0, mbps(1000.0)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: false,
+        custody_outstanding_bytes: 1_250_000,
+        custody_progress_at: Some(now),
+        custody_min_rtt: Some(Duration::from_millis(10)),
+    };
+    let high_rtt_1g = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(3), UnderlayProtocol::Tcp, 100.0, mbps(1000.0)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: Some(Duration::from_millis(100)),
+    };
+    let gigabit_decision = bulk_ecf_candidate_decision(
+        high_rtt_1g,
+        quantum,
+        &[fast_1g],
+        8 * 1024 * 1024,
+        TrafficClass::Throughput,
+        mux,
+        now,
+    );
+    assert!(
+        !gigabit_decision.suppressed,
+        "1 Gbps / 100 ms clean peer alongside 1 Gbps / 10 ms fast peer must aggregate during sustained bulk"
+    );
+}
+
+#[test]
+fn ecf_wait_ends_when_any_contributing_reference_rate_expires() {
+    let now = Instant::now();
+    let exp = now + Duration::from_millis(4);
+    let peer = |id, rtt, expiry| BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(id), UnderlayProtocol::Tcp, rtt, mbps(100.0)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: expiry,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: None,
+    };
+    let candidate = peer(0, 300.0, None);
+    let first = peer(1, 30.0, None);
+    let other = peer(2, 40.0, Some(exp));
+    let lane = TrafficClass::Throughput;
+    let limits = MuxLimits::default();
+    let d = bulk_ecf_candidate_decision(candidate, 1024, &[first, other], 1024, lane, limits, now);
+    assert!(d.suppressed);
+    assert_eq!(d.crossing_deadline, Some(exp));
+    let stale = bulk_ecf_candidate_decision(candidate, 1024, &[other], 1024, lane, limits, exp);
+    assert!(
+        !stale.suppressed,
+        "expired reference cannot keep blocking fresh service"
+    );
 }

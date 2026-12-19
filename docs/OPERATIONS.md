@@ -1495,11 +1495,13 @@ withhold an unnecessary repair while a live carrier is making progress.
 The local TCP ACK on a terminating proxy cannot prove remote delivery.
 
 At the first missing byte explicitly reported by the receiver, a prepared
-response writer can race an unqualified owner on a qualified, faster
-carrier. The one-time opportunity keeps the normal grace for a progressing
-owner. It may cover up to one bulk service quantum when the whole prefix
-has the same owner, assignment and copy status. Accepted recovery records
-separate clocks for its cause and repeat suppression. Eligible Product-queue acceptance may
+writer in either direction can race an unqualified owner on a qualified,
+faster carrier. A progressing owner retains its normal grace period.
+Requests also need recent native repair on that exact carrier and use at
+most one frame of one assignment. A response may cover up to one bulk
+service quantum when the whole prefix has the same owner, assignment
+and copy status. Accepted recovery records separate clocks for its cause
+and repeat suppression. Eligible Product-queue acceptance may
 record a directional live-owner frontier-floor epoch `G_s`; `G_s` is a
 non-gating observation and an otherwise due cause remains actionable while it
 is in the future. Final writer Apply separately records an immutable accepted-

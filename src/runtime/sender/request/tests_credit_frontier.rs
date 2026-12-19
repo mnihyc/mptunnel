@@ -70,7 +70,10 @@ impl CreditFrontierFixture {
             .query(TrafficClass::Latency, &[copy], Instant::now())
             .candidate
             .expect("normal initial completion may use the distinct slow copy target");
-        assert!(candidate.early_completion_copy);
+        assert_eq!(
+            candidate.authority.early_lane(),
+            Some(TrafficClass::Latency)
+        );
         // Exercise a real smaller accepted range using the same single-target
         // plan, without manufacturing copy ledger state or reserved byte debt.
         candidate.frame = data_frame(f.remotes.stream_id(), 0, copy_bytes);
@@ -165,8 +168,8 @@ async fn request_credit_frontier_requires_zero_assignment_credit_and_original_fa
     );
     exhausted.mature().await;
     let candidate = exhausted.candidate();
-    assert!(candidate.credit_frontier.is_some());
-    assert!(!candidate.early_completion_copy);
+    assert!(candidate.authority.credit_frontier().is_some());
+    assert_eq!(candidate.authority.early_lane(), None);
     assert_eq!(
         reliable_stream_frame_extent(&candidate.frame),
         Some((0, 4096, 4096))
@@ -677,8 +680,11 @@ async fn request_credit_frontier_immaturity_preserves_normal_later_completion() 
         .query(TrafficClass::Latency, &[target], Instant::now())
         .candidate
         .expect("immature covered head cannot block ordinary uncovered completion");
-    assert!(candidate.credit_frontier.is_none());
-    assert!(candidate.early_completion_copy);
+    assert!(candidate.authority.credit_frontier().is_none());
+    assert_eq!(
+        candidate.authority.early_lane(),
+        Some(TrafficClass::Latency)
+    );
     assert_eq!(
         reliable_stream_frame_extent(&candidate.frame),
         Some((1024, 4096, 3072))
@@ -690,7 +696,7 @@ async fn request_credit_frontier_occupied_head_preserves_normal_later_recovery()
     let mut fixture = CreditFrontierFixture::new(true, 1024, false);
     fixture.mature().await;
     let candidate = fixture.candidate();
-    assert!(candidate.credit_frontier.is_some());
+    assert!(candidate.authority.credit_frontier().is_some());
     assert_eq!(
         reliable_stream_frame_extent(&candidate.frame),
         Some((0, 1024, 1024))
@@ -719,8 +725,8 @@ async fn request_credit_frontier_occupied_head_preserves_normal_later_recovery()
         .query(TrafficClass::Throughput, &[target], Instant::now())
         .candidate
         .expect("occupied head cannot hide a later independently due normal repair");
-    assert!(later.credit_frontier.is_none());
-    assert!(!later.early_completion_copy);
+    assert!(later.authority.credit_frontier().is_none());
+    assert_eq!(later.authority.early_lane(), None);
     assert_eq!(
         reliable_stream_frame_extent(&later.frame),
         Some((1024, 4096, 3072))

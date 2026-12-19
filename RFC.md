@@ -4603,13 +4603,13 @@ immutable repair quantum captured for target ranking, and let
 `M_s = min(Q_s^r, H_s, I_s)`. Ordinary optional repair in both
 `Throughput` and `Latency` uses at most the initial-window scoring quantum
 (`PATH_OPEN_SCORE_BYTES`, 14,600 bytes with the reference constants). This
-limits speculative duplicate traffic. A `head_race` on a uniformly owned
+limits speculative duplicate traffic. A response `head_race` on a uniformly owned
 prefix of an unqualified owner may cover up to one bulk service quantum
 (64 KiB by default) on a qualified strictly faster target. This permits one
 rescue of a larger prefix, subject to retained coverage and credit.
 
-Only for the reported missing head of an unqualified owner, an already
-selected qualified regular TCP alternate MAY use Section 15.1's marginal
+For a reported missing response head of an unqualified owner, a selected
+qualified regular TCP alternate MAY use Section 15.1's marginal
 completion estimate for an earlier race. Require an active, non-expensive
 output with observed peer timing, fresh physical rate and no active
 latency-sensitive flow. Its nonempty pipe must have a timed receipt in
@@ -5353,7 +5353,7 @@ bounds continue to apply.
 
 #### 15.2.3 Credit-blocking or receiver-reported frontier recovery
 
-A prepared response writer MAY race one previously uncopied Throughput
+A prepared writer in either direction MAY race one uncopied Throughput
 quantum at the current contiguous frontier when an applied scoped peer report
 covers that exact missing range. This requires a sole live, currently
 unqualified Original owner whose carrier custody has not confirmed peer
@@ -5380,6 +5380,23 @@ defines the limited marginal comparison if applicable. Both request and
 response repair ranking account for estimated ordered-quantum loss
 delay on QUIC. This cost can change the ranking without excluding QUIC
 when it still offers the earliest service.
+
+In the request direction, require a current native repair observation
+on the exact Original FIFO. Its accepted payload position must include
+the marked end of the range, and its confirmed position must still be
+below that end. This is a risk to delivery, never proof that the Original
+was lost. The offer expires no later than one owner recovery interval
+from the observation. This leaves an unimpaired trial its chance to earn
+exclusive acknowledgment and increase its allowance.
+
+Use the qualified regular, non-expensive alternate already selected for
+ordinary request service, at its full projected cost. Limit this opportunity
+to the first retained frame, one Original assignment and the ordinary
+service quantum. Price the exact uncovered and reported extent.
+A qualifying response may instead widen the race to a uniform bulk
+quantum as described in Section 15.2. The early race in either direction
+cannot use a covered head, a second copy, an unscoped ACK or a grant
+limit as evidence.
 
 The final selected Native/Product transaction re-proves the head and the
 current target. Apply checks the retained frame, exact assignment, output

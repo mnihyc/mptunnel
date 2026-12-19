@@ -234,7 +234,10 @@ async fn prepared_latency_completion_uses_real_ready_apply_once_and_refusal_spen
         .query(TrafficClass::Latency, &[target], now)
         .candidate
         .expect("fresh retained tail has one distinct Ready completion opportunity");
-    assert!(candidate.early_completion_copy);
+    assert_eq!(
+        candidate.authority.early_lane(),
+        Some(TrafficClass::Latency)
+    );
     assert!(matches!(
         candidate.cause,
         RelaySendCause::CompletionTailReinjection(_)
@@ -359,7 +362,10 @@ async fn prepared_latency_completion_clips_raw_history_and_preserves_spent_head_
         .query(TrafficClass::Latency, &[target], now)
         .candidate
         .unwrap();
-    assert!(candidate.early_completion_copy);
+    assert_eq!(
+        candidate.authority.early_lane(),
+        Some(TrafficClass::Latency)
+    );
     assert_eq!(
         reliable_stream_frame_extent(&candidate.frame),
         Some((0, 1024, 1024))
@@ -397,7 +403,7 @@ async fn prepared_latency_completion_clips_raw_history_and_preserves_spent_head_
         .query(TrafficClass::Latency, &[target], now)
         .candidate
         .unwrap();
-    assert!(suffix.early_completion_copy);
+    assert_eq!(suffix.authority.early_lane(), Some(TrafficClass::Latency));
     assert_eq!(
         reliable_stream_frame_extent(&suffix.frame),
         Some((2048, 4096, 2048))
@@ -430,7 +436,10 @@ async fn prepared_latency_proven_completion_rechecks_raw_acceptance_at_apply() {
         .query(TrafficClass::Latency, &[target], Instant::now())
         .candidate
         .unwrap();
-    assert!(candidate.early_completion_copy);
+    assert_eq!(
+        candidate.authority.early_lane(),
+        Some(TrafficClass::Latency)
+    );
     assert!(matches!(
         candidate.cause,
         RelaySendCause::CompletionTailReinjection(_)
@@ -8176,7 +8185,10 @@ async fn request_owner_ack_after_a_committed_competing_copy(lane: TrafficClass) 
     let choice = observation
         .candidate
         .expect("the retained frontier has a recovery candidate on the ready alternate");
-    assert_eq!(choice.early_completion_copy, lane == TrafficClass::Latency);
+    assert_eq!(
+        choice.authority.early_lane() == Some(TrafficClass::Latency),
+        lane == TrafficClass::Latency
+    );
     assert_eq!(
         reliable_stream_frame_extent(&choice.frame),
         Some((0, 4096, 4096))
@@ -8893,4 +8905,260 @@ async fn request_claim_slices_cold_quic_to_1rtt_and_demotes_rejected_ready_ecf_p
         tcp_suppression, None,
         "non-ECF-suppressed invoking writer (fast TCP) must NEVER inherit slow peer's ECF suppression"
     );
+}
+
+fn qualify_later_epoch(f: &mut PreparedCompletionFixture, owner: RelayPathInstance) {
+    // The first unresolved Original already occupies this generation's
+    // qualification ledger. Only later, distinct evidence can replace it.
+    f.sender
+        .multipath
+        .request
+        .flights
+        .invalidate_original_evidence(owner);
+    let state = f.sender.multipath.request.path_states.get_mut(owner);
+    state.reset_for_requalification();
+    state.reactivate_product_qualification().unwrap();
+    let floor = reliable_path_startup_sample_limit_bytes(f.context.mux_limits);
+    let range = send_tagged_originals(f, owner, floor);
+    f.ack(None, vec![range]);
+    assert!(request_output_qualified(f, owner));
+}
+
+fn early_upload_fixture(qualified: bool, repair: bool) -> PreparedCompletionFixture {
+    use crate::model::timing::OrderedCarrierCustodyMark;
+    use crate::runtime::path::custody::CarrierCustody;
+    let mut f = PreparedCompletionFixture::new();
+    f.ack(
+        None,
+        vec![OffsetRange {
+            start: 0,
+            end: 4096,
+        }],
+    );
+    let frame = f
+        .send_stream
+        .send_data(Bytes::from(vec![0x5b; 4096]))
+        .unwrap();
+    f.sender.multipath.record_marked_original_frame_for_test(
+        f.owner,
+        &frame,
+        OrderedCarrierCustodyMark {
+            instance: f.owner.path_instance_id,
+            fifo_end: 8192,
+        },
+    );
+    let owner = f.owner.path_instance_id;
+    f.owner_receivers.publish_tcp_peer_service(
+        owner,
+        None,
+        CarrierCustody {
+            sent_bytes: 8192,
+            delivered_bytes: 4096,
+            progress_at: Some(Instant::now()),
+            native_repair_at: repair.then(Instant::now),
+            ..Default::default()
+        },
+    );
+    seed_client_bulk_evidence_for_test(&f.context, f.target);
+    if qualified {
+        f.sender
+            .multipath
+            .request
+            .path_states
+            .qualify_product_assignment_for_test(f.target);
+    }
+    f
+}
+
+#[tokio::test]
+async fn request_reported_head_commits_one_uncopied_prefix_only_with_live_proof() {
+    for change in [
+        "none",
+        "interior",
+        "prefix",
+        "expired",
+        "qualified",
+        "target_revoked",
+        "owner_removed",
+        "unrelated_max",
+    ] {
+        let mut f = early_upload_fixture(true, true);
+        let target = f.target;
+        let owner = f.owner;
+        f.ack(
+            Some(4096),
+            vec![OffsetRange {
+                start: 6144,
+                end: 8192,
+            }],
+        );
+        let at = Instant::now() + Duration::from_millis(250);
+        let mut candidate = f
+            .query(TrafficClass::Throughput, &[target], at)
+            .candidate
+            .expect("reported unqualified request head has an earlier target");
+        let crate::runtime::sender::PreparedCopyAuthority::ReportedHead { expires_at, .. } =
+            &mut candidate.authority
+        else {
+            panic!("specific reported head permission required")
+        };
+        assert!(at < *expires_at);
+        let (_, end, size) =
+            crate::protocol::frame::reliable_stream_frame_extent(&candidate.frame).unwrap();
+        assert!(end <= 6144 && size > 0);
+        match change {
+            "none" => {}
+            "interior" => f.ack(
+                Some(4096),
+                vec![OffsetRange {
+                    start: 4097,
+                    end: 4098,
+                }],
+            ),
+            "prefix" => f.ack(
+                Some(4096),
+                vec![OffsetRange {
+                    start: 4096,
+                    end: 4097,
+                }],
+            ),
+            "expired" => *expires_at = Instant::now(),
+            "qualified" => qualify_later_epoch(&mut f, owner),
+            "target_revoked" => {
+                f.sender.multipath.mark_path_stale(target);
+            }
+            "owner_removed" => drop(f.remotes.remove_path_instance(owner)),
+            "unrelated_max" => {
+                f.send_stream
+                    .update_max_offset(f.send_stream.peer_max_offset() + 1);
+            }
+            _ => unreachable!(),
+        }
+        let ready = f
+            .target_receivers
+            .writer_ready_boundary(target.path_instance_id)
+            .unwrap();
+        let outcome = f.sender.commit_prepared_recovery(
+            &f.context,
+            &mut f.remotes,
+            &f.send_stream,
+            &f.queue,
+            &candidate,
+            ready,
+            None,
+        );
+        if matches!(change, "none" | "unrelated_max") {
+            assert!(outcome.is_ok(), "{change}");
+            assert_eq!(
+                f.sender.multipath.accepted_reinjected_data_bytes(target),
+                size
+            );
+            let cmd = try_recv_reliable_path_command(&mut f.target_receivers).unwrap();
+            assert!(
+                matches!(&cmd,ReliablePathCommand::SendFrame(frame) if *frame==candidate.frame)
+            );
+            f.target_receivers
+                .release_pending_command_bytes(reliable_path_command_pending_bytes(&cmd));
+            let ready = f
+                .target_receivers
+                .writer_ready_boundary(target.path_instance_id)
+                .unwrap();
+            assert!(
+                f.sender
+                    .commit_prepared_recovery(
+                        &f.context,
+                        &mut f.remotes,
+                        &f.send_stream,
+                        &f.queue,
+                        &candidate,
+                        ready,
+                        None
+                    )
+                    .is_err()
+            );
+            assert!(ready.receipt().is_current());
+            assert_eq!(
+                f.sender.multipath.accepted_reinjected_data_bytes(target),
+                size
+            );
+        } else {
+            assert!(outcome.is_err(), "lost current {change} proof");
+            assert!(ready.receipt().is_current());
+            assert_eq!(f.sender.multipath.accepted_reinjected_data_bytes(target), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn request_reported_head_needs_the_first_hole_ready_and_qualified_alternate() {
+    for missing in [
+        "unscoped", "suffix", "owner", "target", "ready", "evidence", "stale", "repair",
+    ] {
+        let mut f = early_upload_fixture(missing != "target", missing != "repair");
+        if missing == "owner" {
+            let owner = f.owner;
+            qualify_later_epoch(&mut f, owner);
+        }
+        if missing == "stale" {
+            f.sender.multipath.mark_path_stale(f.owner);
+        }
+        if missing != "evidence" {
+            let scope = match missing {
+                "unscoped" => None,
+                "suffix" => Some(5120),
+                _ => Some(4096),
+            };
+            f.ack(
+                scope,
+                vec![OffsetRange {
+                    start: 6144,
+                    end: 8192,
+                }],
+            );
+        }
+        let writers = if missing == "ready" {
+            vec![]
+        } else {
+            vec![f.target]
+        };
+        let result = f.query(
+            TrafficClass::Throughput,
+            &writers,
+            Instant::now() + Duration::from_millis(250),
+        );
+        assert!(
+            result
+                .candidate
+                .as_ref()
+                .is_none_or(|c| c.authority.early_lane().is_none()),
+            "{missing}"
+        );
+    }
+}
+
+#[test]
+fn request_repair_exposure_is_scoped_to_outstanding_payload_and_current_interval() {
+    use crate::runtime::path::custody::CarrierCustody;
+    let start = Instant::now();
+    let interval = Duration::from_secs(1);
+    let at = start + interval;
+    let f = CarrierCustody {
+        sent_bytes: 3000,
+        delivered_bytes: 1000,
+        native_repair_at: Some(start),
+        ..Default::default()
+    };
+    assert_eq!(f.repair_exposure(1000, interval, start), None);
+    assert_eq!(f.repair_exposure(3001, interval, start), None);
+    assert_eq!(f.repair_exposure(3000, interval, start), Some(at));
+    assert_eq!(
+        f.repair_exposure(2000, interval, start - Duration::from_nanos(1)),
+        None
+    );
+    assert_eq!(
+        f.repair_exposure(2000, interval, at - Duration::from_nanos(1)),
+        Some(at)
+    );
+    assert_eq!(f.repair_exposure(2000, interval, at), None);
+    assert_eq!(f.repair_exposure(2000, Duration::MAX, start), None);
 }

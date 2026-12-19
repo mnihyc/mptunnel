@@ -211,10 +211,12 @@ Ordered custody can distinguish a queued Original from a lost one. In
 sustained bulk service an advancing owner can delay a speculative copy.
 For queued repairs only QUIC provides exact transport custody. A TCP proxy
 can acknowledge locally before the far endpoint receives anything. A
-prepared response writer can also race an unqualified owner at a
+prepared writer can also race an unqualified owner at a
 receiver-reported missing head. A genuinely progressing owner retains its
 normal propagation opportunity. A race needs a faster qualified output and
-time to improve on ordinary recovery. Widening up to one service quantum
+time to improve on ordinary recovery. Requests additionally require a
+recent native repair on the exact unconfirmed FIFO and use the first
+frame of one assignment. Response widening up to one service quantum
 requires uniform ownership, assignment and uncovered bytes across the
 entire proposed prefix. The precise clocks and their limits are in RFC
 Sections 15.2.3 and 15.2.4.

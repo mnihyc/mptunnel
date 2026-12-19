@@ -2972,6 +2972,21 @@ impl RequestMultipathController {
         changed
     }
 
+    /// Unknown state or requalification cannot authorize a speculative copy.
+    pub(super) fn active_product_qualification(&self, instance: RelayPathInstance) -> Option<bool> {
+        if self
+            .request
+            .requalification
+            .stale_for_original_data(instance)
+        {
+            return None;
+        }
+        self.request
+            .path_states
+            .get(instance)
+            .map(|state| state.product_assignment_qualified())
+    }
+
     #[cfg(test)]
     pub(super) fn path_is_stale(&self, instance: RelayPathInstance) -> bool {
         self.request

@@ -4,11 +4,83 @@ use crate::model::capacity::{PATH_OPEN_SCORE_BYTES, reliable_bulk_carrier_feed_q
 use crate::model::path::{CarrierPathKey, RelayPathInstance, RelayPathKey};
 use crate::model::timing::reliable_data_retransmission_interval;
 use crate::mux::MuxLimits;
-use crate::protocol::Frame;
+use crate::protocol::{Frame, OffsetRange};
 use crate::runtime::RuntimeError;
 use crate::runtime::path::commands::{ReliablePathCommandSender, ReliablePathFrameReservation};
 use crate::scheduler::{PathSnapshot, TrafficClass};
 use std::time::Instant;
+
+/// One prepared mature-frontier exception, revalidated with accepted-copy
+/// ownership. Authority is exhausted credit or an exact scoped receiver gap;
+/// it carries no authority for a suffix or another acquisition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::runtime) struct CreditFrontierProof<I> {
+    pub(in crate::runtime) range: OffsetRange,
+    pub(in crate::runtime) owner: I,
+    pub(in crate::runtime) owner_assignments: Vec<(I, Instant)>,
+    pub(in crate::runtime) fallback_at: Instant,
+    pub(in crate::runtime) reported_gap: Option<crate::runtime::relay::io::ReportedFrontierGap>,
+}
+
+/// Permission for one exact prepared repair. The current Product query
+/// issues the proof. The flight owner validates it before consuming Ready.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum PreparedCopyAuthority<I> {
+    Due,
+    LatencyCompletion,
+    ReportedHead {
+        gap: crate::runtime::relay::io::ReportedFrontierGap,
+        owner: I,
+        assignment_at: Instant,
+        expires_at: Instant,
+    },
+    CreditFrontier(CreditFrontierProof<I>),
+}
+
+impl<I: PartialEq> PreparedCopyAuthority<I> {
+    pub(in crate::runtime) fn early_lane(&self) -> Option<TrafficClass> {
+        match self {
+            Self::LatencyCompletion => Some(TrafficClass::Latency),
+            Self::ReportedHead { .. } => Some(TrafficClass::Throughput),
+            Self::Due | Self::CreditFrontier(_) => None,
+        }
+    }
+
+    pub(in crate::runtime) fn credit_frontier(&self) -> Option<&CreditFrontierProof<I>> {
+        match self {
+            Self::CreditFrontier(proof) => Some(proof),
+            _ => None,
+        }
+    }
+
+    /// Eligibility clocks are recomputed by the final query. Compare the
+    /// facts authorizing the range separately from those changing clocks.
+    pub(in crate::runtime) fn same_intent(&self, current: &Self) -> bool {
+        match (self, current) {
+            (Self::CreditFrontier(a), Self::CreditFrontier(b)) => {
+                a.range == b.range
+                    && a.owner == b.owner
+                    && a.owner_assignments == b.owner_assignments
+                    && a.reported_gap == b.reported_gap
+            }
+            (
+                Self::ReportedHead {
+                    gap,
+                    owner,
+                    assignment_at,
+                    ..
+                },
+                Self::ReportedHead {
+                    gap: other_gap,
+                    owner: other_owner,
+                    assignment_at: other_at,
+                    ..
+                },
+            ) => gap == other_gap && owner == other_owner && assignment_at == other_at,
+            _ => self == current,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) enum CarrierEmitMode {

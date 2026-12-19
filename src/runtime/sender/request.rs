@@ -10,8 +10,8 @@ use self::multipath::{
 };
 use super::queue::{ReliableRelayQueuedWorkKind, ReliableRelaySenderQueue};
 use super::work::{
-    CarrierEmitMode, ClientReinjectionOutputIdentity, RelaySendCause, RelaySendOutcome,
-    sender_optional_reinjection_startup_floor_bytes,
+    CarrierEmitMode, ClientReinjectionOutputIdentity, CreditFrontierProof, PreparedCopyAuthority,
+    RelaySendCause, RelaySendOutcome, sender_optional_reinjection_startup_floor_bytes,
     sender_reinjection_minimum_useful_attempt_bytes,
 };
 #[cfg(feature = "lab-diagnostics")]
@@ -27,9 +27,10 @@ use crate::model::multipath::{
 use crate::model::path::{RelayPathInstance, RelayPathKey};
 use crate::model::requalification::StreamRequalificationProbe;
 use crate::model::timing::{
-    OrderedCarrierCustody, OrderedCarrierCustodyMark, ReliableDataAckGapTiming,
+    OrderedCarrierCustody, OrderedCarrierCustodyMark, ReliableDataAckGapTiming, ReportedHeadRace,
     ordered_custody_bulk_regime, ordered_custody_hold_until, ordered_custody_owns_repair,
     reliable_data_ack_gap_timing_for_assignments, reliable_data_retransmission_interval,
+    reported_head_window,
 };
 use crate::model::work::{
     ReliableReinjectionTargetWork, flight_interval_bytes,
@@ -56,8 +57,8 @@ use crate::runtime::path::commands::{
 use crate::runtime::path::writer_boundary::ReliableWriterReadyGuard;
 use crate::runtime::path::{ClientPathContext, RelayPathLoadLease};
 use crate::runtime::relay::io::{
-    AuthoritativeStreamAckSnapshot, ReportedFrontierGap, exact_contiguous_retransmission_frames,
-    first_proven_ack_gap, preserve_reinjection_frontier_quantum,
+    AuthoritativeStreamAckSnapshot, exact_contiguous_retransmission_frames, first_proven_ack_gap,
+    preserve_reinjection_frontier_quantum,
 };
 #[cfg(test)]
 use crate::runtime::stream::ReliablePathStreamHandle;
@@ -311,37 +312,11 @@ pub(in crate::runtime) struct RequestPreparedRecoveryCandidate {
     pub(in crate::runtime) snapshot: PathSnapshot,
     pub(in crate::runtime) cause: RelaySendCause,
     pub(in crate::runtime) lane: TrafficClass,
-    /// One earlier completion opportunity per byte, independently of loss.
-    pub(in crate::runtime) early_completion_copy: bool,
-    /// Exact matured frontier authority, revalidated before bypassing only
-    /// another slot's accepted-copy suppression. It releases no old copy debt.
-    credit_frontier: Option<RequestCreditFrontierProof>,
+    authority: PreparedCopyAuthority<RelayPathInstance>,
     plan: RequestMultipathPlan,
 }
 
-/// Mature covered frontier: exhausted credit, or an exact scoped receiver gap.
-struct RequestCreditFrontierProof {
-    range: OffsetRange,
-    owner: RelayPathInstance,
-    owner_assignments: Vec<(RelayPathInstance, Instant)>,
-    fallback_at: Instant,
-    reported_gap: Option<ReportedFrontierGap>,
-}
-
 impl RequestPreparedRecoveryCandidate {
-    fn same_credit_frontier_authority(&self, other: &Self) -> bool {
-        match (&self.credit_frontier, &other.credit_frontier) {
-            (None, None) => true,
-            (Some(before), Some(current)) => {
-                before.range == current.range
-                    && before.owner == current.owner
-                    && before.owner_assignments == current.owner_assignments
-                    && before.reported_gap == current.reported_gap
-            }
-            _ => false,
-        }
-    }
-
     pub(in crate::runtime) fn commit_with_current_native_shape<R>(
         &self,
         commands: &ReliablePathCommandSender,
@@ -1534,7 +1509,7 @@ impl RequestSenderService {
             // completing transfer keeps the time-threshold race unless the
             // owner has delivered or stalled. Credit-frontier repair keeps
             // its own fallback authority.
-            let owner_custody = custody_mark
+            let owner_fifo = custody_mark
                 .filter(|mark| !credit_frontier && mark.instance == owner.path_instance_id)
                 .and_then(|mark| {
                     let stream = &remotes
@@ -1547,20 +1522,20 @@ impl RequestSenderService {
                     } else {
                         stream.carrier_custody(mark.instance)?
                     };
-                    custody.project(
-                        timing.assignment_at,
-                        mark.fifo_end,
-                        reliable_data_retransmission_interval(
-                            Some(owner.key.underlay),
-                            model.original_path_timing,
-                        ),
-                        observed_at,
-                    )
+                    Some((custody, mark.fifo_end))
                 });
-            let deadline = match owner_custody.filter(|custody| {
+            let interval = reliable_data_retransmission_interval(
+                Some(owner.key.underlay),
+                model.original_path_timing,
+            );
+            let owner_custody = owner_fifo.and_then(|(fifo, end)| {
+                fifo.project(timing.assignment_at, end, interval, observed_at)
+            });
+            let effective_custody = owner_custody.filter(|custody| {
                 ordered_custody_bulk_regime(lane, sender_queue.data_bytes())
                     || !matches!(custody, OrderedCarrierCustody::Progressing { .. })
-            }) {
+            });
+            let deadline = match effective_custody {
                 Some(custody) => {
                     // An ordered alternate queues the copy behind its own FIFO,
                     // as an exact owner's projection does: compare like with
@@ -1615,6 +1590,62 @@ impl RequestSenderService {
                         .map_or(deadline, |old| old.min(deadline)),
                 );
             }
+            // On a request, preserve a healthy probe's unambiguous ACK.
+            // A reported head can use the earlier clock only during
+            // observed native recovery on this exact, still exposed FIFO.
+            let mut race_until = None;
+            if !credit_frontier
+                && proven
+                && deadline > observed_at
+                && lane == TrafficClass::Throughput
+                && scored.start == send_stream.data_ack_frontier()
+                && let Some((fifo, end)) = owner_fifo
+                && let Some(repair_end) = fifo.repair_exposure(end, interval, observed_at)
+                && let Some((target, snapshot)) = model.reinjection_target
+                && let Some(full) = model.reinjection_completion
+                && !model.target_service_exhausted
+                && ready.contains(&target.instance)
+                && self.multipath.active_product_qualification(owner) == Some(false)
+                && self.multipath.active_product_qualification(target.instance) == Some(true)
+                && !snapshot.policy.expensive
+                && !crate::scheduler::path_is_backup(snapshot)
+                && remotes
+                    .paths
+                    .iter()
+                    .any(|p| p.instance() == owner && p.stream.product_admission_active())
+                && let Some(raw) = self.multipath.raw_uncopied_prefix(scored)
+            {
+                // A request Apply sends one actual retained frame. Never
+                // borrow a wider price or a spent assignment's earlier clock.
+                let first = crate::protocol::frame::reliable_stream_frame_extent(preview)
+                    .expect("exact retained request")
+                    .1;
+                let end = boundary.min(raw.end).min(first);
+                if end < scored.end {
+                    range.end = end;
+                    continue;
+                }
+                // A live native repair excludes a progressing FIFO estimate.
+                // Keep the ordinary selected target's full cost.
+                match reported_head_window(
+                    timing,
+                    model.owner_completion,
+                    effective_custody,
+                    owner_custody,
+                    Duration::ZERO,
+                    full,
+                    observed_at,
+                ) {
+                    Some(ReportedHeadRace::Ready { expires_at }) => {
+                        race_until = Some(expires_at.min(repair_end))
+                    }
+                    Some(ReportedHeadRace::Pending { ready_at }) if ready_at < repair_end => {
+                        result.next_deadline =
+                            Some(result.next_deadline.map_or(ready_at, |d| d.min(ready_at)));
+                    }
+                    _ => {}
+                }
+            }
             let early_prefix =
                 (!credit_frontier && deadline > observed_at && lane == TrafficClass::Latency)
                     .then(|| self.multipath.raw_uncopied_prefix(scored))
@@ -1627,7 +1658,7 @@ impl RequestSenderService {
                     range.end = prefix.end;
                     continue;
                 }
-            } else if deadline > observed_at {
+            } else if deadline > observed_at && race_until.is_none() {
                 if boundary < scored.end {
                     range.end = boundary;
                     continue;
@@ -1705,7 +1736,7 @@ impl RequestSenderService {
             ) else {
                 return result;
             };
-            let credit_frontier = if credit_frontier {
+            let authority = if credit_frontier {
                 let (start, end, _) = crate::protocol::frame::reliable_stream_frame_extent(&frame)
                     .expect("recovery frame has a positive retained extent");
                 let range = OffsetRange { start, end };
@@ -1724,15 +1755,31 @@ impl RequestSenderService {
                     };
                     Some(proof)
                 };
-                Some(RequestCreditFrontierProof {
+                PreparedCopyAuthority::CreditFrontier(CreditFrontierProof {
                     range,
                     owner: exact.owners[0],
                     owner_assignments: exact.owner_assignments,
                     fallback_at: timing.fallback_at,
                     reported_gap,
                 })
+            } else if early_completion_copy {
+                PreparedCopyAuthority::LatencyCompletion
+            } else if let Some(expires_at) = race_until {
+                let (start, end, _) = crate::protocol::frame::reliable_stream_frame_extent(&frame)
+                    .expect("retained request frame");
+                let Some(gap) =
+                    authoritative_ack.prove_frontier_gap(send_stream, OffsetRange { start, end })
+                else {
+                    return result;
+                };
+                PreparedCopyAuthority::ReportedHead {
+                    gap,
+                    owner,
+                    assignment_at: timing.assignment_at,
+                    expires_at,
+                }
             } else {
-                None
+                PreparedCopyAuthority::Due
             };
             result.candidate = Some(RequestPreparedRecoveryCandidate {
                 frame,
@@ -1740,8 +1787,7 @@ impl RequestSenderService {
                 snapshot,
                 cause,
                 lane,
-                early_completion_copy,
-                credit_frontier,
+                authority,
                 plan,
             });
             return result;
@@ -1773,7 +1819,7 @@ impl RequestSenderService {
                 .reinjection_avoid_instances(&candidate.frame, candidate.cause, remotes)
                 .contains(&target)
             || sender_queue.has_queued_reinjection_overlap(&candidate.frame)
-            || (candidate.credit_frontier.is_none()
+            || (candidate.authority.credit_frontier().is_none()
                 && self
                     .reinjection_suppression_deadline_for_frame(&candidate.frame, remotes)
                     .is_some())
@@ -1785,13 +1831,12 @@ impl RequestSenderService {
         else {
             return Err(RuntimeError::SenderServiceBlocked);
         };
-        if let Some(proof) = &candidate.credit_frontier {
+        if let Some(proof) = candidate.authority.credit_frontier() {
             let range = OffsetRange { start, end };
             let frontier = self
                 .multipath
                 .live_owner_uniform_frontier(range, &remotes.path_instances());
-            if candidate.early_completion_copy
-                || range != proof.range
+            if range != proof.range
                 || start != send_stream.data_ack_frontier()
                 || proof.reported_gap.map_or_else(
                     || send_stream.next_offset() != send_stream.peer_max_offset(),
@@ -1808,23 +1853,44 @@ impl RequestSenderService {
                 return Err(RuntimeError::SenderServiceBlocked);
             }
         }
-        if candidate.early_completion_copy {
+        if let Some(lane) = candidate.authority.early_lane() {
             let range = OffsetRange { start, end };
-            let owner = self
+            let Some(frontier) = self
                 .multipath
-                .live_owner_uniform_frontier(range, &remotes.path_instances());
-            if candidate.lane != TrafficClass::Latency
-                || !matches!(
-                    candidate.cause,
-                    RelaySendCause::CompletionTailReinjection(_)
-                )
+                .live_owner_uniform_frontier(range, &remotes.path_instances())
+            else {
+                return Err(RuntimeError::SenderServiceBlocked);
+            };
+            if candidate.lane != lane
                 || self.multipath.raw_uncopied_prefix(range) != Some(range)
-                || owner.is_none_or(|frontier| {
-                    frontier.range != range
-                        || frontier.owners.len() != 1
-                        || frontier.owners.contains(&target)
-                })
+                || frontier.range != range
+                || frontier.owners.len() != 1
+                || frontier.avoid.contains(&target)
             {
+                return Err(RuntimeError::SenderServiceBlocked);
+            }
+            if let PreparedCopyAuthority::ReportedHead {
+                gap,
+                owner,
+                assignment_at,
+                ..
+            } = &candidate.authority
+            {
+                if !matches!(
+                    candidate.cause,
+                    RelaySendCause::PersistentClientAckGapReinjection(_)
+                ) || !gap.matches_frontier(send_stream, range)
+                    || frontier.owners[0] != *owner
+                    || frontier.owner_assignments.as_slice() != [(*owner, *assignment_at)]
+                    || self.multipath.active_product_qualification(*owner) != Some(false)
+                    || self.multipath.active_product_qualification(target) != Some(true)
+                {
+                    return Err(RuntimeError::SenderServiceBlocked);
+                }
+            } else if !matches!(
+                candidate.cause,
+                RelaySendCause::CompletionTailReinjection(_)
+            ) {
                 return Err(RuntimeError::SenderServiceBlocked);
             }
         }
@@ -1852,7 +1918,10 @@ impl RequestSenderService {
             send_stream.reinjection_bytes(),
             context.mux_limits,
         );
-        if exact_service < payload_bytes || !ready.try_consume() {
+        if exact_service < payload_bytes
+            || matches!(&candidate.authority,PreparedCopyAuthority::ReportedHead{expires_at,..} if Instant::now()>=*expires_at)
+            || !ready.try_consume()
+        {
             return Err(RuntimeError::SenderServiceBlocked);
         }
         let path_count = remotes.paths.len();
@@ -1875,6 +1944,28 @@ impl RequestSenderService {
         command.commit();
         self.optional_reinjection.record_reinjection(payload_bytes);
         self.record_decision(target.key, payload_bytes, &candidate.frame, candidate.cause);
+        #[cfg(feature = "lab-diagnostics")]
+        if let PreparedCopyAuthority::ReportedHead {
+            owner,
+            assignment_at,
+            ..
+        } = &candidate.authority
+        {
+            lab_diagnostic(
+                "request_reported_head",
+                format_args!(
+                    "stream_id={} offset={} end={} owner_underlay={:?} owner_index={} target_underlay={:?} target_index={} age_us={}",
+                    send_stream.stream_id().0,
+                    start,
+                    end,
+                    owner.key.underlay,
+                    owner.key.index,
+                    target.key.underlay,
+                    target.key.index,
+                    assignment_at.elapsed().as_micros()
+                ),
+            );
+        }
         Ok(deadline.expect("accepted recovery owns its suppression deadline"))
     }
 

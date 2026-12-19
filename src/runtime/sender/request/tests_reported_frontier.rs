@@ -23,8 +23,8 @@ async fn model_trial_reported_frontier_request_partial_ack_refuses_and_max_keeps
             .unwrap();
         assert!(
             candidate
-                .credit_frontier
-                .as_ref()
+                .authority
+                .credit_frontier()
                 .unwrap()
                 .reported_gap
                 .is_some()
@@ -150,8 +150,8 @@ async fn model_trial_reported_frontier_request_preserves_actual_apply_and_slot_d
             reliable_stream_frame_extent(&candidate.frame),
             Some((0, 2048, 2048))
         );
-        assert!(!candidate.early_completion_copy);
-        assert!(candidate.credit_frontier.is_some());
+        assert_eq!(candidate.authority.early_lane(), None);
+        assert!(candidate.authority.credit_frontier().is_some());
         let CreditFrontierFixture {
             mut f,
             copy,

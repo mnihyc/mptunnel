@@ -35,8 +35,8 @@ pub(in crate::runtime) use response::{
 };
 #[cfg(not(test))]
 pub(in crate::runtime) use work::{
-    CarrierEmitMode, RelaySendCause, ServerReinjectionOutputIdentity,
-    sender_optional_reinjection_startup_floor_bytes,
+    CarrierEmitMode, CreditFrontierProof, PreparedCopyAuthority, RelaySendCause,
+    ServerReinjectionOutputIdentity, sender_optional_reinjection_startup_floor_bytes,
     sender_reinjection_minimum_useful_attempt_bytes,
 };
 

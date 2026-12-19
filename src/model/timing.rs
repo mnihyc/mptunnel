@@ -617,6 +617,77 @@ pub(crate) fn default_transport_pto() -> Duration {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReportedHeadRace {
+    Ready { expires_at: Instant },
+    Pending { ready_at: Instant },
+}
+
+/// The receiver is blocked now. Give the Original at least one comparable
+/// service interval and race only if the alternate can finish before ordinary
+/// repair permission. When `effective_custody` holds an active `Progressing`
+/// ordered-carrier projection, race only if the owner is genuinely delayed
+/// beyond normal single-RTT propagation (silent past `min_rtt + min(rttvar, min_rtt)`
+/// or FIFO backlog exceeding `2 * min_rtt`), comparing against that silence-adjusted
+/// FIFO projection; never race `Delivered` bytes.
+pub(crate) fn reported_head_window(
+    timing: ReliableDataAckGapTiming,
+    owner_completion: Option<Duration>,
+    effective_custody: Option<OrderedCarrierCustody>,
+    owner_custody: Option<OrderedCarrierCustody>,
+    owner_rttvar: Duration,
+    alternate_completion: Duration,
+    now: Instant,
+) -> Option<ReportedHeadRace> {
+    if matches!(owner_custody, Some(OrderedCarrierCustody::Delivered)) {
+        return None;
+    }
+    let (owner, silence_gate) = match effective_custody {
+        Some(OrderedCarrierCustody::Delivered) => return None,
+        Some(OrderedCarrierCustody::Progressing {
+            base,
+            progress_at,
+            grace,
+            ..
+        }) => {
+            let silence = now
+                .saturating_duration_since(progress_at)
+                .saturating_sub(grace);
+            // Do not race a clean high-RTT owner within its normal single-RTT
+            // propagation plus observed RTT jitter window; only race once the
+            // owner has gone silent past `min_rtt + min(rttvar, min_rtt)` or
+            // carries a congested FIFO backlog (> 2 * min_rtt). Folding that
+            // gate into `ready_at` schedules a `Pending` wake even if no
+            // further ACKs arrive.
+            let gate = if base <= grace.saturating_mul(2) {
+                let gate_grace = grace.saturating_add(owner_rttvar.min(grace));
+                Some(progress_at.checked_add(gate_grace)?)
+            } else {
+                None
+            };
+            (base.saturating_add(silence), gate)
+        }
+        Some(OrderedCarrierCustody::Stalled) | None => (owner_completion?, None),
+    };
+    if alternate_completion >= owner {
+        return None;
+    }
+    let ordinary_due = match effective_custody {
+        Some(custody) => timing.custody_deadline(Some(alternate_completion), custody, true, now),
+        None => timing.target_deadline(Some(alternate_completion), Some(owner), now)?,
+    };
+    let expires_at = ordinary_due.checked_sub(alternate_completion)?;
+    if now >= expires_at {
+        return None;
+    }
+    let ready_at = timing.assignment_at.checked_add(alternate_completion)?;
+    let ready_at = silence_gate.map_or(ready_at, |gate| ready_at.max(gate));
+    if now < ready_at {
+        return (ready_at < expires_at).then_some(ReportedHeadRace::Pending { ready_at });
+    }
+    Some(ReportedHeadRace::Ready { expires_at })
+}
+
 #[cfg(test)]
 #[path = "tests_timing.rs"]
 mod tests;

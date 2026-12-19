@@ -111,6 +111,22 @@ impl CarrierCustody {
         (drain.max(floor) <= alternate).then_some(recheck)
     }
 
+    /// A native repair is a service risk for the marked FIFO, never an
+    /// attribution of loss to a stream. Once its delivery is confirmed,
+    /// its instance turns over, or the interval ends, the offer lapses.
+    pub(in crate::runtime) fn repair_exposure(
+        self,
+        end: u64,
+        interval: Duration,
+        now: Instant,
+    ) -> Option<Instant> {
+        if end > self.sent_bytes || end <= self.delivered_bytes {
+            return None;
+        }
+        let repair = self.native_repair_at.filter(|at| *at <= now)?;
+        repair.checked_add(interval).filter(|at| *at > now)
+    }
+
     /// Projects an Original claimed at `claimed_at` whose bytes end at FIFO
     /// position `fifo_end`. `interval` is the carrier's recovery interval
     /// (RFC 6298 RTO over its peer-prefix timing, or the QUIC PTO): silence

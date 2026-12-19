@@ -308,77 +308,10 @@ pub(in crate::runtime) struct ResponseDataAckRecoveryCandidate {
     pub(in crate::runtime) sent_at: Instant,
 }
 
-/// One prepared mature-frontier exception, revalidated with accepted-copy
-/// ownership. Authority is exhausted credit or an exact scoped receiver gap;
-/// it carries no authority for a suffix or another acquisition.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::runtime) struct ResponseCreditFrontierProof {
-    pub(in crate::runtime) range: OffsetRange,
-    pub(in crate::runtime) owner: ServerReinjectionOutputIdentity,
-    pub(in crate::runtime) owner_assignments: Vec<(ServerReinjectionOutputIdentity, Instant)>,
-    pub(in crate::runtime) fallback_at: Instant,
-    pub(in crate::runtime) reported_gap: Option<crate::runtime::relay::io::ReportedFrontierGap>,
-}
-
-/// Permission for one accepted response repair. The current Product query
-/// issues the proof; binding and flight owners validate it before consuming Ready.
-#[derive(Debug, PartialEq, Eq)]
-pub(in crate::runtime) enum ResponseCopyAuthority {
-    Due,
-    LatencyCompletion,
-    ReportedHead {
-        gap: crate::runtime::relay::io::ReportedFrontierGap,
-        owner: ServerReinjectionOutputIdentity,
-        assignment_at: Instant,
-        expires_at: Instant,
-    },
-    CreditFrontier(ResponseCreditFrontierProof),
-}
-
-impl ResponseCopyAuthority {
-    pub(in crate::runtime) fn early_lane(&self) -> Option<TrafficClass> {
-        match self {
-            Self::LatencyCompletion => Some(TrafficClass::Latency),
-            Self::ReportedHead { .. } => Some(TrafficClass::Throughput),
-            Self::Due | Self::CreditFrontier(_) => None,
-        }
-    }
-
-    pub(in crate::runtime) fn credit_frontier(&self) -> Option<&ResponseCreditFrontierProof> {
-        match self {
-            Self::CreditFrontier(proof) => Some(proof),
-            _ => None,
-        }
-    }
-
-    /// Eligibility clocks are recomputed by the final query. Compare the
-    /// facts authorizing the range separately from those changing clocks.
-    pub(in crate::runtime) fn same_intent(&self, current: &Self) -> bool {
-        match (self, current) {
-            (Self::CreditFrontier(a), Self::CreditFrontier(b)) => {
-                a.range == b.range
-                    && a.owner == b.owner
-                    && a.owner_assignments == b.owner_assignments
-                    && a.reported_gap == b.reported_gap
-            }
-            (
-                Self::ReportedHead {
-                    gap,
-                    owner,
-                    assignment_at,
-                    ..
-                },
-                Self::ReportedHead {
-                    gap: other_gap,
-                    owner: other_owner,
-                    assignment_at: other_at,
-                    ..
-                },
-            ) => gap == other_gap && owner == other_owner && assignment_at == other_at,
-            _ => self == current,
-        }
-    }
-}
+pub(in crate::runtime) type ResponseCreditFrontierProof =
+    crate::runtime::sender::CreditFrontierProof<ServerReinjectionOutputIdentity>;
+pub(in crate::runtime) type ResponseCopyAuthority =
+    crate::runtime::sender::PreparedCopyAuthority<ServerReinjectionOutputIdentity>;
 
 #[derive(Debug, Default)]
 pub(in crate::runtime) struct ResponseDataAckRelease {

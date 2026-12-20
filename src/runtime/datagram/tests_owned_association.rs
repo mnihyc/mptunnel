@@ -1134,7 +1134,7 @@ async fn actor_coalesces_burst_response_feedback_after_idle_immediate_first_pack
     );
     let pos = OwnedDatagramAssociation::position(a.token.key());
 
-    // First response after idle flushes immediately (0 ms delay).
+    // The first response after idle is eligible without a timer.
     owner.accept_feedback(&a, DatagramId(1)).unwrap();
     assert!(owner.controls[&pos].feedback.ready());
     assert!(owner.drive_control(&mut None));
@@ -1142,7 +1142,7 @@ async fn actor_coalesces_burst_response_feedback_after_idle_immediate_first_pack
     // Settle the in-flight control write before the next emission.
     owner.next_event().await;
 
-    // Burst responses within the coalescing window buffer until 16 packets or 5 ms.
+    // The receipt count can make the batch ready before the timer expires.
     tokio::time::advance(Duration::from_millis(1)).await;
     for id in 2..=DATAGRAM_FEEDBACK_COALESCE_MAX_PACKETS as u64 {
         owner.accept_feedback(&a, DatagramId(id)).unwrap();
@@ -1163,7 +1163,7 @@ async fn actor_coalesces_burst_response_feedback_after_idle_immediate_first_pack
         .unwrap();
     assert!(
         owner.drive_control(&mut None),
-        "reaching max batch count must emit one coalesced DATAGRAM_FEEDBACK frame"
+        "the count makes feedback ready when the writer is available"
     );
     assert!(owner.controls[&pos].feedback.ranges().is_empty());
     owner.next_event().await;
@@ -1181,8 +1181,8 @@ async fn actor_coalesces_burst_response_feedback_after_idle_immediate_first_pack
     owner.next_event().await;
 
     // If the coalesce timer expires while a route write is still in flight
-    // (`!routes.can_write`), `next_event()` must promote `feedback_flush_now`
-    // and clear `feedback_flush_at` instead of busy-spinning on a past deadline.
+    // promote it to ready and retire the expired deadline. No write can
+    // start until the route becomes writable again.
     tokio::time::advance(DATAGRAM_FEEDBACK_COALESCE_DELAY + Duration::from_millis(1)).await;
     owner.accept_feedback(&a, DatagramId(60)).unwrap();
     assert!(

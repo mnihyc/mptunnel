@@ -1090,7 +1090,7 @@ pub(super) mod tests {
         let first = state.take_ready_at(t0).unwrap().unwrap();
         assert_eq!(first.received, vec![OffsetRange { start: 0, end: 1 }]);
 
-        // Subsequent burst packets within the coalesce window accumulate up to 16.
+        // The next batch can become due by count before its timer expires.
         let t1 = t0 + std::time::Duration::from_millis(1);
         for id in 1..DATAGRAM_FEEDBACK_COALESCE_MAX_PACKETS as u64 {
             let (_, ready) = state.apply_at(accepted(77, id), t1);
@@ -1104,12 +1104,12 @@ pub(super) mod tests {
             state.next_flush_deadline(),
             Some(t1 + DATAGRAM_FEEDBACK_COALESCE_DELAY)
         );
-        // The 16th burst packet flushes the entire merged range immediately.
+        // The count makes the merged range ready for this writer turn.
         let (_, ready) = state.apply_at(
             accepted(77, DATAGRAM_FEEDBACK_COALESCE_MAX_PACKETS as u64),
             t1,
         );
-        assert!(ready, "reaching max batch count must flush immediately");
+        assert!(ready, "the count must make feedback ready");
         let batch = state.take_ready_at(t1).unwrap().unwrap();
         assert_eq!(
             batch.received,
@@ -1152,6 +1152,54 @@ pub(super) mod tests {
         let close = state.take_ready_at(t3).unwrap().unwrap();
         assert_eq!(close.result.unwrap(), ServerDatagramSendOutcome::Closed);
         assert!(close.received.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn feedback_stays_due_as_more_receipts_arrive_before_the_writer_turn() {
+        let flow = DatagramFlowId(77);
+        let mut state = DriverState {
+            max_ranges: 2,
+            ..DriverState::default()
+        };
+        state.feedback.entry(flow).or_default();
+        let now = tokio::time::Instant::now();
+        assert!(state.apply_at(accepted(77, 0), now).1);
+        assert!(state.take_ready_at(now).unwrap().is_some());
+
+        let count = DATAGRAM_FEEDBACK_COALESCE_MAX_PACKETS as u64;
+        for id in 1..=count {
+            assert_eq!(state.apply_at(accepted(77, id), now).1, id == count);
+        }
+        assert!(state.next_flush_deadline().is_none());
+
+        // The writer has not taken a snapshot yet. Further admission keeps
+        // the one ready entry, without acknowledging the missing ID.
+        assert!(state.apply_at(accepted(77, count + 2), now).1);
+        assert!(state.apply_at(accepted(77, count + 3), now).1);
+        assert_eq!(state.ready.len(), 1);
+        assert!(state.next_flush_deadline().is_none());
+        let report = state.take_ready_at(now).unwrap().unwrap();
+        assert_eq!(
+            report.received,
+            vec![
+                OffsetRange {
+                    start: 1,
+                    end: count + 1,
+                },
+                OffsetRange {
+                    start: count + 2,
+                    end: count + 4,
+                },
+            ]
+        );
+        assert!(state.take_ready_at(now).unwrap().is_none());
+
+        // Only a new batch can rearm the deadline.
+        assert!(!state.apply_at(accepted(77, count + 4), now).1);
+        assert_eq!(
+            state.next_flush_deadline(),
+            Some(now + DATAGRAM_FEEDBACK_COALESCE_DELAY)
+        );
     }
 
     #[tokio::test(start_paused = true)]

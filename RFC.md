@@ -1407,8 +1407,10 @@ response offsets only below `h`. Data ACK does not refill this one-shot prefix.
 Once initial `CREATE` acceptance establishes the logical stream, the reference
 requester closes all never-started startup candidates immediately so that
 `STREAM_RETURN_PLAN_FINAL` carrying the accepted opening ordinal can be
-published ahead of the first request `STREAM_DATA` without incurring a
-1-RTT stop-and-wait at `h`. Post-acceptance multipath capacity then attaches
+published ahead of the first request `STREAM_DATA`. This avoids waiting
+for `h` to finalize a request-driven transfer. A responder that sends
+unsolicited data can still reach `h` before the requester learns of
+acceptance and its FINAL returns. Post-acceptance multipath capacity attaches
 via explicit `ORDINARY` opens, which carry independent exact `STREAM_DETACH`
 lifecycle without re-entering the `CREATE` ghost-ownership round. If any
 `STARTUP` enrollment is already in flight, the requester may finalize as soon
@@ -2223,9 +2225,14 @@ discards without positive feedback, not carrier failures.
 end-to-end delivery. Request feedback stops request replay because target
 processing may have begun. Response feedback permits cached response state to
 retire. A positive receipt on an idle flow becomes due immediately.
-Here idle means no feedback snapshot in the previous 5 ms. An active flow
-batches up to 16 receipts or the encoder's range limit. The first pending
-receipt sets a 5 ms deadline, and further arrivals cannot defer that deadline.
+Here idle means no feedback snapshot in the previous 5 ms. On an active
+flow the first pending receipt sets a 5 ms deadline. Further arrivals
+cannot defer that deadline. Reaching 16 receipts or the encoder's
+range limit makes feedback due immediately. It remains due until the
+writer takes a snapshot or the flow retires. Further admissions can
+join the same due snapshot, so it can cover more than 16 IDs. The
+encoder's range limit still applies. When necessary, discard positive
+evidence without reporting a missing ID as received.
 Metadata is bounded per exact attachment and flow. A due batch waits on
 real writer capacity if blocked. Terminal closure or retirement supersedes
 unpublished positives and removes their deadline. No pending state transfers

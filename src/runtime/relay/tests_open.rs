@@ -158,7 +158,7 @@ fn return_plan_freezes_active_and_pending_configured_slots() {
 
     let plan = freeze_reliable_relay_return_plan(&context, TrafficClass::Throughput)
         .now_or_never()
-        .expect("one tier can freeze immediately")
+        .expect("a single tier without independent setup can freeze immediately")
         .expect("configured return slots");
 
     assert_eq!(plan.candidates().len(), 2);
@@ -200,7 +200,7 @@ fn expensive_policy_adds_cost_without_removing_return_membership() {
 
     let plan = freeze_reliable_relay_return_plan(&context, TrafficClass::Throughput)
         .now_or_never()
-        .expect("one tier can freeze immediately")
+        .expect("a single tier without independent setup can freeze immediately")
         .expect("configured return slots");
 
     assert_eq!(plan.candidates().len(), 2);
@@ -533,7 +533,7 @@ fn backup_only_config_freezes_a_backup_singleton() {
 
     let plan = freeze_reliable_relay_return_plan(&context, TrafficClass::Throughput)
         .now_or_never()
-        .expect("one tier can freeze immediately")
+        .expect("a single tier without independent setup can freeze immediately")
         .expect("backup return slot");
 
     assert_eq!(plan.candidates().len(), 1);
@@ -559,7 +559,7 @@ async fn manually_disabled_slot_is_excluded_while_suspect_pending_slot_remains()
 
     let plan = freeze_reliable_relay_return_plan(&context, TrafficClass::Throughput)
         .now_or_never()
-        .expect("one tier can freeze immediately")
+        .expect("a single tier without independent setup can freeze immediately")
         .expect("pending QUIC slot remains eligible");
 
     assert_eq!(plan.candidates().len(), 1);
@@ -595,7 +595,7 @@ async fn disabled_available_slot_falls_back_to_configured_backup_tier() {
 
     let plan = freeze_reliable_relay_return_plan(&context, TrafficClass::Throughput)
         .now_or_never()
-        .expect("one tier can freeze immediately")
+        .expect("a single tier without independent setup can freeze immediately")
         .expect("enabled backup slot remains eligible");
 
     assert_eq!(plan.candidate_tier(), PathUsage::Backup);
@@ -1356,4 +1356,128 @@ async fn initial_open_promotes_recoverable_carriers_without_crossing_cost_or_ide
             .is_none()
         );
     }
+}
+
+fn cold_regular_context(backup: bool) -> ClientPathContext {
+    let extra = if backup { "&backup=true" } else { "" };
+    let quic = if backup { "?backup=true" } else { "" };
+    ClientPathContext::new(
+        [
+            format!("tcp://127.0.0.1:11137?max-tcp-carriers=1{extra}"),
+            format!("quic://127.0.0.1:11138{quic}"),
+        ]
+        .into_iter()
+        .map(|s| s.parse::<PathSpec>().unwrap())
+        .collect(),
+        security(),
+        ResourceLimits::default(),
+    )
+    .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn independent_join_waits_for_a_sibling_before_reserving_any_stream_slot() {
+    for backup in [false, true] {
+        let context = cold_regular_context(backup);
+        let _owner = context.track_carrier_maintenance();
+        let pending = freeze_reliable_relay_return_plan(&context, TrafficClass::Latency);
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        let key = RelayPathKey {
+            underlay: UnderlayProtocol::Udp,
+            index: 0,
+        };
+        let instance = next_carrier_path_instance_id();
+        context.publish_udp_join_for_test(key.index, PathId(47), instance);
+        let plan = pending
+            .as_mut()
+            .now_or_never()
+            .expect("join wakes election")
+            .unwrap();
+        assert_eq!(
+            plan.candidate_tier(),
+            if backup {
+                PathUsage::Backup
+            } else {
+                PathUsage::Available
+            }
+        );
+        assert_eq!(plan.candidates().len(), 2);
+        assert_eq!(plan.candidates()[0].path_instance_id, None);
+        assert_eq!(plan.candidates()[1].path_instance_id, Some(instance));
+        let ordered = context.initial_open_order(plan.candidates(), TrafficClass::Latency);
+        assert_eq!(ordered[0].key, key);
+        let health = context.health().lock().unwrap();
+        assert_eq!(health.tcp[0].active_flows, 0);
+        assert_eq!(health.udp[0].active_flows, 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn independent_join_keeps_the_first_bound_across_rechecks() {
+    let context = cold_regular_context(false);
+    let _owner = context.track_carrier_maintenance();
+    let duration = [UnderlayProtocol::Tcp, UnderlayProtocol::Udp]
+        .into_iter()
+        .map(|underlay| {
+            let (total, admission) =
+                reliable_initial_open_budgets(&context, RelayPathKey { underlay, index: 0 }, true);
+            total - admission
+        })
+        .min()
+        .unwrap();
+    assert!(duration > Duration::ZERO);
+    let pending = freeze_reliable_relay_return_plan(&context, TrafficClass::Throughput);
+    tokio::pin!(pending);
+    assert!(futures::poll!(&mut pending).is_pending());
+    tokio::time::advance(duration / 2).await;
+    context.path_control_committed();
+    assert!(futures::poll!(&mut pending).is_pending());
+    tokio::time::advance(duration - duration / 2).await;
+    let answer = pending.as_mut().now_or_never().unwrap().unwrap();
+    assert_eq!(answer.candidates().len(), 2);
+    assert!(
+        answer
+            .candidates()
+            .iter()
+            .all(|c| c.path_instance_id.is_none())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn independent_join_progress_returns_to_demand_on_last_owner_drop() {
+    let context = cold_regular_context(false);
+    let now = tokio::time::Instant::now();
+    let opening = || freeze_reliable_relay_return_plan(&context, TrafficClass::Latency);
+    assert!(opening().now_or_never().unwrap().is_ok());
+    let first = context.track_carrier_maintenance();
+    let last = context.track_carrier_maintenance();
+    let mut wait = Box::pin(opening());
+    assert!(futures::poll!(&mut wait).is_pending());
+    drop(first);
+    assert!(futures::poll!(&mut wait).is_pending());
+    drop(last);
+    assert!(wait.await.is_ok());
+    assert_eq!(now, tokio::time::Instant::now());
+}
+
+#[tokio::test(start_paused = true)]
+async fn independent_join_setup_failure_and_caller_timeout_release_election() {
+    let context = cold_regular_context(false);
+    let _owner = context.track_carrier_maintenance();
+    let until = tokio::time::Instant::now() + Duration::from_millis(1);
+    let pending = tokio::time::timeout_at(
+        until,
+        freeze_reliable_relay_return_plan(&context, TrafficClass::Latency),
+    );
+    assert!(pending.await.is_err());
+    let pending = freeze_reliable_relay_return_plan(&context, TrafficClass::Latency);
+    tokio::pin!(pending);
+    assert!(futures::poll!(&mut pending).is_pending());
+    context.set_tcp_endpoint_control(0, ClientTcpEndpointControlState::Suspect);
+    let plan = pending.as_mut().now_or_never().unwrap().unwrap();
+    assert_eq!(plan.candidate_tier(), PathUsage::Available);
+    let health = context.health().lock().unwrap();
+    assert_eq!(health.tcp[0].active_flows, 0);
+    assert_eq!(health.udp[0].active_flows, 0);
 }

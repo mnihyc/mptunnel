@@ -211,6 +211,7 @@ pub(in crate::runtime) async fn run_path_probe_service(
     interval: Duration,
     probe_timeout: Duration,
 ) -> Result<(), RuntimeError> {
+    let _maintenance = context.track_carrier_maintenance();
     let groups = context.tcp_carrier_groups.clone();
     let mut changes = groups.subscribe();
     let mut udp_changes = context.udp_carrier_reconciliation.subscribe();

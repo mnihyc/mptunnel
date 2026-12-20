@@ -206,18 +206,45 @@ async fn freeze_reliable_relay_return_plan(
 ) -> Result<Arc<ReliableRelayReturnPlan>, RuntimeError> {
     let entered = tokio::time::Instant::now();
     let mut setup_allowance = None;
+    let mut first_join_deadline = None;
+    let join_budget = |key| {
+        let (total, admission) = reliable_initial_open_budgets(context, key, true);
+        total.saturating_sub(admission)
+    };
     let (candidate_tier, ranked_slots) = loop {
         let changed = context.initial_tier_changed();
         tokio::pin!(changed);
         changed.as_mut().enable();
         let (regular, standby, mut wake_at) = initial_return_tiers(context, lane);
-        if regular.slots.is_empty() {
-            break (PathUsage::Backup, standby.slots);
-        }
-        if regular.ready || standby.slots.is_empty() {
+        if regular.slots.is_empty() || standby.slots.is_empty() {
+            let (usage, tier) = if regular.slots.is_empty() {
+                (PathUsage::Backup, standby)
+            } else {
+                (PathUsage::Available, regular)
+            };
+            // The first reserved operation can otherwise spend its entire
+            // Setup on an unjoined member while a sibling is already usable.
+            // Wait before CREATE, only while independent setup is running.
+            if tier.ready || tier.starting.len() < 2 || !context.carrier_maintenance_active() {
+                break (usage, tier.slots);
+            }
+            // In a single tier there is no preference to protect. Return the
+            // ordinary opener its choice by the earliest setup-only budget.
+            // A new observation must never extend this initial opportunity.
+            let until = *first_join_deadline.get_or_insert_with(|| {
+                tier.starting
+                    .iter()
+                    .filter_map(|&key| entered.checked_add(join_budget(key)))
+                    .min()
+                    .unwrap_or(entered)
+            });
+            if tokio::time::Instant::now() >= until {
+                break (usage, tier.slots);
+            }
+            wake_at = Some(wake_at.unwrap_or(until).min(until));
+        } else if regular.ready {
             break (PathUsage::Available, regular.slots);
-        }
-        if standby.ready {
+        } else if standby.ready {
             if regular.starting.is_empty() {
                 break (PathUsage::Backup, standby.slots);
             }
@@ -228,10 +255,7 @@ async fn freeze_reliable_relay_return_plan(
                 regular
                     .starting
                     .iter()
-                    .map(|&key| {
-                        let (total, admission) = reliable_initial_open_budgets(context, key, true);
-                        total.saturating_sub(admission)
-                    })
+                    .map(|&key| join_budget(key))
                     .max()
                     .expect("at least one regular is starting")
             });

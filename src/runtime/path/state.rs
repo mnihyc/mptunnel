@@ -85,6 +85,9 @@ pub(in crate::runtime) struct ClientPathState {
     // Setup, policy or recovery of an existing carrier can resolve an
     // initial tier. Ordinary traffic samples must not wake all openers.
     initial_tier_changed: Notify,
+    // Physical maintenance drives setup independently of a Product open.
+    // Count its owners, never the number of joined or healthy members.
+    carrier_maintenance: AtomicU64,
     webhook_observer: OnceLock<Arc<ClientPathWebhookObserver>>,
 }
 
@@ -104,6 +107,7 @@ impl ClientPathState {
             path_model_publication: Arc::new(Notify::new()),
             path_structural_publication: Arc::new(Notify::new()),
             initial_tier_changed: Notify::new(),
+            carrier_maintenance: AtomicU64::new(0),
             webhook_observer: OnceLock::new(),
         })
     }
@@ -1177,6 +1181,52 @@ impl ClientPathContext {
 
     pub(in crate::runtime) fn initial_tier_changed(&self) -> tokio::sync::futures::Notified<'_> {
         self.state.initial_tier_changed.notified()
+    }
+
+    /// Physical setup can progress independently of demand while the
+    /// maintenance service is running. On shutdown its last owner returns
+    /// progress to the opener, including during runtime retirement.
+    pub(in crate::runtime) fn track_carrier_maintenance(&self) -> impl Drop + '_ {
+        struct Owner<'a>(&'a ClientPathState);
+        impl Drop for Owner<'_> {
+            fn drop(&mut self) {
+                if self.0.carrier_maintenance.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    self.0.initial_tier_changed.notify_waiters();
+                }
+            }
+        }
+        self.state
+            .carrier_maintenance
+            .fetch_add(1, Ordering::AcqRel);
+        Owner(&self.state)
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn publish_udp_join_for_test(
+        &self,
+        index: usize,
+        path_id: PathId,
+        instance: CarrierPathInstanceId,
+    ) {
+        // Exercise the real join publication, including notification of openers.
+        // Installing an isolated scheduling record skips that transition.
+        assert!(self.state.publish_udp_peer_path_usage_committed(
+            index,
+            path_id,
+            instance,
+            1,
+            0,
+            PathUsage::Available,
+            0,
+            None,
+            None,
+            || true,
+            || {},
+        ));
+    }
+
+    pub(in crate::runtime) fn carrier_maintenance_active(&self) -> bool {
+        self.state.carrier_maintenance.load(Ordering::Acquire) != 0
     }
 
     pub(in crate::runtime) fn execution_domain(&self) -> quinn::ExecutionDomain {

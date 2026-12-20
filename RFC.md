@@ -1351,6 +1351,17 @@ deadline applies throughout. Keep enabled pending slots within the selected
 tier. No later readiness change can rebuild the plan of a possibly submitted
 `CREATE`.
 
+If only one eligible usage tier exists and it has no usable member,
+multiple concurrent physical setups may still be in progress. Before
+freezing the plan, while an independent maintenance owner is active, wait
+for the first usable member or the end of competition. Bound that wait
+by the earliest of the contenders' setup-only allowances defined above,
+measured once from entry to tier selection. Loss of the maintenance owner
+releases this wait. A single remaining setup, expiry or absence of that
+owner leaves the existing demand opener responsible for progress.
+Reevaluate the complete current tier on each wake. This decision admits
+no speculative Product operation and cannot extend the caller deadline.
+
 Within the elected tier the reference requester prefers a currently
 reservable authenticated carrier over an establishing member of the same
 usage and cost class. Apply this preference to the frozen candidates,

@@ -2428,3 +2428,69 @@ fn ul_native_quic_fresh_completion_rate_requires_operational_basis() {
         "UL Native QUIC with NativeOperational stamp must expose fresh completion rate to ECF"
     );
 }
+
+#[test]
+fn prepared_request_charges_only_known_pending_work_when_a_lower_range_exists() {
+    let owner = instance(UnderlayProtocol::Udp, 0, 77);
+    let tcp = instance(UnderlayProtocol::Tcp, 1, 78);
+    let flights = original_flights(owner);
+    let evidence = RequestEvidence::default().prove_rate([owner, tcp]);
+    let frame = data_frame(PAYLOAD_BYTES as u64, PAYLOAD_BYTES);
+    for reverse in [false, true] {
+        let mut paths = [
+            observed_path(owner, 200., 60_000_000.),
+            observed_path(tcp, 40., 20_000_000.),
+        ];
+        for p in &mut paths {
+            p.shared_snapshot.as_mut().unwrap().set_rttvar_for_test(3.);
+        }
+        paths[0]
+            .shared_snapshot
+            .as_mut()
+            .unwrap()
+            .data_level_bytes_in_flight = PAYLOAD_BYTES as u64;
+        if reverse {
+            paths.reverse();
+        }
+        let observation = scheduling_observation(paths);
+        let choose = |staged_backlog_bytes| {
+            super::choose_ordinary_bulk_relay_path_avoiding(super::BulkRelayFrameRequest {
+                observation: &observation,
+                lane: TrafficClass::Throughput,
+                frame: &frame,
+                staged_backlog_bytes,
+                cursor: 0,
+                avoid_instances: &[],
+                path_flights: Some(&flights),
+                request_state: Some(evidence.state()),
+                frontier_state: ReliableDataAckFrontierState::Live,
+            })
+        };
+        // This offer needs 6.6 ms on the nearer transport. A speculative
+        // two MiB transfer would take 839 ms there versus 280 ms on the owner.
+        assert_eq!(
+            choose(Some(PAYLOAD_BYTES as u64)),
+            BulkRelayPathChoice::Selected(tcp)
+        );
+        assert_eq!(choose(Some(u64::MAX)), BulkRelayPathChoice::Selected(owner));
+        assert_eq!(choose(None), BulkRelayPathChoice::Selected(owner));
+    }
+}
+
+#[test]
+fn pending_bytes_never_discount_the_real_offer_or_expand_the_geometric_horizon() {
+    let limits = MuxLimits::default();
+    let ceiling = super::bulk_scheduling_horizon_bytes(PAYLOAD_BYTES, limits);
+    for (known, expected) in [
+        (None, ceiling),
+        (Some(0), PAYLOAD_BYTES),
+        (Some(1), PAYLOAD_BYTES),
+        (Some(PAYLOAD_BYTES as u64 + 1), PAYLOAD_BYTES + 1),
+        (Some(u64::MAX), ceiling),
+    ] {
+        assert_eq!(
+            super::bulk_offer_horizon_bytes(PAYLOAD_BYTES, limits, known),
+            expected
+        );
+    }
+}

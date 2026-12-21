@@ -3653,6 +3653,17 @@ recovery service and native first-packetization boundary, and Profile 7's config
 resources, qualification, wire semantics and native congestion/reliability.
 These additions make no universal allocation or physical-optimality claim.
 
+For a prepared bulk request with an attached lower original range, the
+lower owner supplies the ordering reference. For each admissible offer,
+bound the advisory serialization forecast by the lesser of the geometric
+scheduling horizon below and the sender's current staged payload including
+the offer. Always price at least the feasible offer itself. The horizon is
+an upper bound on lookahead. It cannot create demand. A saturated queue
+can still fill the horizon. With no attached lower range, compare the
+first offers at their actual sizes. This changes neither the amount
+authorized nor the separate reference test for a measurement, ordered
+recovery, or the choice to withhold an additional opportunity.
+
 The output carrying the contiguous frontier is governed by shared MPP credit,
 its native carrier and the applicable TCP peer-prefix supply. Before an
 additional output in either stream direction
@@ -4479,6 +4490,16 @@ correlation retains its preceding emitted prefix and its original sending and
 receipt interval provenance. Eviction discards measurement detail, never byte
 custody. An authenticated receipt with unusable timing still confirms bytes;
 it MUST NOT fabricate a timing sample.
+
+The client can also time an ordered peer exchange on the same carrier
+from a matched proof for a request write that began with the account
+empty and covered at most one service quantum. The send and receipt
+instants belong to that proof. A later write cannot borrow this scope.
+A positive interval enters the existing paired peer estimator once.
+Preceding unconfirmed bytes, a larger transaction or invalid timing
+supply no such observation. This timing grants no challenge success,
+Product credit, rate qualification or additional peer-prefix settlement.
+It does not replace a native RTT.
 
 The actor estimates payload service as sampled bytes divided by the larger of
 the sending and receipt intervals. It retains the maximum eligible rate over

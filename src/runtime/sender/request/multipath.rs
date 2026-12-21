@@ -1844,6 +1844,7 @@ impl RequestMultipathController {
                         &[],
                         frontier_state,
                         payload_bytes,
+                        Some(staged_backlog_bytes),
                     ) else {
                         break;
                     };
@@ -3839,6 +3840,7 @@ impl RequestMultipathController {
                 avoid_instances,
                 frontier_state,
                 payload_bytes,
+                None,
             );
         }
         let position = self.choose_lowest_eta_relay_path(
@@ -3885,6 +3887,7 @@ impl RequestMultipathController {
         avoid_instances: &[RelayPathInstance],
         frontier_state: ReliableDataAckFrontierState,
         payload_bytes: usize,
+        staged_backlog_bytes: Option<u64>,
     ) -> Result<RequestMultipathPlan, RequestMultipathPlanError> {
         let request_state = RequestSchedulingState {
             operation: self.request.ack_clock_operation,
@@ -3895,14 +3898,11 @@ impl RequestMultipathController {
             observation: relay_observation,
             lane,
             frame,
+            staged_backlog_bytes,
             cursor: self.next_send_index,
             avoid_instances,
             path_flights: Some(&self.request.flights),
-            request_state: Some(RequestSchedulingState {
-                operation: self.request.ack_clock_operation,
-                path_states: &self.request.path_states,
-                flights: Some(&self.request.flights),
-            }),
+            request_state: Some(request_state),
             frontier_state,
         });
         let instance = match ordinary {

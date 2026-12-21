@@ -39,34 +39,50 @@ fn copies_remain_charged_until_exact_ordered_receipt() {
     };
     // Every frame above used the same DSN. Physical service counts copies.
     assert_eq!(service.sent, service.floor);
-    assert!(!service.acknowledge(
-        PathId(2),
-        *proof_id,
-        payload.len() as u32,
-        now + Duration::from_millis(60)
-    ));
-    assert!(!service.acknowledge(
-        *path_id,
-        *proof_id,
-        payload.len() as u32 + 1,
-        now + Duration::from_millis(60)
-    ));
+    assert!(
+        service
+            .acknowledge(
+                PathId(2),
+                *proof_id,
+                payload.len() as u32,
+                now + Duration::from_millis(60)
+            )
+            .is_none()
+    );
+    assert!(
+        service
+            .acknowledge(
+                *path_id,
+                *proof_id,
+                payload.len() as u32 + 1,
+                now + Duration::from_millis(60)
+            )
+            .is_none()
+    );
     assert_eq!(service.delivered, 0);
-    assert!(service.acknowledge(
-        *path_id,
-        *proof_id,
-        payload.len() as u32,
-        now + Duration::from_millis(60)
-    ));
+    assert!(
+        service
+            .acknowledge(
+                *path_id,
+                *proof_id,
+                payload.len() as u32,
+                now + Duration::from_millis(60)
+            )
+            .is_some()
+    );
     assert_eq!(service.delivered, service.sent);
     assert!(service.allows_handoff());
     assert!(service.markers.is_empty());
-    assert!(!service.acknowledge(
-        *path_id,
-        *proof_id,
-        payload.len() as u32,
-        now + Duration::from_millis(61)
-    ));
+    assert!(
+        service
+            .acknowledge(
+                *path_id,
+                *proof_id,
+                payload.len() as u32,
+                now + Duration::from_millis(61)
+            )
+            .is_none()
+    );
 }
 
 #[test]
@@ -83,12 +99,16 @@ fn silence_cannot_mint_commitment_or_inherit_a_predecessor_receipt() {
         panic!()
     };
     let mut successor = TcpPeerService::new(MuxLimits::default());
-    assert!(!successor.acknowledge(
-        *path_id,
-        *proof_id,
-        payload.len() as u32,
-        now + Duration::from_secs(3600)
-    ));
+    assert!(
+        successor
+            .acknowledge(
+                *path_id,
+                *proof_id,
+                payload.len() as u32,
+                now + Duration::from_secs(3600)
+            )
+            .is_none()
+    );
     assert_eq!(old.delivered, 0);
     assert!(!old.allows_handoff());
     assert!(old.snapshot().is_none());
@@ -104,7 +124,11 @@ fn confirm(service: &mut TcpPeerService, marker: &Frame, at: Instant) {
     else {
         panic!()
     };
-    assert!(service.acknowledge(*path_id, *proof_id, payload.len() as u32, at));
+    assert!(
+        service
+            .acknowledge(*path_id, *proof_id, payload.len() as u32, at)
+            .is_some()
+    );
 }
 
 /// Custody projects only sustained backlog; model that horizon directly.
@@ -150,7 +174,11 @@ fn unusable_receipt_time_releases_a_full_prefix_without_fabricating_service() {
         else {
             panic!()
         };
-        assert!(!service.acknowledge(*path_id, *proof_id, payload.len() as u32, now));
+        assert!(
+            service
+                .acknowledge(*path_id, *proof_id, payload.len() as u32, now)
+                .is_none()
+        );
         let next = write_quantum(&mut service, now + Duration::from_secs(1));
         confirm(&mut service, &next, now + Duration::from_millis(1060));
         assert_eq!(service.min_rtt, Some(Duration::from_millis(60)));
@@ -480,12 +508,14 @@ fn discarded_correlations_cannot_turn_spaced_receipts_into_an_arrival_burst() {
             };
             let correlated = service.owns_marker(marker);
             assert_eq!(
-                service.acknowledge(
-                    *path_id,
-                    *proof_id,
-                    payload.len() as u32,
-                    now + Duration::from_millis(60 + index as u64 * 140),
-                ),
+                service
+                    .acknowledge(
+                        *path_id,
+                        *proof_id,
+                        payload.len() as u32,
+                        now + Duration::from_millis(60 + index as u64 * 140),
+                    )
+                    .is_some(),
                 correlated,
             );
         }
@@ -1392,4 +1422,68 @@ fn delayed_outstanding_prefix_and_clipped_pipe_preserve_their_allowance() {
     let _ = write_quantum(&mut service, now + rtt * 7);
     assert_eq!(service.window, service.ceiling);
     assert!(service.rounds.is_empty());
+}
+
+#[test]
+fn only_an_exact_unloaded_prefix_can_supply_request_peer_timing() {
+    fn receive(s: &mut TcpPeerService, frame: &Frame, now: Instant) -> Option<TcpPrefixReceipt> {
+        let Frame::PathProofData {
+            path_id,
+            proof_id,
+            payload,
+        } = frame
+        else {
+            panic!()
+        };
+        s.acknowledge(*path_id, *proof_id, payload.len() as u32, now)
+    }
+
+    let mut service = TcpPeerService::new(MuxLimits::default());
+    let start = Instant::now();
+    let elapsed = Duration::from_millis(40);
+    let at = start + elapsed;
+    let first = write_quantum(&mut service, start);
+    let second = write_quantum(&mut service, start);
+    // Subsequent payload cannot invalidate the first exchange or inherit
+    // its provenance. Correlation is consumed even when timing is unusable.
+    assert_eq!(
+        receive(&mut service, &first, at).unwrap().unloaded_rtt,
+        Some(elapsed)
+    );
+    assert!(receive(&mut service, &first, at).is_none());
+    assert_eq!(
+        receive(&mut service, &second, at).unwrap().unloaded_rtt,
+        None
+    );
+    let third = write_quantum(&mut service, at);
+    assert_eq!(
+        receive(&mut service, &third, at).unwrap().unloaded_rtt,
+        None
+    );
+    assert_eq!(service.sent, service.delivered);
+
+    // One marker for a transaction larger than one service quantum still
+    // acknowledges bytes. It cannot supply an unloaded exchange.
+    let large = Frame::StreamData {
+        stream_id: StreamId(0),
+        offset: service.sent,
+        payload: Bytes::from(vec![0; service.quantum as usize]),
+    };
+    service.record_written(&large, at);
+    service.record_written(&large, at);
+    let merged = service.take_marker(PathId(1), at).unwrap();
+    assert_eq!(
+        receive(&mut service, &merged, at + elapsed)
+            .unwrap()
+            .unloaded_rtt,
+        None
+    );
+    assert_eq!(service.sent, service.delivered);
+    let fresh = write_quantum(&mut service, at + elapsed);
+    assert_eq!(
+        receive(&mut service, &fresh, at + elapsed + elapsed)
+            .unwrap()
+            .unloaded_rtt,
+        Some(elapsed)
+    );
 }

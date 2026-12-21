@@ -1252,6 +1252,7 @@ async fn request_product_acquisition_does_not_preempt_ordinary_completion_order(
         &controller.request.requalification,
     );
     let ordinary = choose_ordinary_bulk_relay_path_avoiding(BulkRelayFrameRequest {
+        staged_backlog_bytes: None,
         observation: &observation,
         lane: TrafficClass::Throughput,
         frame: &pending,
@@ -1460,6 +1461,7 @@ async fn request_ack_clock_annotation_cannot_retarget_the_ordinary_product_choic
     );
     assert_eq!(
         choose_ordinary_bulk_relay_path_avoiding(BulkRelayFrameRequest {
+            staged_backlog_bytes: None,
             observation: &observation,
             lane: TrafficClass::Throughput,
             frame: &pending,

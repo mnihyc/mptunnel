@@ -469,6 +469,7 @@ impl ServerTcpEvidenceState {
         if self
             .peer_service
             .acknowledge(path_id, proof_id, payload_bytes, Instant::now())
+            .is_some()
         {
             return;
         }

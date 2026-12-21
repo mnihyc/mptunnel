@@ -338,6 +338,15 @@ bytes much faster than the rest of the path can deliver them. It is an explicit
 MPP admission restriction; native TCP still owns congestion control, pacing and
 loss recovery.
 
+For a prepared bulk request the source supplies the number of bytes still
+staged, including the current offer. When a lower range already has an
+attached owner, the controller uses that owner as its ordering reference.
+It prices at least the offered bytes and looks ahead only as far as both
+the staged work and the reorder geometry permit. A temporarily busy owner
+can remain the reference without being able to accept the next write.
+This forecast cannot increase a writer's grant or turn a repair into an
+original transmission.
+
 The TCP actor counts committed `STREAM_DATA` payload, including copies, and
 appends a small existing path-proof token to each data transaction. Its matching
 ordered receipt confirms all preceding payload on that exact carrier. Data ACK

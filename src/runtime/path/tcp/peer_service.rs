@@ -43,6 +43,13 @@ impl TcpPeerServiceSnapshot {
 #[path = "tests_peer_service.rs"]
 mod tests;
 
+/// A consumed proof settles its physical prefix even when there is no
+/// usable RTT. An unmatched proof belongs to a different correlation owner.
+#[derive(Default)]
+pub(super) struct TcpPrefixReceipt {
+    pub(super) unloaded_rtt: Option<Duration>,
+}
+
 struct Marker {
     id: u64,
     path: PathId,
@@ -364,26 +371,23 @@ impl TcpPeerService {
         Some(frame)
     }
 
-    pub(in crate::runtime) fn acknowledge(
+    pub(super) fn acknowledge(
         &mut self,
         path: PathId,
         id: u64,
         payload_bytes: u32,
         now: Instant,
-    ) -> bool {
-        let Some(index) = self
+    ) -> Option<TcpPrefixReceipt> {
+        let index = self
             .markers
             .iter()
-            .position(|m| m.path == path && m.id == id && m.payload_bytes == payload_bytes)
-        else {
-            return false;
-        };
+            .position(|m| m.path == path && m.id == id && m.payload_bytes == payload_bytes)?;
         let marker = self.markers.remove(index).expect("indexed marker");
         // A later ordered marker confirms every earlier write, independently
         // of which copy satisfied a logical Data ACK.
         self.markers.retain(|m| m.end > marker.end);
         if marker.end <= self.delivered {
-            return true;
+            return Some(TcpPrefixReceipt::default());
         }
         if now <= marker.sent_at {
             // Timing validity cannot revoke an authenticated prefix receipt.
@@ -400,7 +404,7 @@ impl TcpPeerService {
                         .map_or(marker.sent_at, |at| at.max(marker.sent_at)),
                 );
             }
-            return true;
+            return Some(TcpPrefixReceipt::default());
         }
         let rtt = now.duration_since(marker.sent_at);
         #[cfg(feature = "lab-diagnostics")]
@@ -602,7 +606,9 @@ impl TcpPeerService {
         self.delivered_at = Some(now);
         self.first_sent_at = Some(marker.sent_at);
         self.confirmed_marker_at = self.confirmed_marker_at.max(Some(marker.sent_at));
-        true
+        Some(TcpPrefixReceipt {
+            unloaded_rtt: marker.unloaded.then_some(rtt),
+        })
     }
 
     fn update_min_rtt(&mut self, marker: &Marker, rtt: Duration, now: Instant) {

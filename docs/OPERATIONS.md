@@ -1072,6 +1072,20 @@ variation belongs to the native/reported carrier timing, not the MPP sample.
 Neither the carrier RTT nor a configured prior substitutes for a missing link
 measurement; sorting uses only observed link RTT.
 
+On a client TCP carrier, a matching proof for a request write can also
+supply the link RTT when the write started with no earlier unconfirmed
+payload and covered at most one service quantum. The proof belongs to
+that physical carrier. A later receipt for queued work can confirm bytes
+without supplying another unloaded timing sample.
+
+A smaller displayed RTT does not guarantee that the next bytes will use
+that path. Check the sender's direction, sample age, pending data and
+flight limits together. A fresh request and the next part of a large
+transfer can use different paths. The latter also has to account for
+variation in recent exchanges, available service and the outstanding
+ordered prefix. When a link recovers, its most recent RTT can improve
+before the smoothed estimate catches up.
+
 Local rows, including **Path health and capacity**, read `paths` from
 `GET /api/v4/status` independently of peer diagnostics. Their `peer_round_trip`
 field means a round trip **to** the peer measured by this endpoint's carrier

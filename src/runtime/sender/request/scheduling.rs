@@ -426,6 +426,8 @@ pub(super) struct BulkRelayPathRequest<'a> {
 }
 
 pub(super) struct BulkRelayFrameRequest<'a> {
+    /// Includes the offer. Only a prepared claim owns the staged queue.
+    pub(super) staged_backlog_bytes: Option<u64>,
     pub(super) observation: &'a RequestRelaySchedulingObservation,
     pub(super) lane: TrafficClass,
     pub(super) frame: &'a Frame,
@@ -434,13 +436,6 @@ pub(super) struct BulkRelayFrameRequest<'a> {
     pub(super) path_flights: Option<&'a RequestFlightLedger>,
     pub(super) request_state: Option<RequestSchedulingState<'a>>,
     pub(super) frontier_state: ReliableDataAckFrontierState,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct RelayBulkLead {
-    key: RelayPathKey,
-    snapshot: PathSnapshot,
-    eta_ms: f64,
 }
 
 fn globally_admitted_bulk_keys(
@@ -579,7 +574,11 @@ fn request_ack_clock_measurement_start_suppression(
         reference_path.instance(),
         Some(reference_path.key()),
         lane,
-        payload_bytes,
+        if lane.is_bulk() {
+            bulk_scheduling_horizon_bytes(payload_bytes, observation.mux_limits)
+        } else {
+            payload_bytes
+        },
         Some(request_state),
         reference_path.output.load_owned,
     )?;
@@ -1276,14 +1275,8 @@ fn log_request_flow_local_admission_shadow(
 pub(super) fn choose_ordinary_bulk_relay_path_avoiding(
     request: BulkRelayFrameRequest<'_>,
 ) -> BulkRelayPathChoice {
-    choose_bulk_relay_path_with_mode(request, true)
-}
-
-fn choose_bulk_relay_path_with_mode(
-    request: BulkRelayFrameRequest<'_>,
-    normal_bulk_send: bool,
-) -> BulkRelayPathChoice {
     let BulkRelayFrameRequest {
+        staged_backlog_bytes,
         observation,
         lane,
         frame,
@@ -1308,7 +1301,8 @@ fn choose_bulk_relay_path_with_mode(
             request_state,
             frontier_state,
         },
-        normal_bulk_send,
+        true,
+        staged_backlog_bytes,
     )
 }
 
@@ -1317,12 +1311,26 @@ pub(super) fn choose_bulk_relay_path_for_extent_avoiding(
     request: BulkRelayPathRequest<'_>,
 ) -> BulkRelayPathChoice {
     let normal_bulk_send = request.avoid_instances.is_empty();
-    choose_bulk_relay_path_for_extent_with_mode(request, normal_bulk_send)
+    choose_bulk_relay_path_for_extent_with_mode(request, normal_bulk_send, None)
+}
+
+/// The reorder geometry limits lookahead. It is not evidence that the
+/// producer supplied that many bytes. A sized offer always pays for itself.
+fn bulk_offer_horizon_bytes(
+    offer: usize,
+    limits: MuxLimits,
+    staged_backlog_bytes: Option<u64>,
+) -> usize {
+    let horizon = bulk_scheduling_horizon_bytes(offer, limits);
+    staged_backlog_bytes.map_or(horizon, |bytes| {
+        horizon.min(usize::try_from(bytes).unwrap_or(usize::MAX).max(offer))
+    })
 }
 
 fn choose_bulk_relay_path_for_extent_with_mode(
     request: BulkRelayPathRequest<'_>,
     normal_bulk_send: bool,
+    staged_backlog_bytes: Option<u64>,
 ) -> BulkRelayPathChoice {
     let BulkRelayPathRequest {
         observation,
@@ -1381,6 +1389,31 @@ fn choose_bulk_relay_path_for_extent_with_mode(
             );
         }
     }
+    let lower_flight_owner = if normal_bulk_send {
+        path_flights.and_then(|flights| flights.oldest_lower_flight_owner_before_offset(offset))
+    } else {
+        None
+    };
+    // The exact connection-level flight ledger supplies the only ordering
+    // reference. Attachment position and insertion order carry no scheduling weight.
+    let reference_key =
+        lower_flight_owner.filter(|owner| paths.iter().any(|path| path.key() == *owner));
+    if normal_bulk_send && reference_key.is_none() {
+        return match choose_observed_ordinary_data_path(
+            observation,
+            lane,
+            payload_bytes,
+            cursor,
+            avoid_instances,
+            request_state,
+        ) {
+            ObservedOrdinaryPathChoice::Selected(instance) => {
+                BulkRelayPathChoice::Selected(instance)
+            }
+            ObservedOrdinaryPathChoice::Blocked => BulkRelayPathChoice::Blocked,
+            ObservedOrdinaryPathChoice::NoLivePath => BulkRelayPathChoice::NotApplicable,
+        };
+    }
     let mut admitted_bulk_keys = if normal_bulk_send {
         globally_admitted_bulk_keys(observation, payload_bytes)
     } else {
@@ -1414,76 +1447,39 @@ fn choose_bulk_relay_path_for_extent_with_mode(
             }
         }
     }
-    let lower_flight_owner = if normal_bulk_send {
-        path_flights.and_then(|flights| flights.oldest_lower_flight_owner_before_offset(offset))
-    } else {
-        None
-    };
-    // The exact connection-level flight ledger supplies the only ordering
-    // reference. Attachment position and insertion order carry no scheduling weight.
-    let reference_key =
-        lower_flight_owner.filter(|owner| paths.iter().any(|path| path.key() == *owner));
-    if normal_bulk_send && reference_key.is_none() {
-        return match choose_observed_ordinary_data_path(
-            observation,
-            lane,
-            payload_bytes,
-            cursor,
-            avoid_instances,
-            request_state,
-        ) {
-            ObservedOrdinaryPathChoice::Selected(instance) => {
-                BulkRelayPathChoice::Selected(instance)
-            }
-            ObservedOrdinaryPathChoice::Blocked => BulkRelayPathChoice::Blocked,
-            ObservedOrdinaryPathChoice::NoLivePath => BulkRelayPathChoice::NotApplicable,
-        };
-    }
-    let lower_owner_cross_path_debt = if normal_bulk_send {
-        lower_flight_owner
-            .and_then(|owner| {
-                path_flights.map(|flights| flights.ordering_debt_bytes_before_offset(owner, offset))
-            })
-            .unwrap_or(0)
-    } else {
-        0
-    };
     let restrict_to_admitted = normal_bulk_send
         && paths
             .iter()
             .any(|path| admitted_bulk_keys.contains(&path.key()));
-    let lead = if normal_bulk_send {
-        choose_admissible_relay_bulk_lead(RelayBulkLeadRequest {
-            observation,
-            lane,
-            payload_bytes,
-            reference_key,
-            admitted_bulk_keys: &admitted_bulk_keys,
-            restrict_to_admitted,
-            lower_flight_owner,
-            lower_owner_cross_path_debt,
-            request_state,
-        })
-    } else {
-        None
-    };
-    if normal_bulk_send && lead.is_none() {
-        if lower_flight_owner.is_none()
-            && let Some(reference_key) = reference_key
-            && let Some((position, _)) = paths
-                .iter()
-                .enumerate()
-                .find(|(_, path)| path.key() == reference_key && path.output.can_enqueue_frame)
-        {
-            // First owner bytes establish the lower-frontier path. Before that
-            // frontier exists, ordinary metric ranking remains authoritative.
-            return BulkRelayPathChoice::Selected(paths[position].instance());
-        }
+    // If an attached lower range exists, only its owner can be the
+    // ordering reference. A full owner still defines that baseline. Actual
+    // headroom and ordering debt are checked once per contender below.
+    let lead_key = reference_key;
+    let lead_baseline = reference_key.and_then(|owner| {
+        let price = bulk_offer_horizon_bytes(payload_bytes, mux_limits, staged_backlog_bytes);
+        paths
+            .iter()
+            .filter(|path| path.key() == owner)
+            .filter_map(|path| {
+                scored_relay_path_snapshot_for_bulk_choice(
+                    observation,
+                    path.instance(),
+                    reference_key,
+                    lane,
+                    price,
+                    request_state,
+                    path.output.load_owned,
+                )
+            })
+            .min_by(|(left, left_eta), (right, right_eta)| {
+                scheduler::path_is_backup(*left)
+                    .cmp(&scheduler::path_is_backup(*right))
+                    .then_with(|| left_eta.total_cmp(right_eta))
+            })
+    });
+    if normal_bulk_send && lead_baseline.is_none() {
         return BulkRelayPathChoice::Blocked;
     }
-    let lead_key = lead.map(|lead| lead.key);
-    #[cfg(feature = "lab-diagnostics")]
-    let lead_baseline = lead.map(|lead| (lead.snapshot, lead.eta_ms));
     let has_qualified_regular_peer =
         normal_bulk_send && request_has_qualified_regular_peer(observation, lane, request_state);
     let mut best: Option<(usize, f64, usize, PathSnapshot)> = None;
@@ -1699,11 +1695,8 @@ fn choose_bulk_relay_path_for_extent_with_mode(
             continue;
         };
         let candidate_payload_bytes = path.sized_payload_bytes.unwrap_or(payload_bytes);
-        let scoring_payload_bytes = if lane.is_bulk() {
-            bulk_scheduling_horizon_bytes(candidate_payload_bytes, mux_limits)
-        } else {
-            candidate_payload_bytes
-        };
+        let scoring_payload_bytes =
+            bulk_offer_horizon_bytes(candidate_payload_bytes, mux_limits, staged_backlog_bytes);
         let Some(score) = scheduler::score_path(snapshot, lane, scoring_payload_bytes) else {
             #[cfg(feature = "lab-diagnostics")]
             if flow_local_shadow_gate.is_none() {
@@ -2064,111 +2057,12 @@ fn relay_path_within_adaptive_lead_hysteresis(
     )
 }
 
-struct RelayBulkLeadRequest<'a> {
-    observation: &'a RequestRelaySchedulingObservation,
-    lane: TrafficClass,
-    payload_bytes: usize,
-    reference_key: Option<RelayPathKey>,
-    admitted_bulk_keys: &'a [RelayPathKey],
-    restrict_to_admitted: bool,
-    lower_flight_owner: Option<RelayPathKey>,
-    lower_owner_cross_path_debt: u64,
-    request_state: Option<RequestSchedulingState<'a>>,
-}
-
-fn choose_admissible_relay_bulk_lead(request: RelayBulkLeadRequest<'_>) -> Option<RelayBulkLead> {
-    let RelayBulkLeadRequest {
-        observation,
-        lane,
-        payload_bytes,
-        reference_key,
-        admitted_bulk_keys,
-        restrict_to_admitted,
-        lower_flight_owner,
-        lower_owner_cross_path_debt,
-        request_state,
-    } = request;
-    let paths = observation.paths.as_slice();
-    paths
-        .iter()
-        .filter(|path| {
-            // A congestion-window-blocked owner still defines the ordered
-            // completion baseline. Send eligibility is checked separately in
-            // the candidate loop so another path can make forward progress.
-            lower_flight_owner == Some(path.key()) || path.output.can_enqueue_frame
-        })
-        .filter(|path| {
-            let key = path.key();
-            if let Some(owner) = lower_flight_owner {
-                return key == owner;
-            }
-            if restrict_to_admitted {
-                admitted_bulk_keys.contains(&key)
-            } else {
-                Some(key) == reference_key
-            }
-        })
-        .filter(|path| {
-            let key = path.key();
-            Some(key) == reference_key
-                || lower_flight_owner == Some(key)
-                || (lower_flight_owner.is_none()
-                    && restrict_to_admitted
-                    && admitted_bulk_keys.contains(&key))
-                || path.has_bulk_model_evidence
-        })
-        .filter_map(|path| {
-            let key = path.key();
-            let (snapshot, eta_ms) = scored_relay_path_snapshot_for_bulk_choice(
-                observation,
-                path.instance(),
-                reference_key,
-                lane,
-                payload_bytes,
-                request_state,
-                path.output.load_owned,
-            )?;
-            let stream_ordering_debt_bytes = if lower_flight_owner == Some(key) {
-                lower_owner_cross_path_debt
-            } else {
-                0
-            };
-            let suppression =
-                bulk_product_candidate_resource_suppression(BulkProductResourceCheck {
-                    candidate_snapshot: snapshot,
-                    payload_bytes,
-                    mux_limits: observation.mux_limits,
-                    position: BulkCandidatePosition::FirstPath,
-                    stream_ordering_debt_bytes,
-                    product_assignment_qualified: request_state.is_some_and(|request| {
-                        request
-                            .product_assignment_qualified(path.instance(), observation.observed_at)
-                    }),
-                });
-            // The oldest DSN owner remains the completion baseline while its
-            // path drains. Its own admission gate decides whether it may send
-            // again in the candidate loop; a full owner must not hide service
-            // available on another path.
-            (lower_flight_owner == Some(key) || suppression.is_none()).then_some(RelayBulkLead {
-                key,
-                snapshot,
-                eta_ms,
-            })
-        })
-        .min_by(|left, right| {
-            scheduler::path_is_backup(left.snapshot)
-                .cmp(&scheduler::path_is_backup(right.snapshot))
-                .then_with(|| left.eta_ms.total_cmp(&right.eta_ms))
-                .then_with(|| observation.compare_path_keys(left.key, right.key))
-        })
-}
-
 fn scored_relay_path_snapshot_for_bulk_choice(
     observation: &RequestRelaySchedulingObservation,
     instance: RelayPathInstance,
     reference_key: Option<RelayPathKey>,
     lane: TrafficClass,
-    payload_bytes: usize,
+    scoring_payload_bytes: usize,
     request_state: Option<RequestSchedulingState<'_>>,
     current_flow_owns_path: bool,
 ) -> Option<(PathSnapshot, f64)> {
@@ -2179,11 +2073,6 @@ fn scored_relay_path_snapshot_for_bulk_choice(
         request_state,
         current_flow_owns_path,
     )?;
-    let scoring_payload_bytes = if lane.is_bulk() {
-        bulk_scheduling_horizon_bytes(payload_bytes, observation.mux_limits)
-    } else {
-        payload_bytes
-    };
     let score = scheduler::score_path(snapshot, lane, scoring_payload_bytes)?;
     Some((snapshot, score.eta_ms))
 }

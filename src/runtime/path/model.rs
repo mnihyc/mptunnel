@@ -268,26 +268,6 @@ pub(in crate::runtime) fn reliable_stream_startup_path_scores(
     ordered_path_scores(paths, observations, lane, payload_bytes)
 }
 
-fn reliable_stream_mixed_startup_path_scores(
-    paths: &[PathSpec],
-    observations: &[ClientPathObservation],
-    lane: TrafficClass,
-    payload_bytes: usize,
-) -> Vec<(usize, f64)> {
-    if endpoint_only_reliable_startup_should_preserve_configured_order(paths, observations, lane)
-        || endpoint_only_reliable_startup_should_spread_latency_load(paths, observations, lane)
-        || endpoint_only_reliable_startup_should_spread_bulk_load(paths, observations, lane)
-    {
-        return endpoint_only_reliable_startup_path_scores(
-            paths,
-            observations,
-            lane,
-            payload_bytes,
-        );
-    }
-    ordered_path_scores(paths, observations, lane, payload_bytes)
-}
-
 pub(in crate::runtime) fn endpoint_only_reliable_startup_path_scores(
     paths: &[PathSpec],
     observations: &[ClientPathObservation],
@@ -443,98 +423,64 @@ pub(in crate::runtime) fn reliable_stream_path_candidates(
     lane: TrafficClass,
     payload_bytes: usize,
 ) -> Vec<BulkPathCandidate> {
-    let tcp_scores =
-        reliable_stream_mixed_startup_path_scores(tcp_paths, tcp_observations, lane, payload_bytes);
-    let udp_scores =
-        reliable_stream_mixed_startup_path_scores(udp_paths, udp_observations, lane, payload_bytes);
-
-    let mut candidates = tcp_scores
-        .iter()
-        .filter_map(|(index, eta_ms)| {
-            let path = tcp_paths.get(*index)?;
-            let observation = tcp_observations.get(*index).copied().unwrap_or_default();
-            let snapshot = path_snapshot(path, *index, observation);
-            path_can_be_auto_discovered_for_lane(path, observation, lane).then_some(
-                bulk_path_candidate(
-                    RelayPathKey {
-                        underlay: UnderlayProtocol::Tcp,
-                        index: *index,
-                    },
-                    *eta_ms,
-                    path,
-                    observation,
-                    snapshot,
-                ),
-            )
-        })
-        .chain(udp_scores.iter().filter_map(|(index, eta_ms)| {
-            let path = udp_paths.get(*index)?;
-            let observation = udp_observations.get(*index).copied().unwrap_or_default();
-            let snapshot = path_snapshot(path, *index, observation);
-            let eta_ms = *eta_ms
-                + if lane == TrafficClass::Throughput {
-                    udp_reliable_stream_loss_reinjection_penalty_ms(snapshot, payload_bytes)
+    // The caller owns the one cross-carrier ranking. Keep the restricted
+    // startup projection local to pricing. Admission sees the full snapshot.
+    let mut candidates = Vec::new();
+    let mut regular = false;
+    for (underlay, paths, observations) in [
+        (UnderlayProtocol::Tcp, tcp_paths, tcp_observations),
+        (UnderlayProtocol::Udp, udp_paths, udp_observations),
+    ] {
+        let endpoint_only =
+            endpoint_only_reliable_startup_should_preserve_configured_order(
+                paths,
+                observations,
+                lane,
+            ) || endpoint_only_reliable_startup_should_spread_latency_load(
+                paths,
+                observations,
+                lane,
+            ) || endpoint_only_reliable_startup_should_spread_bulk_load(paths, observations, lane);
+        for (index, path) in paths.iter().enumerate() {
+            let observation = observations.get(index).copied().unwrap_or_default();
+            let automatic = path_can_be_auto_discovered_for_lane(path, observation, lane);
+            if !automatic
+                && (regular || !path_can_be_recovery_candidate_for_lane(path, observation, lane))
+            {
+                continue;
+            }
+            let snapshot = path_snapshot(path, index, observation);
+            let projected =
+                if endpoint_only && !observation_has_sender_delivery_evidence(observation) {
+                    path_snapshot(
+                        path,
+                        index,
+                        endpoint_only_startup_observation_for_scoring(observation),
+                    )
                 } else {
-                    0.0
+                    snapshot
                 };
-            path_can_be_auto_discovered_for_lane(path, observation, lane).then_some(
-                bulk_path_candidate(
-                    RelayPathKey {
-                        underlay: UnderlayProtocol::Udp,
-                        index: *index,
-                    },
-                    eta_ms,
-                    path,
-                    observation,
-                    snapshot,
-                ),
-            )
-        }))
-        .collect::<Vec<_>>();
-    if candidates.is_empty() {
-        candidates = tcp_scores
-            .iter()
-            .filter_map(|(index, eta_ms)| {
-                let path = tcp_paths.get(*index)?;
-                let observation = tcp_observations.get(*index).copied().unwrap_or_default();
-                let snapshot = path_snapshot(path, *index, observation);
-                path_can_be_recovery_candidate_for_lane(path, observation, lane).then_some(
-                    bulk_path_candidate(
-                        RelayPathKey {
-                            underlay: UnderlayProtocol::Tcp,
-                            index: *index,
-                        },
-                        *eta_ms,
-                        path,
-                        observation,
-                        snapshot,
-                    ),
-                )
-            })
-            .chain(udp_scores.iter().filter_map(|(index, eta_ms)| {
-                let path = udp_paths.get(*index)?;
-                let observation = udp_observations.get(*index).copied().unwrap_or_default();
-                let snapshot = path_snapshot(path, *index, observation);
-                let eta_ms = *eta_ms
-                    + if lane == TrafficClass::Throughput {
-                        udp_reliable_stream_loss_reinjection_penalty_ms(snapshot, payload_bytes)
-                    } else {
-                        0.0
-                    };
-                path_can_be_recovery_candidate_for_lane(path, observation, lane).then_some(
-                    bulk_path_candidate(
-                        RelayPathKey {
-                            underlay: UnderlayProtocol::Udp,
-                            index: *index,
-                        },
-                        eta_ms,
-                        path,
-                        observation,
-                        snapshot,
-                    ),
-                )
-            }))
-            .collect();
+            let Some(score) = scheduler::score_path(projected, lane, payload_bytes) else {
+                continue;
+            };
+            // A recovery-only member can survive only if *neither* transport
+            // has an ordinary choice.
+            if automatic && !regular {
+                candidates.clear();
+                regular = true;
+            }
+            let mut eta_ms = score.eta_ms;
+            if underlay == UnderlayProtocol::Udp && lane == TrafficClass::Throughput {
+                eta_ms += udp_reliable_stream_loss_reinjection_penalty_ms(snapshot, payload_bytes);
+            }
+            candidates.push(bulk_path_candidate(
+                RelayPathKey { underlay, index },
+                eta_ms,
+                path,
+                observation,
+                snapshot,
+            ));
+        }
     }
     candidates
 }
@@ -560,6 +506,43 @@ pub(in crate::runtime) fn bulk_path_candidate(
         ),
         snapshot,
     }
+}
+
+/// Project only the native bytes that can delay a *new* opening. Leave
+/// every unsent byte in place. A hint can price an offer, but cannot
+/// identify a filled physical pipe. Neither projection changes admission.
+pub(super) fn opening_projection(
+    path: &PathSpec,
+    index: usize,
+    observation: ClientPathObservation,
+) -> (PathSnapshot, usize) {
+    let mut snapshot = path_snapshot(path, index, observation);
+    let forecast = path.metadata.initial_rate != RateHint::Unknown
+        || (bulk_candidate_has_bulk_rate_evidence(path, observation)
+            && !unproven_quic_application_sample(path, observation));
+    if !forecast {
+        return (snapshot, 0);
+    }
+    let transport = snapshot.transport_timing();
+    if snapshot.rate_scope == PathRateScope::PathCapacity
+        && transport.is_observed()
+        && transport.srtt_ms().is_finite()
+        && transport.srtt_ms() > 0.0
+        && let Some(rate) = snapshot
+            .carrier_delivery_rate_bps
+            .filter(|r| r.is_finite() && *r > 0.0)
+    {
+        let filled =
+            (rate.min(snapshot.delivery_rate_bps) * transport.srtt_ms() / 8000.0).floor() as u64;
+        snapshot.bytes_in_flight = snapshot.bytes_in_flight.saturating_sub(filled);
+    }
+    (snapshot, PATH_OPEN_SCORE_BYTES)
+}
+
+fn unproven_quic_application_sample(path: &PathSpec, observation: ClientPathObservation) -> bool {
+    path.underlay == UnderlayProtocol::Udp
+        && observation.carrier_current_app_limited == Some(true)
+        && !carrier_has_durable_delivery_window(path, observation)
 }
 
 pub(in crate::runtime) fn path_snapshot(
@@ -661,9 +644,7 @@ pub(in crate::runtime) fn path_snapshot_with_id(
     // source ordering until a sustained typed allocator replaces that scorer,
     // while giving an exact activation-scoped QUIC shape first refusal. The
     // typed sidecar below remains the sole Section 10.2 service-rate value.
-    let quic_unproven_app_limited = path.underlay == UnderlayProtocol::Udp
-        && observation.carrier_current_app_limited == Some(true)
-        && !carrier_has_durable_delivery_window(path, observation);
+    let quic_unproven_app_limited = unproven_quic_application_sample(path, observation);
     let (delivery_rate_bps, rate_scope, carrier_capacity_rate_bps) =
         if let Some(shape) = exact_native_shape {
             let finite_rate = shape.finite_rate_bps().map(|rate| rate as f64);

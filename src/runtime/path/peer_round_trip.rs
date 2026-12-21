@@ -268,6 +268,27 @@ impl PeerRoundTrip {
             .map(|(last, _)| last)
     }
 
+    pub(super) fn fresh_exchange_at(
+        &self,
+        now: Instant,
+    ) -> Option<(PeerRoundTripObservation, PeerTiming)> {
+        self.state
+            .lock()
+            .expect("peer timing lock")
+            .filter(|(last, _)| {
+                now.checked_duration_since(last.observed_at)
+                    .is_some_and(|age| age <= self.max_age)
+            })
+    }
+
+    /// Reject samples published after the election instant, including a
+    /// concurrent estimate change. The smoothed recovery clock is unchanged.
+    pub(super) fn opening_sample_ms(&self, now: Instant, paired: PeerTiming) -> Option<f64> {
+        self.fresh_exchange_at(now)
+            .filter(|(_, timing)| *timing == paired)
+            .map(|(last, _)| last.elapsed.as_secs_f64() * 1000.0)
+    }
+
     pub(in crate::runtime) fn timing_or_prior_at(&self, now: Instant) -> PeerTiming {
         self.timing_at(now).unwrap_or(self.startup)
     }
@@ -292,14 +313,7 @@ impl PeerRoundTrip {
                     });
             }
         }
-        self.state
-            .lock()
-            .expect("peer timing lock")
-            .filter(|(last, _)| {
-                now.checked_duration_since(last.observed_at)
-                    .is_some_and(|age| age <= self.max_age)
-            })
-            .map(|(_, timing)| timing)
+        self.fresh_exchange_at(now).map(|(_, timing)| timing)
     }
 }
 

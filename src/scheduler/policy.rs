@@ -73,16 +73,7 @@ pub(super) fn path_is_backup(path: CompletionPath<'_>) -> bool {
     path.policy().backup || path.peer_usage() == Some(PathUsage::Backup)
 }
 
-pub(super) fn score_path(
-    path: CompletionPath<'_>,
-    lane: TrafficClass,
-    payload_bytes: usize,
-) -> Option<PathScore> {
-    if !path_is_schedulable(path, lane) {
-        return None;
-    }
-
-    let rate = effective_path_rate_bps(path, lane);
+fn queued_seconds(path: CompletionPath<'_>, lane: TrafficClass, rate: f64) -> f64 {
     let carrier_work = path
         .queue_bytes()
         .saturating_add(path.bytes_in_flight())
@@ -100,7 +91,7 @@ pub(super) fn score_path(
             path.data_level_queue_bytes().saturating_add(carrier_work)
         }
     };
-    let queued_seconds = if path.tcp_peer_unconfirmed_bytes().is_some()
+    if path.tcp_peer_unconfirmed_bytes().is_some()
         && path.rate_scope() == PathRateScope::PathCapacity
     {
         // The physical counter belongs to the entire carrier. Sharing its
@@ -112,7 +103,40 @@ pub(super) fn score_path(
         }
     } else {
         path_work as f64 * 8.0 / rate
+    }
+}
+
+/// An authenticated CREATE consumes one peer exchange. Serialization is
+/// local to this candidate. Charge actual debt regardless of forecast.
+/// Existing registrations only break ties at the caller.
+pub(super) fn exchange_cost_ms(
+    path: CompletionPath<'_>,
+    exchange_ms: f64,
+    offer_bytes: usize,
+    current_quic_loss: bool,
+) -> f64 {
+    let lane = TrafficClass::Latency;
+    let rate = effective_path_rate_bps(path, lane);
+    let work = queued_seconds(path, lane, rate) + offer_bytes as f64 * 8.0 / rate;
+    let native_loss = if current_quic_loss {
+        quic_open_loss_increment_ms(path, offer_bytes)
+    } else {
+        0.0
     };
+    exchange_ms + work * 1000.0 + adaptive_loss_reinjection_penalty_ms(path) + native_loss
+}
+
+pub(super) fn score_path(
+    path: CompletionPath<'_>,
+    lane: TrafficClass,
+    payload_bytes: usize,
+) -> Option<PathScore> {
+    if !path_is_schedulable(path, lane) {
+        return None;
+    }
+
+    let rate = effective_path_rate_bps(path, lane);
+    let queued_seconds = queued_seconds(path, lane, rate);
     let payload_bits = payload_bytes as f64 * 8.0;
 
     let mut eta_ms = path.timing().srtt_ms() / 2.0;
@@ -230,7 +254,7 @@ pub(super) fn ecf_marginal_completion_ms(
     Some(eta_ms)
 }
 
-/// Before delivery evidence, the next operation is one authenticated peer
+/// For ordinary discovery before delivery evidence, price one peer
 /// exchange. Price the existing contention and loss in the same time units.
 /// Startup rate and variation priors do not describe an occupied writer.
 pub(super) fn initial_open_cost_ms(path: CompletionPath<'_>, lane: TrafficClass) -> f64 {

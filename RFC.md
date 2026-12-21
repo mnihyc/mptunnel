@@ -3692,18 +3692,38 @@ cache and exact Original ownership before the native transaction can expose
 bytes. Failed revalidation changes no Product range or source frontier. Data ACK or
 terminal Product cleanup releases O and O_i exactly once; native ACK does not.
 
-Core Profile 9 uses projected-path rank for ordinary placement. On an
-initial latency-sensitive open, use the initial exchange cost for endpoint-only
-startup without sender delivery or path proof, or when all paths have unknown
-initial rates and none has bulk rate evidence. Rank regular before backup,
-ordinary cost before expensive within each tier, then carriers able to open
-before carriers still in setup. For each policy class, compute the minimum
-finite cost of a carrier able to open. Cost includes peer SRTT, flow
-contention and the loss/reinjection penalty. Group the carriers costing at
-most 1.25 times that minimum together, ordering the rest by increasing cost.
-Break ties by latency-sensitive load, total load and stable path order. A
-single minimum per class makes this comparison transitive. A pairwise
-percentage comparison would allow chains of overlapping groups.
+Core Profile 9 uses projected-path rank for ordinary placement. For a
+new Latency CREATE the requester evaluates only the elected slots. Compare
+regular before backup and ordinary cost before expensive, then a usable
+authenticated owner before prospective setup in that class. A prior
+positive instance can use only its own carrier. A suspect live service
+follows an active one. A blocked or stale slot cannot set a price and
+remains subject to independent reservation and terminal checks.
+
+Compare the cost of completing the next exchange. For TCP use the latest
+authenticated peer RTT if it is still fresh and belongs to the same paired
+estimate. Otherwise use the paired estimate or prior. QUIC uses its peer
+SRTT. Keep the paired estimator for recovery and loss. Charge queued work
+even without a payload forecast. Discount only the part of native flight
+that fits in one measured native bandwidth-delay product. This requires
+observed carrier capacity and transport timing. It grants no credit or
+discount on unsent data.
+
+Only an operator rate or this member's own qualified service adds the
+serialization of I_0. An application-limited QUIC sample alone needs
+a durable delivery window. A competing measurement cannot force an
+unmeasured service to serialize a hypothetical body at the startup
+prior. Include current loss. Existing reservations describe contention
+but do not establish that an idle writer has work ahead of the opening.
+Order by increasing total cost. Break ties by latency-sensitive load,
+total load and stable path order.
+
+Ordinary attachment selection retains its own pricing. With no service
+evidence the existing bootstrap order uses a single minimum in each
+class. Costs up to 1.25 times that minimum share a load-balancing group.
+This lets load determine the order among similar initial estimates
+during ordinary discovery. This grouping does not set the price of a
+new Latency CREATE or the deadline of an already submitted attempt.
 
 For a Latency stream opening on a joined QUIC member, include current
 native packet loss in the comparison. The initial exchange uses one

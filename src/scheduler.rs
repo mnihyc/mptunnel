@@ -27,6 +27,20 @@ pub fn score_path(
     policy::score_path(path.completion(), lane, payload_bytes)
 }
 
+pub(crate) fn exchange_cost_ms(
+    path: PathSnapshot,
+    exchange_ms: f64,
+    offer_bytes: usize,
+    current_quic_loss: bool,
+) -> f64 {
+    policy::exchange_cost_ms(
+        path.completion(),
+        exchange_ms,
+        offer_bytes,
+        current_quic_loss,
+    )
+}
+
 pub(crate) fn initial_open_cost_ms(path: PathSnapshot, lane: TrafficClass) -> f64 {
     policy::initial_open_cost_ms(path.completion(), lane)
 }

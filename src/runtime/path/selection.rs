@@ -41,6 +41,15 @@ use crate::transport::RateHint;
 use smallvec::SmallVec;
 use std::time::Instant;
 
+struct OpeningQuote {
+    candidate: ReliableRelayReturnCandidate,
+    class: (bool, bool),
+    owner: Option<RelayPathLoadOwner>,
+    suspect: bool,
+    cost_ms: f64,
+    load: (u32, u32),
+}
+
 struct BulkPathCandidatesWithSnapshots {
     candidates: SmallVec<[BulkPathCandidate; 4]>,
     tcp_snapshots: Vec<PathSnapshot>,
@@ -542,18 +551,99 @@ impl ClientPathContext {
             .collect()
     }
 
+    /// One immutable quote per slot of the elected transaction. Price a
+    /// live service only on its frozen instance or a previously empty slot.
+    /// The caller still revalidates the actual reservation.
+    fn latency_open_order(
+        &self,
+        frozen: &[ReliableRelayReturnCandidate],
+    ) -> Vec<ReliableRelayReturnCandidate> {
+        let health = self.state.health().lock().expect("client path health lock");
+        let now = Instant::now();
+        let mut quotes = Vec::with_capacity(frozen.len());
+        for &candidate in frozen {
+            let key = candidate.key;
+            let record = health.path_record(key).expect("configured return slot");
+            let path = match key.underlay {
+                UnderlayProtocol::Tcp => &self.tcp_paths[key.index],
+                UnderlayProtocol::Udp => &self.udp_paths[key.index],
+            };
+            let owner = record.available_load_owner_at(now).filter(|_| {
+                candidate
+                    .path_instance_id
+                    .is_none_or(|id| record.path_instance_id() == Some(id))
+            });
+            let backup = path.metadata.policy.backup
+                || record.peer_usage == Some(crate::protocol::PathUsage::Backup);
+            let class = (backup, path.metadata.policy.expensive);
+            let mut quote = OpeningQuote {
+                candidate,
+                class,
+                owner,
+                suspect: false,
+                cost_ms: f64::INFINITY,
+                load: (record.active_latency_sensitive_flows, record.active_flows),
+            };
+            if matches!(owner, Some(RelayPathLoadOwner::ExactInstance(_))) {
+                let observation = record.observation_at(now);
+                let (snapshot, bytes) =
+                    super::model::opening_projection(path, key.index, observation);
+                let peer = snapshot.peer_timing();
+                let measured = match key.underlay {
+                    UnderlayProtocol::Tcp => record
+                        .peer_timing
+                        .as_ref()
+                        .and_then(|clock| clock.opening_sample_ms(now, peer)),
+                    UnderlayProtocol::Udp => None,
+                };
+                quote.suspect = snapshot.state == SchedulerPathState::Suspect;
+                quote.cost_ms = scheduler::exchange_cost_ms(
+                    snapshot,
+                    measured.unwrap_or_else(|| peer.srtt_ms()),
+                    bytes,
+                    key.underlay == UnderlayProtocol::Udp && record.quic_open_loss_is_current(now),
+                );
+            }
+            quotes.push(quote);
+        }
+        drop(health);
+        quotes.sort_unstable_by(|a, b| {
+            let setup = |q: &OpeningQuote| q.owner == Some(RelayPathLoadOwner::ProspectiveOpen);
+            a.class
+                .cmp(&b.class)
+                .then_with(|| a.owner.is_none().cmp(&b.owner.is_none()))
+                .then_with(|| setup(a).cmp(&setup(b)))
+                .then_with(|| a.suspect.cmp(&b.suspect))
+                .then_with(|| a.cost_ms.total_cmp(&b.cost_ms))
+                .then_with(|| a.load.cmp(&b.load))
+                .then_with(|| self.relay_path_key_order(a.candidate.key, b.candidate.key))
+        });
+        quotes.into_iter().map(|q| q.candidate).collect()
+    }
+
     /// Initial CREATE uses every elected ordinal. Ordinary discovery can
     /// exclude all backups while a regular carrier is still establishing.
-    /// Keep the discovery preference, then compare actual owners inside a
-    /// shared usage and cost class without changing the return plan.
+    /// Latency prices the elected exchanges. Other lanes retain their
+    /// discovery preference. Neither changes the signed return plan.
     pub(in crate::runtime) fn initial_open_order(
         &self,
         frozen: &[ReliableRelayReturnCandidate],
         lane: TrafficClass,
     ) -> Vec<ReliableRelayReturnCandidate> {
+        if lane == TrafficClass::Latency {
+            return self.latency_open_order(frozen);
+        }
         let health = self.state.health().lock().expect("client path health lock");
         let now = Instant::now();
         let ranked = self.ranked_reliable_paths(&health, now, lane, PATH_OPEN_SCORE_BYTES);
+        let position = |key: RelayPathKey| match key.underlay {
+            UnderlayProtocol::Tcp => key.index,
+            UnderlayProtocol::Udp => self.tcp_paths.len() + key.index,
+        };
+        let mut priorities = vec![None; self.tcp_paths.len() + self.udp_paths.len()];
+        for (i, row) in ranked.iter().enumerate() {
+            priorities[position(row.key)] = Some(i);
+        }
         let mut rows = frozen
             .iter()
             .map(|&candidate| {
@@ -572,9 +662,7 @@ impl ClientPathContext {
                         .path_instance_id
                         .is_none_or(|id| record.path_instance_id() == Some(id))
                 });
-                let priority = ranked
-                    .iter()
-                    .position(|row| row.key == key)
+                let priority = priorities[position(key)]
                     .unwrap_or(ranked.len() + usize::from(candidate.ordinal));
                 (priority, class, owner, candidate)
             })

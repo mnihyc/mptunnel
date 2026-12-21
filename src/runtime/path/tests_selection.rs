@@ -616,3 +616,298 @@ fn quic_open_loss_changes_a_live_exchange_without_changing_eligibility() {
     record(500_000, Instant::now() - Duration::from_secs(2));
     assert_eq!(order(), vec![quic, tcp]);
 }
+
+/// A real CREATE election. A secondary placement has a different object to
+/// send and may price committed bytes at the conservative rate prior.
+struct ExchangePair {
+    paths: ClientPathContext,
+    tcp: PacketPathAttachment,
+    quic: PacketPathAttachment,
+}
+
+impl ExchangePair {
+    fn new(tcp_ms: f64, quic_ms: f64) -> Self {
+        let paths = packet_path_context(&[
+            "tcp://127.0.0.1:12750?max-tcp-carriers=1",
+            "quic://127.0.0.1:12751",
+        ]);
+        let install = |underlay| {
+            install_packet_attachment(
+                &paths,
+                RelayPathKey { underlay, index: 0 },
+                PathUsage::Available,
+            )
+        };
+        let tcp = install(UnderlayProtocol::Tcp);
+        let quic = install(UnderlayProtocol::Udp);
+        {
+            let mut health = paths.health().lock().unwrap();
+            health.tcp[0].set_peer_timing_for_test(tcp_ms, tcp_ms / 8.);
+            health.udp[0].carrier_srtt_ms = Some(quic_ms);
+            health.udp[0].carrier_rttvar_ms = Some(quic_ms / 8.);
+        }
+        Self { paths, tcp, quic }
+    }
+
+    fn first(&self) -> RelayPathKey {
+        let candidate = |p: PacketPathAttachment, ordinal| ReliableRelayReturnCandidate {
+            key: p.key,
+            path_instance_id: Some(p.path_instance_id),
+            ordinal,
+        };
+        let frozen = [candidate(self.tcp, 0), candidate(self.quic, 1)];
+        let order = self
+            .paths
+            .initial_open_order(&frozen, TrafficClass::Latency);
+        assert!(order == frozen || order == [frozen[1], frozen[0]]);
+        order[0].key
+    }
+
+    fn seed(&self, path: PacketPathAttachment, rtt: f64) {
+        let _ = seed_native_packet_evidence(&self.paths, path, 40_000_000, rtt);
+    }
+
+    fn expire(&self, path: PacketPathAttachment) {
+        self.paths
+            .health()
+            .lock()
+            .unwrap()
+            .path_record_mut(path.key)
+            .unwrap()
+            .carrier_bulk_proof_expires_at = Some(Instant::now());
+    }
+}
+
+#[test]
+fn interactive_create_keeps_an_idle_fast_peer_across_competing_rate_epochs() {
+    // All admission, policy, timing, load and flight facts remain fixed.
+    for tcp_faster in [true, false] {
+        let c = if tcp_faster {
+            ExchangePair::new(40., 200.)
+        } else {
+            ExchangePair::new(200., 40.)
+        };
+        let (fast, slow) = if tcp_faster {
+            (c.tcp, c.quic)
+        } else {
+            (c.quic, c.tcp)
+        };
+        assert_eq!(c.first(), fast.key);
+        c.seed(slow, 200.);
+        assert_eq!(c.first(), fast.key);
+        c.seed(fast, 40.);
+        assert_eq!(c.first(), fast.key);
+        c.expire(fast);
+        assert_eq!(c.first(), fast.key);
+        c.expire(slow);
+        assert_eq!(c.first(), fast.key);
+    }
+}
+
+#[test]
+fn interactive_create_still_prices_real_backlog_and_respects_peer_reserve() {
+    let c = ExchangePair::new(40., 200.);
+    c.seed(c.quic, 200.);
+    // The unknown-capacity path actually owes a scoring flight here.
+    {
+        let mut h = c.paths.health().lock().unwrap();
+        h.tcp[0].carrier_queue_bytes_observed = true;
+        h.tcp[0].carrier_queue_bytes = PATH_OPEN_SCORE_BYTES as u64;
+    }
+    assert_eq!(c.first(), c.quic.key);
+    c.paths.health().lock().unwrap().tcp[0].carrier_queue_bytes = 0;
+    assert_eq!(c.first(), c.tcp.key);
+    c.paths.health().lock().unwrap().tcp[0].peer_usage = Some(PathUsage::Backup);
+    assert_eq!(c.first(), c.quic.key);
+}
+
+#[test]
+fn interactive_create_uses_an_actual_peer_exchange_in_both_directions_of_a_delay_change() {
+    use crate::model::timing::PeerTiming;
+    use crate::runtime::path::peer_round_trip::{PeerRoundTrip, PeerRoundTripSource};
+    let c = ExchangePair::new(40., 200.);
+    let start = Instant::now() - Duration::from_secs(14);
+    let peer = std::sync::Arc::new(PeerRoundTrip::new(
+        Duration::from_secs(10),
+        Duration::from_secs(30),
+        PeerTiming::prior(333., 0.),
+    ));
+    let heartbeat = |t, rtt| {
+        peer.record(
+            Duration::from_millis(rtt),
+            start + Duration::from_secs(t),
+            PeerRoundTripSource::Heartbeat,
+        )
+    };
+    heartbeat(0, 40);
+    // The local TCP hop stays at one millisecond throughout the peer changes.
+    {
+        let mut h = c.paths.health().lock().unwrap();
+        h.tcp[0].carrier_srtt_ms = Some(1.);
+        h.tcp[0].peer_timing = Some(peer.clone());
+    }
+    c.seed(c.quic, 200.);
+    assert_eq!(c.first(), c.tcp.key);
+    heartbeat(1, 600);
+    assert!(peer.timing_at(Instant::now()).unwrap().srtt_ms() < 200.);
+    assert_eq!(c.first(), c.quic.key);
+    // A long bad interval followed by recovery is the opposite case.
+    for sample in 2..12 {
+        heartbeat(sample, 600);
+    }
+    heartbeat(12, 40);
+    assert!(peer.timing_at(Instant::now()).unwrap().srtt_ms() > 200.);
+    assert_eq!(c.first(), c.tcp.key);
+}
+
+#[test]
+fn interactive_create_keeps_current_ordered_loss_risk_on_a_priced_offer() {
+    let c = ExchangePair::new(120., 40.);
+    c.seed(c.quic, 40.);
+    assert_eq!(c.first(), c.quic.key);
+    // A lone packet would have a 0.25 PTO surcharge. A full ordered
+    // flight has a substantially larger chance of needing recovery.
+    c.paths.health().lock().unwrap().udp[0].set_quic_loss_for_test(200_000, Instant::now());
+    assert_eq!(c.first(), c.tcp.key);
+    c.paths.health().lock().unwrap().udp[0].set_quic_loss_for_test(0, Instant::now());
+    assert_eq!(c.first(), c.quic.key);
+}
+
+#[test]
+fn interactive_create_keeps_queue_bytes_and_only_discounts_a_measured_pipe() {
+    use crate::runtime::path::model::opening_projection;
+    let c = ExchangePair::new(40., 200.);
+    let observe = |flight, queue| {
+        let mut h = c.paths.health().lock().unwrap();
+        let r = &mut h.tcp[0];
+        r.carrier_bytes_in_flight_observed = true;
+        r.carrier_bytes_in_flight = flight;
+        r.carrier_queue_bytes_observed = true;
+        r.carrier_queue_bytes = queue;
+        opening_projection(&c.paths.tcp_paths[0], 0, r.observation_at(Instant::now()))
+    };
+    let (unpriced, n) = observe(60_000, 9_000);
+    assert_eq!(
+        (unpriced.bytes_in_flight, unpriced.queue_bytes, n),
+        (60_000, 9_000, 0)
+    );
+    // 40 Mbps, 10 ms local hop. A 40 ms peer does not provide 200 kB
+    // of physical credit on this socket. A queue is never in the pipe.
+    c.seed(c.tcp, 10.);
+    let (priced, n) = observe(60_000, 9_000);
+    assert_eq!(n, PATH_OPEN_SCORE_BYTES);
+    assert_eq!(
+        (priced.bytes_in_flight, priced.queue_bytes),
+        (10_000, 9_000)
+    );
+    assert_eq!(priced.peer_timing().srtt_ms(), 40.);
+    assert_eq!(observe(10_000, 9_000).0.bytes_in_flight, 0);
+    c.expire(c.tcp);
+    assert_eq!(observe(60_000, 9_000).0.bytes_in_flight, 60_000);
+}
+
+#[test]
+fn interactive_create_does_not_promote_a_replacement_for_a_frozen_identity() {
+    let c = ExchangePair::new(40., 200.);
+    let slot = |p: PacketPathAttachment, ordinal| ReliableRelayReturnCandidate {
+        key: p.key,
+        path_instance_id: Some(p.path_instance_id),
+        ordinal,
+    };
+    let frozen = [slot(c.tcp, 0), slot(c.quic, 1)];
+    let _next = install_packet_attachment(&c.paths, c.tcp.key, PathUsage::Available);
+    c.paths.health().lock().unwrap().tcp[0].set_peer_timing_for_test(1., 0.1);
+    let order = c.paths.initial_open_order(&frozen, TrafficClass::Latency);
+    assert_eq!(order, [frozen[1], frozen[0]]);
+}
+
+#[test]
+fn interactive_create_cannot_use_an_expired_or_superseded_exchange() {
+    use crate::runtime::path::peer_round_trip::{PeerRoundTrip, PeerRoundTripSource};
+    let clock = PeerRoundTrip::for_test(200., 25.);
+    let last = clock.last().unwrap().observed_at;
+    let peer = clock.timing_at(last).unwrap();
+    assert_eq!(clock.opening_sample_ms(last, peer), Some(200.));
+    assert_eq!(
+        clock.opening_sample_ms(last - Duration::from_nanos(1), peer),
+        None
+    );
+    assert_eq!(
+        clock.opening_sample_ms(last + Duration::from_secs(86_400), peer),
+        None
+    );
+    let next = last + Duration::from_millis(100);
+    clock.record(
+        Duration::from_millis(40),
+        next,
+        PeerRoundTripSource::Heartbeat,
+    );
+    assert_eq!(clock.opening_sample_ms(next, peer), None);
+    let updated = clock.timing_at(next).unwrap();
+    assert_eq!(clock.opening_sample_ms(next, updated), Some(40.));
+    assert_eq!(updated.srtt_ms(), 180.);
+}
+
+#[test]
+fn silent_stream_reservations_cannot_invent_a_queue_on_an_idle_carrier() {
+    // A cold 40 ms service and a 200 ms competitor in either direction.
+    // Eleven simultaneous holders used to add 11 * PTO/10 to a new
+    // opening even with no admitted bytes in flight.
+    for tcp_faster in [true, false] {
+        let c = if tcp_faster {
+            ExchangePair::new(40., 200.)
+        } else {
+            ExchangePair::new(200., 40.)
+        };
+        let (fast, slow) = if tcp_faster {
+            (c.tcp, c.quic)
+        } else {
+            (c.quic, c.tcp)
+        };
+        {
+            let mut health = c.paths.health().lock().unwrap();
+            let entry = health.path_record_mut(fast.key).unwrap();
+            entry.active_flows = 11;
+            entry.active_latency_sensitive_flows = 11;
+        }
+        assert_eq!(c.first(), fast.key);
+        // Capacity-independent selection must still pay for an actual
+        // undelivered command. A lower propagation estimate cannot clear it.
+        {
+            let mut health = c.paths.health().lock().unwrap();
+            let entry = health.path_record_mut(fast.key).unwrap();
+            entry.carrier_queue_bytes_observed = true;
+            entry.carrier_queue_bytes = PATH_OPEN_SCORE_BYTES as u64;
+        }
+        assert_eq!(c.first(), slow.key);
+    }
+}
+
+#[test]
+fn cold_open_retains_the_less_loaded_peer_for_equal_costs() {
+    let c = ExchangePair::new(60., 60.);
+    let first = c.first();
+    {
+        let mut health = c.paths.health().lock().unwrap();
+        let r = health.path_record_mut(first).unwrap();
+        r.active_flows = 1;
+        r.active_latency_sensitive_flows = 1;
+    }
+    assert_ne!(c.first(), first);
+}
+
+#[test]
+fn elected_latency_exchange_uses_cost_before_load_for_nearby_clocks() {
+    // Ordinary discovery keeps its own bootstrap tier. Only this
+    // transaction compares the cost of the live exchange directly.
+    let equal = ExchangePair::new(100., 100.);
+    assert_eq!(equal.first(), equal.tcp.key);
+    let quicker = ExchangePair::new(101., 100.);
+    assert_eq!(quicker.first(), quicker.quic.key);
+    assert_eq!(
+        quicker
+            .paths
+            .ordered_reliable_path_keys(TrafficClass::Latency, PATH_OPEN_SCORE_BYTES)[0],
+        quicker.tcp.key
+    );
+}

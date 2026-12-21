@@ -99,6 +99,17 @@ mod timer;
 use crate::congestion::Controller;
 use timer::{Timer, TimerTable};
 
+// Initial and Handshake send immediate ACKs. Only Data owns this deadline.
+fn finish_ack(space: &mut PacketSpace, id: SpaceId, timers: &mut TimerTable) {
+    space.pending_acks.acks_sent();
+    if id == SpaceId::Data {
+        timers.stop(Timer::MaxAckDelay);
+    }
+}
+
+#[cfg(test)]
+mod tests_ack_deadline;
+
 fn sample_keep_alive_interval(config: &TransportConfig, rng: &mut StdRng) -> Option<Duration> {
     let maximum = config.keep_alive_interval?;
     let minimum = config.keep_alive_interval_min.unwrap_or(maximum);
@@ -1057,8 +1068,7 @@ impl Connection {
             pad_datagram |= sent.requires_padding;
 
             if sent.largest_acked.is_some() {
-                self.spaces[space_id].pending_acks.acks_sent();
-                self.timers.stop(Timer::MaxAckDelay);
+                finish_ack(&mut self.spaces[space_id], space_id, &mut self.timers);
             }
 
             // Keep information about the packet around until it gets finalized

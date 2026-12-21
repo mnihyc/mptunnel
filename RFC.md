@@ -6159,6 +6159,10 @@ contract for a new carrier-incarnation and direction reducer.
 
 ### 17.2 QUIC
 
+An ACK settles only its own packet number space. Sending an Initial or
+Handshake ACK cannot cancel the delayed ACK deadline in the application
+data space, even when a blocked sender emits only that ACK packet.
+
 RFC 9000 and RFC 9002 govern each QUIC carrier's connection identity, network
 paths, address validation, migration, congestion control, loss recovery, RTT,
 ECN, and PMTU behavior. MPP does not redefine those mechanisms.

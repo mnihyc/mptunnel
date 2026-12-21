@@ -119,7 +119,7 @@ deviations from upstream 0.11.17 are:
 - a sender-local loss-compensation policy corrects aligned delivery-rate and
   delivered-volume evidence by at most the observed loss. It composes with,
   but does not replace, the draft's 2% residual congestion-loss objective;
-  MPTUNNEL selects 10% by default and a path may explicitly select zero for
+  MPTUNNEL selects 20% by default and a path may explicitly select zero for
   draft behavior. Ordinary loss classification uses a deterministic
   three-operating-round carry-over envelope at completed packet-timed
   boundaries, so correlated placement cannot repeatedly turn a population
@@ -161,7 +161,8 @@ deviations from upstream 0.11.17 are:
   blocks of 64 when matching ACKs and retained losses;
 - ACK encoding supports up to 512 ACK blocks (`MAX_ACK_BLOCKS`) with
   MTU-bounded `Ack::encode_bounded` serialization, adaptive `ACK_FREQUENCY`
-  scales with `cwnd / 32` (capped at max 7 packets, reorder threshold 3), and
+  scales with `cwnd / 32` (capped at 7 packets, reordering threshold 3 or
+  zero when adaptive reordering disables the packet threshold), and
   pacing uses `send_quantum` GSO bursts;
 - BBR3 indexes loss epochs and skips compaction when the journal has no
   pending changes. During elevated RTT it can reduce the service correction

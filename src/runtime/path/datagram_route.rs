@@ -681,7 +681,12 @@ impl ServerDatagramResponseRoute {
             eligibility_epoch: status
                 .eligibility_epoch
                 .ok_or(ServerDatagramRouteRefusal::StaleAuthority)?,
-            backup: authority.policy.backup || status.policy.backup || usage == PathUsage::Backup,
+            tier: crate::scheduler::PathTier {
+                backup: authority.policy.backup
+                    || status.policy.backup
+                    || usage == PathUsage::Backup,
+                expensive: authority.policy.expensive || status.policy.expensive,
+            },
             timing: response_timing(authority, &status)?,
         })
     }
@@ -741,7 +746,7 @@ impl ServerDatagramResponseFeedbackSource {
 pub(in crate::runtime) struct ServerDatagramRouteSnapshot<'a> {
     route: &'a ServerDatagramResponseRoute,
     eligibility_epoch: u64,
-    pub(in crate::runtime) backup: bool,
+    pub(in crate::runtime) tier: crate::scheduler::PathTier,
     pub(in crate::runtime) timing: ServerDatagramResponseTiming,
 }
 

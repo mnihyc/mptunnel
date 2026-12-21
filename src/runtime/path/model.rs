@@ -358,11 +358,11 @@ pub(in crate::runtime) fn configured_order_path_scores(
             let observation = observations.get(index).copied().unwrap_or_default();
             let snapshot = path_snapshot(path, index, observation);
             scheduler::score_path(snapshot, lane, payload_bytes)
-                .map(|score| (index, score.eta_ms, scheduler::path_is_backup(snapshot)))
+                .map(|score| (index, score.eta_ms, scheduler::path_tier(snapshot)))
         })
         .collect::<Vec<_>>();
-    if scores.iter().any(|(_, _, backup)| !backup) {
-        scores.retain(|(_, _, backup)| !backup);
+    if let Some(first) = scores.iter().map(|s| s.2).min() {
+        scores.retain(|s| s.2 == first);
     }
     scores
         .into_iter()
@@ -399,9 +399,9 @@ pub(in crate::runtime) fn ordered_path_scores(
             let observation = observations.get(index).copied().unwrap_or_default();
             let snapshot = path_snapshot(path, index, observation);
             scheduler::score_path(snapshot, lane, payload_bytes)
-                .map(|score| (index, score.eta_ms, scheduler::path_is_backup(snapshot)))
+                .map(|score| (index, score.eta_ms, scheduler::path_tier(snapshot)))
         })
-        .collect::<SmallVec<[(usize, f64, bool); 4]>>();
+        .collect::<SmallVec<[(usize, f64, scheduler::PathTier); 4]>>();
     scores.sort_by(|left, right| {
         left.2.cmp(&right.2).then_with(|| {
             left.1

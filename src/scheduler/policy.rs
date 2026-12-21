@@ -162,9 +162,6 @@ pub(super) fn score_path(
     if path.state() == PathState::Suspect {
         eta_ms += suspect_penalty_ms(path, lane);
     }
-    if path.policy().expensive {
-        eta_ms += adaptive_expensive_path_penalty_ms(path, payload_bytes);
-    }
     Some(PathScore {
         path_id: path.id(),
         eta_ms,
@@ -450,10 +447,6 @@ pub(super) fn ordered_quantum_additional_loss_penalty_ms(
 
 fn adaptive_low_confidence_penalty_ms(path: CompletionPath<'_>) -> f64 {
     (1.0 - path.confidence().clamp(0.0, 1.0)) * path_pto_ms(path) / QUIC_INITIAL_WINDOW_PACKETS
-}
-
-fn adaptive_expensive_path_penalty_ms(path: CompletionPath<'_>, payload_bytes: usize) -> f64 {
-    path_pto_ms(path).max(payload_tx_ms(path, payload_bytes))
 }
 
 pub(super) fn payload_tx_ms(path: CompletionPath<'_>, payload_bytes: usize) -> f64 {

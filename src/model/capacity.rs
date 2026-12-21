@@ -5,7 +5,7 @@
 
 use crate::mux::MuxLimits;
 use crate::protocol::UnderlayProtocol;
-use crate::scheduler::{PathSnapshot, TrafficClass, path_is_backup, score_path};
+use crate::scheduler::{PathSnapshot, TrafficClass, path_tier, score_path};
 use std::time::{Duration, Instant};
 
 pub(crate) const TRANSPORT_MSS_BYTES: usize = 1460;
@@ -426,33 +426,35 @@ fn reliable_stream_source_projection<I>(
 where
     I: IntoIterator<Item = ReliableOriginalDataOutput>,
 {
-    let mut regular = [ReliableSourceCandidateSet::default(); 2];
-    let mut backup = [ReliableSourceCandidateSet::default(); 2];
+    // Keep only the best nonempty tier. Never sum a fallback's
+    // window into the source authority of a preferred output.
+    let mut best = None;
+    let mut candidates = ReliableSourceCandidateSet::default();
     for output in outputs {
-        let Some(score) = score_path(output.snapshot, lane, payload_bytes) else {
+        let path = output.snapshot;
+        let tier = (output.stale, path_tier(path));
+        if best.is_some_and(|earlier| earlier < tier) {
+            continue;
+        }
+        let Some(score) = score_path(path, lane, payload_bytes) else {
             continue;
         };
-        let stale_index = usize::from(output.stale);
-        let candidates = if path_is_backup(output.snapshot) {
-            &mut backup[stale_index]
-        } else {
-            &mut regular[stale_index]
-        };
         let window_bytes = if calculate_window {
-            published_product_feedback_window_bytes(output.snapshot, lane, mux_limits)
+            let allowance = published_product_feedback_window_bytes(path, lane, mux_limits);
+            if allowance == 0 {
+                continue;
+            }
+            allowance
         } else {
             0
         };
-        candidates.admit(output.snapshot, score.eta_ms, window_bytes);
+        if best != Some(tier) {
+            best = Some(tier);
+            candidates = ReliableSourceCandidateSet::default();
+        }
+        candidates.admit(path, score.eta_ms, window_bytes);
     }
-
-    let candidates = regular[0]
-        .selected
-        .map(|_| regular[0])
-        .or_else(|| backup[0].selected.map(|_| backup[0]))
-        .or_else(|| regular[1].selected.map(|_| regular[1]))
-        .or_else(|| backup[1].selected.map(|_| backup[1]));
-    let Some(candidates) = candidates else {
+    if best.is_none() {
         return ReliableStreamSourceAdmission {
             selected_path: None,
             window_bytes: 0,

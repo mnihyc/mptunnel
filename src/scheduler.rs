@@ -104,14 +104,49 @@ pub fn choose_path(
     lane: TrafficClass,
     payload_bytes: usize,
 ) -> Option<PathScore> {
-    let choose = |allow_backup: bool| {
-        paths
-            .iter()
-            .filter(|path| allow_backup || !path_is_backup(**path))
-            .filter_map(|path| score_path(*path, lane, payload_bytes))
-            .min_by(|left, right| left.eta_ms.total_cmp(&right.eta_ms))
-    };
-    choose(false).or_else(|| choose(true))
+    paths
+        .iter()
+        .filter_map(|&p| score_path(p, lane, payload_bytes).map(|score| (path_tier(p), score)))
+        .min_by(|(a, x), (b, y)| a.cmp(b).then_with(|| x.eta_ms.total_cmp(&y.eta_ms)))
+        .map(|(_, score)| score)
+}
+
+/// Cost is a policy boundary independent of delay and service rate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PathTier {
+    pub(crate) backup: bool,
+    pub(crate) expensive: bool,
+}
+
+impl PathTier {
+    pub(crate) const ORDER: [Self; 4] = [
+        Self {
+            backup: false,
+            expensive: false,
+        },
+        Self {
+            backup: false,
+            expensive: true,
+        },
+        Self {
+            backup: true,
+            expensive: false,
+        },
+        Self {
+            backup: true,
+            expensive: true,
+        },
+    ];
+    pub(crate) fn next(self) -> Option<Self> {
+        Self::ORDER.into_iter().find(|&tier| tier > self)
+    }
+}
+
+pub(crate) fn path_tier(path: PathSnapshot) -> PathTier {
+    PathTier {
+        backup: path_is_backup(path),
+        expensive: path.policy.expensive,
+    }
 }
 
 #[inline]

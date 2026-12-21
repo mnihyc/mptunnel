@@ -103,7 +103,7 @@ pub(super) fn choose_observed_ordinary_data_path(
                 candidate_payload,
             )
         };
-    let choose = |allow_backup: bool, prefer_avoiding: bool| {
+    let choose = |tier: scheduler::PathTier, prefer_avoiding: bool| {
         observation
             .paths
             .iter()
@@ -125,7 +125,7 @@ pub(super) fn choose_observed_ordinary_data_path(
                 {
                     return None;
                 }
-                if !allow_backup && scheduler::path_is_backup(snapshot) {
+                if scheduler::path_tier(snapshot) != tier {
                     return None;
                 }
                 if !path.output.load_owned {
@@ -152,14 +152,13 @@ pub(super) fn choose_observed_ordinary_data_path(
             })
             .map(|(instance, _, _)| instance)
     };
-    if let Some(instance) = choose(false, true)
-        .or_else(|| choose(false, false))
-        .or_else(|| choose(true, true))
-        .or_else(|| choose(true, false))
+    if let Some(instance) = scheduler::PathTier::ORDER
+        .into_iter()
+        .find_map(|tier| choose(tier, true).or_else(|| choose(tier, false)))
     {
         return ObservedOrdinaryPathChoice::Selected(instance);
     }
-    let capacity_fallback = |allow_backup: bool, prefer_avoiding: bool| {
+    let capacity_fallback = |tier: scheduler::PathTier, prefer_avoiding: bool| {
         observation
             .paths
             .iter()
@@ -179,13 +178,12 @@ pub(super) fn choose_observed_ordinary_data_path(
                 let candidate_payload = path.sized_payload_bytes.unwrap_or(payload_bytes);
                 original_data_assignment_has_product_headroom(snapshot)
                     && !exceeds_unqualified_frontier_cap(path, snapshot, candidate_payload)
-                    && (allow_backup || !scheduler::path_is_backup(snapshot))
+                    && scheduler::path_tier(snapshot) == tier
             })
     };
-    let capacity_fallback = capacity_fallback(false, true)
-        .or_else(|| capacity_fallback(false, false))
-        .or_else(|| capacity_fallback(true, true))
-        .or_else(|| capacity_fallback(true, false));
+    let capacity_fallback = scheduler::PathTier::ORDER
+        .into_iter()
+        .find_map(|tier| capacity_fallback(tier, true).or_else(|| capacity_fallback(tier, false)));
     if let Some(path) = capacity_fallback {
         return ObservedOrdinaryPathChoice::Selected(path.instance);
     }
@@ -1472,8 +1470,8 @@ fn choose_bulk_relay_path_for_extent_with_mode(
                 )
             })
             .min_by(|(left, left_eta), (right, right_eta)| {
-                scheduler::path_is_backup(*left)
-                    .cmp(&scheduler::path_is_backup(*right))
+                scheduler::path_tier(*left)
+                    .cmp(&scheduler::path_tier(*right))
                     .then_with(|| left_eta.total_cmp(right_eta))
             })
     });

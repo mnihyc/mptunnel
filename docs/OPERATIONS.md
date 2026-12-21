@@ -861,8 +861,10 @@ resolved by the next diagnostic request.
 
 During authenticated setup the peer advertises sequence-zero directional
 `PathUsage::{Available, Backup}`. This is separate from local path health.
-Ordinary scheduling attempts available paths first and advances to backup only
-when that tier is empty or all exact commits there fail. Metrics rank paths
+For reliable source admission, a nonstale backup precedes a stale regular
+carrier. Within each applicable freshness class, ordinary scheduling tries
+available paths first and advances to backup only when that tier is empty
+or all exact commits there fail. Metrics rank paths
 within the current tier. The receiver accepts only strictly newer later
 sequences. Runtime control does not originate a post-handshake preference
 change.
@@ -1238,6 +1240,7 @@ transmission modes and not desired memory occupancy.
 | `max_paths` | 64 |
 | `max_streams` | 65,536 |
 | `max_quic_concurrent_bidi_streams` | 131,073 |
+| `max_quic_loss_journal_bytes` | 64 MiB per QUIC path |
 | `max_stream_window_bytes` | 64 MiB |
 | `max_repair_bytes` | 64 MiB |
 | `max_reorder_bytes` | 64 MiB |

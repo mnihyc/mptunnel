@@ -154,11 +154,12 @@ impl ResponseOwner {
                 // retention excludes control while searching other responses.
                 self.cancel_witness(work)?;
                 if self.witness_valid(witness) {
-                    let backup = self.routes.get(&witness.route).and_then(|route| {
-                        route.route.observe().ok().map(|snapshot| snapshot.backup)
-                    });
-                    if let Some(backup) = backup {
-                        self.try_candidate(witness.response, witness.route, backup, Some(slot))?;
+                    let tier = self
+                        .routes
+                        .get(&witness.route)
+                        .and_then(|route| route.route.observe().ok().map(|snapshot| snapshot.tier));
+                    if let Some(tier) = tier {
+                        self.try_candidate(witness.response, witness.route, tier, Some(slot))?;
                     }
                 }
                 // The old demand has been consumed or proven stale. Discover

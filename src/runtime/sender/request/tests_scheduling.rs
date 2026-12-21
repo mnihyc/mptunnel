@@ -2494,3 +2494,18 @@ fn pending_bytes_never_discount_the_real_offer_or_expand_the_geometric_horizon()
         );
     }
 }
+
+#[test]
+fn request_expensive_path_cannot_win_with_a_smaller_eta() {
+    let fast = instance(UnderlayProtocol::Tcp, 0, 9);
+    let slow = instance(UnderlayProtocol::Tcp, 1, 10);
+    let mut first = observed_path(fast, 5., 100_000_000.);
+    first.shared_snapshot.as_mut().unwrap().policy.expensive = true;
+    let mut view = scheduling_observation([first, observed_path(slow, 200., 100_000_000.)]);
+    let pick = |paths: &RequestRelaySchedulingObservation| {
+        choose_observed_ordinary_data_path(paths, TrafficClass::Throughput, 1460, 0, &[], None)
+    };
+    assert_eq!(pick(&view), ObservedOrdinaryPathChoice::Selected(slow));
+    view.paths[1].output.can_enqueue_stream_lane = false;
+    assert_eq!(pick(&view), ObservedOrdinaryPathChoice::Selected(fast));
+}

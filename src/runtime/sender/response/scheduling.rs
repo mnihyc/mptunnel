@@ -308,7 +308,7 @@ fn select_response_data_path_with_service(
             ready.contains(&ResponseAcquisitionOutputId::from(target))
         }
     };
-    let select = |allow_backup: bool,
+    let select = |tier: scheduler::PathTier,
                   allow_stale: bool|
      -> (
         Option<ResponseDataPathSelection>,
@@ -325,9 +325,7 @@ fn select_response_data_path_with_service(
             // authenticated PATH_JOIN/SESSION_READY exchange. That is the
             // MPTUN equivalent of an established MPTCP subflow; a second
             // product-stream challenge must not delay data placement.
-            .filter(|(_, target)| {
-                allow_backup || !scheduler::path_is_backup(target.observation.snapshot)
-            })
+            .filter(|(_, target)| scheduler::path_tier(target.observation.snapshot) == tier)
             .filter_map(|(target_index, target)| {
                 let snapshot = response_completion_snapshot(target);
                 let base_payload_bytes =
@@ -513,8 +511,10 @@ fn select_response_data_path_with_service(
             ));
         }
 
-        let apply_ecf =
-            !allow_backup && !allow_stale && !single_live_regular_path && lane.is_bulk();
+        let apply_ecf = tier == scheduler::PathTier::default()
+            && !allow_stale
+            && !single_live_regular_path
+            && lane.is_bulk();
         let ecf_regular_peers: SmallVec<[(usize, BulkEcfPeer); 16]> = if apply_ecf {
             targets
                 .iter()
@@ -730,23 +730,14 @@ fn select_response_data_path_with_service(
     // for a faster progressing regular peer, do not spill onto backup paths;
     // return suppression metadata ONLY when the invoking writer itself was
     // ECF-suppressed so non-suppressed writers retain their normal wakes.
-    match select(false, false) {
-        (Some(selection), _, _) => return Some(selection),
-        (None, true, suppression) => {
-            *ecf_suppression_out = suppression;
-            return None;
-        }
-        (None, false, _) => {}
-    }
-    if let (Some(selection), _, _) = select(true, false) {
-        return Some(selection);
-    }
-    if !has_nonstale_live_path {
-        if let (Some(selection), _, _) = select(false, true) {
-            return Some(selection);
-        }
-        if let (Some(selection), _, _) = select(true, true) {
-            return Some(selection);
+    for tier in scheduler::PathTier::ORDER {
+        match select(tier, !has_nonstale_live_path) {
+            (Some(selection), _, _) => return Some(selection),
+            (None, true, suppression) => {
+                *ecf_suppression_out = suppression;
+                return None;
+            }
+            (None, false, _) => {}
         }
     }
     None
@@ -841,7 +832,7 @@ pub(super) fn select_response_frame_path_for_extent<'a>(
             CarrierEmitMode::StreamOrdered => target.can_enqueue_stream_ordered_frame(),
         }
     };
-    let select = |allow_backup: bool,
+    let select = |tier: scheduler::PathTier,
                   avoid_existing: bool,
                   require_delivery_progress: bool,
                   require_product_drain: bool| {
@@ -851,9 +842,7 @@ pub(super) fn select_response_frame_path_for_extent<'a>(
                 reinjection_cause.is_none() || !target.observation.stale_for_original_data
             })
             .filter(|target| can_enqueue(target, require_product_drain))
-            .filter(|target| {
-                allow_backup || !scheduler::path_is_backup(target.observation.snapshot)
-            })
+            .filter(|target| scheduler::path_tier(target.observation.snapshot) == tier)
             .filter(|target| {
                 exact_reinjection_target.is_none_or(|exact| {
                     target.observation.key == exact.key
@@ -914,21 +903,21 @@ pub(super) fn select_response_frame_path_for_extent<'a>(
             .map(|(target, _)| target)
     };
 
-    let select_for_cause = |allow_backup: bool, avoid_existing: bool| {
+    let select_for_cause = |tier: scheduler::PathTier, avoid_existing: bool| {
         if requires_measured_reinjection_target {
             // The recovery decision already proved that this measured path can
             // finish before the original carrier. Its bounded repair queue,
             // rather than sampled carrier idleness, is the admission limit.
-            return select(allow_backup, avoid_existing, true, false);
+            return select(tier, avoid_existing, true, false);
         }
         if path_failure_reinjection {
             // Prefer a measured survivor with no unresolved OriginalData for
             // this stream. Confirmed failure may use a Product-busy carrier as
             // a final liveness fallback.
-            return select(allow_backup, avoid_existing, true, true)
-                .or_else(|| select(allow_backup, avoid_existing, false, true))
-                .or_else(|| select(allow_backup, avoid_existing, true, false))
-                .or_else(|| select(allow_backup, avoid_existing, false, false));
+            return select(tier, avoid_existing, true, true)
+                .or_else(|| select(tier, avoid_existing, false, true))
+                .or_else(|| select(tier, avoid_existing, true, false))
+                .or_else(|| select(tier, avoid_existing, false, false));
         }
         if matches!(
             reinjection_cause,
@@ -940,15 +929,10 @@ pub(super) fn select_response_frame_path_for_extent<'a>(
             // The bounded live-tail probe prefers an output with no unresolved
             // OriginalData for this stream. Native work remains completion
             // evidence and cannot veto recovery on a queue-admissible target.
-            return select(allow_backup, avoid_existing, false, true)
-                .or_else(|| select(allow_backup, avoid_existing, false, false));
+            return select(tier, avoid_existing, false, true)
+                .or_else(|| select(tier, avoid_existing, false, false));
         }
-        select(
-            allow_backup,
-            avoid_existing,
-            false,
-            reinjection_cause.is_some(),
-        )
+        select(tier, avoid_existing, false, reinjection_cause.is_some())
     };
 
     // Callers name outputs to avoid only when a distinct path is the point:
@@ -963,24 +947,13 @@ pub(super) fn select_response_frame_path_for_extent<'a>(
     ) || ack_gap_reinjection
         || stale_response_path_reinjection)
         && !avoid_outputs.is_empty();
-    if require_distinct {
-        // Reinjection of a live output's range is useful only on a different
-        // path; same-path recovery remains the native TCP or QUIC controller's
-        // responsibility.
-        return select_for_cause(false, true).or_else(|| select_for_cause(true, true));
-    }
-    select_for_cause(false, prefer_distinct)
-        .or_else(|| {
-            prefer_distinct
-                .then(|| select_for_cause(false, false))
+    scheduler::PathTier::ORDER.into_iter().find_map(|tier| {
+        select_for_cause(tier, prefer_distinct).or_else(|| {
+            (prefer_distinct && !require_distinct)
+                .then(|| select_for_cause(tier, false))
                 .flatten()
         })
-        .or_else(|| select_for_cause(true, prefer_distinct))
-        .or_else(|| {
-            prefer_distinct
-                .then(|| select_for_cause(true, false))
-                .flatten()
-        })
+    })
 }
 
 fn response_external_ordering_debt_bytes(

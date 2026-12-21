@@ -203,8 +203,8 @@ impl ClientPathContext {
             })
             .collect::<Vec<_>>();
         candidates.sort_by(|left, right| {
-            scheduler::path_is_backup(left.snapshot)
-                .cmp(&scheduler::path_is_backup(right.snapshot))
+            scheduler::path_tier(left.snapshot)
+                .cmp(&scheduler::path_tier(right.snapshot))
                 .then_with(|| left.eta_ms.total_cmp(&right.eta_ms))
                 .then_with(|| self.relay_path_key_order(left.attachment.key, right.attachment.key))
         });
@@ -412,8 +412,8 @@ impl ClientPathContext {
                 right.0,
                 observations.get(right.0).copied().unwrap_or_default(),
             );
-            scheduler::path_is_backup(left_snapshot)
-                .cmp(&scheduler::path_is_backup(right_snapshot))
+            scheduler::path_tier(left_snapshot)
+                .cmp(&scheduler::path_tier(right_snapshot))
                 .then_with(|| left.1.total_cmp(&right.1))
                 .then_with(|| {
                     self.relay_path_key_order(
@@ -803,10 +803,12 @@ impl ClientPathContext {
         candidates.sort_by(|left, right| {
             let left_backup = self
                 .reliable_path_snapshot(*left)
-                .is_some_and(scheduler::path_is_backup);
+                .map(scheduler::path_tier)
+                .unwrap_or_default();
             let right_backup = self
                 .reliable_path_snapshot(*right)
-                .is_some_and(scheduler::path_is_backup);
+                .map(scheduler::path_tier)
+                .unwrap_or_default();
             let left_eta = self
                 .reliable_relay_path_eta_ms(*left, lane, payload_bytes)
                 .unwrap_or(f64::INFINITY);
@@ -1527,8 +1529,8 @@ impl ClientPathContext {
             preferred: true,
         })
         .collect::<Vec<_>>();
-        let is_backup = |candidate: &UdpPathCandidate| {
-            scheduler::path_is_backup(path_snapshot(
+        let tier = |candidate: &UdpPathCandidate| {
+            scheduler::path_tier(path_snapshot(
                 &self.udp_paths[candidate.path_index],
                 candidate.path_index,
                 observations
@@ -1542,7 +1544,7 @@ impl ClientPathContext {
         // original startup/model preference within the regular/backup tiers;
         // association ranking still owns readiness, suppression and hysteresis.
         if evidence_free_startup {
-            candidates.sort_by_key(|candidate| (is_backup(candidate), candidate.path_index));
+            candidates.sort_by_key(|candidate| (tier(candidate), candidate.path_index));
             for (rank, candidate) in candidates.iter_mut().enumerate() {
                 candidate.preferred = rank == 0;
             }
@@ -1554,7 +1556,7 @@ impl ClientPathContext {
                 candidate.preferred = !has_model
                     || self.udp_path_candidate_has_realtime_model(*candidate, &observations);
             }
-            candidates.sort_by_key(|candidate| (is_backup(candidate), !candidate.preferred));
+            candidates.sort_by_key(|candidate| (tier(candidate), !candidate.preferred));
         }
         candidates
     }

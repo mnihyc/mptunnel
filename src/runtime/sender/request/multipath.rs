@@ -663,11 +663,14 @@ fn require_active_exact_attachment(
 /// Health and directional usage determine the current RFC regular/backup set.
 /// Active and Suspect deliberately share one schedulable class; Failed,
 /// Draining, manual disable, missing readiness usage, and lane policy do not.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RequestPathEligibility {
-    Unavailable,
-    Regular,
-    Backup,
+type RequestPathEligibility = Option<scheduler::PathTier>;
+
+fn original_tiers() -> impl Iterator<Item = (RequestPathEligibility, bool)> {
+    [false, true].into_iter().flat_map(|stale| {
+        scheduler::PathTier::ORDER
+            .into_iter()
+            .map(move |tier| (Some(tier), stale))
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -702,17 +705,9 @@ fn request_path_eligibility(
     snapshot: Option<PathSnapshot>,
     lane: TrafficClass,
 ) -> RequestPathEligibility {
-    let Some(snapshot) = snapshot.filter(|snapshot| snapshot.peer_usage.is_some()) else {
-        return RequestPathEligibility::Unavailable;
-    };
-    if !scheduler::path_is_schedulable(snapshot, lane) {
-        return RequestPathEligibility::Unavailable;
-    }
-    if scheduler::path_is_backup(snapshot) {
-        RequestPathEligibility::Backup
-    } else {
-        RequestPathEligibility::Regular
-    }
+    let path = snapshot
+        .filter(|path| path.peer_usage.is_some() && scheduler::path_is_schedulable(*path, lane))?;
+    Some(scheduler::path_tier(path))
 }
 
 fn request_path_eligibility_expectation(
@@ -750,31 +745,25 @@ fn current_request_original_data_tier(
                 return None;
             }
             let eligibility = request_path_eligibility(path.shared_snapshot, lane);
-            (eligibility != RequestPathEligibility::Unavailable).then_some((
+            (eligibility.is_some()).then_some((
                 path.instance,
                 eligibility,
                 requalification.stale_for_original_data(path.instance),
             ))
         })
         .collect::<SmallVec<[_; 4]>>();
-    [
-        (RequestPathEligibility::Regular, false),
-        (RequestPathEligibility::Backup, false),
-        (RequestPathEligibility::Regular, true),
-        (RequestPathEligibility::Backup, true),
-    ]
-    .into_iter()
-    .find_map(|(eligibility, stale)| {
-        let tier = candidates
-            .iter()
-            .filter_map(|(instance, candidate_eligibility, candidate_stale)| {
-                (*candidate_eligibility == eligibility && *candidate_stale == stale)
-                    .then_some(*instance)
-            })
-            .collect::<SmallVec<[_; 4]>>();
-        (!tier.is_empty()).then_some(tier)
-    })
-    .unwrap_or_default()
+    original_tiers()
+        .find_map(|(eligibility, stale)| {
+            let tier = candidates
+                .iter()
+                .filter_map(|(instance, candidate_eligibility, candidate_stale)| {
+                    (*candidate_eligibility == eligibility && *candidate_stale == stale)
+                        .then_some(*instance)
+                })
+                .collect::<SmallVec<[_; 4]>>();
+            (!tier.is_empty()).then_some(tier)
+        })
+        .unwrap_or_default()
 }
 
 #[derive(Debug)]
@@ -967,7 +956,7 @@ impl RequestMultipathPlan {
             .path_eligibility_expectation
             .iter()
             .find(|expectation| expectation.instance == self.target.instance)
-            .filter(|expectation| expectation.eligibility != RequestPathEligibility::Unavailable)
+            .filter(|expectation| expectation.eligibility.is_some())
             .ok_or(RequestMultipathPlanError::ServiceBlocked)?;
         debug_assert_eq!(target.instance, self.target.instance);
         self.native_authority_stamp = observation
@@ -1038,8 +1027,7 @@ impl RequestMultipathPlan {
             .collect::<SmallVec<[_; 4]>>();
         current_expectation == self.path_eligibility_expectation
             && current_expectation.iter().any(|expectation| {
-                expectation.instance == self.target.instance
-                    && expectation.eligibility != RequestPathEligibility::Unavailable
+                expectation.instance == self.target.instance && expectation.eligibility.is_some()
             })
     }
 }
@@ -1397,8 +1385,7 @@ impl RequestMultipathController {
                     .request
                     .requalification
                     .stale_for_original_data(path.instance)
-                    && request_path_eligibility(path.shared_snapshot, lane)
-                        != RequestPathEligibility::Unavailable
+                    && request_path_eligibility(path.shared_snapshot, lane).is_some()
                     && remotes.paths.iter().any(|remote| {
                         remote.instance() == path.instance
                             && remote.stream.product_admission_active()
@@ -1421,7 +1408,7 @@ impl RequestMultipathController {
                     .requalification
                     .stale_for_original_data(path.instance)
                     && request_path_eligibility(path.shared_snapshot, lane)
-                        == RequestPathEligibility::Regular
+                        == Some(scheduler::PathTier::default())
                     && !path
                         .shared_snapshot
                         .is_some_and(|snapshot| snapshot.policy.expensive)
@@ -1456,7 +1443,7 @@ impl RequestMultipathController {
                         .requalification
                         .stale_for_original_data(path.instance)
                         && request_path_eligibility(path.shared_snapshot, lane)
-                            == RequestPathEligibility::Regular
+                            == Some(scheduler::PathTier::default())
                         && remotes.paths.iter().any(|remote| {
                             remote.instance() == path.instance
                                 && remote.stream.product_admission_active()
@@ -1608,7 +1595,7 @@ impl RequestMultipathController {
                         .requalification
                         .stale_for_original_data(path.instance)
                         || request_path_eligibility(path.shared_snapshot, lane)
-                            != RequestPathEligibility::Regular
+                            != Some(scheduler::PathTier::default())
                     {
                         return None;
                     }
@@ -1706,16 +1693,11 @@ impl RequestMultipathController {
                         || (peer.custody_outstanding_bytes > 0
                             && peer.custody_progress_at.is_some()))
             });
-        for (eligibility, stale) in [
-            (RequestPathEligibility::Regular, false),
-            (RequestPathEligibility::Backup, false),
-            (RequestPathEligibility::Regular, true),
-            (RequestPathEligibility::Backup, true),
-        ] {
+        for (eligibility, stale) in original_tiers() {
             if stale && has_nonstale_live_path {
                 continue;
             }
-            let use_ecf = eligibility == RequestPathEligibility::Regular
+            let use_ecf = eligibility == Some(scheduler::PathTier::default())
                 && !stale
                 && lane.is_bulk()
                 && ecf_has_reference;
@@ -1782,7 +1764,10 @@ impl RequestMultipathController {
                         }
                     }
                     #[cfg(feature = "lab-diagnostics")]
-                    if eligibility == RequestPathEligibility::Regular && !stale && lane.is_bulk() {
+                    if eligibility == Some(scheduler::PathTier::default())
+                        && !stale
+                        && lane.is_bulk()
+                    {
                         let is_stale = self
                             .request
                             .requalification
@@ -2071,8 +2056,8 @@ impl RequestMultipathController {
             }
             let completion = observation
                 .snapshot(self, path.instance())
-                // Payload serialization and the expensive-path penalty are
-                // nondecreasing in bytes. All other score inputs stay fixed.
+                // Payload serialization is nondecreasing in bytes.
+                // All other score inputs stay fixed.
                 .and_then(|snapshot| scheduler::score_path(snapshot, lane, 0))
                 .filter(|score| score.eta_ms.is_finite())
                 .map(|score| Duration::from_secs_f64(score.eta_ms.max(0.0) / 1000.0));
@@ -2948,7 +2933,8 @@ impl RequestMultipathController {
             && request_path_eligibility(
                 context.reliable_path_snapshot_for_instance(path.instance()),
                 lane,
-            ) != RequestPathEligibility::Unavailable
+            )
+            .is_some()
     }
 
     pub(super) fn mark_path_stale(&mut self, instance: RelayPathInstance) -> bool {
@@ -3360,7 +3346,7 @@ impl RequestMultipathController {
             )
         });
         let saw_exhausted_target = Cell::new(false);
-        let choose = |allow_backup: bool| {
+        let choose = |tier: scheduler::PathTier| {
             remotes
                 .paths
                 .iter()
@@ -3379,7 +3365,7 @@ impl RequestMultipathController {
                     )
                     .map(|snapshot| (path.instance(), snapshot))
                 })
-                .filter(|(_, snapshot)| allow_backup || !scheduler::path_is_backup(*snapshot))
+                .filter(|(_, snapshot)| scheduler::path_tier(*snapshot) == tier)
                 .filter_map(|(instance, snapshot)| {
                     let score = scheduler::score_path(
                         snapshot,
@@ -3411,7 +3397,7 @@ impl RequestMultipathController {
                 .min_by(|left, right| left.0.total_cmp(&right.0))
                 .map(|(_, instance, snapshot, service_limit)| (instance, snapshot, service_limit))
         };
-        let target = choose(false).or_else(|| choose(true));
+        let target = scheduler::PathTier::ORDER.into_iter().find_map(choose);
         (target, target.is_none() && saw_exhausted_target.get())
     }
 
@@ -3974,6 +3960,27 @@ impl RequestMultipathController {
     ) {
         let instance = plan.target.instance;
         let mutation = &plan.product_mutation;
+        #[cfg(feature = "lab-diagnostics")]
+        if let Frame::StreamData {
+            stream_id,
+            offset,
+            payload,
+        } = frame
+        {
+            crate::lab_diagnostics::lab_diagnostic(
+                "client_request_stream_data_frame",
+                format_args!(
+                    "stream_id={} underlay={:?} path_index={} offset={} payload_bytes={} original={}",
+                    stream_id.0,
+                    instance.key.underlay,
+                    instance.key.index,
+                    *offset,
+                    payload.len(),
+                    !matches!(mutation, RequestProductSendMutation::None)
+                ),
+            );
+        }
+
         self.commit_request_ack_clock_measurement(mutation);
         if !matches!(frame, Frame::StreamData { .. }) {
             debug_assert!(matches!(mutation, RequestProductSendMutation::None));
@@ -4705,9 +4712,7 @@ impl RequestMultipathController {
             })
             .map(ReliableRelayRemotePath::instance);
         let mut snapshots = context.reliable_path_instance_snapshots(active);
-        snapshots.retain(|(_, snapshot)| {
-            request_path_eligibility(Some(*snapshot), lane) != RequestPathEligibility::Unavailable
-        });
+        snapshots.retain(|(_, snapshot)| request_path_eligibility(Some(*snapshot), lane).is_some());
         snapshots
     }
 
@@ -4953,7 +4958,7 @@ impl RequestMultipathController {
                 );
                 let snapshot = path_snapshot(path);
                 let schedulable = snapshot.is_some_and(|s| scheduler::path_is_schedulable(s, lane));
-                let backup = snapshot.is_some_and(scheduler::path_is_backup);
+                let backup = snapshot.map(scheduler::path_tier);
                 (
                     !schedulable,
                     backup,
@@ -4976,7 +4981,7 @@ impl RequestMultipathController {
             ordinary_path_allowed(path)
                 && terminal_tier.is_none_or(|(peer, tier)| terminal_preference(path, peer) == tier)
         };
-        let choose = |allow_backup: bool, prefer_avoiding: bool| {
+        let choose = |tier: scheduler::PathTier, prefer_avoiding: bool| {
             remotes
                 .paths
                 .iter()
@@ -4986,7 +4991,7 @@ impl RequestMultipathController {
                 .filter(|(_, path)| can_enqueue(path))
                 .filter_map(|(position, path)| {
                     let snapshot = path_snapshot(path)?;
-                    if !allow_backup && scheduler::path_is_backup(snapshot) {
+                    if scheduler::path_tier(snapshot) != tier {
                         return None;
                     }
                     let score = scheduler::score_path(snapshot, lane, payload_bytes)?;
@@ -5012,20 +5017,19 @@ impl RequestMultipathController {
                 .map(|(position, _, _)| position)
         };
         let choose_ranked = || {
-            if requires_distinct_output {
-                choose(false, true).or_else(|| choose(true, true))
-            } else {
-                choose(false, true)
-                    .or_else(|| choose(false, false))
-                    .or_else(|| choose(true, true))
-                    .or_else(|| choose(true, false))
-            }
+            scheduler::PathTier::ORDER.into_iter().find_map(|tier| {
+                choose(tier, true).or_else(|| {
+                    (!requires_distinct_output)
+                        .then(|| choose(tier, false))
+                        .flatten()
+                })
+            })
         };
         let selected = choose_ranked();
         if let Some(position) = selected {
             return Ok(position);
         }
-        let choose_capacity = |allow_backup: bool, prefer_avoiding: bool| {
+        let choose_capacity = |tier: scheduler::PathTier, prefer_avoiding: bool| {
             remotes
                 .paths
                 .iter()
@@ -5034,22 +5038,22 @@ impl RequestMultipathController {
                 .filter(|(_, path)| can_enqueue(path))
                 .filter(|(_, path)| !prefer_avoiding || !avoid_instances.contains(&path.instance()))
                 .filter(|(_, path)| {
-                    allow_backup
-                        || path_snapshot(path)
-                            .is_none_or(|snapshot| !scheduler::path_is_backup(snapshot))
+                    path_snapshot(path)
+                        .map(scheduler::path_tier)
+                        .unwrap_or_default()
+                        == tier
                 })
                 .map(|(position, _)| position)
                 .next()
         };
         let choose_capacity_fallback = || {
-            if requires_distinct_output {
-                choose_capacity(false, true).or_else(|| choose_capacity(true, true))
-            } else {
-                choose_capacity(false, true)
-                    .or_else(|| choose_capacity(false, false))
-                    .or_else(|| choose_capacity(true, true))
-                    .or_else(|| choose_capacity(true, false))
-            }
+            scheduler::PathTier::ORDER.into_iter().find_map(|tier| {
+                choose_capacity(tier, true).or_else(|| {
+                    (!requires_distinct_output)
+                        .then(|| choose_capacity(tier, false))
+                        .flatten()
+                })
+            })
         };
         let capacity_fallback = choose_capacity_fallback();
         if let Some(position) = capacity_fallback {

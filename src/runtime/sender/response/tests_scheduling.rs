@@ -3421,3 +3421,19 @@ fn ready_response_pays_actual_work_without_waiting_for_an_unrelated_receipt() {
         Some(alternative.observation.key)
     );
 }
+
+#[test]
+fn response_expensive_writer_waits_for_a_real_fallback() {
+    let mut fast = response_target(0, UnderlayProtocol::Tcp, 5., 0, 16 * 1024 * 1024, true);
+    let mut slow = response_target(1, UnderlayProtocol::Tcp, 200., 0, 16 * 1024 * 1024, true);
+    fast.observation.snapshot.policy.expensive = true;
+    assert_eq!(
+        select(&[fast.clone(), slow.clone()], &[], 0),
+        Some(slow.observation.key)
+    );
+    block_data_queue(&mut slow);
+    assert_eq!(
+        select(&[fast.clone(), slow], &[], 0),
+        Some(fast.observation.key)
+    );
+}

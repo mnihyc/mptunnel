@@ -869,3 +869,30 @@ fn throughput_and_latency_reinjection_quantum_stay_bounded_to_iw10_band() {
         PATH_OPEN_SCORE_BYTES,
     );
 }
+
+#[test]
+fn source_capacity_uses_just_the_first_tier_with_actual_authority() {
+    let mut fast = PathSnapshot::new(PathId(0), UnderlayProtocol::Tcp, 5., 100_000_000.);
+    let mut slow = PathSnapshot::new(PathId(1), UnderlayProtocol::Tcp, 200., 100_000_000.);
+    fast.policy.expensive = true;
+    fast.data_level_limit_bytes = 16384;
+    slow.data_level_limit_bytes = 4096;
+    let pick = |paths: [PathSnapshot; 2]| {
+        reliable_stream_source_admission(
+            paths.map(|snapshot| ReliableOriginalDataOutput {
+                snapshot,
+                stale: false,
+            }),
+            TrafficClass::Throughput,
+            1460,
+            MuxLimits::default(),
+        )
+    };
+    for order in [[fast, slow], [slow, fast]] {
+        let q = pick(order);
+        assert_eq!(q.window_bytes, 4096);
+        assert_eq!(q.selected_path.unwrap().id, slow.id);
+    }
+    slow.data_level_limit_bytes = 0;
+    assert_eq!(pick([slow, fast]).window_bytes, 16384);
+}

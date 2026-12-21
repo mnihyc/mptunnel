@@ -8,7 +8,7 @@ fn mbps(value: f64) -> f64 {
 #[test]
 fn zero_payload_completion_bounds_every_recovery_extent() {
     // The future-fallback region proof relies on this policy property. Include
-    // expensive-path serialization, shared versus per-flow debt, and backup
+    // ordinary serialization, shared versus per-flow debt, and backup
     // policy; a full-size losing target alone is not a bound for smaller work.
     for underlay in [UnderlayProtocol::Tcp, UnderlayProtocol::Udp] {
         for lane in [TrafficClass::Throughput, TrafficClass::Latency] {
@@ -369,4 +369,35 @@ fn quic_open_loss_preserves_the_scoring_unit_and_pays_each_cost_once() {
     let mut tcp = PathSnapshot::new(PathId(0), UnderlayProtocol::Tcp, 90., mbps(20.));
     tcp.carrier_loss_rate = Some(0.2);
     assert_eq!(quic_open_loss_increment_ms(tcp, bytes), 0.);
+}
+
+#[test]
+fn operator_preference_is_not_a_payload_or_latency_surcharge() {
+    let mut costly = PathSnapshot::new(PathId(1), UnderlayProtocol::Udp, 5., mbps(100.));
+    let regular = PathSnapshot::new(PathId(2), UnderlayProtocol::Tcp, 200., mbps(100.));
+    let mut backup = regular;
+    backup.id = PathId(3);
+    backup.policy.backup = true;
+    let lane = TrafficClass::Throughput;
+    let cost = score_path(costly, lane, 1460).unwrap().eta_ms;
+    costly.policy.expensive = true;
+    assert_eq!(score_path(costly, lane, 1460).unwrap().eta_ms, cost);
+    for bytes in [1, 1460, 65536] {
+        assert_eq!(
+            choose_path(&[costly, regular, backup], lane, bytes)
+                .unwrap()
+                .path_id,
+            regular.id
+        );
+        assert_eq!(
+            choose_path(&[backup, costly], lane, bytes).unwrap().path_id,
+            costly.id
+        );
+    }
+    let mut tier = Some(PathTier::default());
+    for x in PathTier::ORDER {
+        assert_eq!(tier, Some(x));
+        tier = x.next();
+    }
+    assert!(tier.is_none());
 }

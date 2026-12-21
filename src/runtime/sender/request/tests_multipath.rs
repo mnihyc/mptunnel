@@ -2838,20 +2838,20 @@ fn request_apply_eligibility_preserves_only_schedulable_regular_backup_classes()
     snapshot.peer_usage = Some(PathUsage::Available);
     assert_eq!(
         request_path_eligibility(Some(snapshot), TrafficClass::Latency),
-        RequestPathEligibility::Regular,
+        Some(scheduler::PathTier::default()),
     );
 
     snapshot.state = scheduler::PathState::Suspect;
     assert_eq!(
         request_path_eligibility(Some(snapshot), TrafficClass::Latency),
-        RequestPathEligibility::Regular,
+        Some(scheduler::PathTier::default()),
         "Suspect remains an RFC-schedulable carrier",
     );
     for state in [scheduler::PathState::Failed, scheduler::PathState::Draining] {
         snapshot.state = state;
         assert_eq!(
             request_path_eligibility(Some(snapshot), TrafficClass::Latency),
-            RequestPathEligibility::Unavailable,
+            None,
         );
     }
 
@@ -2859,12 +2859,15 @@ fn request_apply_eligibility_preserves_only_schedulable_regular_backup_classes()
     snapshot.peer_usage = Some(PathUsage::Backup);
     assert_eq!(
         request_path_eligibility(Some(snapshot), TrafficClass::Latency),
-        RequestPathEligibility::Backup,
+        Some(scheduler::PathTier {
+            backup: true,
+            expensive: false
+        }),
     );
     snapshot.peer_usage = None;
     assert_eq!(
         request_path_eligibility(Some(snapshot), TrafficClass::Latency),
-        RequestPathEligibility::Unavailable,
+        None,
         "an attachment without authenticated directional usage is not ready",
     );
 
@@ -2872,7 +2875,7 @@ fn request_apply_eligibility_preserves_only_schedulable_regular_backup_classes()
     snapshot.policy.probe_only = true;
     assert_eq!(
         request_path_eligibility(Some(snapshot), TrafficClass::Latency),
-        RequestPathEligibility::Unavailable,
+        None,
         "apply uses the same immutable lane policy as selection",
     );
 
@@ -2922,13 +2925,10 @@ fn request_apply_eligibility_preserves_only_schedulable_regular_backup_classes()
                         schedulable,
                         "score eligibility drifted from the scheduler predicate: state={state:?} lane={lane:?} policy={policy:?}",
                     );
-                    let expected = if !schedulable {
-                        RequestPathEligibility::Unavailable
-                    } else if scheduler::path_is_backup(snapshot) {
-                        RequestPathEligibility::Backup
-                    } else {
-                        RequestPathEligibility::Regular
-                    };
+                    let expected = schedulable.then_some(scheduler::PathTier {
+                        backup: policy.backup || peer_usage == PathUsage::Backup,
+                        expensive: policy.expensive,
+                    });
                     assert_eq!(
                         request_path_eligibility(Some(snapshot), lane),
                         expected,

@@ -23,7 +23,7 @@ use crate::runtime::path::commands::{
 };
 use crate::runtime::path::{ClientPathContext, RelayPathLoadLease};
 use crate::runtime::stream::{ReliablePathStream, ReliablePathStreamHandle};
-use crate::scheduler::{PathSnapshot, TrafficClass, path_is_backup, score_path};
+use crate::scheduler::{PathSnapshot, TrafficClass, path_tier, score_path};
 #[cfg(test)]
 use std::collections::HashMap;
 use std::future::Future;
@@ -1196,12 +1196,12 @@ impl ReliableRelayRemoteSet {
         lane: TrafficClass,
         payload_bytes: usize,
     ) -> Option<RelayPathKey> {
-        let choose = |allow_backup: bool| {
+        let choose = |tier: crate::scheduler::PathTier| {
             self.paths
                 .iter()
                 .filter_map(|path| {
                     let snapshot = context.reliable_path_snapshot_for_instance(path.instance())?;
-                    if !allow_backup && path_is_backup(snapshot) {
+                    if path_tier(snapshot) != tier {
                         return None;
                     }
                     let score = score_path(snapshot, lane, payload_bytes)?;
@@ -1210,7 +1210,9 @@ impl ReliableRelayRemoteSet {
                 .min_by(|left, right| left.1.total_cmp(&right.1))
                 .map(|(key, _)| key)
         };
-        choose(false).or_else(|| choose(true))
+        crate::scheduler::PathTier::ORDER
+            .into_iter()
+            .find_map(choose)
     }
 
     pub(in crate::runtime) fn preferred_path_underlay(
@@ -1945,18 +1947,20 @@ fn lowest_eta_from_snapshots(
     lane: TrafficClass,
     payload_bytes: usize,
 ) -> Option<PathSnapshot> {
-    let choose = |allow_backup: bool| {
+    let choose = |tier: crate::scheduler::PathTier| {
         snapshots
             .iter()
             .copied()
-            .filter(|snapshot| allow_backup || !path_is_backup(*snapshot))
+            .filter(|snapshot| path_tier(*snapshot) == tier)
             .filter_map(|snapshot| {
                 score_path(snapshot, lane, payload_bytes).map(|score| (score.eta_ms, snapshot))
             })
             .min_by(|left, right| left.0.total_cmp(&right.0))
             .map(|(_, snapshot)| snapshot)
     };
-    choose(false).or_else(|| choose(true))
+    crate::scheduler::PathTier::ORDER
+        .into_iter()
+        .find_map(choose)
 }
 
 #[cfg(test)]

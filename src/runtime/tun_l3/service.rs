@@ -85,7 +85,7 @@ impl ServerIpCarrierKey {
 struct ServerIpAttachment {
     key: ServerIpCarrierKey,
     config_ordinal: usize,
-    backup: bool,
+    policy: crate::model::path::PathPolicy,
     startup_rate_prior: RateHint,
     startup_metrics: Option<crate::protocol::PathMetrics>,
     attachment_generation: u64,
@@ -367,7 +367,7 @@ impl ServerIpTunnelPort {
             ServerIpAttachment {
                 key: carrier,
                 config_ordinal: request.path.local_config_ordinal(),
-                backup: request.path.local_policy().backup,
+                policy: request.path.local_policy(),
                 startup_rate_prior: request.path.startup_rate_prior(),
                 startup_metrics,
                 attachment_generation,
@@ -785,7 +785,7 @@ enum ServerIpDispatchSelection {
 #[derive(Debug)]
 struct RankedServerIpDispatchPlan {
     current_mismatch: bool,
-    backup: bool,
+    tier: crate::scheduler::PathTier,
     eta_ms: f64,
     config_ordinal: usize,
     plan: ServerIpDispatchPlan,
@@ -902,7 +902,7 @@ fn select_server_carrier(
     candidates.sort_by(|left, right| {
         left.current_mismatch
             .cmp(&right.current_mismatch)
-            .then_with(|| left.backup.cmp(&right.backup))
+            .then_with(|| left.tier.cmp(&right.tier))
             .then_with(|| left.eta_ms.total_cmp(&right.eta_ms))
             .then_with(|| left.config_ordinal.cmp(&right.config_ordinal))
             .then_with(|| {
@@ -997,7 +997,7 @@ fn evaluate_server_carrier(
     let flowlet_timeout = crate::model::timing::peer_pto_from_snapshot(Some(snapshot));
     ServerIpCarrierEvaluation::Candidate(RankedServerIpDispatchPlan {
         current_mismatch: basis.current != Some(attachment.key),
-        backup: crate::scheduler::path_is_backup(snapshot),
+        tier: crate::scheduler::path_tier(snapshot),
         eta_ms: score.eta_ms,
         config_ordinal: attachment.config_ordinal,
         plan: ServerIpDispatchPlan {
@@ -1340,13 +1340,7 @@ fn server_tcp_packet_snapshot_at(
     if let Some(service_rate) = service_rate {
         snapshot = snapshot.with_scheduling_service_rate(service_rate);
     }
-    snapshot.policy = status.map_or_else(
-        || crate::model::path::PathPolicy {
-            backup: attachment.backup,
-            ..crate::model::path::PathPolicy::default()
-        },
-        |status| status.policy,
-    );
+    snapshot.policy = status.map_or(attachment.policy, |s| s.policy);
     snapshot.peer_usage = status.and_then(|status| status.usage);
     snapshot.state = if service_rate.is_none() {
         crate::scheduler::PathState::Failed
@@ -1884,7 +1878,7 @@ mod packet_metric_authority_tests {
                     path_instance_id: CarrierPathInstanceId::from_raw(19),
                 },
                 config_ordinal: 0,
-                backup: false,
+                policy: crate::model::path::PathPolicy::default(),
                 startup_rate_prior: RateHint::BitsPerSecond(25_000_000),
                 startup_metrics: Some(startup_metrics),
                 attachment_generation: 1,

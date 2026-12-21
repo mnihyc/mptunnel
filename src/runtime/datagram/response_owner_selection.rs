@@ -134,7 +134,7 @@ impl ResponseOwner {
                 active: true,
                 horizon: self.next_source,
                 after: None,
-                backup: false,
+                tier: crate::scheduler::PathTier::default(),
                 preferred: true,
                 preferred_id: self.preferred,
                 started_epoch: self.epoch,
@@ -178,8 +178,8 @@ impl ResponseOwner {
                 return Ok(());
             }
             let row = self.responses.get_mut(&id).expect("candidate response");
-            if !row.cursor.backup {
-                row.cursor.backup = true;
+            if let Some(next) = row.cursor.tier.next() {
+                row.cursor.tier = next;
                 row.cursor.preferred = true;
                 row.cursor.after = None;
                 row.membership.schedule();
@@ -199,19 +199,19 @@ impl ResponseOwner {
         // the stable ordinal walk. A missing preferred route costs one unit.
         let duplicate_preferred =
             row.cursor.after == Some(route_id) && row.cursor.preferred_id == Some(route_id);
-        let backup = row.cursor.backup;
+        let tier = row.cursor.tier;
         row.membership.schedule();
         if duplicate_preferred {
             return Ok(());
         }
-        self.try_candidate(id, route_id, backup, None)
+        self.try_candidate(id, route_id, tier, None)
     }
 
     pub(super) fn try_candidate(
         &mut self,
         id: Id,
         route_id: Id,
-        backup: bool,
+        tier: crate::scheduler::PathTier,
         slot: Option<ServerDatagramPrioritySlot>,
     ) -> Result<(), RuntimeError> {
         if self.ack.is_some() {
@@ -236,7 +236,7 @@ impl ResponseOwner {
             return Ok(());
         }
         let snapshot = match authority.observe() {
-            Ok(snapshot) if snapshot.backup == backup => snapshot,
+            Ok(snapshot) if snapshot.tier == tier => snapshot,
             Ok(_) | Err(ServerDatagramRouteRefusal::Ineligible) => return Ok(()),
             Err(ServerDatagramRouteRefusal::Retired) => {
                 self.remove_route(route_id)?;

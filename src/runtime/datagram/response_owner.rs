@@ -106,7 +106,7 @@ struct CandidateCursor {
     active: bool,
     horizon: Id,
     after: Option<Id>,
-    backup: bool,
+    tier: crate::scheduler::PathTier,
     preferred: bool,
     preferred_id: Option<Id>,
     started_epoch: Id,

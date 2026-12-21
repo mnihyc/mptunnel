@@ -1163,7 +1163,7 @@ the schedulable member target. While the group and session are enabled, one
 client session owner reconciles durable member ordinals `0` through `MAX - 1`
 toward that target.
 Missing members MAY establish concurrently. Every connection performs a fresh
-TLS handshake, TCP admission prelude, `PATH_JOIN`, sequence-zero
+Section 6.1 handshake (TLS or Noise), TCP admission prelude, `PATH_JOIN`, sequence-zero
 `PATH_STATUS`, and readiness exchange. No performance comparison or
 directional promotion transaction is required before readiness.
 
@@ -1272,7 +1272,7 @@ descending ordinal order. A change that cannot yet fit the physical envelope
 remains unapplied until ordered retirement reaches the requested maximum.
 
 Idle ready members are event-driven and retain only their bounded socket,
-actor, TLS, heartbeat, and path state. An implementation MUST NOT create an
+actor, transport protection, heartbeat, and path state. An implementation MUST NOT create an
 unbounded number of carriers or use a fixed Mbps, percentage, source address,
 interface identity, or laboratory threshold to size the pool.
 
@@ -1311,6 +1311,13 @@ penalty. Local policy MAY further reserve a carrier as backup. `expensive` is
 likewise a categorical endpoint-local operator preference, not a duration: an
 expensive carrier remains a fallback after every cheaper action in the same
 freshness and usage class fails exact commit.
+
+Each admission pass therefore orders regular normal-cost, regular
+expensive, backup normal-cost and backup expensive service. Within a pass
+the normal feasibility rules still apply. An output with no published
+Product credit contributes no source window. A lower tier's window cannot
+enlarge the selected tier. An already established packet flowlet retains
+its own affinity until the usual boundary.
 
 Reliable source admission adds freshness outside this generic hierarchy:
 nonstale precedes stale, then usage and cost apply within each freshness class.
@@ -1483,9 +1490,10 @@ Besides the original attachment, allow one ordinary slot for each full
 minimum service quantum of that work. Count accepted attachments and
 pending attempts once each. Spend only remaining slots on distinct
 eligible candidates after lifecycle and suppression checks. A smaller
-estimate never withdraws existing rights. Keep the delivery stall watch
-when ordinary alternatives remain and a response has advanced at least
-one minimum service quantum. An actual interruption can therefore seek a
+estimate never withdraws existing rights. Once ordinary invitations have been
+evaluated and limited, keep the delivery stall watch while alternatives
+remain and the response has advanced at least one minimum service quantum.
+A small isolated reply does not by itself start an invitation pass. An actual interruption can therefore seek a
 new owner before the full response volume trigger. No new timer or wire
 message is implied by the work estimate.
 
@@ -2639,7 +2647,7 @@ physical carrier's peer estimator; authenticated carrier owners alone record
 exchanges. Product flight/reorder geometry uses peer timing, while native
 buffer admission and native rate epochs continue to use native timing.
 
-Core v11 has no synchronized one-way-delay authority. Its live timing input is
+The current Core profile has no synchronized one-way-delay authority. Its live timing input is
 therefore one exact local tuple `(timing epoch, validated RTT, optional J)`
 bound to the carrier instance and original-sender direction. It projects
 `T = validated RTT / 2`. When J is present it MUST come from that same tuple; a
@@ -5957,7 +5965,8 @@ A conforming implementation preserves all of the following:
 5. Opposite stream directions have independent offsets, acknowledgments, and
    credit.
 6. TCP and QUIC retain native congestion control and recovery authority.
-7. Regular carriers are considered before backup carriers.
+7. Within the applicable freshness class, regular precedes backup and
+   normal cost precedes expensive within each usage class.
 8. Usage, local health, authentication, and demand remain independent.
 9. A locator and numeric `PathId` never replace carrier-instance identity.
 10. A QUIC locator change does not create a new carrier when QUIC preserves
@@ -5976,8 +5985,9 @@ A conforming implementation preserves all of the following:
 19. Each TCP carrier group reconciles toward its configured healthy member
     maximum without exceeding it; only the sole planned-replacement overlap in
     Section 7.2 may temporarily raise its physical count to `MAX + 1`.
-20. Every authenticated ready TCP pool member has bidirectional Product
-    authority subject to directional `AVAILABLE`/`BACKUP` usage. Usage follows
+20. Every authenticated ready TCP pool member has only the Product
+    permissions in its configured policy. Control-only members have no
+    ordinary payload authority. Other members remain subject to directional `AVAILABLE`/`BACKUP` usage. Usage follows
     configured endpoint policy verbatim and never a throughput comparison.
 21. Carrier presence never forces payload placement or duplication. The
     ordinary scheduler revalidates exact carrier health, usage, Product
@@ -6109,7 +6119,7 @@ A conforming implementation preserves all of the following:
     local NativeOperational chronology.
 49. PATH_PROOF, PATH_CAPACITY, and STREAM_REQUALIFY acknowledgments carry
     exactly the fields assigned in Section 12.2; trailing fields are invalid.
-50. Every new stream and attachment uses checked non-reused identity. The v11
+50. Every new stream and attachment uses checked non-reused identity. The
     return-plan transaction, Product ACK, lifecycle, and cleanup rules remain
     bounded by configured frame, path, stream, queue, and retention limits.
 51. TCP physical reliable-payload custody includes accepted copies and retires
@@ -6199,16 +6209,15 @@ authorize an independent cleanup clock to turn known live evidence into
 unknown-loss authority. Native flight and the current ACK batch bound this
 retention; the compensation journal has separate retained-proof authority.
 
-A proposed speed fix is to give a model-based native QUIC controller separate
-propagation and service-window delay estimates: raw minimum RTT would retain
-minimum-delay and ProbeRTT duties, while a larger estimate would size ordinary
-Startup, Drain, and ProbeBW flight. On a variable-delay path this can avoid
-using one reordered fast-tail sample to compute a small
-`gain * bandwidth * RTT` flight. It is nevertheless only a hypothesis: the
-endpoint cannot prove that a larger observed delay is unavoidable service time
-rather than external queueing. The preferred profile therefore rejects this
-change on the latency argument given below and retains raw minimum RTT for both
-jobs.
+The shipped BBRv3 controller uses separate RTT inputs for propagation and
+ordinary flight. Raw minimum RTT retains propagation and ProbeRTT duties.
+For ordinary Startup, Drain and ProbeBW flight sizing, the controller
+uses packet-qualified low-flight RTT samples. Each ACK contributes at most
+one eligible observation. Before two samples, the controller uses the raw
+minimum. It then uses the higher of two samples and the median of the
+most recent three. The ordinary gain applies to that operational BDP.
+This local policy can reduce sensitivity to a single reordered fast sample
+on a variable-delay path. It can also increase queueing.
 
 A Valid `QuinnBbr3NativeOperationalV1` adapter observation exports the
 controller's current gain-free **operational bandwidth component** `B_op`,
@@ -6251,28 +6260,14 @@ both, including switches completed between polls. A consumer MUST discard and
 recompute an old decision when any component of its complete applicable
 authority fence fails precommit equality.
 
-The preferred native BBR model retains raw minimum RTT for its internal
-propagation model, ProbeRTT, and ordinary BBR flight. This controller-internal
-value is not the optional Section 10.2 action component's timing tuple or its
-validated SRTT/2 projection. A larger packet-qualified "operational RTT" is not part of
-the preferred profile. End-to-end low-flight observations cannot prove
-that delay above raw minimum RTT is propagation rather than an external shared
-queue.  If a candidate controller substitutes `R_op > R_min` at bandwidth `B`
-and ordinary gain `g`, its nominal flight increases by exactly
-`g * B * (R_op - R_min) / 8` bytes.  No finite sample-count or order-statistic
-filter bounds that increase unless it also imposes a value bound; even then it
-deliberately permits additional queue.  For example, a 500 Mbit/s path and two
-qualified 1 s samples can add tens of megabytes over a 10 ms raw minimum.
-
-This is an identifiability limit, not a missing estimator tweak.  Requiring
-several observations, sampling at low self-flight, or taking a latest-three
-median can reject isolated noise but cannot distinguish persistent external
-queueing from unavoidable service delay.  Consequently no positive
-operational-RTT inflation has a symbolic latency-non-downgrade proof.  A future
-opt-in experiment may explore that speed/latency frontier, but it MUST be named
-as a separate empirical controller policy, disabled by the preferred profile,
-and accepted only by both goodput and loaded-latency evidence.  It cannot be
-used to satisfy Core conformance or the implementation gate in this document.
+The controller's operational RTT is separate from the Section 10.2
+peer timing tuple and its SRTT/2 projection. Low self-flight cannot prove
+that a measured delay is unavoidable. For operational RTT above the raw
+minimum, the nominal increase before rounding and other limits is
+`gain * bandwidth_bps * (operational_rtt_s - minimum_rtt_s) / 8` bytes.
+At 500 Mbps an extra second can therefore add tens of megabytes to the
+target. A median filter does not bound persistent external queues or
+guarantee equal loaded latency. Evaluate both delay and goodput.
 
 On a path where sender-local policy authorizes an exogenous-loss allowance,
 the preferred BBR-family model separates service estimation from
@@ -6612,8 +6607,7 @@ loss-dependent estimates; they exclude packet headers, control traffic, and
 the bounded startup floor. Neither setting guarantees a wire-overhead ceiling:
 compensation is evidence policy, and the recovery target does not gate recovery.
 
-Feedback ordering remains a qualification limit for any future experimental
-operational-RTT policy. If the transport finalizes an ACK event before
+Feedback ordering limits interpretation of the operational RTT samples. If the transport finalizes an ACK event before
 delivering loss or ECN feedback caused by that same ACK, that later feedback
 cannot retroactively certify the observation as loss- or ECN-free. A new vote
 can move a sliding-window order statistic, and no sample-count or median filter

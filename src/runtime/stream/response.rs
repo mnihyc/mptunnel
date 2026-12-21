@@ -348,7 +348,7 @@ impl ResponseStreamBinding {
 
     /// Atomically publishes one exact output and applies its phase-tagged
     /// return-plan enrollment under the same output lock. The caller must use
-    /// this boundary for every version-10 OPEN on an existing stream.
+    /// this boundary for every OPEN on an existing stream.
     pub(in crate::runtime::stream) fn attach_output_with_return_plan_if_session_active(
         &self,
         attachment: ResponseOutputAttachment,

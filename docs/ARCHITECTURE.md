@@ -126,7 +126,9 @@ This follows the regular/backup preference in MPTCP and multipath QUIC. The
 preference is independent of local health. Local states such as usable,
 suspect, draining, or failed are never serialized as `PathUsage`.
 
-Scheduling first considers eligible `Available` paths. Only when that set has
+Reliable source admission considers nonstale outputs before stale
+outputs. Within the applicable freshness class, scheduling first
+considers eligible `Available` paths. Only when that set has
 no schedulable output does it fall back to eligible `Backup` paths. Within the
 chosen set it ranks live RTT, rate, queue, flight, loss, jitter, confidence,
 and current demand. A configured local `backup` policy may be stricter than the
@@ -284,8 +286,9 @@ The scheduling transaction has three steps.
 1. **Observe** captures one immutable snapshot with path key, physical path
    instance, local health, peer usage, metric provenance, freshness, queue,
    flight, and relevant generations.
-2. **Decide** runs pure available-first eligibility and metric ranking. It
-   returns identities and bounds, not live handles.
+2. **Decide** ranks eligible paths by applicable freshness, usage and
+   cost class before comparing delivery estimates. It returns identities
+   and bounds.
 3. **Apply** revalidates the exact path instance, data frontier, evidence,
    generations, window, and queue credit before committing and enqueueing.
 
@@ -301,9 +304,11 @@ Failure or cancellation leaves no partial flight, load, or queue reservation.
 RAII claims and explicit rollback balance every enqueue, dequeue, receiver
 drop, timeout, and task exit.
 
-Response writers subscribe to binding path evidence directly. The relay
-reconciles membership and policy when that evidence changes, and publishes any
-resulting Product queue change. It does not republish the same unchanged source
+Response writers subscribe to binding path evidence directly. An active
+relay reconciles membership and policy on evidence changes and publishes
+any resulting Product queue change. When only input is pending, stream
+changes still wake the relay. Carrier measurements remain available on
+its next turn. It does not republish the same unchanged source
 as a second wake. Native observations, recovery clocks and the writers' existing
 retry dependencies remain owned by their original producers.
 

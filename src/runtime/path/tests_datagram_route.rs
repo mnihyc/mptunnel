@@ -596,7 +596,7 @@ async fn datagram_route_structural_usage_change_reclassifies_the_same_live_route
         .unwrap()
         .unwrap();
     assert!(route.is_live());
-    assert!(route.observe().unwrap().backup);
+    assert!(route.observe().unwrap().tier.backup);
     let wait = parked_structural_wait(backup).await;
     owner.record_peer_path_usage(&carrier, 2, PathUsage::Available);
     tokio::time::timeout(Duration::from_secs(1), wait)
@@ -604,7 +604,7 @@ async fn datagram_route_structural_usage_change_reclassifies_the_same_live_route
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(!route.observe().unwrap().backup);
+    assert!(!route.observe().unwrap().tier.backup);
 }
 
 struct StructuralWakeCounter {

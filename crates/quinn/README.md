@@ -37,7 +37,7 @@ queue accounting and expiry limits.
   [rustls][rustls] and [*ring*][ring]
 - Application-layer datagrams for small, unreliable messages
 - Future-based async API
-- Minimum supported Rust version of 1.74.1
+- Minimum supported Rust version of 1.85
 
 ## Overview
 

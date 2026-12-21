@@ -29,7 +29,7 @@ use crate::runtime::path::model::{
 #[cfg(test)]
 use crate::runtime::path::quic::client::{ClientUdpErrorDisposition, client_udp_error_disposition};
 use crate::runtime::path::{ClientPathContext, RelayPathLoadLease, UdpPathCandidate};
-use crate::scheduler::{PathSnapshot, path_is_backup, path_within_adaptive_lead_hysteresis};
+use crate::scheduler::{PathSnapshot, path_tier, path_within_adaptive_lead_hysteresis};
 use crate::transport::RateHint;
 use std::collections::{HashMap, HashSet};
 #[cfg(test)]
@@ -403,11 +403,12 @@ impl UdpDatagramClientAssociation {
         // ranking loop retains the complete acquisition inventory, so a cold
         // path becomes available after the preferred choices are exhausted.
         // Regular usage precedes startup/model, readiness and evidence hints.
-        if viable
+        if let Some(first) = viable
             .iter()
-            .any(|candidate| !path_is_backup(candidate.snapshot))
+            .map(|candidate| path_tier(candidate.snapshot))
+            .min()
         {
-            viable.retain(|candidate| !path_is_backup(candidate.snapshot));
+            viable.retain(|candidate| path_tier(candidate.snapshot) == first);
         }
         if viable.iter().any(|candidate| candidate.preferred) {
             viable.retain(|candidate| candidate.preferred);

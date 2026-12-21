@@ -41,6 +41,9 @@ pub(in crate::runtime) struct UdpPathConnection {
 pub(in crate::runtime) struct UdpPathSendStream {
     stream: quic_transport::SendStream,
     native_commitment: Option<NativeOperationCommitment>,
+    /// This writer alone sets priority on this half of the HTTP/3 stream.
+    /// Forget the cached value with the native stream, even on reattachment.
+    priority: Option<i32>,
 }
 
 #[derive(Debug)]
@@ -105,12 +108,17 @@ impl UdpPathSendStream {
         self.stream.datagrams_negotiated_ready()
     }
 
-    #[cfg(test)]
-    pub(super) fn from_transport_for_test(stream: quic_transport::SendStream) -> Self {
+    pub(super) fn new(stream: quic_transport::SendStream) -> Self {
         Self {
             stream,
             native_commitment: None,
+            priority: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn native_priority(&self) -> i32 {
+        self.stream.priority().expect("live native send stream")
     }
 
     #[cfg(test)]
@@ -160,14 +168,30 @@ impl UdpPathSendStream {
     }
 
     pub(super) fn set_repair_priority(&mut self) -> Result<(), RuntimeError> {
-        self.stream.set_priority(QUIC_LATENCY_STREAM_PRIORITY)?;
-        Ok(())
+        self.set_traffic_class(TrafficClass::Latency)
     }
 
     /// QUIC stream priority orders locally buffered streams only. Quinn still
     /// owns connection flow control, congestion control, pacing, and recovery.
     pub(super) fn set_traffic_class(&mut self, lane: TrafficClass) -> Result<(), RuntimeError> {
-        self.stream.set_priority(quic_stream_priority(lane))?;
+        let priority = quic_stream_priority(lane);
+        if self.priority != Some(priority) {
+            self.stream.set_priority(priority)?;
+            self.priority = Some(priority);
+        }
+        Ok(())
+    }
+
+    /// The committed source owns the class for the next native turn. OPEN
+    /// may have preceded bulk classification, or arrived on a different path.
+    /// Keep a refused notice and ordinary feedback out of this decision.
+    pub(super) fn stage_original(
+        &mut self,
+        frame: &Frame,
+        lane: TrafficClass,
+    ) -> Result<(), RuntimeError> {
+        self.set_traffic_class(lane)?;
+        self.stage_custody(frame);
         Ok(())
     }
 
@@ -417,10 +441,7 @@ impl UdpPathConnection {
     ) -> Result<(UdpPathSendStream, UdpPathRecvStream), RuntimeError> {
         let (send, recv) = self.connection.open_bi().await?;
         Ok((
-            UdpPathSendStream {
-                stream: send,
-                native_commitment: None,
-            },
+            UdpPathSendStream::new(send),
             UdpPathRecvStream { stream: recv },
         ))
     }
@@ -430,10 +451,7 @@ impl UdpPathConnection {
     ) -> Result<(UdpPathSendStream, UdpPathRecvStream), RuntimeError> {
         let (send, recv) = self.connection.accept_bi().await?;
         Ok((
-            UdpPathSendStream {
-                stream: send,
-                native_commitment: None,
-            },
+            UdpPathSendStream::new(send),
             UdpPathRecvStream { stream: recv },
         ))
     }

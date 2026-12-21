@@ -60,6 +60,12 @@ make their packet controllers identical:
 A native TCP ACK or QUIC packet ACK is path evidence. It never releases the MPP
 connection-level flight ledger; only a `STREAM_ACK` for the MPP range does.
 
+An interactive opening can become a long download or upload. On each
+QUIC send stream the writer applies the current class when it accepts
+original data. A later attachment to the same transfer competes with
+other bulk traffic at the same priority. Feedback cannot promote a bulk
+queue. The separate repair stream keeps its higher priority.
+
 Each configured QUIC path owns its authenticated native connection. Each TCP
 endpoint owns a bounded carrier group reconciled toward its configured maximum
 (defaulting to three members for a lone regular TCP endpoint, or one when

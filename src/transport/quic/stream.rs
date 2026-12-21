@@ -217,7 +217,7 @@ impl SendStream {
     }
 
     #[cfg(test)]
-    pub(super) fn priority(&self) -> Result<i32, QuicCarrierError> {
+    pub(crate) fn priority(&self) -> Result<i32, QuicCarrierError> {
         Ok(self.connection.stream_priority(self.request_stream_id)?)
     }
 

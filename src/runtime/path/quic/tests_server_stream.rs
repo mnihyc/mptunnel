@@ -689,8 +689,9 @@ impl ServerUdpTerminalWriterFixture {
         }))
     }
 
-    async fn publish_latency_source(
+    async fn publish_source(
         &mut self,
+        lane: TrafficClass,
         payload: Bytes,
     ) -> (SharedResponseProduct, ReliablePathStream) {
         let mut stream = self.accepted.take_stream();
@@ -699,7 +700,6 @@ impl ServerUdpTerminalWriterFixture {
         };
         let binding = binding.clone();
         let limits = self.context.mux_limits;
-        let lane = TrafficClass::Latency;
         let quantum = crate::model::capacity::adaptive_reliable_relay_chunk_bytes_with_frame_limit(
             None,
             lane,
@@ -835,13 +835,75 @@ impl ServerUdpTerminalWriterFixture {
 }
 
 #[tokio::test]
+async fn server_quic_original_uses_the_claimed_class_after_open() {
+    for (open, actual, priority) in [
+        (TrafficClass::Latency, TrafficClass::Throughput, 0),
+        (TrafficClass::Throughput, TrafficClass::Latency, 1),
+    ] {
+        let (mut fixture, _accepted) =
+            ServerUdpTerminalWriterFixture::open_with_native_authority(StreamId(417), None, true)
+                .await;
+        fixture.drain_zero_credit_admission().await;
+        let send = fixture.server_send.as_mut().unwrap();
+        send.set_traffic_class(open).unwrap();
+        assert_ne!(send.native_priority(), priority);
+        let payload = Bytes::from_static(b"same connection, new work");
+        let (owner, _stream) = fixture.publish_source(actual, payload.clone()).await;
+        // Publication alone has not given any writer an original.
+        assert_ne!(
+            fixture.server_send.as_ref().unwrap().native_priority(),
+            priority
+        );
+        fixture
+            .commands_rx
+            .as_mut()
+            .unwrap()
+            .writer_ready_boundary(fixture._path_registration.path_instance_id())
+            .expect("live writer can offer a turn");
+        fixture.finish_prepared_write(&owner, &payload).await;
+        assert_eq!(
+            fixture.server_send.as_ref().unwrap().native_priority(),
+            priority
+        );
+        assert_eq!(owner.lock().send_stream.reinjection_bytes(), payload.len());
+    }
+}
+
+#[tokio::test]
+async fn client_quic_class_tracks_data_without_relabeling_feedback_or_its_peer() {
+    let mut fixture = ServerUdpTerminalWriterFixture::open(StreamId(418)).await;
+    let send = fixture.client_send.as_mut().unwrap();
+    let peer = fixture.server_send.as_mut().unwrap();
+    peer.set_traffic_class(TrafficClass::Latency).unwrap();
+    send.set_traffic_class(TrafficClass::Latency).unwrap();
+    let frame = Frame::StreamData {
+        stream_id: fixture.stream_id,
+        offset: 0,
+        payload: Bytes::from_static(b"data"),
+    };
+    send.stage_original(&frame, TrafficClass::Throughput)
+        .unwrap();
+    assert_eq!(send.native_priority(), 0);
+    send.stage_custody(&Frame::StreamMaxData {
+        stream_id: fixture.stream_id,
+        max_offset: 32,
+    });
+    assert_eq!(send.native_priority(), 0);
+    assert_eq!(peer.native_priority(), 1);
+    send.stage_original(&frame, TrafficClass::Latency).unwrap();
+    assert_eq!(send.native_priority(), 1);
+}
+
+#[tokio::test]
 async fn server_quic_prepared_latency_waits_for_deferred_probe_then_writes_prefix() {
     let stream_id = StreamId(406);
     let (mut fixture, _accepted_rx) =
         ServerUdpTerminalWriterFixture::open_with_native_authority(stream_id, None, true).await;
     fixture.drain_zero_credit_admission().await;
     let payload = Bytes::from_static(b"unclaimed latency response");
-    let (owner, _stream) = fixture.publish_latency_source(payload.clone()).await;
+    let (owner, _stream) = fixture
+        .publish_source(TrafficClass::Latency, payload.clone())
+        .await;
     let instance = fixture._path_registration.path_instance_id();
     let ready = fixture
         .commands_rx
@@ -960,7 +1022,9 @@ async fn server_quic_prepared_latency_busy_preserves_idle_writer_epoch() {
         ServerUdpTerminalWriterFixture::open_with_native_authority(stream_id, None, true).await;
     fixture.drain_zero_credit_admission().await;
     let payload = Bytes::from_static(b"response after Product unlock");
-    let (owner, _stream) = fixture.publish_latency_source(payload.clone()).await;
+    let (owner, _stream) = fixture
+        .publish_source(TrafficClass::Latency, payload.clone())
+        .await;
     let instance = fixture._path_registration.path_instance_id();
     let ready = fixture
         .commands_rx

@@ -3038,6 +3038,16 @@ owner is polled or cancelled, within the unchanged byte envelope. There is no
 wall-clock service guarantee without capacity release, runnable owners and actual
 source supply, and no proportional flow cap, new timer or native congestion policy.
 
+For an ordinary QUIC stream, the opening class initializes the priority
+of that send direction. A committed Original MUST use the class of its
+accepted work at the native writer. A class change takes effect before
+submitting that data to QUIC. The next native scheduling decision can
+therefore serve competing bulk streams at equal priority regardless of
+their opening order. A refused offer, repeated OPEN or feedback on the
+same FIFO MUST NOT give ordinary bulk a new priority. An independent
+repair stream retains its higher priority. This changes neither ordered
+bytes on the same stream nor packets already constructed by the transport.
+
 The final carrier writer preserves dependency and class boundaries while work
 remains MPP-owned. At every command-selection boundary it serves
 dependency-ready Control, lifecycle, and Data ACK work first, then Realtime and

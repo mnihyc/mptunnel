@@ -100,10 +100,7 @@ async fn h3_unacknowledged_native_bytes_gate_exact_ready_fifo_until_packetizatio
     .unwrap();
     let connection = client.connect(address).await.unwrap();
     let (stream, mut recv) = connection.open_bi().await.unwrap();
-    let mut send = UdpPathSendStream {
-        stream,
-        native_commitment: None,
-    };
+    let mut send = UdpPathSendStream::new(stream);
     udp_path_write_frame(&mut send, &Frame::Ping { nonce: 42 }, limits)
         .await
         .unwrap();
@@ -120,10 +117,7 @@ async fn h3_unacknowledged_native_bytes_gate_exact_ready_fifo_until_packetizatio
     // Warm a second real H3 FIFO before accepting the first data operation.
     // Its empty native queue is observed, not represented by an absent handle.
     let (independent_stream, mut independent_recv) = connection.open_bi().await.unwrap();
-    let mut independent_send = UdpPathSendStream {
-        stream: independent_stream,
-        native_commitment: None,
-    };
+    let mut independent_send = UdpPathSendStream::new(independent_stream);
     udp_path_write_frame(&mut independent_send, &Frame::Ping { nonce: 44 }, limits)
         .await
         .unwrap();

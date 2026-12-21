@@ -901,7 +901,7 @@ pub(in crate::runtime) struct ServerUdpDatagramResponseWriterForTest {
 impl ServerUdpDatagramResponseWriterForTest {
     pub(in crate::runtime) fn new(stream: crate::transport::quic::SendStream) -> Self {
         Self {
-            send: UdpPathSendStream::from_transport_for_test(stream),
+            send: UdpPathSendStream::new(stream),
         }
     }
 

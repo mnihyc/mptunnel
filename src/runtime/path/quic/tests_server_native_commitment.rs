@@ -26,7 +26,9 @@ async fn server_quic_prepared_original_waits_for_unacknowledged_native_bytes() {
         .unwrap();
     let payload = Bytes::from_static(b"fresh source after packetization");
     let prefix = Bytes::from_static(b"still unacknowledged predecessor");
-    let (owner, _stream) = fixture.publish_latency_source(payload.clone()).await;
+    let (owner, _stream) = fixture
+        .publish_source(TrafficClass::Latency, payload.clone())
+        .await;
     let binding = owner.binding();
     let key = binding.sender_path_targets(TrafficClass::Latency, payload.len())[0]
         .observation
@@ -316,8 +318,7 @@ async fn server_quic_prepared_original_flushes_at_one_bulk_quantum_for_native_co
     );
     assert_eq!(bulk_quantum, 64 * 1024);
 
-    // Stage 4 * 64 KiB (256 KiB) on a real Throughput prepared source (same
-    // setup as `publish_latency_source`, using `TrafficClass::Throughput`).
+    // Stage 4 * 64 KiB (256 KiB) on a real Throughput prepared source.
     let mut stream = fixture.accepted.take_stream();
     let ReliablePathStreamOutput::Switchable(binding) = &stream.output else {
         panic!("shared response binding");

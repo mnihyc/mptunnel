@@ -242,7 +242,7 @@ pub(super) async fn drain_server_udp_reliable_commands(
                             sent_bytes = sent_bytes.saturating_add(
                                 crate::protocol::codec::encoded_frame_capacity_hint(&frame).max(1),
                             );
-                            send.stage_custody(&frame);
+                            send.stage_original(&frame, work.lane())?;
                             pending_frames.push(frame);
                             has_prepared_claim = true;
                             work.requeue();

@@ -584,8 +584,9 @@ async fn run_server_udp_reliable_stream_loop(
                             })
                             .await?
                         {
-                            ServerStreamOpenOutcome::Existing(response_lane) => {
-                                send.set_traffic_class(response_lane)?;
+                            ServerStreamOpenOutcome::Existing(_) => {
+                                // Replaying OPEN on this same stream acknowledges the
+                                // attachment. Only new originals may change its class.
                                 write_udp_stream_accept(
                                     &mut send,
                                     &context,

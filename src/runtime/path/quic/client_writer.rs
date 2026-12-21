@@ -200,7 +200,7 @@ pub(super) async fn drain_client_udp_stream_commands(
                                 .ok_or(RuntimeError::Protocol(
                                     "client QUIC writer transaction byte overflow",
                                 ))?;
-                            send.stage_custody(&frame);
+                            send.stage_original(&frame, work.lane())?;
                             pending_frames.push(frame);
                             has_prepared_claim = true;
                             sent_bytes = sent_bytes.saturating_add(encoded_bytes);

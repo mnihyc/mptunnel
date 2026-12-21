@@ -77,7 +77,7 @@ async fn server_native_blocked_and_cancelled_responses_settle_without_carrier_fa
         let native = server_send.native_connection_for_test();
         let quarter = server_send.request_stream_id() / 4;
         assert!(quarter < 64);
-        let mut send = UdpPathSendStream::from_transport_for_test(server_send);
+        let mut send = UdpPathSendStream::new(server_send);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let warm = Frame::DatagramData {
             flow_id: DatagramFlowId(42),
@@ -397,7 +397,7 @@ async fn server_native_blocked_and_cancelled_responses_settle_without_carrier_fa
         assert!(matches!(transport::read_frame(&mut unanswered_recv, limits).await.unwrap(), Frame::OpenDatagramFlow { .. }));
         let (_command_sender, command_receiver) = reliable_path_command_channels(1);
         let mut resources = ServerUdpDatagramWriterResources {
-            send: UdpPathSendStream::from_transport_for_test(unanswered_send),
+            send: UdpPathSendStream::new(unanswered_send),
             commands: command_receiver, pending_frames: Vec::new(),
         };
         let operation = Box::pin(async move {

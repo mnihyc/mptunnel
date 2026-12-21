@@ -733,13 +733,21 @@ impl InitialOpenBackend {
         carrier: CarrierPathInstanceId,
         clock: &PeerRoundTrip,
     ) -> Result<(), RuntimeError> {
-        let peer = clock.timing_or_prior_at(std::time::Instant::now());
-        self.record_submission(Some((carrier, peer)))
+        let bound = clock
+            .fresh_exchange_at(std::time::Instant::now())
+            .map(|(sample, paired)| {
+                // Keep the opportunity consistent with a newly recovered
+                // carrier. Use the same first-observation variation as the
+                // peer estimator, without restarting it or extending a grant.
+                let r = sample.elapsed.as_secs_f64() * 1000.0;
+                paired.pto().min(PeerTiming::new(r, r / 2.0).pto())
+            });
+        self.record_submission(Some((carrier, bound)))
     }
 
     fn record_submission(
         &self,
-        tcp: Option<(CarrierPathInstanceId, PeerTiming)>,
+        tcp: Option<(CarrierPathInstanceId, Option<Duration>)>,
     ) -> Result<(), RuntimeError> {
         self.with_slot(|_inner, slot, _, observation| {
             let now = Instant::now();
@@ -747,14 +755,14 @@ impl InitialOpenBackend {
                 return Err(RuntimeError::PathOpenTimedOut);
             }
             let mut allowance = slot.admission_budget;
-            if let Some((carrier, peer)) = tcp {
+            if let Some((carrier, bound)) = tcp {
                 if slot.key.underlay != crate::protocol::UnderlayProtocol::Tcp
                     || slot.carrier != Some(carrier)
                 {
                     return Err(RuntimeError::ReliablePathRetired);
                 }
-                if peer.is_observed() {
-                    allowance = allowance.min(peer.pto());
+                if let Some(duration) = bound {
+                    allowance = allowance.min(duration);
                 }
             }
             // Transport/path setup and both local OPEN/MAX writes are complete.

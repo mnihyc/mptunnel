@@ -1584,9 +1584,13 @@ remains a separate logical phase.
 For TCP the cold setup allowance retains its bootstrap floor. At successful
 local flush of both OPEN and MAX, a fresh authenticated peer timing sample
 from the exact bound TCP carrier can shorten the remaining admission wait.
-The reference profile uses the smaller of the frozen `P_i` and that carrier's
-MPP peer PTO for this decision. An absent or stale sample leaves `P_i`
-unchanged. A native socket RTT cannot substitute for the MPP exchange.
+Take the earliest of the frozen `P_i`, that carrier's paired MPP peer
+PTO and the first-observation peer PTO of its latest valid exchange.
+Initialize the latter from that exchange R with variation R/2 as in
+RFC 6298 rule (2.2). This also covers a recovered carrier chosen on a
+recent short exchange while the paired clock retains previous delay.
+An absent or stale sample leaves `P_i` unchanged. Do not modify the paired
+clock or substitute a native socket RTT for the MPP exchange.
 This only advances the opportunity to try a successor. It does not shorten
 `S_i`, expire the submitted operation, or declare the carrier failed.
 

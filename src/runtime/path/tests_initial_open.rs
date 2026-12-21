@@ -1045,3 +1045,56 @@ async fn contracted_admission_cannot_override_ready_logical_reset() {
         Err(RuntimeError::ReliablePathRetired)
     ));
 }
+
+#[tokio::test(start_paused = true)]
+async fn fresh_peer_bounds_only_the_next_competing_open_after_the_flush() {
+    use crate::runtime::path::peer_round_trip::PeerRoundTripSource;
+    let (setup, bootstrap) = phase_budgets();
+    let start = Instant::now();
+    let deadline = start + setup * 2;
+    let owner = InitialOpenAcquisition::new(SessionId(723), StreamId(823), deadline, 2);
+    let attempt = owner
+        .launch_handle()
+        .begin(0, key(0), setup, bootstrap, true, None)
+        .unwrap()
+        .unwrap();
+    let writer = attempt.begin_backend().unwrap();
+    let carrier = next_carrier_path_instance_id();
+    writer.bind(carrier).unwrap();
+    let clock = PeerRoundTrip::new(
+        Duration::from_secs(10),
+        Duration::from_secs(30),
+        PeerTiming::prior(333., 0.),
+    );
+    let now = std::time::Instant::now();
+    clock.record(
+        Duration::from_millis(600),
+        now - Duration::from_secs(1),
+        PeerRoundTripSource::Heartbeat,
+    );
+    clock.record(
+        Duration::from_millis(40),
+        now,
+        PeerRoundTripSource::Heartbeat,
+    );
+    let paired = clock.timing_at(now).unwrap();
+    let allowance = PeerTiming::new(40., 20.).pto();
+    assert!(allowance < paired.pto().min(bootstrap));
+    tokio::time::advance(bootstrap).await;
+    assert_eq!(owner.decision_deadline(0), Some(start + setup));
+    writer.submitted_tcp(carrier, &clock).unwrap();
+    let at = Instant::now() + allowance;
+    assert_eq!(owner.decision_deadline(0), Some(at));
+    assert_eq!(clock.timing_at(now), Some(paired));
+    assert_eq!(attempt.timing().unwrap(), (start + setup, setup));
+    tokio::time::advance(allowance).await;
+    assert_eq!(writer.deadline().unwrap(), deadline);
+    assert_eq!(writer.admission().unwrap(), deadline);
+    assert!(
+        owner
+            .launch_handle()
+            .begin(1, key(1), setup, bootstrap, false, Some(0))
+            .unwrap()
+            .is_none()
+    );
+}

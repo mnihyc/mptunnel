@@ -2180,3 +2180,84 @@ async fn unattached_automatic_bulk_path_ignores_backup_and_non_bulk_paths() {
     remotes.remove_path_at(0);
     assert!(has_unattached_automatic_bulk_path(&context, &remotes));
 }
+
+#[tokio::test]
+async fn ordinary_membership_tracks_actual_owners_and_reopens_a_vacated_slot() {
+    use crate::runtime::relay::discovery::{Invitations, OrdinaryDiscovery};
+    let context = ClientPathContext::new(
+        [
+            "tcp://127.0.0.1:12913?max-tcp-carriers=1",
+            "tcp://127.0.0.1:12914?max-tcp-carriers=1",
+            "quic://127.0.0.1:12915?backup=true",
+        ]
+        .into_iter()
+        .map(|p| p.parse::<PathSpec>().unwrap())
+        .collect(),
+        ClientSecurityConfig::for_test(
+            SharedSecret::new(b"0123456789abcdef0123456789abcdef".to_vec()).unwrap(),
+        ),
+        ResourceLimits::default(),
+    )
+    .unwrap();
+    let mut discovery = OrdinaryDiscovery::default();
+    let q = crate::model::capacity::min_reliable_service_quantum_bytes(context.mux_limits) as u64;
+    let mut receivers = Vec::new();
+    let mut attach = |underlay, index| {
+        let (tx, rx) = reliable_path_command_channels(1);
+        receivers.push(rx);
+        OpenedRemoteStream::pending(
+            test_stream(StreamId(100), underlay, index, tx, TrafficClass::Latency),
+            index,
+        )
+    };
+    let (mut remotes, _inbox) = ReliableRelayRemoteSet::new(attach(UnderlayProtocol::Udp, 0), 4);
+    // A surviving backup cannot prevent return to ordinary service.
+    assert_eq!(
+        discovery.invitations(&context, &remotes, Some(0), 0),
+        Invitations::All
+    );
+    assert_eq!(
+        remotes.attach_candidate(attach(UnderlayProtocol::Tcp, 0)),
+        ReliableRelayAttachOutcome::Attached
+    );
+    assert_eq!(
+        discovery.invitations(&context, &remotes, None, 0),
+        Invitations::All
+    );
+    assert_eq!(
+        discovery.invitations(&context, &remotes, Some(2 * q - 1), 0),
+        Invitations::AtMost(0)
+    );
+    assert!(discovery.watches_response(q, &context));
+    assert!(!discovery.watches_response(q - 1, &context));
+    assert_eq!(
+        discovery.invitations(&context, &remotes, Some(2 * q), 0),
+        Invitations::AtMost(1)
+    );
+    assert_eq!(
+        discovery.invitations(&context, &remotes, Some(2 * q), 1),
+        Invitations::AtMost(0)
+    );
+    assert_eq!(
+        remotes.attach_candidate(attach(UnderlayProtocol::Tcp, 1)),
+        ReliableRelayAttachOutcome::Attached
+    );
+    assert_eq!(
+        discovery.invitations(&context, &remotes, Some(8 * q), 0),
+        Invitations::AtMost(0)
+    );
+    assert!(!discovery.watches_response(q, &context));
+    let instance = remotes
+        .path_instance_for_key(relay_key(UnderlayProtocol::Tcp, 1))
+        .unwrap();
+    drop(remotes.remove_path_instance(instance).unwrap());
+    assert_eq!(
+        discovery.invitations(&context, &remotes, Some(2 * q), 0),
+        Invitations::AtMost(1)
+    );
+    drop(receivers);
+    assert_eq!(
+        discovery.invitations(&context, &remotes, Some(0), 0),
+        Invitations::All
+    );
+}

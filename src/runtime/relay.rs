@@ -7,6 +7,7 @@ mod client;
 mod client_delivery;
 pub(super) mod control;
 mod diagnostics;
+mod discovery;
 pub(super) mod flow;
 pub(super) mod io;
 pub(super) mod lifecycle;

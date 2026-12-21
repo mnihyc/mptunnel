@@ -18,8 +18,7 @@ use crate::model::path::{
 };
 use crate::protocol::{PathMetricDirection, PathMetrics, UnderlayProtocol};
 use crate::runtime::path::health::{ClientPathHealth, ClientPathHealthRecord, RelayPathLoadOwner};
-#[cfg(test)]
-use crate::runtime::path::model::path_allows_automatic_bulk_use;
+
 use crate::runtime::path::model::{
     ClientPathObservation, PacketPathCandidate, PacketPathSelectionInput, UdpPathCandidate,
     UdpPathRuntimeModel, apply_bulk_latency_isolation, bulk_candidate_has_bulk_rate_evidence,
@@ -27,8 +26,8 @@ use crate::runtime::path::model::{
     configured_order_path_indices, configured_order_path_scores,
     endpoint_only_reliable_startup_should_preserve_configured_order, health_observations,
     health_observations_inline, ordered_path_scores, ordered_path_scores_for_ttl,
-    packet_path_snapshot, path_can_be_auto_discovered, path_is_endpoint_only,
-    path_metrics_from_snapshot, path_snapshot,
+    packet_path_snapshot, path_allows_automatic_bulk_use, path_can_be_auto_discovered,
+    path_is_endpoint_only, path_metrics_from_snapshot, path_snapshot,
     reliable_reservation_should_use_endpoint_only_startup_order, reliable_stream_path_candidates,
     reliable_stream_startup_path_scores, udp_datagram_payload_limit_bytes,
     udp_observation_has_datagram_feedback, udp_path_has_realtime_model,
@@ -339,7 +338,6 @@ impl ClientPathContext {
         candidates
     }
 
-    #[cfg(test)]
     pub(in crate::runtime) fn relay_path_allows_automatic_bulk_use(
         &self,
         key: RelayPathKey,

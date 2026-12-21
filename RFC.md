@@ -1447,6 +1447,43 @@ startup plan, traffic class, eligibility nor carrier selection.
 Never-started or still-pending candidates are omitted from this round;
 omission is not evidence of path or carrier failure.
 
+Traffic priority and membership growth are separate decisions. On a
+Latency-originated stream with an active regular output, limit new
+ordinary invitations by the current work. Explicit initial Throughput,
+missing observed peer timing or loss of the regular output leaves the
+ordinary discovery opportunity intact. Stalled delivery, loss of a carrier,
+session recovery and path policy retain their independent rules.
+
+Take positive frontier advances separately in each direction. The upload
+frontier includes unsent source bytes. The download frontier is contiguous
+response receipt. Measure one peer PTO from the first byte in each turn,
+freezing that duration. Retain the completed turn through at most one more
+such interval and use the larger current or previous amount. An idle poll
+cannot create a turn. A later update cannot extend an earlier turn. Take
+the maximum across directions, pending upload (unsent plus retained) and
+response reordering. These observations can cover the same bytes and
+both directions share an attachment.
+
+Long transmission intervals can reset the receiver's traffic priority
+while more source data is already waiting at the peer. On new contiguous
+response progress, if a peer PTO has passed since the first positive
+response observation, count the first scoring flight once across the
+response. Require a minimum service quantum above that boundary, in the
+current service turn and in the current active epoch. Use the smallest
+of those three amounts. The response must still be open with no known
+final offset. This additional opportunity uses the same slot limit.
+An old burst or a polling wake cannot create this opportunity.
+
+Besides the original attachment, allow one ordinary slot for each full
+minimum service quantum of that work. Count accepted attachments and
+pending attempts once each. Spend only remaining slots on distinct
+eligible candidates after lifecycle and suppression checks. A smaller
+estimate never withdraws existing rights. Keep the delivery stall watch
+when ordinary alternatives remain and a response has advanced at least
+one minimum service quantum. An actual interruption can therefore seek a
+new owner before the full response volume trigger. No new timer or wire
+message is implied by the work estimate.
+
 Closing the round fences the exact generations of its unfinished `STARTUP`
 operations before later ordinary opens can commit on those path keys. It
 withdraws membership eligibility without cancelling their native open futures:

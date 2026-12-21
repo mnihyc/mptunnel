@@ -235,6 +235,11 @@ impl ReliableRelayFlowDemandTracker {
             rebalance_due,
             preopen_additional_paths,
             preopen_on_progress,
+            advance: product_delta,
+            current_epoch_bytes: self.epoch_bytes,
+            outstanding: signals
+                .queued_unsent_bytes
+                .saturating_add(signals.pending_delivery_bytes),
             #[cfg(feature = "lab-diagnostics")]
             observed_bytes,
             #[cfg(feature = "lab-diagnostics")]
@@ -324,6 +329,10 @@ pub(in crate::runtime) struct ReliableRelayFlowDecision {
     pub(in crate::runtime) rebalance_due: bool,
     pub(in crate::runtime) preopen_additional_paths: bool,
     pub(super) preopen_on_progress: bool,
+    /// Positive delta of this direction's monotone observed frontier.
+    pub(super) advance: u64,
+    pub(super) current_epoch_bytes: u64,
+    pub(super) outstanding: usize,
     #[cfg(feature = "lab-diagnostics")]
     pub(in crate::runtime) observed_bytes: u64,
     #[cfg(feature = "lab-diagnostics")]

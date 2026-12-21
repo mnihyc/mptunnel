@@ -859,6 +859,7 @@ pub(super) fn spawn_reliable_relay_additional_path_opens(
     spec: &ReliableRelayOpenSpec,
     startup: &mut ClientReliableReturnPlan,
     lanes: ReliableRelayPathLanes,
+    invitations: super::discovery::Invitations,
     remotes: &ReliableRelayRemoteSet,
     send_stream: &ReliableSendStream,
     path_open_suppressions: &ClientRelayPathOpenSuppressions,
@@ -868,7 +869,9 @@ pub(super) fn spawn_reliable_relay_additional_path_opens(
     if !lanes.selection.is_bulk() {
         return Ok(false);
     }
-    if !pending.is_empty() {
+    // A measured invitation already spends pending slots. Allow a new,
+    // distinct name when real work has grown during an earlier setup.
+    if invitations == super::discovery::Invitations::All && !pending.is_empty() {
         return Ok(false);
     }
     let stream_id = remotes.stream_id();
@@ -880,12 +883,16 @@ pub(super) fn spawn_reliable_relay_additional_path_opens(
         lanes.selection,
         payload_bytes,
     );
-    let candidates = reliable_relay_bulk_path_open_candidates(
+    let mut candidates = reliable_relay_bulk_path_open_candidates(
         context,
         candidates,
         path_open_suppressions,
         pending,
     );
+    if let super::discovery::Invitations::AtMost(remaining) = invitations {
+        // Suppressed or already owned names cannot consume a new invitation.
+        candidates.truncate(remaining);
+    }
     if candidates.is_empty() {
         return Ok(false);
     }

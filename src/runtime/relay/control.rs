@@ -5,6 +5,7 @@ use super::client::{
 };
 use super::client_delivery::{recv_progress_send, remote_fin_delivery_ready};
 use super::diagnostics::log_unexpected_stream_relay_frame;
+use super::discovery::Invitations;
 use super::flow::{
     ReliableRelayFlowDemandTracker, ReliableRelayFlowPathEvidence, ReliableRelayFlowSignals,
 };
@@ -18,9 +19,9 @@ use super::io::{
 use super::lifecycle::{
     ClientReliableReturnPlan, RelayAdditionalPathOpenResult,
     begin_reliable_relay_attach_with_suppressions, cancel_pending_additional_path_opens,
-    has_unattached_automatic_bulk_path, matching_additional_path_open_pending,
-    reliable_relay_can_send_pending_fin, reliable_relay_disconnected_retry_delay,
-    reliable_relay_lane_changed, reliable_relay_product_stall_deadline,
+    matching_additional_path_open_pending, reliable_relay_can_send_pending_fin,
+    reliable_relay_disconnected_retry_delay, reliable_relay_lane_changed,
+    reliable_relay_product_stall_deadline,
     reliable_relay_product_stall_preserves_attached_path_set,
     reliable_relay_product_stall_should_try_alternate_attach,
     reliable_relay_queued_send_blocked_for_retry, reliable_relay_receive_hole_reinjection_active,
@@ -1072,6 +1073,9 @@ where
     );
     let mut buf = bytes::BytesMut::with_capacity(chunk_size);
     let mut state = ClientRelayState::new();
+    let mut discovery = (!initial_lane.is_bulk()
+        && context.tcp_paths.len() + context.udp_paths.len() > 1)
+        .then(super::discovery::OrdinaryDiscovery::default);
     let sender = RequestSenderService::new_with_performance(stream_id, performance);
     let mut response_flow_demand = ReliableRelayFlowDemandTracker::with_initial_lane(initial_lane);
     let mut request_flow_demand = ReliableRelayFlowDemandTracker::with_initial_lane(initial_lane);
@@ -1773,41 +1777,72 @@ where
                 || (response_demand_update.preopen_on_progress
                     && state.endpoint.remote_open
                     && state.endpoint.pending_remote_fin_offset.is_none());
-            if topology_preopen
-                && !topology_lane.is_bulk()
-                && has_unattached_automatic_bulk_path(context, remotes)
-            {
-                #[cfg(feature = "lab-diagnostics")]
-                lab_diagnostic(
-                    "client_stream_additional_path_open_due",
-                    format_args!(
-                        "stream_id={} request_observed_bytes={} response_observed_bytes={} attached_paths={}",
-                        stream_id.0,
-                        request_demand_update.observed_bytes,
-                        response_demand_update.observed_bytes,
-                        remotes.path_keys().len(),
-                    ),
-                );
-                match spawn_reliable_relay_additional_path_opens(
-                    context,
-                    &spec,
-                    &mut return_plan,
-                    ReliableRelayPathLanes::new(TrafficClass::Throughput, request_lane),
-                    remotes,
-                    send_stream,
-                    &state.recovery.path_open_suppressions,
-                    &mut state.recovery.pending_additional_path_opens,
-                    &additional_path_open_tx,
-                ) {
-                    Ok(true) => state.progress.last_stream_at = Instant::now(),
-                    Ok(false) => {}
-                    Err(err) => break Err(err),
-                }
-            }
             let request_rebalance_due = request_flow_demand.should_rebalance(request_demand_update);
             let response_rebalance_due =
                 response_flow_demand.should_rebalance(response_demand_update);
-            if request_rebalance_due || response_rebalance_due {
+            let work = discovery.as_mut().and_then(|owner| {
+                owner.observe(
+                    snapshot_now,
+                    timing_path_snapshot,
+                    request_demand_update,
+                    response_demand_update,
+                    recv_stream.next_offset(),
+                    crate::model::capacity::min_reliable_service_quantum_bytes(context.mux_limits),
+                )
+            });
+            let rebalance_due = request_rebalance_due || response_rebalance_due;
+            let extend = if topology_lane.is_bulk() {
+                rebalance_due
+            } else {
+                topology_preopen
+                    || (state.endpoint.remote_open
+                        && state.endpoint.pending_remote_fin_offset.is_none()
+                        && work.is_some_and(|e| e.response_work))
+            };
+            if extend {
+                let invitations = discovery.as_mut().map_or(Invitations::All, |owner| {
+                    owner.invitations(
+                        context,
+                        remotes,
+                        work.map(|e| e.bytes),
+                        state.recovery.pending_additional_path_opens.len(),
+                    )
+                });
+                if invitations != Invitations::AtMost(0) {
+                    #[cfg(feature = "lab-diagnostics")]
+                    if !topology_lane.is_bulk() {
+                        lab_diagnostic(
+                            "client_stream_additional_path_open_due",
+                            format_args!(
+                                "stream_id={} request_observed_bytes={} response_observed_bytes={} attached_paths={} pending={} invitations={:?}",
+                                stream_id.0,
+                                request_demand_update.observed_bytes,
+                                response_demand_update.observed_bytes,
+                                remotes.accepted_path_count(),
+                                state.recovery.pending_additional_path_opens.len(),
+                                invitations,
+                            ),
+                        );
+                    }
+                    match spawn_reliable_relay_additional_path_opens(
+                        context,
+                        &spec,
+                        &mut return_plan,
+                        ReliableRelayPathLanes::new(TrafficClass::Throughput, request_lane),
+                        invitations,
+                        remotes,
+                        send_stream,
+                        &state.recovery.path_open_suppressions,
+                        &mut state.recovery.pending_additional_path_opens,
+                        &additional_path_open_tx,
+                    ) {
+                        Ok(true) => state.progress.last_stream_at = Instant::now(),
+                        Ok(false) => {}
+                        Err(err) => break Err(err),
+                    }
+                }
+            }
+            if rebalance_due {
                 #[cfg(feature = "lab-diagnostics")]
                 lab_diagnostic(
                     "client_stream_rebalance_due",
@@ -1838,27 +1873,9 @@ where
                 if response_rebalance_due {
                     response_flow_demand.mark_rebalance_attempted();
                 }
-                if topology_lane.is_bulk() {
-                    match spawn_reliable_relay_additional_path_opens(
-                        context,
-                        &spec,
-                        &mut return_plan,
-                        ReliableRelayPathLanes::new(topology_lane, request_lane),
-                        remotes,
-                        send_stream,
-                        &state.recovery.path_open_suppressions,
-                        &mut state.recovery.pending_additional_path_opens,
-                        &additional_path_open_tx,
-                    ) {
-                        Ok(true) => state.progress.last_stream_at = Instant::now(),
-                        Ok(false) => {}
-                        Err(err) => break Err(err),
-                    }
-                } else if accepted_copy_due {
-                    // Immutable accepted-copy expiry owns this turn. Do not let a
-                    // topology path-open timeout delay its serialized recovery
-                    // pass; rebalance remains eligible on the next turn.
-                } else {
+                // An accepted copy reaching its immutable expiry owns this
+                // turn. Do not postpone the serialized recovery pass.
+                if !topology_lane.is_bulk() && !accepted_copy_due {
                     pending_rebalance_attach = Some(begin_reliable_relay_attach_with_suppressions(
                         context,
                         &spec,
@@ -2097,16 +2114,22 @@ where
                     );
                     last_reported_budget = Some((request_lane, adaptive_chunk, adaptive_inflight));
                 }
+                // Waiting for more source work cannot mask a response
+                // interruption on a deliberately smaller set of attachments.
+                let watch_response = state.progress.interactive_response_pending
+                    || discovery.as_ref().is_some_and(|owner| {
+                        owner.watches_response(recv_stream.next_offset(), context)
+                    });
                 let stall_watch_active = reliable_relay_stall_watch_active(
                     send_stream,
                     &recv_stream,
                     state.endpoint.remote_open,
                     response_lane,
-                    state.progress.interactive_response_pending,
+                    watch_response,
                     context.mux_limits,
                 );
                 let response_stall_watch_active = state.endpoint.remote_open
-                    && (state.progress.interactive_response_pending
+                    && (watch_response
                         || reliable_relay_response_stall_watch_active(
                             &recv_stream,
                             state.endpoint.remote_open,
@@ -2120,7 +2143,7 @@ where
                     &recv_stream,
                     state.endpoint.remote_open,
                     response_lane,
-                    state.progress.interactive_response_pending,
+                    watch_response,
                     context.mux_limits,
                 );
                 let receive_hole_reinjection_active =

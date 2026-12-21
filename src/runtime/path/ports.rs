@@ -1170,7 +1170,7 @@ impl ServerPathValidation {
         if self.validated.load(Ordering::Acquire) {
             return None;
         }
-        let (_, frame) = allocated_path_proof_data_frame(self.path_id, mux_limits);
+        let (_, frame) = allocated_path_proof_data_frame(self.path_id, mux_limits)?;
         Some(frame)
     }
 }

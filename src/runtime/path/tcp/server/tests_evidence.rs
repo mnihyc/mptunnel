@@ -352,7 +352,7 @@ fn path_proof_ack_validates_without_overwriting_native_metrics() {
         .expect("native metrics before validation");
 
     let mut evidence = ServerTcpEvidenceState::new(None, None, context.mux_limits);
-    let (proof_id, proof) = allocated_path_proof_data_frame(path_id, context.mux_limits);
+    let (proof_id, proof) = allocated_path_proof_data_frame(path_id, context.mux_limits).unwrap();
     let payload_bytes = match &proof {
         crate::protocol::Frame::PathProofData { payload, .. } => payload.len(),
         _ => unreachable!("path proof allocator returned another frame"),

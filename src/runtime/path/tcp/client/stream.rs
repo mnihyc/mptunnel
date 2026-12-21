@@ -261,11 +261,11 @@ pub(super) async fn flush_open_retirements(
     if unanswered_initial
         && connection.path_proofs.is_idle()
         && connection.carrier.heartbeat.next_due_at().is_some()
-    {
-        let (_, proof) = crate::runtime::path::proof::allocated_path_proof_data_frame(
+        && let Some((_, proof)) = crate::runtime::path::proof::allocated_path_proof_data_frame(
             connection.carrier.path_id,
             limits,
-        );
+        )
+    {
         connection.carrier.writer.write_frame(&proof).await?;
         connection.path_proofs.record_sent_frame(&proof);
     }

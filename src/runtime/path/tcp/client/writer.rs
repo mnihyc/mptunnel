@@ -611,7 +611,7 @@ async fn commit_client_tcp_frame_transaction_interlocked(
     }
     if let Some(marker) = connection
         .peer_service
-        .take_marker(runtime.path_id(), std::time::Instant::now())
+        .marker_for_write(runtime.path_id(), std::time::Instant::now())?
     {
         frames.push(marker);
     }

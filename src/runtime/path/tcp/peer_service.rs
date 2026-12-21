@@ -331,17 +331,28 @@ impl TcpPeerService {
         self.source_backlogged |= backlogged;
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) fn take_marker(&mut self, path: PathId, now: Instant) -> Option<Frame> {
+        self.marker_for_write(path, now).unwrap()
+    }
+
+    pub(in crate::runtime) fn marker_for_write(
+        &mut self,
+        path: PathId,
+        now: Instant,
+    ) -> Result<Option<Frame>, crate::runtime::RuntimeError> {
         if self.sent == self.marked {
-            return None;
+            return Ok(None);
         }
+        let (id, frame) = allocated_path_proof_data_frame(path, self.limits).ok_or(
+            crate::runtime::RuntimeError::Protocol("TCP prefix proof identity exhausted"),
+        )?;
         // Keep a receipt for the final prefix even when the correlation queue
         // fills. Eviction discards only a sample, never physical byte custody.
         // Early markers retain prompt credit; the newest guarantees tail drain.
         if self.markers.len() >= self.limits.max_ack_ranges.max(1) {
             self.markers.pop_back();
         }
-        let (id, frame) = allocated_path_proof_data_frame(path, self.limits);
         let Frame::PathProofData { ref payload, .. } = frame else {
             unreachable!()
         };
@@ -368,7 +379,7 @@ impl TcpPeerService {
         });
         self.marked = self.sent;
         self.source_backlogged = false;
-        Some(frame)
+        Ok(Some(frame))
     }
 
     pub(super) fn acknowledge(

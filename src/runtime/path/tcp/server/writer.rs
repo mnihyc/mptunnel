@@ -143,7 +143,7 @@ impl ServerTcpWriter {
             evidence.peer_service.record_written(frame, now);
         }
         if let Some(path_id) = self.peer_path_id
-            && let Some(marker) = evidence.peer_service.take_marker(path_id, now)
+            && let Some(marker) = evidence.peer_service.marker_for_write(path_id, now)?
         {
             self.pending_frames.push(marker);
         }

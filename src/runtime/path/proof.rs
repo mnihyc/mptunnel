@@ -151,18 +151,31 @@ impl Default for PathProofTracker {
     }
 }
 
+// Zero is the permanent exhausted state. A final MAX is usable exactly once.
+fn next_proof_id(sequence: &AtomicU64) -> Option<u64> {
+    sequence
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            (id != 0).then(|| id.wrapping_add(1))
+        })
+        .ok()
+}
+
+#[cfg(test)]
+#[path = "tests_proof_ids.rs"]
+mod tests_proof_ids;
+
 pub(in crate::runtime) fn allocated_path_proof_data_frame(
     path_id: PathId,
     mux_limits: MuxLimits,
-) -> (u64, Frame) {
+) -> Option<(u64, Frame)> {
     let payload_bytes = path_proof_payload_bytes(mux_limits);
-    let proof_id = NEXT_PATH_PROOF_ID.fetch_add(1, Ordering::Relaxed);
+    let proof_id = next_proof_id(&NEXT_PATH_PROOF_ID)?;
     let frame = Frame::PathProofData {
         path_id,
         proof_id,
         payload: Bytes::from(vec![0u8; payload_bytes]),
     };
-    (proof_id, frame)
+    Some((proof_id, frame))
 }
 
 pub(in crate::runtime) fn path_proof_ack_frame(
@@ -182,7 +195,8 @@ pub(in crate::runtime) fn enqueue_path_proof_frame(
     path_id: PathId,
     mux_limits: MuxLimits,
 ) -> Result<u64, RuntimeError> {
-    let (proof_id, frame) = allocated_path_proof_data_frame(path_id, mux_limits);
+    let (proof_id, frame) = allocated_path_proof_data_frame(path_id, mux_limits)
+        .ok_or(RuntimeError::Protocol("path proof identity exhausted"))?;
     commands.try_enqueue_admitted_frame(frame, TrafficClass::Control)?;
     Ok(proof_id)
 }

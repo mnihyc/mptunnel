@@ -3256,6 +3256,8 @@ They grant no stream offset, flight ownership, usage, health, or capacity.
 exchange MPP frames. Proof identity is scoped to that carrier instance.
 Initiator proof IDs are nonzero and strictly increase in local allocation
 order; after `u64::MAX`, that initiator sends no further proof on the instance.
+An exhausted allocator skips optional proof work. A TCP write requiring a
+prefix marker MUST fail before emitting an unconfirmable transaction.
 The initiator retains bounded pending proof correlations. Reachability proof
 correlations expire under their existing liveness policy. A TCP sender MAY also
 use an ordered proof receipt to confirm its preceding reliable-payload prefix,

@@ -2949,6 +2949,8 @@ from the final carrier writer's dependency and class priority below: control
 priority there is not a blanket veto on the other Product direction here.
 
 A path measurement MUST remain available to the next service decision.
+Concurrent publications advance the observed revision atomically, even
+while a writer is between observing the revision and subscribing.
 A server relay waiting only for input need not re-enter service on every
 measurement. This applies when the local read is eligible, no response
 is queued or outstanding and no feedback, output capacity or delivery

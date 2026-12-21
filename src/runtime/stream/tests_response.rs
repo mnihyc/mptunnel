@@ -253,3 +253,29 @@ async fn idle_relay_sleeps_through_measurements_but_never_misses_ownership() {
     assert!(futures::poll!(std::pin::pin!(binding.owner_update())).is_ready());
     assert!(futures::poll!(std::pin::pin!(binding.owner_update())).is_pending());
 }
+
+#[test]
+fn model_revision_survives_the_gap_before_a_writer_subscribes() {
+    let (commands, _rx) = reliable_path_command_channels(8);
+    let binding = ResponseStreamBinding::new(
+        SessionId(115),
+        UnderlayProtocol::Tcp,
+        PathId(0),
+        commands,
+        TrafficClass::Throughput,
+    );
+    let initial = binding.update_generation();
+    binding.notify_model();
+    let observer = binding.subscribe_updates();
+    assert_eq!(*observer.borrow(), initial.wrapping_add(1));
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..256 {
+                    binding.notify_model();
+                }
+            });
+        }
+    });
+    assert_eq!(binding.update_generation(), initial.wrapping_add(1025));
+}

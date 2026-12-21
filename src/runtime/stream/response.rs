@@ -498,8 +498,10 @@ impl ResponseStreamBinding {
 
     /// Retain the full watch for prepared writers and relays with work.
     pub(super) fn notify_model(&self) {
-        let current = *self.version.borrow();
-        let _ = self.version.send(current.wrapping_add(1));
+        // Writers compare this value across subscribe. An older publisher
+        // must never restore the value sampled before a concurrent change.
+        self.version
+            .send_modify(|current| *current = current.wrapping_add(1));
     }
 }
 

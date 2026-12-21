@@ -126,10 +126,17 @@ pub(super) fn exchange_cost_ms(
     exchange_ms + work * 1000.0 + adaptive_loss_reinjection_penalty_ms(path) + native_loss
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PriceFor {
+    Placement,
+    ReadyResponse,
+}
+
 pub(super) fn score_path(
     path: CompletionPath<'_>,
     lane: TrafficClass,
     payload_bytes: usize,
+    purpose: PriceFor,
 ) -> Option<PathScore> {
     if !path_is_schedulable(path, lane) {
         return None;
@@ -145,7 +152,12 @@ pub(super) fn score_path(
     eta_ms += path.timing().rttvar_ms();
     eta_ms += adaptive_loss_reinjection_penalty_ms(path);
     eta_ms += adaptive_low_confidence_penalty_ms(path);
-    eta_ms += active_flow_penalty_ms(path, lane);
+    // A ready server writer has already arbitrated this turn. An
+    // interactive response waiting for its Data ACK does not occupy
+    // the writer for another peer PTO. Keep queue and actual cost.
+    if purpose != PriceFor::ReadyResponse || !lane.is_bulk() {
+        eta_ms += active_flow_penalty_ms(path, lane);
+    }
 
     if path.state() == PathState::Suspect {
         eta_ms += suspect_penalty_ms(path, lane);
@@ -164,11 +176,9 @@ pub(super) fn score_path(
 /// measured delivery-rate evidence (avoiding division by the conservative
 /// startup rate prior).
 ///
-/// Advisory interactive-flow preference (`active_flow_penalty_ms`) remains in
-/// `score_path` and `initial_open_cost_ms`, not here, because an interactive
-/// probe on a fast TCP link does not physically add a full PTO of bulk
-/// completion delay and must not force ECF to dump bulk load onto userspace
-/// QUIC.
+/// Keep the advisory interactive preference in opening and future
+/// placement. It contributes no physical delay to this floor or to a
+/// ready response writer.
 pub(super) fn ecf_latency_floor_ms(
     path: CompletionPath<'_>,
     lane: TrafficClass,

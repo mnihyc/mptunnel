@@ -378,7 +378,7 @@ fn select_response_data_path_with_service(
                 let target_payload_bytes =
                     unqualified_rtt_quantum.map_or(base_payload_bytes, |q| q.payload_bytes);
                 let guard1_capped = unqualified_rtt_quantum.is_some_and(|q| q.guard1_ramp_limited);
-                let score = scheduler::score_path(snapshot, lane, target_payload_bytes)?;
+                let score = scheduler::score_ready_response(snapshot, lane, target_payload_bytes)?;
                 let exact_other_path_debt =
                     debt_projection.exact_other_path_debt_bytes(target_index)?;
                 let external_flight = response_external_ordering_debt_bytes(
@@ -398,40 +398,40 @@ fn select_response_data_path_with_service(
                 ))
             })
             .collect::<SmallVec<[_; 16]>>();
-        // Queue readiness decides where the next frame may be published, but
-        // it does not change which live path owns the lower Data Sequence
-        // range. Keep that owner as the advisory completion reference while
-        // its carrier queue drains.
-        let lower_owner_reference = lower_owner
-            .and_then(|(owner_key, owner_incarnation)| {
-                targets.iter().find(|target| {
-                    target.observation.key == owner_key
-                        && target.observation.incarnation == owner_incarnation
-                        && (allow_stale || !target.observation.stale_for_original_data)
-                })
-            })
-            .and_then(|target| {
-                let snapshot = response_completion_snapshot(target);
-                let score = scheduler::score_path(snapshot, lane, payload_bytes)?;
-                Some((target, snapshot, score.eta_ms))
-            });
-        #[cfg(feature = "lab-diagnostics")]
-        let lower_owner_live = lower_owner_reference.is_some();
-        let Some(lead) = lower_owner_reference.or_else(|| {
-            candidates
-                .iter()
-                .min_by(|left, right| {
-                    left.3.total_cmp(&right.3).then_with(|| {
-                        carrier_path_key_order(left.1.observation.key, right.1.observation.key)
-                    })
-                })
-                .map(|candidate| (candidate.1, candidate.2, candidate.3))
-        }) else {
+        if candidates.is_empty() {
             return (None, false, None);
+        }
+        // A live lower range already owns its position. Only a stream
+        // without such debt needs a new first-path election.
+        let first = || {
+            candidates.iter().min_by(|a, b| {
+                a.3.total_cmp(&b.3)
+                    .then_with(|| carrier_path_key_order(a.1.observation.key, b.1.observation.key))
+            })
         };
-        let lead_key = lead.0.observation.key;
+        let initial = lower_owner.is_none().then(first).flatten();
+        let first_key = initial.map(|candidate| candidate.1.observation.key);
         #[cfg(feature = "lab-diagnostics")]
-        let lead_eta_ms = lead.2;
+        let (lead_key, lead_incarnation, lead_eta_ms, lower_owner_live) = {
+            // The unready lower owner remains a diagnostic reference.
+            let reference = lower_owner.and_then(|(key, incarnation)| {
+                let owner = targets.iter().find(|t| {
+                    t.observation.key == key
+                        && t.observation.incarnation == incarnation
+                        && (allow_stale || !t.observation.stale_for_original_data)
+                })?;
+                let cost = scheduler::score_ready_response(
+                    response_completion_snapshot(owner),
+                    lane,
+                    payload_bytes,
+                )?;
+                Some((key, incarnation, cost.eta_ms, true))
+            });
+            reference.unwrap_or_else(|| {
+                let p = initial.or_else(first).expect("nonempty response offers");
+                (p.1.observation.key, p.1.observation.incarnation, p.3, false)
+            })
+        };
         // First evaluate structural Product/native admission for every ready
         // candidate so ECF knows which regular peers can actually accept work
         // in this turn versus those that are Product- or writer-blocked.
@@ -460,8 +460,7 @@ fn select_response_data_path_with_service(
                 && unqualified_frontier_cap.is_none()
             {
                 BulkCandidatePosition::ContiguousFrontier
-            } else if lower_owner.is_none() && key == lead_key && unqualified_frontier_cap.is_none()
-            {
+            } else if first_key == Some(key) && unqualified_frontier_cap.is_none() {
                 BulkCandidatePosition::FirstPath
             } else {
                 BulkCandidatePosition::AdditionalPath
@@ -642,7 +641,7 @@ fn select_response_data_path_with_service(
                         lower_owner_live,
                         lead_key.underlay,
                         lead_key.path_id.0,
-                        lead.0.observation.incarnation,
+                        lead_incarnation,
                         eta_ms,
                         lead_eta_ms,
                         payload_bytes,

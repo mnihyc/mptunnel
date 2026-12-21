@@ -3745,6 +3745,15 @@ This is advisory ordering. It neither changes carrier status nor supplies
 datagram feedback or capacity. TCP retransmissions can cover only an
 adjacent relay, so no additional QUIC loss price applies to TCP.
 
+For Throughput response OriginalData compare service on the server
+writers ready in this turn. Writer priority, capacity and credit have
+their own admission tests. A foreground Original awaiting a Data ACK
+can retain its reservation across otherwise free writer turns. Do not
+add one further PTO per such reservation to a ready offer. Preserve
+real queue, flight, loss, load-based capacity sharing and the existing
+first-owner, frontier and ordering checks. This rule does not remove
+priority at the writer or reprice a request, control or repair operation.
+
 For Throughput OriginalData with multiple live regular options, the sender
 additionally applies two placement guards. Neither changes `W`, `P_i`, `E_i`
 or receive credit. The guards estimate completion from local observations.

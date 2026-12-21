@@ -24,7 +24,12 @@ pub fn score_path(
     lane: TrafficClass,
     payload_bytes: usize,
 ) -> Option<PathScore> {
-    policy::score_path(path.completion(), lane, payload_bytes)
+    policy::score_path(
+        path.completion(),
+        lane,
+        payload_bytes,
+        policy::PriceFor::Placement,
+    )
 }
 
 pub(crate) fn exchange_cost_ms(
@@ -38,6 +43,19 @@ pub(crate) fn exchange_cost_ms(
         exchange_ms,
         offer_bytes,
         current_quic_loss,
+    )
+}
+
+pub(crate) fn score_ready_response(
+    path: PathSnapshot,
+    lane: TrafficClass,
+    payload_bytes: usize,
+) -> Option<PathScore> {
+    policy::score_path(
+        path.completion(),
+        lane,
+        payload_bytes,
+        policy::PriceFor::ReadyResponse,
     )
 }
 

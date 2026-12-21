@@ -3385,3 +3385,39 @@ fn ready_ramping_quic_peers_cannot_simultaneously_withhold_the_same_small_tail()
         }
     }
 }
+
+#[test]
+fn ready_response_pays_actual_work_without_waiting_for_an_unrelated_receipt() {
+    use crate::scheduler;
+    let mut fast = response_target(0, UnderlayProtocol::Tcp, 40., 0, 16 * 1024 * 1024, true);
+    let alternative = response_target(1, UnderlayProtocol::Udp, 200., 0, 16 * 1024 * 1024, false);
+    let s = &mut fast.observation.snapshot;
+    s.active_flows = 3;
+    s.active_latency_sensitive_flows = 2;
+    let lane = TrafficClass::Throughput;
+    let regular = scheduler::score_path(*s, lane, 65536).unwrap();
+    let ready = scheduler::score_ready_response(*s, lane, 65536).unwrap();
+    let other = scheduler::score_path(alternative.observation.snapshot, lane, 65536).unwrap();
+    assert!(regular.eta_ms > other.eta_ms);
+    assert!(ready.eta_ms < other.eta_ms);
+    assert_eq!(
+        scheduler::score_path(*s, TrafficClass::Latency, 64),
+        scheduler::score_ready_response(*s, TrafficClass::Latency, 64)
+    );
+    let before = *s;
+    assert_eq!(
+        select(&[fast.clone(), alternative.clone()], &[], 0),
+        Some(fast.observation.key)
+    );
+    fast.observation.snapshot.queue_bytes = 8 * 1024 * 1024;
+    assert_eq!(
+        select(&[fast.clone(), alternative.clone()], &[], 0),
+        Some(alternative.observation.key)
+    );
+    fast.observation.snapshot = before;
+    fast.product_admission_active = false;
+    assert_eq!(
+        select(&[fast, alternative.clone()], &[], 0),
+        Some(alternative.observation.key)
+    );
+}

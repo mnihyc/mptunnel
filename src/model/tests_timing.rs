@@ -553,3 +553,33 @@ fn request_clock_requires_the_tcp_floor_and_a_current_loss_observation() {
         .at_tcp_fallback_floor(tcp(60.0))
     );
 }
+
+#[test]
+fn a_silent_owner_can_fall_behind_before_ordinary_repair() {
+    let now = Instant::now();
+    let ms = Duration::from_millis;
+    let timing = ReliableDataAckGapTiming {
+        assignment_at: now - ms(40),
+        loss_at: Some(now + ms(185)),
+        fallback_at: now + ms(360),
+    };
+    let active = Some(OrderedCarrierCustody::Progressing {
+        base: ms(10),
+        progress_at: now,
+        grace: ms(40),
+        lapses_at: now + ms(400),
+    });
+    let assess = |at| reported_head_window(timing, None, active, active, ms(40), ms(25), at);
+    assert_eq!(
+        assess(now),
+        Some(ReportedHeadRace::Pending {
+            ready_at: now + ms(80)
+        })
+    );
+    assert_eq!(
+        assess(now + ms(80)),
+        Some(ReportedHeadRace::Ready {
+            expires_at: now + ms(160)
+        })
+    );
+}

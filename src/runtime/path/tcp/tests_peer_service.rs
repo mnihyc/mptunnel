@@ -1487,3 +1487,23 @@ fn only_an_exact_unloaded_prefix_can_supply_request_peer_timing() {
         Some(elapsed)
     );
 }
+
+#[test]
+fn a_zero_time_receipt_retires_bytes_without_lending_an_earlier_pace() {
+    let now = Instant::now();
+    let mut service = TcpPeerService::new(MuxLimits::default());
+    let initial = write_quantum(&mut service, now);
+    confirm(&mut service, &initial, now + Duration::from_millis(40));
+    let resume = now + Duration::from_millis(41);
+    let first = write_quantum(&mut service, resume);
+    let second = write_quantum(&mut service, resume);
+    confirm(&mut service, &first, resume);
+    assert_eq!(service.custody().outstanding_bytes(), service.quantum);
+    assert!(
+        !service
+            .custody()
+            .has_tcp_progress(resume, || Duration::ZERO)
+    );
+    confirm(&mut service, &second, resume + Duration::from_millis(40));
+    assert_eq!(service.custody().outstanding_bytes(), 0);
+}

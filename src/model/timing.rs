@@ -669,8 +669,29 @@ pub(crate) fn reported_head_window(
         }
         Some(OrderedCarrierCustody::Stalled) | None => (owner_completion?, None),
     };
+    // An alternate can be faster later without any further ACK. Compare
+    // against the first instant of strict advantage, retaining the
+    // ordinary deadline and the independent propagation gate.
+    let mut silence_gate = silence_gate;
     if alternate_completion >= owner {
-        return None;
+        let Some(OrderedCarrierCustody::Progressing {
+            base,
+            progress_at,
+            grace,
+            lapses_at,
+        }) = effective_custody
+        else {
+            return None;
+        };
+        let crossing = progress_at
+            .checked_add(grace)?
+            .checked_add(alternate_completion.saturating_sub(base))?
+            .checked_add(Duration::from_nanos(1))?;
+        let earliest = silence_gate.map_or(crossing, |t| t.max(crossing));
+        if earliest >= lapses_at {
+            return None;
+        }
+        silence_gate = Some(earliest);
     }
     let ordinary_due = match effective_custody {
         Some(custody) => timing.custody_deadline(Some(alternate_completion), custody, true, now),

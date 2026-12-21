@@ -70,7 +70,10 @@ impl CarrierCustody {
     ) -> bool {
         self.delivered_bytes > 0
             && self.outstanding_bytes() > 0
-            && self.confirmed_marker_at.is_some()
+            && self
+                .confirmed_marker_at
+                .zip(self.progress_at)
+                .is_some_and(|(sent, seen)| sent < seen)
             && self.pace_bps.is_finite()
             && self.pace_bps > 0.0
             && self

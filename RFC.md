@@ -5553,6 +5553,12 @@ bounds continue to apply.
 
 #### 15.2.3 Credit-blocking or receiver-reported frontier recovery
 
+An untimed prefix confirmation releases acknowledged bytes but cannot
+supply an in-episode service witness. A still-progressing owner can lose
+its lead without a further ACK. A pending optional race checks the first
+instant of strict advantage together with the propagation gate, before
+the independently due ordinary repair and custody expiry.
+
 A prepared writer in either direction MAY race one uncopied Throughput
 quantum at the current contiguous frontier when an applied scoped peer report
 covers that exact missing range. This requires a sole live, currently

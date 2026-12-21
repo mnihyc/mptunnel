@@ -912,7 +912,13 @@ pub(super) fn spawn_reliable_relay_additional_path_opens(
 /// Recording a turn neither fences a carrier nor changes its authority.
 #[derive(Default)]
 pub(super) struct RecoveryPass {
-    frontier: Option<RecoveryFrontier>,
+    request: DirectionPass,
+    response: DirectionPass,
+}
+
+#[derive(Default)]
+struct DirectionPass {
+    frontier: Option<u64>,
     attempted: HashSet<RelayPathKey>,
 }
 
@@ -924,11 +930,15 @@ pub(super) enum RecoveryFrontier {
 
 impl RecoveryPass {
     pub(super) fn at(&mut self, frontier: RecoveryFrontier) -> &mut HashSet<RelayPathKey> {
-        if self.frontier != Some(frontier) {
-            self.frontier = Some(frontier);
-            self.attempted.clear();
+        let (pass, offset) = match frontier {
+            RecoveryFrontier::Request(offset) => (&mut self.request, offset),
+            RecoveryFrontier::Response(offset) => (&mut self.response, offset),
+        };
+        if pass.frontier != Some(offset) {
+            pass.frontier = Some(offset);
+            pass.attempted.clear();
         }
-        &mut self.attempted
+        &mut pass.attempted
     }
 }
 

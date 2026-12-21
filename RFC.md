@@ -1493,7 +1493,8 @@ all available candidates have had a turn, begin a new pass immediately
 from the same current order. An empty set grants no new attempt.
 
 A new contiguous response frontier or a different outstanding request
-ACK frontier starts a new pass in that direction. This is a local order
+ACK frontier starts a new pass in that direction. An event in the opposite
+direction MUST NOT clear the set of already attempted slots. This is a local order
 of opportunities across configured slots. It cannot grant membership,
 disable a carrier for another stream, alter the timing of a pending
 attempt, or authorize a second emission of a range.

@@ -2303,3 +2303,24 @@ fn stalled_recovery_visits_each_eligible_slot_even_after_provisional_failure() {
     assert_eq!(launch(RecoveryFrontier::Request(2), &[b, c]), Some(b));
     assert_eq!(launch(RecoveryFrontier::Request(2), &[b, c]), Some(c));
 }
+
+#[test]
+fn alternating_holes_keep_independent_recovery_passes() {
+    let slots = [0, 1].map(|index| RelayPathKey {
+        underlay: UnderlayProtocol::Tcp,
+        index,
+    });
+    let mut pass = RecoveryPass::default();
+    let request = RecoveryFrontier::Request(8);
+    let response = RecoveryFrontier::Response(8);
+    for expected in slots {
+        for direction in [request, response] {
+            let tried = pass.at(direction);
+            assert_eq!(next_untried_path(&slots, tried), Some(expected));
+            tried.insert(expected);
+            assert_eq!(next_untried_path(&[], tried), None);
+        }
+    }
+    assert!(pass.at(RecoveryFrontier::Request(9)).is_empty());
+    assert_eq!(pass.at(response).len(), 2);
+}

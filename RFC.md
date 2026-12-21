@@ -1323,6 +1323,11 @@ demand are independent facts.
 
 ## 8. Reliable Streams
 
+The one-byte startup candidate count limits the initial return plan to
+255 slots. A larger elected tier retains currently usable members first,
+then follows the existing path ranking with configured order on ties.
+Excluded slots retain ordinary attachment and recovery eligibility.
+
 ### 8.1 Open and attachment
 
 `OPEN_STREAM(stream_id, target, demand, return_plan)` has no permanent carrier

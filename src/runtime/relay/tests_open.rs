@@ -1481,3 +1481,28 @@ async fn independent_join_setup_failure_and_caller_timeout_release_election() {
     assert_eq!(health.tcp[0].active_flows, 0);
     assert_eq!(health.udp[0].active_flows, 0);
 }
+
+#[test]
+fn return_plan_keeps_a_ready_last_slot_at_the_wire_boundary() {
+    let last = next_carrier_path_instance_id();
+    for count in [255, 256] {
+        let keys = (0..count)
+            .map(|index| RelayPathKey {
+                underlay: UnderlayProtocol::Tcp,
+                index,
+            })
+            .collect::<Vec<_>>();
+        let mut slots = keys
+            .iter()
+            .copied()
+            .map(|key| (key, None))
+            .collect::<Vec<_>>();
+        slots[count - 1].1 = Some(last);
+        bound_return_slots(&mut slots, &keys, |_, id| id == Some(last));
+        let plan = ReliableRelayReturnPlan::new(1, PathUsage::Available, slots).unwrap();
+        assert_eq!(plan.candidates().len(), 255);
+        let at = if count == 255 { 254 } else { 0 };
+        assert_eq!(plan.candidates()[at].key, keys[count - 1]);
+        assert_eq!(plan.candidates()[at].path_instance_id, Some(last));
+    }
+}

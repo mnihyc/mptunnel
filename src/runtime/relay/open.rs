@@ -198,6 +198,31 @@ fn initial_return_tiers(
     (regular, standby, retry_at)
 }
 
+/// Only the provisional wire plan needs an ordinal. Leave other
+/// configured routes available for normal attachment after CREATE.
+fn bound_return_slots(
+    slots: &mut Vec<(RelayPathKey, Option<CarrierPathInstanceId>)>,
+    priority: &[RelayPathKey],
+    ready: impl Fn(RelayPathKey, Option<CarrierPathInstanceId>) -> bool,
+) {
+    let limit = usize::from(u8::MAX);
+    if slots.len() <= limit {
+        return;
+    }
+    let ranks = priority
+        .iter()
+        .enumerate()
+        .map(|(i, &key)| (key, i))
+        .collect::<std::collections::HashMap<_, _>>();
+    slots.sort_by_cached_key(|&(key, id)| {
+        (
+            !ready(key, id),
+            ranks.get(&key).copied().unwrap_or(usize::MAX),
+        )
+    });
+    slots.truncate(limit);
+}
+
 /// Physical setup can race between tiers. Keep this decision before CREATE
 /// so an unconfirmed earlier open can never acquire a second signature.
 async fn freeze_reliable_relay_return_plan(
@@ -211,7 +236,7 @@ async fn freeze_reliable_relay_return_plan(
         let (total, admission) = reliable_initial_open_budgets(context, key, true);
         total.saturating_sub(admission)
     };
-    let (candidate_tier, ranked_slots) = loop {
+    let (candidate_tier, mut ranked_slots) = loop {
         let changed = context.initial_tier_changed();
         tokio::pin!(changed);
         changed.as_mut().enable();
@@ -278,6 +303,16 @@ async fn freeze_reliable_relay_return_plan(
     };
     if ranked_slots.is_empty() {
         return Err(no_schedulable_reliable_path_error(context));
+    }
+    if ranked_slots.len() > usize::from(u8::MAX) {
+        let priority = context.ordered_reliable_path_keys(lane, PATH_OPEN_SCORE_BYTES);
+        let health = context.health().lock().expect("client path health lock");
+        let now = std::time::Instant::now();
+        bound_return_slots(&mut ranked_slots, &priority, |k, id| {
+            health
+                .path_record(k)
+                .is_some_and(|p| p.path_instance_id() == id && p.can_open_on_current_carrier(now))
+        });
     }
     let trigger_bytes = if ranked_slots.len() == 1 {
         0

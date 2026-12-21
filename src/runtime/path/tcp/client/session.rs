@@ -659,6 +659,7 @@ async fn run_client_tcp_path_session_active(
             _ = &mut pending_open_timer, if pending_open_deadline.is_some() && !draining => {
                 commands.withdraw_writer_ready();
                 if let Err(err) = expire_client_tcp_pending_opens(
+                    runtime.mux_limits,
                     connection,
                     &mut state.streams,
                     &mut state.closed_streams,

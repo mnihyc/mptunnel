@@ -118,7 +118,10 @@ fn stale_tcp_open_cancellation_cannot_remove_current_generation() {
         Some(current_attempt),
         "cleanup from an older opener must preserve the current stream owner"
     );
-    assert!(remove_matching_client_tcp_open(&mut streams, stream_id, current_attempt).is_some());
+    assert_eq!(
+        remove_matching_client_tcp_open(&mut streams, stream_id, current_attempt),
+        Some(false)
+    );
     assert!(!streams.contains_key(&stream_id));
 }
 
@@ -178,7 +181,10 @@ async fn pending_owner_preserves_attempt_across_max_and_removes_canceled_pair() 
         )
         .is_none()
     );
-    assert!(remove_matching_client_tcp_open(&mut streams, accepted_id, accepted_attempt).is_some());
+    assert_eq!(
+        remove_matching_client_tcp_open(&mut streams, accepted_id, accepted_attempt),
+        Some(false)
+    );
     assert!(!streams.contains_key(&accepted_id));
 
     let canceled_id = StreamId(94);
@@ -202,7 +208,10 @@ async fn pending_owner_preserves_attempt_across_max_and_removes_canceled_pair() 
             open_deadline: tokio::time::Instant::now() + Duration::from_secs(30),
         },
     );
-    assert!(remove_matching_client_tcp_open(&mut streams, canceled_id, canceled_attempt).is_some());
+    assert_eq!(
+        remove_matching_client_tcp_open(&mut streams, canceled_id, canceled_attempt),
+        Some(false)
+    );
     assert!(!streams.contains_key(&canceled_id));
     assert!(!streams.is_pending(&canceled_id));
     assert!(canceled_response_rx.await.is_err());

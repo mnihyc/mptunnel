@@ -40,7 +40,8 @@ pub(in crate::runtime::path::tcp) async fn handle_client_tcp_path_frame(
     runtime: &ClientTcpPathSessionRuntime,
 ) -> Result<(), RuntimeError> {
     // Keep absolute decode expiry and physical credit across this possible await.
-    expire_client_tcp_pending_opens(connection, streams, closed_streams).await?;
+    expire_client_tcp_pending_opens(runtime.mux_limits, connection, streams, closed_streams)
+        .await?;
     let frame = match frame {
         ReceivedPathFrame::Datagram(data) => {
             runtime.observe_sender_transport_state_on_inbound(connection);

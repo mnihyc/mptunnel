@@ -10,7 +10,7 @@ use super::receive::handle_client_tcp_path_frame;
 use super::state::{ClientTcpPathConnection, ClientTcpPathSessionRuntime};
 use super::stream::{
     ClientTcpOpenStreamRequest, ClientTcpPathStreams, client_tcp_inbound_frame_retires_attachment,
-    open_client_tcp_stream_on_connection, remove_matching_client_tcp_open,
+    flush_open_retirements, open_client_tcp_stream_on_connection, remove_matching_client_tcp_open,
 };
 #[cfg(feature = "lab-diagnostics")]
 use crate::lab_diagnostics::lab_diagnostic;
@@ -1117,15 +1117,18 @@ async fn handle_connected_client_tcp_command(
             stream_id,
             attempt_id,
         } => {
-            if remove_matching_client_tcp_open(streams, stream_id, attempt_id).is_none() {
+            let Some(unanswered_initial) =
+                remove_matching_client_tcp_open(streams, stream_id, attempt_id)
+            else {
                 return Ok(());
-            }
+            };
             closed_streams.insert(stream_id);
-            let detach = Frame::StreamDetach { stream_id };
-            connection.carrier.writer.write_frame(&detach).await?;
-            connection.path_proofs.record_sent_frame(&detach);
-            connection.carrier.writer.flush().await?;
-            Ok(())
+            connection
+                .carrier
+                .writer
+                .write_frame(&Frame::StreamDetach { stream_id })
+                .await?;
+            flush_open_retirements(connection, runtime.mux_limits, unanswered_initial).await
         }
         ReliablePathCommand::OpenDatagramAttachment {
             attachment_id,

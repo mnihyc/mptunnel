@@ -313,9 +313,101 @@ async fn retained_race(original_wins: bool) {
     })
     .await
     .expect("winner and submitted loser each retire through DETACH");
+    let loser = if original_wins {
+        &mut second
+    } else {
+        &mut first
+    };
+    tokio::time::timeout(PEER_GUARD, async {
+        let Frame::PathProofData {
+            path_id,
+            proof_id,
+            payload,
+        } = loser.read_frame().await.unwrap()
+        else {
+            panic!("a withdrawn initial opening must obtain its own timing sample")
+        };
+        loser
+            .write_frame(&crate::runtime::path::proof::path_proof_ack_frame(
+                path_id,
+                proof_id,
+                payload.len(),
+            ))
+            .await
+            .unwrap();
+        // An authenticated exchange on this exact actor fences the previous ACK.
+        routed(loser, 77).await;
+    })
+    .await
+    .expect("unanswered opening challenges the peer without a heartbeat delay");
+    let other = usize::from(winner_index == 0);
+    let sample = context.health().lock().unwrap().tcp[other]
+        .last_peer_round_trip()
+        .unwrap();
+    assert_eq!(
+        sample.source,
+        crate::runtime::path::peer_round_trip::PeerRoundTripSource::PathProof
+    );
+
     for (handle, identity) in context.tcp_sessions.iter().zip(identities) {
         assert_eq!(handle.connection_instance_id(), identity);
     }
+    settle_actors(&context).await;
+}
+
+#[tokio::test]
+async fn withdrawn_initials_share_only_their_current_carrier_measurement() {
+    let Fixture { context, peers } = Fixture::new_with_path_count(1).await;
+    let mut peer = peers.into_iter().next().unwrap();
+    let mut ack = None;
+    tokio::time::timeout(PEER_GUARD, async {
+        for step in 0..3 {
+            let mut opening = Box::pin(open_remote_stream_until(
+                &context,
+                TargetAddr::Ip(([127, 0, 0, 1], 80).into()),
+                TrafficClass::Latency,
+                tokio::time::Instant::now() + Duration::from_secs(10),
+            ));
+            let (mut current, _, stream, _) = tokio::select! {
+                submitted=submitted_peer(peer,0)=>submitted,
+                _=&mut opening=>panic!("a silent peer cannot grant the request"),
+            };
+            drop(opening);
+            detached(&mut current, stream).await;
+            if step == 1 {
+                // A response on the same actor fences the previous detach.
+                // A second challenge before this PONG would be a duplicate.
+                current
+                    .write_frame(&Frame::Ping { nonce: 82 })
+                    .await
+                    .unwrap();
+                current.flush().await.unwrap();
+                assert!(matches!(
+                    current.read_frame().await.unwrap(),
+                    Frame::Pong { nonce: 82 }
+                ));
+                current.write_frame(&ack.take().unwrap()).await.unwrap();
+                routed(&mut current, 83).await;
+            } else {
+                let Frame::PathProofData {
+                    path_id,
+                    proof_id,
+                    payload,
+                } = current.read_frame().await.unwrap()
+                else {
+                    panic!("no fresh observation after retiring the pending attempt")
+                };
+                ack = Some(crate::runtime::path::proof::path_proof_ack_frame(
+                    path_id,
+                    proof_id,
+                    payload.len(),
+                ));
+            }
+            peer = current;
+        }
+    })
+    .await
+    .expect("same-carrier cancellation and renewed sampling");
     settle_actors(&context).await;
 }
 

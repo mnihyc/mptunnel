@@ -249,7 +249,32 @@ fn expired_client_tcp_pending_open_ids(streams: &ClientTcpPathStreams) -> Option
     (!expired.is_empty()).then_some(expired)
 }
 
+/// An unanswered CREATE says nothing about the destination or the link.
+/// On this carrier only, ask for a new independent measurement. Ordinary
+/// proofs and an outstanding heartbeat already provide that opportunity.
+/// The writer orders the challenge after DETACH and shares its flush.
+pub(super) async fn flush_open_retirements(
+    connection: &mut ClientTcpPathConnection,
+    limits: crate::mux::MuxLimits,
+    unanswered_initial: bool,
+) -> Result<(), RuntimeError> {
+    if unanswered_initial
+        && connection.path_proofs.is_idle()
+        && connection.carrier.heartbeat.next_due_at().is_some()
+    {
+        let (_, proof) = crate::runtime::path::proof::allocated_path_proof_data_frame(
+            connection.carrier.path_id,
+            limits,
+        );
+        connection.carrier.writer.write_frame(&proof).await?;
+        connection.path_proofs.record_sent_frame(&proof);
+    }
+    connection.carrier.writer.flush().await?;
+    Ok(())
+}
+
 pub(in crate::runtime::path::tcp) async fn expire_client_tcp_pending_opens(
+    limits: crate::mux::MuxLimits,
     connection: &mut ClientTcpPathConnection,
     streams: &mut ClientTcpPathStreams,
     closed_streams: &mut RecentIdCache<StreamId>,
@@ -258,9 +283,10 @@ pub(in crate::runtime::path::tcp) async fn expire_client_tcp_pending_opens(
         return Ok(());
     };
 
-    let mut detached = false;
+    let mut unanswered_initial = false;
     for stream_id in expired {
         if let Some((_state, Some(pending))) = streams.remove_with_pending(&stream_id) {
+            unanswered_initial |= pending.initial.is_some();
             let _ = pending
                 .response
                 .send(ClientTcpOpenResponse::FailedAfterOpen(
@@ -270,13 +296,8 @@ pub(in crate::runtime::path::tcp) async fn expire_client_tcp_pending_opens(
         closed_streams.insert(stream_id);
         let detach = Frame::StreamDetach { stream_id };
         connection.carrier.writer.write_frame(&detach).await?;
-        connection.path_proofs.record_sent_frame(&detach);
-        detached = true;
     }
-    if detached {
-        connection.carrier.writer.flush().await?;
-    }
-    Ok(())
+    flush_open_retirements(connection, limits, unanswered_initial).await
 }
 
 /// A completed submission already has this exact actor-owned pending entry.
@@ -407,16 +428,18 @@ pub(in crate::runtime::path::tcp) async fn open_client_tcp_stream_on_connection(
     Ok(())
 }
 
-pub(in crate::runtime::path::tcp) fn remove_matching_client_tcp_open(
+/// A stale generation has no authority even to trigger a timing sample.
+/// For an exact removal return whether its initial request was unanswered.
+pub(super) fn remove_matching_client_tcp_open(
     streams: &mut ClientTcpPathStreams,
     stream_id: StreamId,
     attempt_id: ClientTcpOpenAttemptId,
-) -> Option<ClientTcpPathStreamState> {
-    streams
-        .get(&stream_id)
-        .is_some_and(|state| state.open_attempt_id == attempt_id)
-        .then(|| streams.remove(&stream_id))
-        .flatten()
+) -> Option<bool> {
+    if streams.get(&stream_id)?.open_attempt_id != attempt_id {
+        return None;
+    }
+    let (_, pending) = streams.remove_with_pending(&stream_id)?;
+    Some(pending.is_some_and(|p| p.initial.is_some()))
 }
 
 async fn route_client_tcp_stream_frame(

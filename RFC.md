@@ -705,6 +705,17 @@ extend an outstanding challenge. Missed timing opportunities coalesce into one
 probe, never a catch-up burst. Subject to runtime scheduling, receive inactivity
 remains bounded by `I` plus the configured heartbeat timeout.
 
+An unanswered initial TCP opening can outlive its predicted admission
+interval because of either peer delay or destination work. The reference
+client retiring such a pending opening on cancellation or expiry asks
+for a fresh peer exchange on that carrier. It sends at most one ordinary
+path challenge after the ordered detachments in that batch, only with
+no earlier proof outstanding and the heartbeat owner still idle. Neither
+the cancellation nor the time awaiting a grant supplies an RTT. The
+correlated proof has the usual timing scope. It cannot grant membership,
+delivery credit or capacity to the retired stream or change the heartbeat
+deadline. A stale cancellation cannot initiate this work.
+
 A receiver of `PING(nonce)` returns exactly `PONG(nonce)` in the opposite
 direction on the same bidirectional reliable carrier operation; a PONG grants
 no Product, flow-control, delivery, or rate evidence. Its correlated elapsed

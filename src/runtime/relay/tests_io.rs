@@ -2437,3 +2437,52 @@ fn ack_gap_hold_does_not_replace_the_original_epoch() {
     );
     assert_eq!(progress.original_owner_recovery_deadline(), Some(at(400)));
 }
+
+#[tokio::test]
+async fn dormant_source_returns_grant_and_reenters_after_real_readiness() {
+    use crate::runtime::stream::SessionSendBuffer;
+    use tokio::io::AsyncWriteExt;
+    let session = SessionSendBuffer::new(1);
+    let mut idle = session.subscribe();
+    let mut busy = session.subscribe();
+    let mut retained = session.stream_reservation();
+    let (mut writer, mut source) = tokio::io::duplex(1);
+    let mut buf = bytes::BytesMut::new();
+    let mut input = std::pin::pin!(read_admitted_payload(&mut source, &mut buf, &mut idle, 1));
+    assert!(futures::poll!(&mut input).is_pending());
+    assert_eq!(session.available_bytes(), 1);
+    let other = session.reserve(&mut busy, 1).await;
+    writer.write_all(b"X").await.unwrap();
+    // Readiness cannot create another byte of capacity.
+    assert!(futures::poll!(&mut input).is_pending());
+    drop(other);
+    let (n, grant) = input.await;
+    assert_eq!(n.unwrap(), (1, Some(Bytes::from_static(b"X"))));
+    grant.retain(&mut retained, 1);
+    assert_eq!(session.used_bytes(), 1);
+    retained.release(1);
+    assert_eq!(session.used_bytes(), 0);
+}
+
+#[test]
+fn dormant_head_refunds_the_next_reader_before_cancellation() {
+    use crate::runtime::stream::SessionSendBuffer;
+    let session = SessionSendBuffer::new(1);
+    let mut owner = session.subscribe();
+    let mut quiet = session.subscribe();
+    let mut busy = session.subscribe();
+    let mut first = Box::pin(session.reserve(&mut owner, 1));
+    let owned = futures::FutureExt::now_or_never(first.as_mut()).unwrap();
+    let mut empty = Box::pin(quiet.poll_with_capacity(1, |_, _| std::task::Poll::<()>::Pending));
+    let mut other = Box::pin(session.reserve(&mut busy, 1));
+    assert!(futures::FutureExt::now_or_never(empty.as_mut()).is_none());
+    assert!(futures::FutureExt::now_or_never(other.as_mut()).is_none());
+    drop(owned);
+    assert!(futures::FutureExt::now_or_never(empty.as_mut()).is_none());
+    let permit = futures::FutureExt::now_or_never(other.as_mut())
+        .expect("pending head passed the grant to the waiting source");
+    drop(empty);
+    assert_eq!(session.used_bytes(), 1);
+    drop(permit);
+    assert_eq!(session.used_bytes(), 0);
+}

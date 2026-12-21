@@ -626,6 +626,35 @@ pub(in crate::runtime) fn first_proven_ack_gap(gaps: &[OffsetRange]) -> Option<(
     gaps.first().map(|gap| (gap.start, gap.end))
 }
 
+/// Re-enter session admission on reader wake. The local read is a
+/// cancellation-safe single poll, including the opportunistic read path.
+pub(super) async fn read_admitted_payload<S: AsyncRead + Unpin>(
+    local: &mut S,
+    buffer: &mut bytes::BytesMut,
+    waiter: &mut crate::runtime::stream::SessionSendBufferWaiter,
+    maximum: usize,
+) -> (
+    std::io::Result<(usize, Option<Bytes>)>,
+    crate::runtime::stream::SessionSendBufferPermit,
+) {
+    #[cfg(feature = "lab-diagnostics")]
+    let mut started = None;
+    let (result, permit) = waiter
+        .poll_with_capacity(maximum, |cx, bytes| {
+            #[cfg(feature = "lab-diagnostics")]
+            started.get_or_insert_with(Instant::now);
+            std::pin::pin!(read_reliable_relay_payload(local, buffer, bytes, maximum))
+                .as_mut()
+                .poll(cx)
+        })
+        .await;
+    #[cfg(feature = "lab-diagnostics")]
+    if let (Some(at), Ok((read, _))) = (started, &result) {
+        crate::lab_diagnostics::lab_perf_record("relay.local_read_wait", at.elapsed(), *read);
+    }
+    (result, permit)
+}
+
 pub(in crate::runtime) async fn read_reliable_relay_payload<S>(
     local: &mut S,
     buffer: &mut bytes::BytesMut,

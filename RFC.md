@@ -2947,6 +2947,15 @@ existing ownership and recovery obligations. Product actor service is distinct
 from the final carrier writer's dependency and class priority below: control
 priority there is not a blanket veto on the other Product direction here.
 
+A path measurement MUST remain available to the next service decision.
+A server relay waiting only for input need not re-enter service on every
+measurement. This applies when the local read is eligible, no response
+is queued or outstanding and no feedback, output capacity or delivery
+work needs attention. Stream changes MUST remain observable across this
+wait, including changes just before it begins. Writers with work retain
+their ordinary measurement subscriptions. Input, credit, lifecycle and
+recovery deadlines remain independent.
+
 A selected Input turn MAY service an ordered sequence of that stream's
 `STREAM_ACK` and `STREAM_MAX_DATA` under one synchronous Product ownership
 guard. Additional dequeue attempts MUST be bounded by one ready-item count
@@ -3000,7 +3009,10 @@ permission to read, not the size of the next backing allocation: choosing backin
 from a small grant can truncate subsequent larger grants and repeatedly require
 short reads, refunds and new admission turns. The local read remains bounded by
 the actual grant; a shorter read at a backing boundary refunds unused capacity
-through the ordinary permit.
+through the ordinary permit. A local read which returns Pending owns
+no bytes. Its complete grant MUST return to the session before suspension.
+On a later wake it participates in ordinary grant order again. A request
+still awaiting capacity keeps its existing cancellation and age rules.
 This preserves shared, zero-copy payload ownership without repeatedly pinning
 mostly unused old allocations. It can require an additional read/admission turn
 at a backing boundary, and the larger partially filled backing per source is a

@@ -127,6 +127,9 @@ pub(in crate::runtime) struct ResponseStreamBinding {
     flights: Mutex<ResponseProductFlightLedger>,
     ack_ordering: Mutex<ResponseAckOrderingState>,
     version: watch::Sender<u64>,
+    /// The single idle relay needs ownership changes, not another stream's
+    /// measurements. A pending notification survives a losing select.
+    owner_changed: tokio::sync::Notify,
 }
 
 impl ResponseStreamBinding {
@@ -335,6 +338,7 @@ impl ResponseStreamBinding {
             flights: Mutex::new(ResponseProductFlightLedger::default()),
             ack_ordering: Mutex::new(ResponseAckOrderingState::default()),
             version,
+            owner_changed: tokio::sync::Notify::new(),
         }))
     }
 
@@ -483,7 +487,17 @@ impl ResponseStreamBinding {
         .await;
     }
 
+    pub(in crate::runtime) async fn owner_update(&self) {
+        self.owner_changed.notified().await;
+    }
+
     pub(super) fn notify_update(&self) {
+        self.owner_changed.notify_one();
+        self.notify_model();
+    }
+
+    /// Retain the full watch for prepared writers and relays with work.
+    pub(super) fn notify_model(&self) {
         let current = *self.version.borrow();
         let _ = self.version.send(current.wrapping_add(1));
     }

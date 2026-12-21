@@ -7,7 +7,9 @@
 use crate::mux::MuxLimits;
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::future::Future;
+#[cfg(test)]
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -98,27 +100,17 @@ impl SessionSendBuffer {
         self.limit_bytes().saturating_sub(self.used_bytes())
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) async fn reserve(
         &self,
         waiter: &mut SessionSendBufferWaiter,
         max_bytes: usize,
     ) -> SessionSendBufferPermit {
-        assert!(
-            max_bytes > 0,
-            "session send-buffer reservation must be positive"
-        );
-        assert!(
-            Arc::ptr_eq(&self.inner, &waiter.buffer.inner),
-            "session send-buffer waiter owner mismatch"
-        );
-        SourceReservation {
-            buffer: self,
-            waiter,
-            max_bytes,
-            started: false,
-            completed: false,
-        }
-        .await
+        assert!(Arc::ptr_eq(&self.inner, &waiter.buffer.inner));
+        waiter
+            .poll_with_capacity(max_bytes, |_, _| Poll::Ready(()))
+            .await
+            .1
     }
 
     #[cfg(test)]
@@ -207,6 +199,31 @@ pub(in crate::runtime) struct SessionSendBufferWaiter {
 }
 
 impl SessionSendBufferWaiter {
+    /// The session pays for a real source poll. While capacity is absent the
+    /// request keeps its age. A reader returning Pending has its own wake and
+    /// returns the entire grant before yielding to the executor.
+    pub(in crate::runtime) async fn poll_with_capacity<R>(
+        &mut self,
+        max_bytes: usize,
+        mut read: impl FnMut(&mut Context<'_>, usize) -> Poll<R>,
+    ) -> (R, SessionSendBufferPermit) {
+        assert!(
+            max_bytes > 0,
+            "session send-buffer reservation must be positive"
+        );
+        let mut request = SourceReservation {
+            waiter: self,
+            max_bytes,
+            started: false,
+        };
+        std::future::poll_fn(|cx| {
+            let permit = std::task::ready!(request.poll_grant(cx));
+            let result = std::task::ready!(read(cx, permit.bytes()));
+            Poll::Ready((result, permit))
+        })
+        .await
+    }
+
     pub(in crate::runtime) fn withdraw(&mut self) {
         let ticket = self.ticket.take();
         if ticket.is_some() {
@@ -222,49 +239,44 @@ impl Drop for SessionSendBufferWaiter {
 }
 
 struct SourceReservation<'a> {
-    buffer: &'a SessionSendBuffer,
     waiter: &'a mut SessionSendBufferWaiter,
     max_bytes: usize,
     started: bool,
-    completed: bool,
 }
 
-impl Future for SourceReservation<'_> {
-    type Output = SessionSendBufferPermit;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        let mut state = this
+impl SourceReservation<'_> {
+    fn poll_grant(&mut self, cx: &mut Context<'_>) -> Poll<SessionSendBufferPermit> {
+        let mut state = self
+            .waiter
             .buffer
             .inner
             .state
             .lock()
             .expect("session send-buffer lock");
-        let granted = this.waiter.granted_bytes.swap(0, Ordering::Relaxed);
+        let granted = self.waiter.granted_bytes.swap(0, Ordering::Relaxed);
         if granted > 0 {
-            this.waiter.ticket = None;
-            this.completed = true;
+            self.waiter.ticket = None;
+            self.started = false;
             return Poll::Ready(SessionSendBufferPermit {
-                buffer: this.buffer.clone(),
+                buffer: self.waiter.buffer.clone(),
                 reserved_bytes: granted,
             });
         }
-        if !this.started {
-            let available = this.buffer.limit_bytes() - state.used_bytes;
+        if !self.started {
+            let available = self.waiter.buffer.limit_bytes() - state.used_bytes;
             if state.pending.is_empty() && available > 0 {
-                let bytes = available.min(this.max_bytes);
+                let bytes = available.min(self.max_bytes);
                 state.used_bytes += bytes;
-                this.waiter.ticket = None;
-                this.completed = true;
+                self.waiter.ticket = None;
                 return Poll::Ready(SessionSendBufferPermit {
-                    buffer: this.buffer.clone(),
+                    buffer: self.waiter.buffer.clone(),
                     reserved_bytes: bytes,
                 });
             }
             // Release and cancellation eagerly assign all available bytes.
             // Enqueue therefore never leaves positive capacity unassigned.
-            debug_assert_eq!(state.used_bytes, this.buffer.limit_bytes());
-            let ticket = *this.waiter.ticket.get_or_insert_with(|| {
+            debug_assert_eq!(state.used_bytes, self.waiter.buffer.limit_bytes());
+            let ticket = *self.waiter.ticket.get_or_insert_with(|| {
                 let ticket = state.next_ticket;
                 state.next_ticket = ticket
                     .checked_add(1)
@@ -274,8 +286,8 @@ impl Future for SourceReservation<'_> {
             let previous = state.pending.insert(
                 ticket,
                 PendingSourceReservation {
-                    granted_bytes: this.waiter.granted_bytes.clone(),
-                    max_bytes: this.max_bytes,
+                    granted_bytes: self.waiter.granted_bytes.clone(),
+                    max_bytes: self.max_bytes,
                     waker: cx.waker().clone(),
                 },
             );
@@ -283,9 +295,9 @@ impl Future for SourceReservation<'_> {
                 previous.is_none(),
                 "source already has an active reservation"
             );
-            this.started = true;
+            self.started = true;
         } else {
-            let ticket = this.waiter.ticket.expect("pending source ticket");
+            let ticket = self.waiter.ticket.expect("pending source ticket");
             let request = state
                 .pending
                 .get_mut(&ticket)
@@ -300,8 +312,9 @@ impl Future for SourceReservation<'_> {
 
 impl Drop for SourceReservation<'_> {
     fn drop(&mut self) {
-        if self.started && !self.completed {
-            self.buffer
+        if self.started {
+            self.waiter
+                .buffer
                 .cancel_request(self.waiter.ticket, &self.waiter.granted_bytes);
         }
     }

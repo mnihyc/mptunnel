@@ -39,4 +39,6 @@ pub(in crate::runtime) use request::{
 pub(in crate::runtime) use request::{
     ReliableRelayRemoteInput, arm_client_relay_attachment_commits_for_test,
 };
-pub(in crate::runtime) use send_buffer::SessionSendBuffer;
+pub(in crate::runtime) use send_buffer::{
+    SessionSendBuffer, SessionSendBufferPermit, SessionSendBufferWaiter,
+};

@@ -60,6 +60,13 @@ make their packet controllers identical:
 A native TCP ACK or QUIC packet ACK is path evidence. It never releases the MPP
 connection-level flight ledger; only a `STREAM_ACK` for the MPP range does.
 
+Each reliable relay asks for shared session space before polling its
+local reader. A reader with no bytes ready returns that grant immediately.
+Queued and unacknowledged bytes stay charged. A server relay waiting
+only for input wakes for stream events while carrier measurements stay
+available to active writers. This keeps an idle connection from competing
+for another connection's buffer space on every delivery update.
+
 An interactive opening can become a long download or upload. On each
 QUIC send stream the writer applies the current class when it accepts
 original data. A later attachment to the same transfer competes with

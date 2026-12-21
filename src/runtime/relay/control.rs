@@ -12,7 +12,7 @@ use super::flow::{
 use super::io::{
     AuthoritativeStreamAckSnapshot, ReadyStreamDataBatchBounds, ReadyStreamDataDirection,
     accepted_copy_wake_is_due, apply_ready_stream_data_batch, collect_ready_stream_data_batch,
-    read_reliable_relay_payload, receive_stream_fin, reconcile_accepted_copy_wake,
+    read_admitted_payload, receive_stream_fin, reconcile_accepted_copy_wake,
     retain_accepted_copy_wake, stream_ack_ranges_expose_authoritative_gap,
     stream_data_range_already_delivered, stream_terminal_fin_replay_required,
 };
@@ -3673,28 +3673,9 @@ where
             service = service_turn.select(
                 queued_send_ready,
                 can_read_local,
-                async {
-                    let read_budget = prospective_read_budget;
-                    let permit = context
-                        .session_send_buffer
-                        .reserve(&mut send_buffer_updates, read_budget)
-                        .await;
-                    let reserved_read_budget = permit.bytes();
-                    #[cfg(feature = "lab-diagnostics")]
-                    let read_started = Instant::now();
-                    let result = read_reliable_relay_payload(
-                        &mut local_read,
-                        &mut buf,
-                        reserved_read_budget,
-                        read_budget,
-                    )
-                    .await;
-                    #[cfg(feature = "lab-diagnostics")]
-                    if let Ok((read, _)) = &result {
-                        lab_perf_record("relay.local_read_wait", read_started.elapsed(), *read);
-                    }
-                    (result, permit)
-                },
+                read_admitted_payload(
+                    &mut local_read, &mut buf, &mut send_buffer_updates, prospective_read_budget,
+                ),
                 service_active,
                 async {
                     #[cfg(feature = "lab-diagnostics")]
@@ -3943,14 +3924,9 @@ where
                                 if next_read_budget == 0 {
                                     break;
                                 }
-                                let read = ready_at_entry(async {
-                                    let permit = context.session_send_buffer
-                                        .reserve(&mut send_buffer_updates, next_read_budget).await;
-                                    let result = read_reliable_relay_payload(
-                                        &mut local_read, &mut buf, permit.bytes(), next_read_budget,
-                                    ).await;
-                                    (result, permit)
-                                }).await;
+                                let read = ready_at_entry(read_admitted_payload(
+                                    &mut local_read, &mut buf, &mut send_buffer_updates, next_read_budget,
+                                )).await;
                                 let Some((read, permit)) = read else {
                                     break;
                                 };

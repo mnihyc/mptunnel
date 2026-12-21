@@ -223,3 +223,33 @@ async fn concurrent_attach_either_joins_terminal_snapshot_or_observes_closed_str
         outcome => panic!("unexpected concurrent attach outcome: {outcome:?}"),
     }
 }
+
+#[tokio::test]
+async fn idle_relay_sleeps_through_measurements_but_never_misses_ownership() {
+    let (commands, _writer) = reliable_path_command_channels(8);
+    let binding = ResponseStreamBinding::new(
+        SessionId(99),
+        UnderlayProtocol::Tcp,
+        PathId(0),
+        commands,
+        TrafficClass::Throughput,
+    );
+    let mut full = binding.subscribe_updates();
+    {
+        let mut idle = std::pin::pin!(binding.owner_update());
+        assert!(futures::poll!(&mut idle).is_pending());
+        binding.notify_model();
+        assert!(full.has_changed().unwrap());
+        full.borrow_and_update();
+        assert!(futures::poll!(&mut idle).is_pending());
+        binding.set_lane(TrafficClass::Latency);
+        assert!(futures::poll!(&mut idle).is_ready());
+        assert!(full.has_changed().unwrap());
+    }
+    // A genuine change before the idle poll is still pending. Repricing
+    // must not erase the change. A second ownership wait cannot spin.
+    binding.set_lane(TrafficClass::Throughput);
+    binding.notify_model();
+    assert!(futures::poll!(std::pin::pin!(binding.owner_update())).is_ready());
+    assert!(futures::poll!(std::pin::pin!(binding.owner_update())).is_pending());
+}

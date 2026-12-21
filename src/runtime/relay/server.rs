@@ -14,7 +14,7 @@ use super::io::{
     ReliableAckGapReinjectionProgress, ReliablePathStalenessObservation,
     ReliableResponsePathStaleness, apply_ready_stream_data_batch, begin_reliable_stream_ack,
     collect_ready_stream_data_batch, exact_contiguous_retransmission_frames,
-    pending_stream_fin_ready, preserve_reinjection_frontier_quantum, read_reliable_relay_payload,
+    pending_stream_fin_ready, preserve_reinjection_frontier_quantum, read_admitted_payload,
     receive_stream_fin, reconcile_accepted_copy_wake, retain_accepted_copy_wake,
     stream_ack_gap_frontier_reinjection_frames_normalized,
     stream_ack_ranges_expose_authoritative_gap, stream_data_range_already_delivered,
@@ -22,7 +22,7 @@ use super::io::{
 };
 #[cfg(test)]
 use super::io::{
-    stream_ack_gap_reinjection_frames_normalized,
+    read_reliable_relay_payload, stream_ack_gap_reinjection_frames_normalized,
     stream_final_offset_tail_reinjection_frames_normalized,
 };
 use super::server_delivery::ServerTargetIo;
@@ -2980,6 +2980,7 @@ where
         let mut prepared_work_wait = std::pin::pin!(prepared_work_notify.notified());
         let mut actor_urgent_wait = std::pin::pin!(actor_urgent_notify.notified());
         let (
+            no_response_work,
             response_state_capacity_blocked,
             response_state_capacity_wait,
             has_response_state_capacity_wait,
@@ -3474,6 +3475,9 @@ where
                 break Ok(stats);
             }
 
+            let no_response_work = can_read_local
+                && response_sender.is_empty()
+                && send_stream.reinjection_bytes() == 0;
             let recovery_work_changed = response_sender.bytes() != queued_bytes_before_recovery;
             product.prepared.custody_hold_active = retained_frontier_outcome.held_by_custody;
             // Publish only real source/policy/membership changes. Writer commits
@@ -3490,6 +3494,7 @@ where
             prepared_work_wait.as_mut().enable();
             actor_urgent_wait.as_mut().enable();
             (
+                no_response_work,
                 response_state_capacity_blocked,
                 response_state_capacity_wait,
                 has_response_state_capacity_wait,
@@ -3525,6 +3530,15 @@ where
             send_buffer_updates.withdraw();
         }
 
+        // A metric can change the next choice but cannot produce input
+        // for an idle source. Keep all capacity, feedback, lifecycle and
+        // recovery waits, including metrics when the output blocks a read.
+        let waiting_for_input = no_response_work
+            && !request_ack_publication.pending
+            && !has_feedback_reply_capacity_wait
+            && !response_state_capacity_blocked
+            && !recv_progress_ack_update_pending
+            && !target_delivery.has_work();
         let watch_prepared_commit = !can_read_local
             || !local_open
             || pending_local_fin
@@ -4158,6 +4172,10 @@ where
             }
         }
         changed = async {
+            if waiting_for_input {
+                response_product.binding().owner_update().await;
+                return Ok(());
+            }
             match output_updates.as_mut() {
                 Some(updates) => updates
                     .changed()
@@ -4419,22 +4437,9 @@ where
             }
             tokio::task::yield_now().await;
         }
-        read = async {
-            let permit = session_send_buffer
-                .reserve(&mut send_buffer_updates, read_budget)
-                .await;
-            let reserved_read_budget = permit.bytes();
-            #[cfg(feature = "lab-diagnostics")]
-            let read_started = Instant::now();
-
-            let result =
-                read_reliable_relay_payload(&mut local_read, &mut buf, reserved_read_budget, read_budget).await;
-            #[cfg(feature = "lab-diagnostics")]
-            if let Ok((read, _)) = &result {
-                lab_perf_record("relay.local_read_wait", read_started.elapsed(), *read);
-            }
-            (result, permit)
-        }, if can_read_local => {
+        read = read_admitted_payload(
+            &mut local_read, &mut buf, &mut send_buffer_updates, read_budget,
+        ), if can_read_local => {
             let (read, permit) = read;
             let (read, payload) = read?;
             permit.retain(&mut send_buffer_reservation, read);
@@ -4507,16 +4512,9 @@ where
                     }
                     let read = tokio::select! {
                         biased;
-                        read = async {
-                            let permit = session_send_buffer
-                                .reserve(&mut send_buffer_updates, next_read_budget)
-                                .await;
-
-                            let result = read_reliable_relay_payload(
-                                &mut local_read, &mut buf, permit.bytes(), next_read_budget,
-                            ).await;
-                            (result, permit)
-                        } => read,
+                        read = read_admitted_payload(
+                            &mut local_read, &mut buf, &mut send_buffer_updates, next_read_budget,
+                        ) => read,
                         _ = std::future::ready(()) => break,
                     };
                     let (read, permit) = read;

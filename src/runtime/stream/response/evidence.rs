@@ -423,7 +423,7 @@ impl ResponseStreamBinding {
             .fetch_add(1, Ordering::AcqRel);
         self.evidence_generation.fetch_add(1, Ordering::AcqRel);
         drop(outputs);
-        self.notify_update();
+        self.notify_model();
         true
     }
 
@@ -520,7 +520,7 @@ impl ResponseStreamBinding {
         }
         drop(outputs);
         if changed && notify {
-            self.notify_update();
+            self.notify_model();
         }
         (matched, changed)
     }

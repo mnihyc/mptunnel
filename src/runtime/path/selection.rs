@@ -23,7 +23,6 @@ use crate::runtime::path::model::{
     ClientPathObservation, PacketPathCandidate, PacketPathSelectionInput, UdpPathCandidate,
     UdpPathRuntimeModel, apply_bulk_latency_isolation, bulk_candidate_has_bulk_rate_evidence,
     bulk_candidate_has_fresh_native_carrier_rate_evidence, bulk_path_candidate,
-    configured_order_path_indices, configured_order_path_scores,
     endpoint_only_reliable_startup_should_preserve_configured_order, health_observations,
     health_observations_inline, ordered_path_scores, ordered_path_scores_for_ttl,
     packet_path_snapshot, path_allows_automatic_bulk_use, path_can_be_auto_discovered,
@@ -374,33 +373,18 @@ impl ClientPathContext {
         payload_bytes: usize,
     ) -> Vec<usize> {
         let observations = self.tcp_health_observations_for_lane(lane);
-        if endpoint_only_reliable_startup_should_preserve_configured_order(
+        let configured = endpoint_only_reliable_startup_should_preserve_configured_order(
             &self.tcp_paths,
             &observations,
             lane,
-        ) {
-            let mut candidates =
-                configured_order_path_indices(&self.tcp_paths, &observations, lane, payload_bytes);
-            candidates.sort_by(|left, right| {
-                self.relay_path_key_order(
-                    RelayPathKey {
-                        underlay: UnderlayProtocol::Tcp,
-                        index: *left,
-                    },
-                    RelayPathKey {
-                        underlay: UnderlayProtocol::Tcp,
-                        index: *right,
-                    },
-                )
-            });
-            return candidates;
-        }
-        let mut scores = reliable_stream_startup_path_scores(
-            &self.tcp_paths,
-            &observations,
-            lane,
-            payload_bytes,
         );
+        // TTL, attempted slots and physical admission are still outstanding.
+        // Keep a complete inventory even when the first tier is known.
+        let mut scores = if configured {
+            ordered_path_scores(&self.tcp_paths, &observations, lane, payload_bytes)
+        } else {
+            reliable_stream_startup_path_scores(&self.tcp_paths, &observations, lane, payload_bytes)
+        };
         scores.sort_by(|left, right| {
             let left_snapshot = path_snapshot(
                 &self.tcp_paths[left.0],
@@ -414,7 +398,13 @@ impl ClientPathContext {
             );
             scheduler::path_tier(left_snapshot)
                 .cmp(&scheduler::path_tier(right_snapshot))
-                .then_with(|| left.1.total_cmp(&right.1))
+                .then_with(|| {
+                    if configured {
+                        std::cmp::Ordering::Equal
+                    } else {
+                        left.1.total_cmp(&right.1)
+                    }
+                })
                 .then_with(|| {
                     self.relay_path_key_order(
                         RelayPathKey {
@@ -666,7 +656,7 @@ impl ClientPathContext {
             })
             .collect::<Vec<_>>();
         drop(health);
-        rows.sort_unstable_by_key(|row| row.0);
+        rows.sort_unstable_by_key(|row| (row.1, row.0));
         let mut order = Vec::with_capacity(frozen.len());
         for group in rows.chunk_by(|a, b| a.1 == b.1) {
             let mut eligible = group
@@ -744,15 +734,17 @@ impl ClientPathContext {
             now,
         );
         apply_bulk_latency_isolation(&mut observations, lane, self.mux_limits);
-        let scores = if endpoint_only_reliable_startup_should_preserve_configured_order(
+        let mut scores = ordered_path_scores(&self.udp_paths, &observations, lane, payload_bytes);
+        if endpoint_only_reliable_startup_should_preserve_configured_order(
             &self.udp_paths,
             &observations,
             lane,
         ) {
-            configured_order_path_scores(&self.udp_paths, &observations, lane, payload_bytes)
-        } else {
-            ordered_path_scores(&self.udp_paths, &observations, lane, payload_bytes)
-        };
+            scores.sort_by_key(|&(index, _)| {
+                let path = path_snapshot(&self.udp_paths[index], index, observations[index]);
+                (scheduler::path_tier(path), index)
+            });
+        }
         scores
             .into_iter()
             .filter(|(index, _)| Some(*index) != current_path_index)
@@ -780,7 +772,7 @@ impl ClientPathContext {
         lane: TrafficClass,
         payload_bytes: usize,
     ) -> Vec<RelayPathKey> {
-        let mut candidates = self
+        let candidates = self
             .ordered_tcp_reinjection_path_indices(current_tcp_path_index, lane, payload_bytes)
             .into_iter()
             .map(|index| RelayPathKey {
@@ -800,27 +792,33 @@ impl ClientPathContext {
                 }),
             )
             .collect::<Vec<_>>();
-        candidates.sort_by(|left, right| {
-            let left_backup = self
-                .reliable_path_snapshot(*left)
-                .map(scheduler::path_tier)
-                .unwrap_or_default();
-            let right_backup = self
-                .reliable_path_snapshot(*right)
-                .map(scheduler::path_tier)
-                .unwrap_or_default();
-            let left_eta = self
-                .reliable_relay_path_eta_ms(*left, lane, payload_bytes)
-                .unwrap_or(f64::INFINITY);
-            let right_eta = self
-                .reliable_relay_path_eta_ms(*right, lane, payload_bytes)
-                .unwrap_or(f64::INFINITY);
-            left_backup
-                .cmp(&right_backup)
-                .then_with(|| left_eta.total_cmp(&right_eta))
-                .then_with(|| self.relay_path_key_order(*left, *right))
+        // A telemetry publisher may change the next observation. Price
+        // every survivor once, before sorting, on one health read.
+        let health = self.state.health().lock().expect("client path health lock");
+        let now = Instant::now();
+        let mut ranked = candidates
+            .into_iter()
+            .filter_map(|key| {
+                let path = match key.underlay {
+                    UnderlayProtocol::Tcp => self.tcp_path_spec(key.index)?,
+                    UnderlayProtocol::Udp => self.udp_paths.get(key.index)?,
+                };
+                let snapshot = path_snapshot(
+                    path,
+                    key.index,
+                    health.path_record(key)?.observation_at(now),
+                );
+                let score = scheduler::score_path(snapshot, lane, payload_bytes)?;
+                Some((key, scheduler::path_tier(snapshot), score.eta_ms))
+            })
+            .collect::<Vec<_>>();
+        drop(health);
+        ranked.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| a.2.total_cmp(&b.2))
+                .then_with(|| self.relay_path_key_order(a.0, b.0))
         });
-        candidates
+        ranked.into_iter().map(|(key, _, _)| key).collect()
     }
 
     pub(in crate::runtime) fn ordered_reliable_bulk_striping_path_keys(

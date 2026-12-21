@@ -911,3 +911,48 @@ fn elected_latency_exchange_uses_cost_before_load_for_nearby_clocks() {
         quicker.tcp.key
     );
 }
+
+#[test]
+fn acquisition_keeps_cold_backup_routes_until_the_attempt() {
+    let c = packet_path_context(&[
+        "tcp://127.0.0.1:11151?max-tcp-carriers=1",
+        "tcp://127.0.0.1:11152?max-tcp-carriers=1&backup=true",
+        "quic://127.0.0.1:11153",
+        "quic://127.0.0.1:11154?backup=true",
+    ]);
+    for lane in [TrafficClass::Latency, TrafficClass::RealtimeDatagram] {
+        assert_eq!(c.ordered_tcp_path_indices(lane, 64), [0, 1]);
+        assert_eq!(
+            c.ordered_udp_stream_reinjection_path_indices(Some(0), lane, 64),
+            [1]
+        );
+    }
+}
+
+#[test]
+fn initial_open_tiers_precede_a_discovery_rank_even_when_both_members_are_live() {
+    let c = packet_path_context(&[
+        "tcp://127.0.0.1:11251?max-tcp-carriers=1",
+        "tcp://127.0.0.1:11252?max-tcp-carriers=1&expensive=true",
+    ]);
+    let members = [PathUsage::Backup, PathUsage::Available]
+        .into_iter()
+        .enumerate()
+        .map(|(index, usage)| {
+            let key = RelayPathKey {
+                underlay: UnderlayProtocol::Tcp,
+                index,
+            };
+            let attachment = install_packet_attachment(&c, key, usage);
+            ReliableRelayReturnCandidate {
+                key,
+                path_instance_id: Some(attachment.path_instance_id),
+                ordinal: index as u8,
+            }
+        })
+        .collect::<Vec<_>>();
+    for lane in [TrafficClass::Latency, TrafficClass::Throughput] {
+        let chosen = c.initial_open_order(&members, lane);
+        assert_eq!(chosen, [members[1], members[0]]);
+    }
+}

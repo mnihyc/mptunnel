@@ -5792,11 +5792,12 @@ client-to-server payloads. Server responses use Section 15.3.2.
 Datagram payload eligibility is independent of its traffic class: a `no_udp`
 path MUST NOT be a candidate for a datagram classified as `Latency`.
 Candidate policy and ordering inputs are frozen before the mixed-carrier
-merge. Within each carrier family, regular paths precede backups and the
-existing family-local viability order is retained within each tier. The
-mixed attempt order repeatedly selects between the two family heads by
-backup tier, then estimated completion time, then the stable configured
-path tie break. A later family member cannot bypass its preferred head;
+merge. Within each family retain eligible fallbacks through the TTL
+and prior-attempt checks. Preserve family-local viability order inside
+each usage and cost class. The mixed attempt order compares the two
+family heads by regular before backup, normal before expensive cost,
+live carrier before setup, estimated completion time, then the stable
+configured path tie break. A later family member cannot bypass its preferred head;
 adding a preferred head can therefore change cross-family placement.
 This merge does not grant authority to an independent Product pacer or
 change the native-controller requirement in Section 10.3.

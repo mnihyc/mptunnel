@@ -333,6 +333,7 @@ pub(in crate::runtime) fn path_is_endpoint_only(path: &PathSpec) -> bool {
         && !policy.no_udp
 }
 
+#[cfg(test)]
 pub(in crate::runtime) fn configured_order_path_indices(
     paths: &[PathSpec],
     observations: &[ClientPathObservation],

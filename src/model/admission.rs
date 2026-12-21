@@ -679,6 +679,9 @@ pub(crate) fn bulk_ecf_candidate_decision<'a>(
     let mut sum_faster_rate_bps = 0.0;
     let mut sum_faster_bdp_bytes = 0u64;
     let mut next_change = candidate.candidate_rate_expires_at;
+    // Only a reference whose price is still flat can pass a rising one.
+    // Keep its end of grace, with no end for an already ready peer.
+    let mut flat = SmallVec::<[(f64, Option<Instant>); 4]>::new();
     for peer in peers {
         if !peer.has_bulk_rate_evidence
             || peer.candidate_rate_expires_at.is_some_and(|at| at <= now)
@@ -759,6 +762,13 @@ pub(crate) fn bulk_ecf_candidate_decision<'a>(
         .flatten()
         .min();
 
+        if peer.is_ready {
+            flat.push((base_ms, None));
+        } else if let Some(until) = peer.custody_progress_at.and_then(|t| t.checked_add(grace))
+            && until > now
+        {
+            flat.push((base_ms, Some(until)));
+        }
         if best.as_ref().is_none_or(|current| eta_ms < current.eta_ms) {
             best = Some(Reference {
                 peer,
@@ -849,6 +859,24 @@ pub(crate) fn bulk_ecf_candidate_decision<'a>(
                     .checked_add(best_ref.grace.saturating_add(gap))
             })
     };
+    // The margin belongs to the winning peer. It can change before
+    // either peer leaves the faster set. After both start aging their
+    // slopes are identical, so there is no later crossover between them.
+    if !best_ref.peer.is_ready
+        && let Some(start) = best_ref
+            .peer
+            .custody_progress_at
+            .and_then(|t| t.checked_add(best_ref.grace))
+    {
+        for (price, until) in flat {
+            if let Ok(delta) = Duration::try_from_secs_f64((price - best_ref.base_ms) / 1000.0)
+                && let Some(at) = start.checked_add(delta)
+                && until.is_none_or(|end| at < end)
+            {
+                next_change = Some(next_change.map_or(at, |prior| prior.min(at)));
+            }
+        }
+    }
     let Some(deadline) = crossing.into_iter().chain(next_change).min() else {
         // No representable wake means no authority to suppress service.
         return BulkEcfDecision::default();

@@ -3964,6 +3964,9 @@ Native transmission and Product confirmation can each take multiple RTTs.
    elapsed time to its price. A peer with outstanding work and no progress
    for its peer PTO loses reference authority, even when its writer appears
    ready. This comparison clock does not change any repair deadline.
+   A switch in the earliest reference can change its margin even
+   before either reference exits. Include the crossing of a rising
+   reference with a still-flat peer when computing the next wake.
    Re-evaluate by the earliest crossing, reference lapse, exit from the
    faster set, or rate expiry of the candidate or any contributing peer,
    subject to the 1 ms timer granularity. Use each timed rate's original

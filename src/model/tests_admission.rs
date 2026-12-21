@@ -4700,3 +4700,47 @@ fn ecf_wait_ends_when_any_contributing_reference_rate_expires() {
         "expired reference cannot keep blocking fresh service"
     );
 }
+
+#[test]
+fn ecf_rechecks_a_switch_in_the_leading_reference_before_either_exits() {
+    let now = Instant::now();
+    let peer = |id, rtt, ready| BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(id), UnderlayProtocol::Tcp, rtt, mbps(100.0)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: ready,
+        custody_outstanding_bytes: 1,
+        custody_progress_at: Some(now),
+        custody_min_rtt: None,
+    };
+    let candidate = peer(0, 1000.0, true);
+    let mut a = peer(1, 200.0, false);
+    a.snapshot.set_rttvar_for_test(75.0);
+    let b = peer(2, 600.0, false);
+    let evaluate = |refs: &[BulkEcfPeer], ms| {
+        bulk_ecf_candidate_decision(
+            candidate,
+            1460,
+            refs,
+            1460,
+            TrafficClass::Throughput,
+            MuxLimits::default(),
+            now + Duration::from_millis(ms),
+        )
+    };
+    // A starts at 175 ms and ages after 200 ms. B remains at 300 ms
+    // through the switch, then supplies a 300 ms margin instead of 100.
+    for refs in [[a, b], [b, a]] {
+        assert_eq!(
+            evaluate(&refs, 0).crossing_deadline,
+            Some(now + Duration::from_millis(325))
+        );
+        assert!(evaluate(&refs, 324).suppressed);
+        assert!(!evaluate(&refs, 326).suppressed);
+    }
+    assert_eq!(
+        evaluate(&[a], 0).crossing_deadline,
+        Some(now + Duration::from_millis(425))
+    );
+}

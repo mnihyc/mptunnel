@@ -1484,6 +1484,20 @@ one minimum service quantum. An actual interruption can therefore seek a
 new owner before the full response volume trigger. No new timer or wire
 message is implied by the work estimate.
 
+During an interruption, a stream can seek one additional recovery
+attachment at each existing stall opportunity. Prefer the first
+currently eligible slot that has not had a turn for this stalled
+frontier. Count a published attempt even if its provisional admission
+subsequently fails. Apply suppression and pending claims first. If
+all available candidates have had a turn, begin a new pass immediately
+from the same current order. An empty set grants no new attempt.
+
+A new contiguous response frontier or a different outstanding request
+ACK frontier starts a new pass in that direction. This is a local order
+of opportunities across configured slots. It cannot grant membership,
+disable a carrier for another stream, alter the timing of a pending
+attempt, or authorize a second emission of a range.
+
 Closing the round fences the exact generations of its unfinished `STARTUP`
 operations before later ordinary opens can commit on those path keys. It
 withdraws membership eligibility without cancelling their native open futures:

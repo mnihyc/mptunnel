@@ -883,12 +883,8 @@ pub(super) fn spawn_reliable_relay_additional_path_opens(
         lanes.selection,
         payload_bytes,
     );
-    let mut candidates = reliable_relay_bulk_path_open_candidates(
-        context,
-        candidates,
-        path_open_suppressions,
-        pending,
-    );
+    let mut candidates =
+        eligible_additional_opens(context, candidates, path_open_suppressions, pending);
     if let super::discovery::Invitations::AtMost(remaining) = invitations {
         // Suppressed or already owned names cannot consume a new invitation.
         candidates.truncate(remaining);
@@ -912,6 +908,43 @@ pub(super) fn spawn_reliable_relay_additional_path_opens(
     ))
 }
 
+/// Order of already offered logical slots on one interrupted stream.
+/// Recording a turn neither fences a carrier nor changes its authority.
+#[derive(Default)]
+pub(super) struct RecoveryPass {
+    frontier: Option<RecoveryFrontier>,
+    attempted: HashSet<RelayPathKey>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecoveryFrontier {
+    Request(u64),
+    Response(u64),
+}
+
+impl RecoveryPass {
+    pub(super) fn at(&mut self, frontier: RecoveryFrontier) -> &mut HashSet<RelayPathKey> {
+        if self.frontier != Some(frontier) {
+            self.frontier = Some(frontier);
+            self.attempted.clear();
+        }
+        &mut self.attempted
+    }
+}
+
+/// A disconnected relay parks after a full pass. A live stalled relay
+/// already waited for this opportunity and can reuse it immediately.
+fn next_untried_path(
+    candidates: &[RelayPathKey],
+    attempted: &mut HashSet<RelayPathKey>,
+) -> Option<RelayPathKey> {
+    let next = candidates.iter().copied().find(|k| !attempted.contains(k));
+    if next.is_none() && !candidates.is_empty() {
+        attempted.clear();
+    }
+    next
+}
+
 /// Opens one more recovery path for a stalled stream. A pending open spawned
 /// at or before `superseded_before` has already outlived one complete stall
 /// interval without restoring progress; it keeps its own claim but no longer
@@ -928,6 +961,7 @@ pub(super) fn spawn_reliable_relay_recovery_path_open(
     send_stream: &ReliableSendStream,
     path_open_suppressions: &ClientRelayPathOpenSuppressions,
     superseded_before: Option<Instant>,
+    attempted: &mut HashSet<RelayPathKey>,
     pending: &mut HashMap<RelayPathKey, RelayAdditionalPathOpenTask>,
     result_tx: &mpsc::Sender<RelayAdditionalPathOpenResult>,
 ) -> bool {
@@ -945,28 +979,31 @@ pub(super) fn spawn_reliable_relay_recovery_path_open(
         lanes.selection,
         payload_bytes,
     );
-    let candidates = reliable_relay_recovery_path_open_candidates(
+    let Some(key) = reliable_relay_recovery_path_open_candidate(
         context,
         candidates,
         path_open_suppressions,
         pending,
-    );
-    if candidates.is_empty() {
+        attempted,
+    ) else {
         return false;
-    }
-    spawn_reliable_relay_path_opens(
+    };
+    let published = spawn_reliable_relay_path_opens(
         context,
         spec,
         lanes.output,
         ReliableRelayAttachMode::Recovery,
         remotes.stream_id(),
-        candidates
-            .into_iter()
-            .map(|key| classify_reliable_relay_open_candidate(context, startup, key))
-            .collect(),
+        vec![classify_reliable_relay_open_candidate(
+            context, startup, key,
+        )],
         pending,
         result_tx,
-    )
+    );
+    if published {
+        attempted.insert(key);
+    }
+    published
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -998,16 +1035,7 @@ pub(super) fn spawn_reliable_relay_disconnected_path_open(
         candidates,
         path_open_suppressions,
     );
-    let Some(key) = candidates
-        .iter()
-        .copied()
-        .find(|candidate| !attempted_paths.contains(candidate))
-    else {
-        // A complete ranked round gets one PTO of rest before ranking afresh.
-        // Health cooldowns and the shared probe service may change that order.
-        if !candidates.is_empty() {
-            attempted_paths.clear();
-        }
+    let Some(key) = next_untried_path(&candidates, attempted_paths) else {
         return false;
     };
     attempted_paths.insert(key);
@@ -1230,23 +1258,19 @@ fn reliable_relay_available_path_open_candidates(
     selected
 }
 
-fn reliable_relay_recovery_path_open_candidates(
+fn reliable_relay_recovery_path_open_candidate(
     context: &ClientPathContext,
     candidates: Vec<RelayPathKey>,
     path_open_suppressions: &ClientRelayPathOpenSuppressions,
     pending: &HashMap<RelayPathKey, RelayAdditionalPathOpenTask>,
-) -> Vec<RelayPathKey> {
-    let candidates = reliable_relay_path_open_candidates_after_suppression(
-        context,
-        candidates,
-        path_open_suppressions,
-    );
-    let mut candidates = reliable_relay_available_path_open_candidates(candidates, pending);
-    candidates.truncate(1);
-    candidates
+    attempted: &mut HashSet<RelayPathKey>,
+) -> Option<RelayPathKey> {
+    let candidates =
+        eligible_additional_opens(context, candidates, path_open_suppressions, pending);
+    next_untried_path(&candidates, attempted).or_else(|| candidates.first().copied())
 }
 
-fn reliable_relay_bulk_path_open_candidates(
+fn eligible_additional_opens(
     context: &ClientPathContext,
     candidates: Vec<RelayPathKey>,
     path_open_suppressions: &ClientRelayPathOpenSuppressions,

@@ -17,7 +17,7 @@ use super::io::{
     stream_data_range_already_delivered, stream_terminal_fin_replay_required,
 };
 use super::lifecycle::{
-    ClientReliableReturnPlan, RelayAdditionalPathOpenResult,
+    ClientReliableReturnPlan, RecoveryFrontier, RecoveryPass, RelayAdditionalPathOpenResult,
     begin_reliable_relay_attach_with_suppressions, cancel_pending_additional_path_opens,
     matching_additional_path_open_pending, reliable_relay_can_send_pending_fin,
     reliable_relay_disconnected_retry_delay, reliable_relay_lane_changed,
@@ -1073,6 +1073,7 @@ where
     );
     let mut buf = bytes::BytesMut::with_capacity(chunk_size);
     let mut state = ClientRelayState::new();
+    let mut recovery_pass = RecoveryPass::default();
     let mut discovery = (!initial_lane.is_bulk()
         && context.tcp_paths.len() + context.udp_paths.len() > 1)
         .then(super::discovery::OrdinaryDiscovery::default);
@@ -3012,6 +3013,7 @@ where
                     send_stream,
                     &state.recovery.path_open_suppressions,
                     None,
+                    recovery_pass.at(RecoveryFrontier::Response(recv_stream.next_offset())),
                     &mut state.recovery.pending_additional_path_opens,
                     &additional_path_open_tx,
                 );
@@ -3093,6 +3095,11 @@ where
                     .last_product_stall_attempt_at
                     .filter(|attempted_at| *attempted_at >= stall_progress_anchor);
                 let persistent_product_stall = persistent_product_stall_since.is_some();
+                let frontier=if send_stream.reinjection_bytes()>0 {
+                    RecoveryFrontier::Request(send_stream.data_ack_frontier())
+                } else {
+                    RecoveryFrontier::Response(recv_stream.next_offset())
+                };
                 let queued_existing_tail_reinjection = sender.enqueue_tail_reinjection(
                     sender_queue,
                     context,
@@ -3116,6 +3123,7 @@ where
                         send_stream,
                         &state.recovery.path_open_suppressions,
                         persistent_product_stall_since,
+                        recovery_pass.at(frontier),
                         &mut state.recovery.pending_additional_path_opens,
                         &additional_path_open_tx,
                     );
@@ -3194,6 +3202,7 @@ where
                         send_stream,
                         &state.recovery.path_open_suppressions,
                         persistent_product_stall_since,
+                        recovery_pass.at(frontier),
                         &mut state.recovery.pending_additional_path_opens,
                         &additional_path_open_tx,
                     );

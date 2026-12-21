@@ -688,6 +688,7 @@ async fn recovery_open_on_a_frozen_pending_slot_keeps_its_startup_ordinal() {
         &send_stream,
         &ClientRelayPathOpenSuppressions::default(),
         None,
+        &mut HashSet::new(),
         &mut pending,
         &result_tx,
     ));
@@ -1199,12 +1200,8 @@ fn bulk_path_open_does_not_bypass_stream_local_failure_suppression() {
         failed_instance,
         tokio::time::Instant::now() + Duration::from_secs(60),
     );
-    let candidates = reliable_relay_bulk_path_open_candidates(
-        &context,
-        vec![failed],
-        &suppressions,
-        &HashMap::new(),
-    );
+    let candidates =
+        eligible_additional_opens(&context, vec![failed], &suppressions, &HashMap::new());
 
     assert!(
         candidates.is_empty(),
@@ -1420,6 +1417,7 @@ async fn recovery_open_adds_one_unattached_path_to_an_existing_set() {
         &send_stream,
         &ClientRelayPathOpenSuppressions::default(),
         None,
+        &mut HashSet::new(),
         &mut pending,
         &result_tx,
     ));
@@ -1516,6 +1514,7 @@ async fn persistent_stall_staggers_past_a_stale_pending_recovery_open() {
     let suppressions = ClientRelayPathOpenSuppressions::default();
     let mut pending = HashMap::new();
     let (result_tx, _result_rx) = mpsc::channel(4);
+    let mut attempts = HashSet::new();
     let mut spawn = |superseded_before, pending: &mut HashMap<_, _>| {
         spawn_reliable_relay_recovery_path_open(
             &context,
@@ -1526,6 +1525,7 @@ async fn persistent_stall_staggers_past_a_stale_pending_recovery_open() {
             &send_stream,
             &suppressions,
             superseded_before,
+            &mut attempts,
             pending,
             &result_tx,
         )
@@ -1604,22 +1604,24 @@ fn asynchronous_recovery_open_selects_one_non_suppressed_path() {
     );
 
     assert_eq!(
-        reliable_relay_recovery_path_open_candidates(
+        reliable_relay_recovery_path_open_candidate(
             &context,
             vec![tcp0, tcp1, udp0],
             &ClientRelayPathOpenSuppressions::default(),
             &pending,
+            &mut HashSet::new(),
         ),
-        vec![tcp0],
+        Some(tcp0),
     );
     assert_eq!(
-        reliable_relay_recovery_path_open_candidates(
+        reliable_relay_recovery_path_open_candidate(
             &context,
             vec![tcp0, tcp1, udp0],
             &suppressions,
             &pending,
+            &mut HashSet::new(),
         ),
-        vec![tcp1],
+        Some(tcp1),
     );
 }
 
@@ -2260,4 +2262,44 @@ async fn ordinary_membership_tracks_actual_owners_and_reopens_a_vacated_slot() {
         discovery.invitations(&context, &remotes, Some(0), 0),
         Invitations::All
     );
+}
+
+#[test]
+fn stalled_recovery_visits_each_eligible_slot_even_after_provisional_failure() {
+    let a = RelayPathKey {
+        underlay: UnderlayProtocol::Tcp,
+        index: 0,
+    };
+    let b = RelayPathKey {
+        underlay: UnderlayProtocol::Tcp,
+        index: 1,
+    };
+    let c = RelayPathKey {
+        underlay: UnderlayProtocol::Udp,
+        index: 0,
+    };
+    let mut pass = RecoveryPass::default();
+    let mut launch = |frontier, slots: &[RelayPathKey]| {
+        let tried = pass.at(frontier);
+        let next = next_untried_path(slots, tried).or_else(|| slots.first().copied())?;
+        tried.insert(next);
+        Some(next)
+    };
+    let miss = RecoveryFrontier::Response(1);
+    // Each pending claim has already failed when the next timer fires.
+    // The highest-ranked slot can alternate. Neither gets another turn
+    // while c is still untried and continuously eligible.
+    assert_eq!(launch(miss, &[a, b, c]), Some(a));
+    assert_eq!(launch(miss, &[a, b, c]), Some(b));
+    assert_eq!(launch(miss, &[]), None);
+    assert_eq!(launch(miss, &[b, a, c]), Some(c));
+    assert_eq!(launch(miss, &[b, a, c]), Some(b));
+    assert_eq!(
+        launch(miss, &[b]),
+        Some(b),
+        "one survivor never waits for a new round"
+    );
+    assert_eq!(launch(RecoveryFrontier::Response(2), &[b, c]), Some(b));
+    assert_eq!(launch(RecoveryFrontier::Request(2), &[b, c]), Some(b));
+    assert_eq!(launch(RecoveryFrontier::Request(2), &[b, c]), Some(c));
 }

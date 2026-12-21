@@ -185,6 +185,66 @@ impl OrdinaryDiscovery {
         ))
     }
 
+    /// A pause without a known missing range can be application silence.
+    /// Always permit the first recovery attempt. On a subsequent turn,
+    /// recent ordered TCP service can spare another speculative attachment.
+    /// This observation cannot withhold any ACK, MAX, or copy opportunity.
+    pub(super) fn check_silence(
+        &self,
+        context: &ClientPathContext,
+        remotes: &ReliableRelayRemoteSet,
+        delivered_at: Instant,
+        attempted: Option<Instant>,
+    ) -> bool {
+        if !self.watching
+            || remotes.accepted_path_count() >= context.tcp_paths.len() + context.udp_paths.len()
+        {
+            return false;
+        }
+        let since = attempted.unwrap_or(delivered_at);
+        let mut live = 0;
+        let mut verified = false;
+        let mut measure = smallvec::SmallVec::<[_; 4]>::new();
+        {
+            let mut health = context.health().lock().expect("client path health lock");
+            let now = Instant::now();
+            for member in &remotes.paths {
+                if member.stream.request_control_frame_admission_is_closed()
+                    || !member.stream.product_admission_active()
+                {
+                    continue;
+                }
+                live += 1;
+                let key = member.key();
+                // QUIC control progress need not cover its data streams.
+                if key.underlay != crate::protocol::UnderlayProtocol::Tcp
+                    || !context.relay_path_allows_automatic_bulk_use(key)
+                {
+                    continue;
+                }
+                if let Some(record) = health.path_record_mut(key)
+                    && let Some(view) = record.observe_silent_tcp(
+                        member.path_instance_id,
+                        member.attached_at,
+                        since,
+                        now,
+                    )
+                {
+                    verified |= view.confirmed;
+                    if view.request {
+                        measure.push(&member.stream);
+                    }
+                }
+            }
+        }
+        // A dropped request may cost another ordinary attempt. It cannot
+        // supply a confirmation or grant an additional wait.
+        for stream in measure {
+            let _ = stream.enqueue_path_proof();
+        }
+        attempted.is_some() && live > 1 && verified
+    }
+
     pub(super) fn watches_response(&self, received: u64, context: &ClientPathContext) -> bool {
         self.watching && received >= min_reliable_service_quantum_bytes(context.mux_limits) as u64
     }

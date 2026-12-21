@@ -57,8 +57,14 @@ struct QuicOpenLossValidity {
     expires_at: Instant,
 }
 
+pub(in crate::runtime) struct SilentTcpObservation {
+    pub(in crate::runtime) confirmed: bool,
+    pub(in crate::runtime) request: bool,
+}
+
 #[derive(Debug)]
 pub(in crate::runtime) struct ClientPathHealthRecord {
+    silence_check_at: Option<Instant>,
     pub(super) peer_round_trip: Option<PeerRoundTripObservation>,
     pub(super) peer_timing: Option<Arc<super::peer_round_trip::PeerRoundTrip>>,
     pub(in crate::runtime) native_delivery: Option<crate::protocol::NativeDeliverySnapshot>,
@@ -241,6 +247,7 @@ impl Default for ClientPathHealthRecord {
     fn default() -> Self {
         Self {
             peer_round_trip: None,
+            silence_check_at: None,
             peer_timing: None,
             state: SchedulerPathState::Active,
             manual_disabled: false,
@@ -422,6 +429,41 @@ impl ClientPathHealth {
 }
 
 impl ClientPathHealthRecord {
+    /// One physical request may cover several interrupted streams. The
+    /// request timestamp controls only coalescing. A deferral needs an
+    /// actual exchange that began after both the attachment and the stall.
+    pub(in crate::runtime) fn observe_silent_tcp(
+        &mut self,
+        owner: CarrierPathInstanceId,
+        attached_at: Instant,
+        since: Instant,
+        now: Instant,
+    ) -> Option<SilentTcpObservation> {
+        if self.path_instance_id != Some(owner)
+            || self.state != SchedulerPathState::Active
+            || self.peer_usage == Some(PathUsage::Backup)
+            || !self.can_open_on_current_carrier(now)
+        {
+            return None;
+        }
+        let sent = self
+            .peer_timing
+            .as_ref()
+            .and_then(|p| p.fresh_exchange_at(now))
+            .and_then(|(latest, _)| latest.observed_at.checked_sub(latest.elapsed))
+            .filter(|&t| t >= self.path_proof_valid_after);
+        let pending = self
+            .silence_check_at
+            .is_some_and(|asked| asked >= since && sent.is_none_or(|t| t < asked));
+        if !pending {
+            self.silence_check_at = Some(now);
+        }
+        Some(SilentTcpObservation {
+            confirmed: sent.is_some_and(|t| t >= since.max(attached_at)),
+            request: !pending,
+        })
+    }
+
     pub(in crate::runtime) fn last_peer_round_trip(&self) -> Option<PeerRoundTripObservation> {
         self.peer_timing
             .as_ref()
@@ -1432,6 +1474,7 @@ impl ClientPathHealthRecord {
     }
 
     pub(in crate::runtime) fn invalidate_path_proofs(&mut self) {
+        self.silence_check_at = None;
         self.path_proof_success = false;
         self.latest_successful_path_proof = None;
         self.successful_path_proofs.clear();

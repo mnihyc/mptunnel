@@ -2143,3 +2143,58 @@ fn polling_unchanged_native_totals_cannot_reprice_an_idle_quic_open() {
     record.mark_quic_path_metrics(instance, metrics);
     assert!(record.quic_open_loss_is_current(next_expiry));
 }
+
+#[test]
+fn silent_tcp_needs_a_complete_fresh_exchange_on_the_eligible_owner() {
+    use crate::model::path::next_carrier_path_instance_id;
+    use crate::runtime::path::peer_round_trip::PeerRoundTrip;
+    let mut record = ClientPathHealthRecord::default();
+    let a = next_carrier_path_instance_id();
+    let b = next_carrier_path_instance_id();
+    record.install_tcp_peer_usage(PathId(0), a, 0, PathUsage::Available);
+    let watch = Arc::new(PeerRoundTrip::new(
+        Duration::from_secs(2),
+        Duration::from_secs(1),
+        crate::model::timing::PeerTiming::prior(20., 5.),
+    ));
+    record.peer_timing = Some(watch.clone());
+    let t = Instant::now();
+    let tick = Duration::from_millis(20);
+    assert!(record.observe_silent_tcp(b, t, t, t).is_none());
+    let first = record.observe_silent_tcp(a, t, t, t).unwrap();
+    assert!(first.request && !first.confirmed);
+    let shared = record.observe_silent_tcp(a, t, t, t + tick / 2).unwrap();
+    assert!(!shared.request && !shared.confirmed);
+    // Receipt after the boundary alone does not date the original send.
+    watch.record(tick, t + tick, PeerRoundTripSource::Heartbeat);
+    assert!(
+        !record
+            .observe_silent_tcp(a, t, t + tick / 2, t + tick)
+            .unwrap()
+            .confirmed
+    );
+    watch.record(tick, t + tick * 3, PeerRoundTripSource::PathProof);
+    assert!(
+        !record
+            .observe_silent_tcp(a, t + tick * 3, t + tick, t + tick * 3)
+            .unwrap()
+            .confirmed
+    );
+    assert!(
+        record
+            .observe_silent_tcp(a, t, t + tick, t + tick * 3)
+            .unwrap()
+            .confirmed
+    );
+    assert!(
+        !record
+            .observe_silent_tcp(a, t, t + tick, t + Duration::from_secs(10))
+            .unwrap()
+            .confirmed
+    );
+    record.peer_usage = Some(PathUsage::Backup);
+    assert!(record.observe_silent_tcp(a, t, t, t + tick * 3).is_none());
+    record.install_tcp_peer_usage(PathId(0), b, 0, PathUsage::Available);
+    let new = record.observe_silent_tcp(b, t, t, t + tick * 4).unwrap();
+    assert!(!new.confirmed && new.request);
+}

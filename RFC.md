@@ -1498,6 +1498,21 @@ of opportunities across configured slots. It cannot grant membership,
 disable a carrier for another stream, alter the timing of a pending
 attempt, or authorize a second emission of a range.
 
+If ordinary growth is being limited, repeated intervals of silence
+alone need not buy every additional member. Preserve the first recovery
+turn. When both directions are open with no outstanding request data,
+expected interactive response, known terminal offset or reordered gap,
+the requester can seek confirmation on the attached regular TCP services.
+A check request can be shared across streams. Only a fresh authenticated
+exchange initiated after the previous attempt on the same live attachment
+permits passing on a further speculative opening for this turn. Require at
+least two live attachments. Neither a local ACK nor QUIC control progress
+establishes ordered TCP service. A missing reply, unavailable output or
+retired instance gives no permission to wait. Preserve the existing
+stall clock, every feedback opportunity, and all independent repair rules.
+An exchange confirms peer service only. It cannot acknowledge application
+data or prove that the remote source is idle.
+
 Closing the round fences the exact generations of its unfinished `STARTUP`
 operations before later ordinary opens can commit on those path keys. It
 withdraws membership eligibility without cancelling their native open futures:

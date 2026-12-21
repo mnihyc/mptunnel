@@ -3112,7 +3112,19 @@ where
                 // Multiple live members may share unavailable service. Acquire
                 // one ordinary alternative at the first stall while retaining
                 // those owners; membership grants no new recovery-copy authority.
-                let recovery_open_spawned = (persistent_product_stall
+                let defer_speculative_open = state.endpoint.remote_open
+                    && state.endpoint.local_open
+                    && !state.progress.interactive_response_pending
+                    && state.endpoint.pending_remote_fin_offset.is_none()
+                    && recv_stream.next_offset()>0
+                    && recv_stream.reorder_bytes()==0
+                    && send_stream.reinjection_bytes()==0
+                    && sender_queue.data_bytes()==0
+                    && !queued_existing_tail_reinjection
+                    && discovery.as_ref().is_some_and(|owner| owner.check_silence(
+                        context,remotes,state.progress.last_delivery_at,persistent_product_stall_since
+                    ));
+                let recovery_open_spawned = !defer_speculative_open && (persistent_product_stall
                     || preserve_attached_path_set)
                     && spawn_reliable_relay_recovery_path_open(
                         context,

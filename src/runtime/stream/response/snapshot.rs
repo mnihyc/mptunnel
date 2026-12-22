@@ -167,7 +167,7 @@ impl ResponseStreamBinding {
         let mut timing_rev = 0u64;
         let mut custody_rev = 0u64;
         for (idx, entry) in outputs.entries.iter().enumerate() {
-            if entry.commands.product_admission_active() {
+            if entry.commands.product_admission_active() && !outputs.awaiting_first_grant(entry) {
                 mask |= 1u64 << idx;
             }
             timing_rev = timing_rev.wrapping_add(entry.commands.peer_timing_revision_at(now)?);
@@ -208,7 +208,7 @@ impl ResponseStreamBinding {
         let multipath = outputs.entries.len() > 1;
         let mut targets = Vec::with_capacity(outputs.entries.len());
         for entry in &outputs.entries {
-            if entry.commands.is_closed() {
+            if entry.commands.is_closed() || outputs.awaiting_first_grant(entry) {
                 continue;
             }
             let (peer_service, custody) = server_target_service(entry, multipath);

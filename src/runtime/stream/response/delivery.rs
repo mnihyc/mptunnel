@@ -2196,6 +2196,9 @@ impl ResponseStreamBinding {
         let Some((offset, end, bytes)) = reliable_stream_frame_extent(frame) else {
             return Err(RuntimeError::SenderServiceBlocked);
         };
+        if outputs.awaiting_first_grant(&outputs.entries[target_index]) {
+            return Err(RuntimeError::SenderServiceBlocked);
+        }
         let max_quantum_bytes = u64::try_from(reliable_relay_buffer_len(self.mux_limits))
             .map_err(|_| RuntimeError::SenderServiceBlocked)?;
         let (
@@ -2681,6 +2684,9 @@ impl ResponseStreamBinding {
         else {
             return Err(RuntimeError::SenderServiceBlocked);
         };
+        if outputs.awaiting_first_grant(&outputs.entries[target_index]) {
+            return Err(RuntimeError::SenderServiceBlocked);
+        }
         let configured_slot = outputs.entries[target_index].configured_slot;
         let current_slot_outputs = outputs
             .entries

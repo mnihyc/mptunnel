@@ -1153,3 +1153,73 @@ async fn prepared_response_sole_notice_watch_leaves_a_writer_blocked_in_unrelate
     assert_eq!(watcher.reoffers_for_test(), reoffers + 1);
     assert!(try_recv_reliable_path_command(&mut sibling.0.commands_rx).is_none());
 }
+
+#[tokio::test]
+async fn server_first_response_follows_the_grant_when_control_was_reserved() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for lane in [TrafficClass::Throughput, TrafficClass::Latency] {
+            let mut f = PreparedResponseFixture::new_with_lane(lane).await;
+            let commands = f.a.2.clone();
+            let mut held = Vec::new();
+            while let Ok(permit) = commands
+                .try_reserve_admitted_frame(Frame::Ping { nonce: 11 }, TrafficClass::Control)
+            {
+                held.push(permit);
+            }
+            assert!(!held.is_empty());
+            let stream_id = f.path_stream.stream_id;
+            let offered = f.path_stream.publish_max_data(65536);
+            assert!(offered.max_data.pending);
+            let payload = Bytes::from(vec![0x31; f.quantum]);
+            f.publish(payload.clone());
+            // The input has already supplied a real reverse-direction
+            // window. Neither a latency nor a bulk writer may use it yet.
+            run_queued_notices(&mut f.a).await;
+            f.assert_source(f.quantum, 0, 0);
+            drop(held);
+            assert_eq!(
+                f.path_stream
+                    .retry_pending_max_data()
+                    .max_data
+                    .published_offset,
+                Some(65536)
+            );
+            let grant = recv_reliable_path_command(&mut f.a.0.commands_rx)
+                .await
+                .unwrap();
+            assert!(matches!(
+                grant,
+                ReliablePathCommand::SendFrame(Frame::StreamMaxData {
+                    max_offset: 65536,
+                    ..
+                })
+            ));
+            f.a.0.drain_commands(grant).await.unwrap();
+            assert_eq!(
+                f.a.1.read_frame().await.unwrap(),
+                Frame::StreamMaxData {
+                    stream_id,
+                    max_offset: 65536
+                }
+            );
+            // Only the grant and its normal publication wake may unblock
+            // the actor. No second application write is needed.
+            let notice = recv_reliable_path_command(&mut f.a.0.commands_rx)
+                .await
+                .unwrap();
+            assert!(matches!(notice, ReliablePathCommand::PreparedOriginal(_)));
+            f.a.0.drain_commands(notice).await.unwrap();
+            assert_eq!(
+                receive_product_frame(&mut f.a).await,
+                Frame::StreamData {
+                    stream_id,
+                    offset: 0,
+                    payload
+                }
+            );
+            f.assert_source(f.quantum, f.quantum, 0);
+        }
+    })
+    .await
+    .expect("first target grant and first reply");
+}

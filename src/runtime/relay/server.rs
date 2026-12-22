@@ -243,15 +243,13 @@ async fn relay_accepted_stream(
     let session_id = accepted.session_id();
     let stream_id = accepted.stream().stream_id;
     let target = accepted.target().clone();
+    // A full lane can leave the zero grant with this owner. Finish
+    // opening control before any target work. A lost opening attachment
+    // does not cancel the unique owner of a surviving logical stream.
+    let _ = accepted.publish_opening_control().await;
     let ingress = accepted.ingress().ok_or(RuntimeError::Protocol(
         "accepted MPP stream is missing its authenticated opening carrier peer",
     ))?;
-    // Zero-credit admission already committed in the carrier actor. Queue the
-    // optional proof here, where ordinary async carrier backpressure cannot
-    // self-deadlock that actor. A carrier-local failure does not revoke this
-    // exactly-once target owner; a surviving or later attachment remains able
-    // to establish the same logical stream.
-    let _ = accepted.publish_opening_path_validation().await;
     let outbound_stream = match context.router.route_mpp_tcp_with_ingress(
         &target,
         accepted.principal_permit().principal().clone(),
@@ -292,8 +290,7 @@ async fn relay_accepted_stream(
         stream_id,
         target.clone(),
     );
-    // Carrier admission was acknowledged before this target task was
-    // submitted. Establish the logical OPEN by retaining and publishing one
+    // Establish the logical OPEN by retaining and publishing one
     // nonzero receive grant across every currently live attachment. A later
     // attachment inherits the same cumulative grant.
     accepted

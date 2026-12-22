@@ -348,6 +348,16 @@ fn retained_max_data_retries_only_blocked_outputs_and_replays_on_attach() {
     assert_eq!(blocked.max_data.published_offset, None);
     assert!(blocked.max_data.pending);
 
+    for lane in [
+        TrafficClass::Latency,
+        TrafficClass::Throughput,
+        TrafficClass::Control,
+    ] {
+        assert!(
+            binding.sender_path_targets(lane, 1).is_empty(),
+            "no data or FIN can pass the initial credit"
+        );
+    }
     let alternate = alternate_key(UnderlayProtocol::Udp);
     let (alternate_commands, mut alternate_receivers) = reliable_path_command_channels(8);
     assert_eq!(
@@ -365,6 +375,9 @@ fn retained_max_data_retries_only_blocked_outputs_and_replays_on_attach() {
         .max_data
         .published_offset
         .expect("available output publishes retained target-established credit");
+    let available = binding.sender_path_targets(TrafficClass::Throughput, 1);
+    assert_eq!(available.len(), 1);
+    assert_eq!(available[0].observation.key, alternate);
     assert_eq!(published, established_max_offset);
     assert!(
         replay.max_data.pending,
@@ -413,6 +426,30 @@ fn retained_max_data_retries_only_blocked_outputs_and_replays_on_attach() {
     let settled = binding.retry_pending_max_data(stream_id);
     assert_eq!(settled.max_data.published_offset, None);
     assert!(!settled.max_data.pending);
+    assert_eq!(
+        binding
+            .sender_path_targets(TrafficClass::Throughput, 1)
+            .len(),
+        2
+    );
+    // Subsequent credit increases do not close an established output.
+    for nonce in 0..8 {
+        initial_commands
+            .try_enqueue_admitted_frame(Frame::Ping { nonce }, TrafficClass::Control)
+            .unwrap();
+    }
+    assert!(
+        binding
+            .publish_max_data(stream_id, established_max_offset + 1)
+            .max_data
+            .pending
+    );
+    assert_eq!(
+        binding
+            .sender_path_targets(TrafficClass::Throughput, 1)
+            .len(),
+        2
+    );
 }
 
 #[test]

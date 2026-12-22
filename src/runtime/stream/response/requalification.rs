@@ -363,6 +363,7 @@ impl ResponseStreamBinding {
                     (outputs.next_requalification_candidate_index + distance) % output_count;
                 let entry = &outputs.entries[index];
                 (entry.commands.product_admission_active()
+                    && !outputs.awaiting_first_grant(entry)
                     && matches!(
                         entry.qualification,
                         StreamPathQualification::Stale { retry_at } if retry_at <= now

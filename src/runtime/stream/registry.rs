@@ -459,6 +459,7 @@ struct AcceptedServerReliableStreamIdentity {
 }
 
 struct AcceptedServerReliableStreamOpening {
+    admission_pending: bool,
     path_validation: ServerPathValidation,
     commands: ReliablePathCommandSender,
     mux_limits: MuxLimits,
@@ -611,26 +612,39 @@ impl AcceptedServerReliableStream {
         self.session_send_buffer.clone()
     }
 
-    /// Publishes carrier admission before target establishment is submitted.
-    /// Zero credit keeps an initial logical OPEN pending without charging
-    /// remote routing, DNS, or target connect time to this carrier.
-    pub(in crate::runtime) fn admit_opening_path(&self) -> Result<(), RuntimeError> {
-        let stream = self.stream();
-        self.opening.commands.try_enqueue_admitted_frame(
-            Frame::StreamMaxData {
-                stream_id: stream.stream_id,
-                max_offset: 0,
-            },
-            TrafficClass::Control,
-        )
+    fn admission_frame(&self) -> Frame {
+        Frame::StreamMaxData {
+            stream_id: self.stream().stream_id,
+            max_offset: 0,
+        }
     }
 
-    /// Queues the optional opening-carrier proof from the independent target
-    /// task. Once zero-credit admission committed, proof backpressure or
-    /// carrier loss cannot revoke the logical owner or create a second target.
-    pub(in crate::runtime) async fn publish_opening_path_validation(
-        &self,
-    ) -> Result<(), RuntimeError> {
+    /// The carrier may own its own command receiver. If there is no
+    /// free slot, move the obligation with the sole target owner.
+    pub(in crate::runtime) fn admit_opening_path(&mut self) -> Result<(), RuntimeError> {
+        match self
+            .opening
+            .commands
+            .try_enqueue_admitted_frame(self.admission_frame(), TrafficClass::Control)
+        {
+            Err(RuntimeError::SenderServiceBlocked) => {
+                self.opening.admission_pending = true;
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    /// This owner can await channel capacity. Preserve the order of the
+    /// grant, challenge and target work even on a capacity-one carrier.
+    pub(in crate::runtime) async fn publish_opening_control(&mut self) -> Result<(), RuntimeError> {
+        if self.opening.admission_pending {
+            self.opening
+                .commands
+                .enqueue_admitted_frame(self.admission_frame(), TrafficClass::Control)
+                .await?;
+            self.opening.admission_pending = false;
+        }
         let Some(challenge) = self
             .opening
             .path_validation
@@ -1943,6 +1957,7 @@ impl ServerReliableStreamRegistry {
                 },
                 stream,
                 AcceptedServerReliableStreamOpening {
+                    admission_pending: false,
                     path_validation: opening_path_validation,
                     commands: opening_commands,
                     mux_limits,
@@ -2883,7 +2898,7 @@ impl ServerStreamPortBackend for ServerReliableStreamPortBackend {
         Box::pin(async move {
             match registry.open_or_attach_with_ingress(request, opening_ingress)? {
                 ServerReliableStreamOpen::New(accepted, response_lane) => {
-                    let accepted = *accepted;
+                    let mut accepted = *accepted;
                     match new_stream_policy {
                         ServerNewStreamPolicy::Submit => {
                             if let Err(error) = accepted.admit_opening_path() {

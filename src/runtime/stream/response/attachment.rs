@@ -16,9 +16,7 @@ use crate::model::requalification::StreamPathQualification;
 use crate::model::response::ResponsePathObservation;
 #[cfg(test)]
 use crate::protocol::PathId;
-use crate::protocol::{
-    ConfiguredMemberSlot, Frame, PathUsage, SessionId, StreamId, UnderlayProtocol,
-};
+use crate::protocol::{ConfiguredMemberSlot, Frame, PathUsage, StreamId, UnderlayProtocol};
 use crate::runtime::RuntimeError;
 use crate::runtime::path::authority::NativeCarrierSchedulingShapeSnapshot;
 use crate::runtime::path::commands::{
@@ -245,12 +243,23 @@ pub(in crate::runtime) struct ResponseStreamOutputs {
     pub(super) next_requalification_candidate_index: usize,
 }
 
+impl ResponseStreamOutputs {
+    /// Positive target credit must enter this exact output before
+    /// server-first data, FIN or repair. A later credit increase
+    /// does not close an output that already announced establishment.
+    pub(super) fn awaiting_first_grant(&self, entry: &ResponseStreamOutputEntry) -> bool {
+        self.feedback.max_data_offset > 0 && entry.published_max_data_offset == 0
+    }
+}
+
 fn service_feedback(
-    outputs: &mut ResponseStreamOutputs,
+    mut guard: std::sync::MutexGuard<'_, ResponseStreamOutputs>,
     stream_id: StreamId,
-    _session_id: SessionId,
+    binding: &ResponseStreamBinding,
     update_frames: Option<&[Frame]>,
 ) -> StreamFeedbackPublication {
+    let outputs = &mut *guard;
+    let mut opened = false;
     let mut publication = StreamFeedbackPublication {
         ack_generation: outputs.feedback.ack_generation,
         ..Default::default()
@@ -270,6 +279,7 @@ fn service_feedback(
             .filter(|(_, required)| *required <= outputs.applied_peer_max_offset)
             .map(|(token, _)| token);
         let commands = &entry.commands;
+        let first = entry.published_max_data_offset == 0;
         let attachment = entry.ack_publication.service(
             &outputs.feedback,
             update_frames,
@@ -285,7 +295,7 @@ fn service_feedback(
         if attachment.receipt_admitted.is_some() {
             #[cfg(feature = "lab-diagnostics")]
             super::super::feedback::lab_feedback_return(
-                Some((_session_id, stream_id)),
+                Some((binding.session_id, stream_id)),
                 "reply_admitted",
                 format_args!(
                     "output={:?} token={:?} required_max_offset={:?} applied_peer_max_offset={}",
@@ -300,7 +310,15 @@ fn service_feedback(
         if let Some(offset) = attachment.feedback.max_data.published_offset {
             outputs.admitted_max_data_offset = outputs.admitted_max_data_offset.max(offset);
         }
+        opened |= first && entry.published_max_data_offset > 0;
         publication.merge(attachment.feedback);
+    }
+    if opened {
+        // Publish the change before waking a prepared writer. Keep the
+        // physical membership and every exact feedback obligation.
+        binding.evidence_generation.fetch_add(1, Ordering::AcqRel);
+        drop(guard);
+        binding.notify_update();
     }
     publication
 }
@@ -408,23 +426,18 @@ impl ResponseStreamBinding {
             .expect("server reliable stream binding lock");
         outputs.feedback.ack_generation = generation;
         outputs.feedback.cumulative_ack_frames = cumulative_frames;
-        service_feedback(
-            &mut outputs,
-            stream_id,
-            self.session_id,
-            Some(update_frames),
-        )
+        service_feedback(outputs, stream_id, self, Some(update_frames))
     }
 
     pub(in crate::runtime) fn retry_pending_ack(
         &self,
         stream_id: StreamId,
     ) -> StreamFeedbackPublication {
-        let mut outputs = self
+        let outputs = self
             .outputs
             .lock()
             .expect("server reliable stream binding lock");
-        service_feedback(&mut outputs, stream_id, self.session_id, None)
+        service_feedback(outputs, stream_id, self, None)
     }
 
     /// Observe durable admitted credit and current exact-recipient ACK fences.
@@ -502,7 +515,7 @@ impl ResponseStreamBinding {
             .expect("server reliable stream binding lock");
         outputs.applied_peer_max_offset =
             outputs.applied_peer_max_offset.max(applied_peer_max_offset);
-        service_feedback(&mut outputs, stream_id, self.session_id, None)
+        service_feedback(outputs, stream_id, self, None)
     }
 
     pub(in crate::runtime) fn feedback_reply_capacity_notifies(
@@ -559,18 +572,18 @@ impl ResponseStreamBinding {
             .lock()
             .expect("server reliable stream binding lock");
         outputs.feedback.max_data_offset = outputs.feedback.max_data_offset.max(max_offset);
-        service_feedback(&mut outputs, stream_id, self.session_id, None)
+        service_feedback(outputs, stream_id, self, None)
     }
 
     pub(in crate::runtime) fn retry_pending_max_data(
         &self,
         stream_id: StreamId,
     ) -> StreamFeedbackPublication {
-        let mut outputs = self
+        let outputs = self
             .outputs
             .lock()
             .expect("server reliable stream binding lock");
-        service_feedback(&mut outputs, stream_id, self.session_id, None)
+        service_feedback(outputs, stream_id, self, None)
     }
 
     pub(in crate::runtime) fn has_pending_max_data_publication(&self) -> bool {

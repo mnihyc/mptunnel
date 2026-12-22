@@ -263,7 +263,7 @@ impl ResponseStreamBinding {
             .iter()
             .zip(inputs.shapes_in_membership_order())
         {
-            if entry.commands.is_closed() {
+            if entry.commands.is_closed() || outputs.awaiting_first_grant(entry) {
                 continue;
             }
             let native = entry.key.underlay == UnderlayProtocol::Udp

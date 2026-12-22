@@ -1628,13 +1628,22 @@ Each sender begins without implicit MPP credit and waits for
 two distinct phases: exact-carrier attachment admission and Product-target
 establishment. After accepting a new stream identity, the receiver MUST enqueue
 `STREAM_MAX_DATA(stream_id, 0)` on the opening carrier before submitting DNS,
-routing, or target-connect work. Once that admission commits, the independent
+routing, or target-connect work. The carrier first tries synchronous
+admission. If its lane is full, the sole establishment owner retains
+the zero grant and waits for that slot before the challenge. The actor
+that must return capacity never waits on itself. Once admission commits, the independent
 target owner queues any required path-validation challenge on the same ordered
 carrier output before beginning that work. Ordinary bounded-queue backpressure
 may delay the challenge, but MUST NOT revoke the admitted attachment, discard
 the target owner, or allocate another `StreamId`. Carrier-local failure while
 queuing the challenge remains attachment-local; path validation retains its
 ordinary carrier lifecycle and retry semantics.
+
+A server output awaiting publication of its first positive target grant
+cannot carry response data, repair or FIN. Keep servicing mandatory
+feedback on that output. Once the grant enters its control queue the
+carrier preserves the dependency. A blocked sibling or a subsequent
+credit increase cannot withdraw this output's existing permission.
 
 For the initial open, the zero grant acknowledges only the carrier attachment;
 the logical open remains pending. It is not evidence that routing or target

@@ -9242,6 +9242,15 @@ async fn queued_tcp_request_price_tracks_the_exact_owner_and_its_lifetime() {
 
 #[tokio::test]
 async fn request_native_gap_and_tail_observe_the_same_advancing_owner() {
+    exercise_native_gap(false);
+}
+
+#[tokio::test]
+async fn request_established_native_head_revalidates_its_earlier_window() {
+    exercise_native_gap(true);
+}
+
+fn exercise_native_gap(established: bool) {
     use crate::model::timing::OrderedCarrierCustodyMark;
     use crate::runtime::path::custody::QueuedRepair;
     use crate::runtime::path::native_commitment::tests::fixture as native_fixture;
@@ -9258,7 +9267,7 @@ async fn request_native_gap_and_tail_observe_the_same_advancing_owner() {
     receivers
         .bind_native_commitment(commitment.clone())
         .unwrap();
-    let (opened, _) = opened_test_relay_stream_with_native_source(
+    let (opened, authority) = opened_test_relay_stream_with_native_source(
         f.remotes.stream_id(),
         UnderlayProtocol::Udp,
         0,
@@ -9285,6 +9294,40 @@ async fn request_native_gap_and_tail_observe_the_same_advancing_owner() {
         .request
         .path_states
         .qualify_product_assignment_for_test(target);
+    if established {
+        let scope = crate::model::carrier_rate_authority::CarrierRateAuthorityScope::new(
+            owner.path_instance_id,
+            crate::protocol::PathMetricDirection::ClientToServer,
+        );
+        let _shape = authority
+            .unwrap()
+            .refresh_scheduling_shape_for_test(
+                scope,
+                1,
+                31,
+                Some(200_000_000),
+                Duration::from_secs(1),
+                Duration::from_millis(50),
+                512 * 1024,
+                0,
+                1400,
+                Some(200_000_000),
+                false,
+            )
+            .unwrap();
+        let floor = reliable_path_startup_sample_limit_bytes(f.context.mux_limits);
+        f.send_stream.update_max_offset(floor + 16384);
+        let prefix = send_tagged_originals(&mut f, owner, floor);
+        f.ack(
+            None,
+            vec![OffsetRange {
+                start: 0,
+                end: prefix.end,
+            }],
+        );
+        assert!(request_output_qualified(&f, owner));
+    }
+    let start = f.send_stream.next_offset();
     let frame = f.send_stream.send_data(Bytes::from(vec![2; 4096])).unwrap();
     f.sender.multipath.record_marked_original_frame_for_test(
         owner,
@@ -9302,22 +9345,85 @@ async fn request_native_gap_and_tail_observe_the_same_advancing_owner() {
     commitment.record_written(&[frame]);
     f.ack(
         None,
-        vec![
-            OffsetRange {
-                start: 0,
-                end: 4096,
-            },
-            OffsetRange {
-                start: 6144,
-                end: 8192,
-            },
-        ],
+        vec![OffsetRange {
+            start: 0,
+            end: start,
+        }],
     );
+    let suffix = OffsetRange {
+        start: start + 2048,
+        end: start + 4096,
+    };
+    f.ack(None, vec![suffix]);
+    assert!(!f.ack.reports_frontier(&f.send_stream));
+    f.ack(Some(start), vec![suffix]);
+    assert!(f.ack.reports_frontier(&f.send_stream));
     f.queue.push_data(Bytes::from_static(b"pending upload"));
     let gap = OffsetRange {
-        start: 4096,
-        end: 6144,
+        start,
+        end: start + 2048,
     };
+    if established {
+        let (_, _, claim) = f
+            .sender
+            .multipath
+            .original_custody_for_range(gap, None)
+            .unwrap();
+        let now = claim + Duration::from_millis(400);
+        let at = now - Duration::from_millis(1);
+        native.publish_custody(SendStreamCustody {
+            delivery: SendStreamDelivery {
+                accepted_end: native_end,
+                acked_end: 512,
+                acked_at: Some(at),
+                prefix_acked_at: Some(at),
+                lost_at: None,
+            },
+            min_rtt: Duration::from_millis(20),
+        });
+        let lane = TrafficClass::Throughput;
+        let mut candidate = f
+            .query(lane, &[target], now)
+            .candidate
+            .expect("qualified delayed QUIC owner");
+        let crate::runtime::sender::PreparedCopyAuthority::ReportedHead {
+            owner_qualified: true,
+            expires_at,
+            ..
+        } = &mut candidate.authority
+        else {
+            panic!("expected a timed qualified race")
+        };
+        *expires_at = Instant::now();
+        let ready = f
+            .target_receivers
+            .writer_ready_boundary(target.path_instance_id)
+            .unwrap();
+        assert!(
+            f.sender
+                .commit_prepared_recovery(
+                    &f.context,
+                    &mut f.remotes,
+                    &f.send_stream,
+                    &f.queue,
+                    &candidate,
+                    ready,
+                    None
+                )
+                .is_err()
+        );
+        assert!(ready.receipt().is_current());
+        assert_eq!(f.sender.multipath.accepted_reinjected_data_bytes(target), 0);
+        let due = f
+            .query(lane, &[target], now + Duration::from_secs(5))
+            .candidate
+            .expect("ordinary recovery");
+        assert!(matches!(
+            due.authority,
+            crate::runtime::sender::PreparedCopyAuthority::Due
+        ));
+        return;
+    }
     let (timing, _) = f
         .sender
         .multipath

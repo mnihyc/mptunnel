@@ -31,6 +31,7 @@ pub(in crate::runtime) enum PreparedCopyAuthority<I> {
     ReportedHead {
         gap: crate::runtime::relay::io::ReportedFrontierGap,
         owner: I,
+        owner_qualified: bool,
         assignment_at: Instant,
         expires_at: Instant,
     },
@@ -67,16 +68,23 @@ impl<I: PartialEq> PreparedCopyAuthority<I> {
                 Self::ReportedHead {
                     gap,
                     owner,
+                    owner_qualified,
                     assignment_at,
                     ..
                 },
                 Self::ReportedHead {
                     gap: other_gap,
                     owner: other_owner,
+                    owner_qualified: other_qualified,
                     assignment_at: other_at,
                     ..
                 },
-            ) => gap == other_gap && owner == other_owner && assignment_at == other_at,
+            ) => {
+                gap == other_gap
+                    && owner == other_owner
+                    && owner_qualified == other_qualified
+                    && assignment_at == other_at
+            }
             _ => self == current,
         }
     }

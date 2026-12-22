@@ -961,6 +961,8 @@ impl ServerResponseSenderService {
             // and the same clocks. A marginal estimate can advance only a
             // currently unavailable opportunity. It cannot revoke an
             // existing race or weaken the active ordered-owner comparison.
+            let qualified_owner =
+                owner_target.is_some_and(|t| t.observation.product_assignment_qualified);
             let head_window = |alternate: &ResponseSenderPathTarget, bytes| {
                 let owner_rttvar = owner_snapshot
                     .map(|snapshot| snapshot.peer_timing())
@@ -982,6 +984,21 @@ impl ServerResponseSenderService {
                     bytes,
                     use_cached_custody,
                 )?;
+                if qualified_owner {
+                    let path = response_completion_snapshot(alternate);
+                    if path.policy.expensive || scheduler::path_is_backup(path) {
+                        return None;
+                    }
+                    let (fifo, end) = owner_fifo?;
+                    return fifo.delayed_native_head(
+                        end,
+                        timing,
+                        owner_snapshot?,
+                        full,
+                        deadline,
+                        observed_at,
+                    );
+                }
                 let window = |eta| {
                     reported_head_window(
                         timing,
@@ -1033,7 +1050,8 @@ impl ServerResponseSenderService {
                 && owner_target.is_some_and(|t| {
                     t.product_admission_active
                         && !t.observation.stale_for_original_data
-                        && !t.observation.product_assignment_qualified
+                        && (!qualified_owner
+                            || owner.key.underlay == crate::protocol::UnderlayProtocol::Udp)
                 }) {
                 select_response_frame_path_for_extent(
                     available
@@ -1267,7 +1285,7 @@ impl ServerResponseSenderService {
             let (repair_base_bytes, repair_selection_quantum, repair_scored_end) =
                 if let Some((hr_target, _)) = head_race {
                     // When speculative `head_race` rescues the exact blocked
-                    // head-of-line Original chunk of an unqualified slow owner
+                    // head-of-line Original chunk of a delayed owner
                     // onto a qualified faster target, rescue the full uniform
                     // uncopied single-assignment chunk (up to one bulk quantum)
                     // in one RTT rather than slicing a 64 KiB blocked frame
@@ -1420,6 +1438,7 @@ impl ServerResponseSenderService {
                 ResponseCopyAuthority::ReportedHead {
                     gap,
                     owner,
+                    owner_qualified: qualified_owner,
                     assignment_at: timing.assignment_at,
                     expires_at,
                 }
@@ -1505,6 +1524,30 @@ impl ServerResponseSenderService {
         )?;
         self.optional_reinjection
             .record_reinjection(reliable_stream_frame_accounted_bytes(&candidate.frame));
+        #[cfg(feature = "lab-diagnostics")]
+        if let ResponseCopyAuthority::ReportedHead {
+            owner,
+            owner_qualified,
+            assignment_at,
+            ..
+        } = &candidate.authority
+        {
+            lab_diagnostic(
+                "response_reported_head",
+                format_args!(
+                    "stream_id={} offset={} end={} owner_underlay={:?} owner_path_id={} target_underlay={:?} target_path_id={} age_us={} owner_qualified={}",
+                    send_stream.stream_id().0,
+                    start,
+                    end,
+                    owner.key.underlay,
+                    owner.key.path_id.0,
+                    identity.key.underlay,
+                    identity.key.path_id.0,
+                    assignment_at.elapsed().as_micros(),
+                    owner_qualified,
+                ),
+            );
+        }
         Ok(deadline)
     }
 

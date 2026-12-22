@@ -646,3 +646,68 @@ fn local_packetization_without_a_peer_prefix_earns_no_service_interval() {
         ));
     }
 }
+
+#[test]
+fn an_established_native_head_needs_real_queue_delay_and_time_to_win() {
+    use crate::model::timing::{PathTiming, ReportedHeadRace, TransportTiming};
+    use crate::protocol::PathId;
+    let claim = Instant::now();
+    let fallback = claim + ms(500);
+    let timing = ReliableDataAckGapTiming {
+        assignment_at: claim,
+        loss_at: Some(claim + ms(350)),
+        fallback_at: fallback,
+    };
+    let mut path = PathSnapshot::new(PathId(1), UnderlayProtocol::Udp, 300., 1e8);
+    let fifo = CarrierCustody {
+        sent_bytes: 4096,
+        delivered_bytes: 1024,
+        min_rtt: Some(ms(40)),
+        ..Default::default()
+    };
+    let offer = |p, end, eta, at| {
+        fifo.delayed_native_head(end, timing, p, ms(eta), fallback, claim + ms(at))
+    };
+    assert!(
+        offer(path, 4096, 30, 50).is_none(),
+        "a prior cannot prove congestion"
+    );
+    path.set_timing(PathTiming::quic(TransportTiming::new(300., 30.)));
+    assert_eq!(
+        offer(path, 4096, 30, 39),
+        Some(ReportedHeadRace::Pending {
+            ready_at: claim + ms(40)
+        })
+    );
+    assert_eq!(
+        offer(path, 4096, 60, 55),
+        Some(ReportedHeadRace::Pending {
+            ready_at: claim + ms(60)
+        })
+    );
+    assert_eq!(
+        offer(path, 4096, 60, 60),
+        Some(ReportedHeadRace::Ready {
+            expires_at: claim + ms(440)
+        })
+    );
+    assert_eq!(offer(path, 4096, 60, 440), None);
+    assert_eq!(
+        offer(path, 4096, 130, 131),
+        None,
+        "a tie confers no early opportunity"
+    );
+    assert_eq!(offer(path, 1024, 30, 50), None);
+    assert_eq!(offer(path, 4097, 30, 50), None);
+    assert_eq!(
+        CarrierCustody {
+            min_rtt: Some(ms(300)),
+            ..fifo
+        }
+        .delayed_native_head(4096, timing, path, ms(30), fallback, claim + ms(300)),
+        None,
+        "long propagation alone does not justify a copy"
+    );
+    path.underlay = UnderlayProtocol::Tcp;
+    assert!(offer(path, 4096, 30, 50).is_none());
+}

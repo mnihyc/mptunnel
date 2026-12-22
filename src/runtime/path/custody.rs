@@ -311,6 +311,44 @@ impl CarrierCustody {
         (drain.max(floor) <= alternate).then_some(recheck)
     }
 
+    /// A reported, uncopied head can block a reader while earlier
+    /// bytes on the same established QUIC stream are advancing.
+    /// The extra one-way delay alone must pay for a complete alternate
+    /// service opportunity. Do not infer queue debt from a high base RTT.
+    pub(in crate::runtime) fn delayed_native_head(
+        self,
+        end: u64,
+        timing: ReliableDataAckGapTiming,
+        owner: PathSnapshot,
+        alternate: Duration,
+        due: Instant,
+        now: Instant,
+    ) -> Option<crate::model::timing::ReportedHeadRace> {
+        use crate::model::timing::ReportedHeadRace;
+        if owner.underlay != UnderlayProtocol::Udp
+            || !owner.peer_timing().is_observed()
+            || end <= self.delivered_bytes
+            || end > self.sent_bytes
+            || alternate.is_zero()
+        {
+            return None;
+        }
+        let base = self.min_rtt?;
+        let current = Duration::try_from_secs_f64(owner.peer_timing().srtt_ms() / 1000.0).ok()?;
+        if base.is_zero() || current.saturating_sub(base) / 2 <= alternate {
+            return None;
+        }
+        let ready_at = timing.assignment_at.checked_add(base.max(alternate))?;
+        let expires_at = due.min(timing.fallback_at).checked_sub(alternate)?;
+        if now >= expires_at || ready_at >= expires_at {
+            None
+        } else if now < ready_at {
+            Some(ReportedHeadRace::Pending { ready_at })
+        } else {
+            Some(ReportedHeadRace::Ready { expires_at })
+        }
+    }
+
     /// A native repair is a service risk for the marked FIFO, never an
     /// attribution of loss to a stream. Once its delivery is confirmed,
     /// its instance turns over, or the interval ends, the offer lapses.

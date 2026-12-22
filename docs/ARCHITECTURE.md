@@ -246,11 +246,12 @@ the same retained owner clock, which selective acknowledgments cannot
 extend. A later write cannot keep an earlier submitted transaction waiting.
 For queued repairs only QUIC provides exact transport custody. A TCP proxy
 can acknowledge locally before the far endpoint receives anything. A
-prepared writer can also race an unqualified owner at a
-receiver-reported missing head. A genuinely progressing owner retains its
-normal propagation opportunity. A race needs a faster qualified output and
-time to improve on ordinary recovery. Requests additionally require a
-recent native repair on the exact unconfirmed FIFO and use the first
+prepared writer can race a trial or an established, delayed QUIC owner
+at a receiver-reported missing head. For established QUIC the excess
+one-way delay estimate alone must pay for a complete alternate delivery.
+The baseline round, current qualification and remaining time to improve
+on ordinary recovery all matter. Requests racing a trial additionally
+require a recent native repair on the exact unconfirmed FIFO and use the first
 frame of one assignment. Response widening up to one service quantum
 requires uniform ownership, assignment and uncovered bytes across the
 entire proposed prefix. The precise clocks and their limits are in RFC

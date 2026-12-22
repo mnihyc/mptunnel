@@ -12,6 +12,9 @@ use crate::runtime::relay::io::{
 // Establish that through exact Original assignment and ACK rather than changing
 // eligibility or inventing a has_bulk_rate_evidence flag.
 fn qualify_reported_target(fixture: &mut CreditFrontierFixture) {
+    qualify_reported_output(fixture, 2);
+}
+fn qualify_reported_output(fixture: &mut CreditFrontierFixture, id: u16) {
     let floor = reliable_path_startup_sample_limit_bytes(fixture.binding.mux_limits());
     let start = fixture.stream.next_offset();
     fixture.stream.update_max_offset(start + floor + 1);
@@ -19,7 +22,7 @@ fn qualify_reported_target(fixture: &mut CreditFrontierFixture) {
         .stream
         .send_data(Bytes::from(vec![0x41; floor as usize]))
         .unwrap();
-    let target = credit_frontier_target(&fixture.binding, 2);
+    let target = credit_frontier_target(&fixture.binding, id);
     fixture.binding.record_original_flight(target.key, &frame);
     let ack = begin_reliable_stream_ack(
         &fixture.stream,
@@ -34,9 +37,11 @@ fn qualify_reported_target(fixture: &mut CreditFrontierFixture) {
         .binding
         .release_normalized_acked_ranges(ack.ranges());
     fixture.stream.apply_ack(ack.ranges()).unwrap();
-    fixture
-        .binding
-        .set_output_product_model_for_test(target.key, 100_000_000.0, 10.0);
+    if id == 2 {
+        fixture
+            .binding
+            .set_output_product_model_for_test(target.key, 100_000_000.0, 10.0);
+    }
     let targets = fixture
         .binding
         .sender_path_targets(TrafficClass::Throughput, 4096);
@@ -46,7 +51,9 @@ fn qualify_reported_target(fixture: &mut CreditFrontierFixture) {
         .unwrap()
         .observation;
     assert!(observation.product_assignment_qualified);
-    assert!(observation.has_bulk_rate_evidence);
+    if id == 2 {
+        assert!(observation.has_bulk_rate_evidence);
+    }
 }
 
 fn report_response_ack(
@@ -176,7 +183,14 @@ fn reported_unqualified_head_races_once_on_a_proven_ready_output() {
 
 #[test]
 fn reported_head_refusals_preserve_writer_ready_and_copy_budget() {
-    for changed in ["frontier", "owner", "target", "copy", "expiry"] {
+    for changed in [
+        "frontier",
+        "owner",
+        "qualification",
+        "target",
+        "copy",
+        "expiry",
+    ] {
         let mut fixture = credit_frontier_fixture(8193, Duration::ZERO);
         qualify_reported_target(&mut fixture);
         let mut ack = AuthoritativeStreamAckSnapshot::default();
@@ -214,7 +228,10 @@ fn reported_head_refusals_preserve_writer_ready_and_copy_budget() {
             .candidate
             .unwrap();
         let ResponseCopyAuthority::ReportedHead {
-            owner, expires_at, ..
+            owner,
+            owner_qualified,
+            expires_at,
+            ..
         } = &mut candidate.authority
         else {
             panic!("expected early head");
@@ -230,6 +247,7 @@ fn reported_head_refusals_preserve_writer_ready_and_copy_budget() {
                 },
             ),
             "owner" => owner.incarnation += 1,
+            "qualification" => *owner_qualified = true,
             "target" => candidate.target.incarnation += 1,
             "copy" => fixture.binding.record_reinjected_flight(
                 credit_frontier_target(&fixture.binding, 1).key,
@@ -1473,37 +1491,7 @@ fn reported_unqualified_quic_head_races_slow_progressing_custody_but_not_fast_or
     // Give the slow QUIC owner 1.0 s local RTT (`loss_at = 1125 ms`) so the
     // speculative ReportedHead window `[ready_at ~ 219 ms, loss_at - alt ~ 906 ms]`
     // is wide open around `slow_now = now + 305 ms` while staying well before `loss_at`.
-    let slow_owner_metrics = crate::protocol::PathMetrics {
-        path_id: PathId(0),
-        underlay: UnderlayProtocol::Udp,
-        direction: crate::protocol::PathMetricDirection::ServerToClient,
-        metric_epoch: 1,
-        metric_age_us: 0,
-        rate_valid_for_us: 5_000_000,
-        rate_observed: true,
-        srtt_us: 1_000_000,
-        rttvar_us: 50_000,
-        jitter_us: 25_000,
-        delivery_rate_bps: 5_000_000,
-        pacing_rate_bps: 5_000_000,
-        pacing_rate_observed: true,
-        loss_ppm: 0,
-        ecn_ppm: 0,
-        loss_observed: false,
-        ecn_observed: false,
-        bytes_in_flight_observed: true,
-        queue_observed: true,
-        bytes_in_flight: 0,
-        queue_bytes: 0,
-        inflight_limit_bytes: 256 * 1024,
-        inflight_hi_bytes: 256 * 1024,
-        confidence_ppm: 1_000_000,
-        app_limited: false,
-        has_ack_derived_data_sample: true,
-        data_sample_count: 10,
-        data_sample_bytes: 65_536,
-        approximate_metrics: 0,
-    };
+    let slow_owner_metrics = delayed_native_metrics();
     fixture.binding.update_path_metrics_for_instance(
         owner_key,
         owner_instance,
@@ -2220,4 +2208,142 @@ fn queued_tcp_response_price_tracks_the_exact_owner_and_its_lifetime() {
         TrafficClass::Throughput
     ));
     assert_eq!(price(range), None);
+}
+
+fn delayed_native_metrics() -> crate::protocol::PathMetrics {
+    crate::protocol::PathMetrics {
+        path_id: PathId(0),
+        underlay: UnderlayProtocol::Udp,
+        direction: crate::protocol::PathMetricDirection::ServerToClient,
+        metric_epoch: 1,
+        metric_age_us: 0,
+        rate_valid_for_us: 5_000_000,
+        rate_observed: true,
+        srtt_us: 1_000_000,
+        rttvar_us: 50_000,
+        jitter_us: 25_000,
+        delivery_rate_bps: 5_000_000,
+        pacing_rate_bps: 5_000_000,
+        pacing_rate_observed: true,
+        loss_ppm: 0,
+        ecn_ppm: 0,
+        loss_observed: false,
+        ecn_observed: false,
+        bytes_in_flight_observed: true,
+        queue_observed: true,
+        bytes_in_flight: 0,
+        queue_bytes: 0,
+        inflight_limit_bytes: 256 * 1024,
+        inflight_hi_bytes: 256 * 1024,
+        confidence_ppm: 1_000_000,
+        app_limited: false,
+        has_ack_derived_data_sample: true,
+        data_sample_count: 10,
+        data_sample_bytes: 65_536,
+        approximate_metrics: 0,
+    }
+}
+
+#[test]
+fn response_established_native_head_revalidates_its_earlier_window() {
+    use crate::runtime::path::native_commitment::tests::fixture as native_fixture;
+    use quinn::{SendStreamCustody, SendStreamDelivery, SendStreamProgress};
+    let mut f = credit_frontier_fixture_with_owner(UnderlayProtocol::Udp, 8193, Duration::ZERO);
+    let mut ack = AuthoritativeStreamAckSnapshot::default();
+    report_response_ack(
+        &mut f,
+        &mut ack,
+        None,
+        OffsetRange {
+            start: 0,
+            end: 8192,
+        },
+    );
+    qualify_reported_output(&mut f, 0);
+    let lane = TrafficClass::Throughput;
+    let owner = credit_frontier_target(&f.binding, 0);
+    let target = credit_frontier_target(&f.binding, 2);
+    let (commitment, native) = native_fixture();
+    f.receivers[0]
+        .bind_native_commitment(commitment.clone())
+        .unwrap();
+    let start = f.stream.next_offset();
+    f.stream.update_max_offset(start + 4097);
+    let frame = f.stream.send_data(Bytes::from(vec![3; 4096])).unwrap();
+    f.binding.record_original_flight(owner.key, &frame);
+    let end = f.stream.next_offset();
+    qualify_reported_target(&mut f);
+    let last = f.stream.next_offset();
+    report_response_ack(
+        &mut f,
+        &mut ack,
+        Some(start),
+        OffsetRange {
+            start: end,
+            end: last,
+        },
+    );
+    assert_eq!(f.stream.data_ack_frontier(), start);
+    f.binding.update_path_metrics_for_instance(
+        owner.key,
+        owner.path_instance_id,
+        delayed_native_metrics(),
+        crate::runtime::stream::response::ServerPathMetricsSource::LocalSender,
+    );
+    native.publish(Ok(SendStreamProgress {
+        accepted_end: 4160,
+        first_unpacketized: 4160,
+    }));
+    commitment.record_written(&[frame]);
+    f.binding
+        .mark_original_custody_for_test(crate::model::timing::OrderedCarrierCustodyMark {
+            instance: owner.path_instance_id,
+            fifo_end: 4096,
+        });
+    let now = Instant::now() + Duration::from_millis(400);
+    native.publish_custody(SendStreamCustody {
+        delivery: SendStreamDelivery {
+            accepted_end: 4160,
+            acked_end: 512,
+            acked_at: Some(now),
+            prefix_acked_at: Some(now),
+            lost_at: None,
+        },
+        min_rtt: Duration::from_millis(20),
+    });
+    f.sender
+        .enqueue_data_for_lane(Bytes::from_static(b"further data"), lane);
+    let targets = f.binding.sender_path_targets(lane, 4096);
+    let query = |f: &CreditFrontierFixture, at| {
+        f.sender
+            .next_prepared_recovery(&f.binding, &f.stream, &ack, lane, &targets, &[target], at)
+            .candidate
+    };
+    let mut attempt = query(&f, now).expect("delayed, qualified response position");
+    let ResponseCopyAuthority::ReportedHead {
+        owner_qualified: true,
+        expires_at,
+        ..
+    } = &mut attempt.authority
+    else {
+        panic!("expected a timed qualified race")
+    };
+    *expires_at = Instant::now();
+    let ready = f.receivers[2]
+        .writer_ready_boundary(target.path_instance_id)
+        .unwrap();
+    let before = f.sender.optional_reinjection.reinjected_bytes();
+    assert!(
+        f.sender
+            .commit_prepared_recovery(&f.binding, &f.stream, &attempt, ready, None)
+            .is_err()
+    );
+    assert!(ready.receipt().is_current());
+    assert_eq!(before, f.sender.optional_reinjection.reinjected_bytes());
+    assert!(matches!(
+        query(&f, now + Duration::from_secs(5))
+            .expect("ordinary recovery")
+            .authority,
+        ResponseCopyAuthority::Due
+    ));
 }

@@ -2745,6 +2745,7 @@ impl ResponseStreamBinding {
             let frontier = frontier.expect("validated exact live frontier");
             if let ResponseCopyAuthority::ReportedHead {
                 owner,
+                owner_qualified,
                 assignment_at,
                 expires_at,
                 ..
@@ -2762,7 +2763,7 @@ impl ResponseStreamBinding {
                             && entry.incarnation == owner.incarnation
                             && entry.commands.product_admission_active()
                             && !entry.qualification.stale_for_original_data()
-                            && !entry.product_qualification.qualified()
+                            && entry.product_qualification.qualified() == *owner_qualified
                     }))
             {
                 return Err(RuntimeError::SenderServiceBlocked);

@@ -5038,7 +5038,7 @@ immutable repair quantum captured for target ranking, and let
 `Throughput` and `Latency` uses at most the initial-window scoring quantum
 (`PATH_OPEN_SCORE_BYTES`, 14,600 bytes with the reference constants). This
 limits speculative duplicate traffic. A response `head_race` on a uniformly owned
-prefix of an unqualified owner may cover up to one bulk service quantum
+prefix meeting Section 15.2.3 may cover up to one bulk service quantum
 (64 KiB by default) on a qualified strictly faster target. This permits one
 rescue of a larger prefix, subject to retained coverage and credit.
 
@@ -5796,10 +5796,32 @@ the independently due ordinary repair and custody expiry.
 
 A prepared writer in either direction MAY race one uncopied Throughput
 quantum at the current contiguous frontier when an applied scoped peer report
-covers that exact missing range. This requires a sole live, currently
-unqualified Original owner whose carrier custody has not confirmed peer
-delivery and a distinct, currently Product-qualified Ready output with
-ordinary repair space.
+covers that exact missing range. This requires a sole live Original owner
+whose carrier custody has not confirmed delivery and a distinct, currently
+Product-qualified Ready output with ordinary repair space. The writer
+revalidates the owner's qualification state and the applicable opportunity
+at final selection.
+
+**Established QUIC owner.** An earlier qualification proves past service.
+It does not establish timely service of the reader's current missing byte.
+Require the exact unresolved FIFO position, an observed QUIC RTT and a
+positive minimum RTT on that connection. A long base RTT alone is
+insufficient. Compare half the excess of current SRTT over minimum RTT
+with the full delivery price of a regular, non-expensive qualified
+alternate. Only a strict advantage for the alternate admits this race.
+Give the Original at least one baseline round and at least one alternate
+service interval from its assignment. The copy must still project arrival
+strictly before both its ordinary repair opportunity and the original
+fallback. Recheck at the first qualifying instant when a window remains.
+
+This is the scheduler's one-way approximation. Reverse-path queuing may
+inflate it. The exact receiver report, one-use rule, full alternate price
+and single-assignment restriction limit this cost. The sender does not
+declare a loss, rewrite either RTT, or disable native recovery. An
+advancing native prefix alone cannot veto this separate opportunity
+at the reported head.
+
+**Unqualified owner.** Preserve the initial trial opportunity as follows.
 
 An active bulk-regime `Progressing` owner first receives its normal
 propagation opportunity. A race needs silence for at least
@@ -5830,8 +5852,8 @@ was lost. The offer expires no later than one owner recovery interval
 from the observation. This leaves an unimpaired trial its chance to earn
 exclusive acknowledgment and increase its allowance.
 
-Use the qualified regular, non-expensive alternate already selected for
-ordinary request service, at its full projected cost. Limit this opportunity
+**Common scope.** Use the qualified regular, non-expensive alternate already
+selected for ordinary request service at its full projected cost. Limit this opportunity
 to the first retained frame, one Original assignment and the ordinary
 service quantum. Price the exact uncovered and reported extent.
 A qualifying response may instead widen the race to a uniform bulk
@@ -5957,7 +5979,8 @@ The FIFO and its delivery account depend on the owner's carrier:
   peer's QUIC stack, not proof that the peer endpoint read the bytes; the
   Delivered backstop below bounds a lagging reader.
 
-At evaluation, with the owner's current custody facts, the latest assignment
+The advancing native prefix rule below takes precedence for its exact
+scope. Otherwise evaluate with the owner's current custody facts, the latest assignment
 claim instant `c`, the FIFO end `e`, the owner's recovery interval `R` (its RTO,
 or its PTO for QUIC) and the current instant `now`:
 

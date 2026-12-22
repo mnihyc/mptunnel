@@ -1566,22 +1566,25 @@ impl RequestSenderService {
                         .map_or(deadline, |old| old.min(deadline)),
                 );
             }
-            // On a request, preserve a healthy probe's unambiguous ACK.
-            // A reported head can use the earlier clock only during
-            // observed native recovery on this exact, still exposed FIFO.
-            let mut race_until = None;
+            // The incumbent has already proved its service. A trial
+            // still needs native loss before risking its only receipt.
+            let mut head_race = None;
             if !credit_frontier
                 && proven
                 && deadline > observed_at
                 && lane == TrafficClass::Throughput
                 && scored.start == send_stream.data_ack_frontier()
                 && let Some((fifo, end)) = owner_fifo
-                && let Some(repair_end) = fifo.repair_exposure(end, interval, observed_at)
+                && let Some(qualified) = self.multipath.active_product_qualification(owner)
+                && let Some(valid_until) = (match (qualified, owner.key.underlay) {
+                    (true, UnderlayProtocol::Udp) => Some(deadline),
+                    (true, UnderlayProtocol::Tcp) => None,
+                    (false, _) => fifo.repair_exposure(end, interval, observed_at),
+                })
                 && let Some((target, snapshot)) = model.reinjection_target
                 && let Some(full) = model.reinjection_completion
                 && !model.target_service_exhausted
                 && ready.contains(&target.instance)
-                && self.multipath.active_product_qualification(owner) == Some(false)
                 && self.multipath.active_product_qualification(target.instance) == Some(true)
                 && !snapshot.policy.expensive
                 && !crate::scheduler::path_is_backup(snapshot)
@@ -1596,26 +1599,31 @@ impl RequestSenderService {
                 let first = crate::protocol::frame::reliable_stream_frame_extent(preview)
                     .expect("exact retained request")
                     .1;
-                let end = boundary.min(raw.end).min(first);
-                if end < scored.end {
-                    range.end = end;
+                let clipped = boundary.min(raw.end).min(first);
+                if clipped < scored.end {
+                    range.end = clipped;
                     continue;
                 }
-                // A live native repair excludes a progressing FIFO estimate.
-                // Keep the ordinary selected target's full cost.
-                match reported_head_window(
-                    timing,
-                    model.owner_completion,
-                    effective_custody,
-                    owner_custody,
-                    Duration::ZERO,
-                    full,
-                    observed_at,
-                ) {
+                let window = if qualified {
+                    model.original_path_timing.and_then(|path| {
+                        fifo.delayed_native_head(end, timing, path, full, deadline, observed_at)
+                    })
+                } else {
+                    reported_head_window(
+                        timing,
+                        model.owner_completion,
+                        effective_custody,
+                        owner_custody,
+                        Duration::ZERO,
+                        full,
+                        observed_at,
+                    )
+                };
+                match window {
                     Some(ReportedHeadRace::Ready { expires_at }) => {
-                        race_until = Some(expires_at.min(repair_end))
+                        head_race = Some((expires_at.min(valid_until), qualified));
                     }
-                    Some(ReportedHeadRace::Pending { ready_at }) if ready_at < repair_end => {
+                    Some(ReportedHeadRace::Pending { ready_at }) if ready_at < valid_until => {
                         result.next_deadline =
                             Some(result.next_deadline.map_or(ready_at, |d| d.min(ready_at)));
                     }
@@ -1634,7 +1642,7 @@ impl RequestSenderService {
                     range.end = prefix.end;
                     continue;
                 }
-            } else if deadline > observed_at && race_until.is_none() {
+            } else if deadline > observed_at && head_race.is_none() {
                 if boundary < scored.end {
                     range.end = boundary;
                     continue;
@@ -1740,7 +1748,7 @@ impl RequestSenderService {
                 })
             } else if early_completion_copy {
                 PreparedCopyAuthority::LatencyCompletion
-            } else if let Some(expires_at) = race_until {
+            } else if let Some((expires_at, owner_qualified)) = head_race {
                 let (start, end, _) = crate::protocol::frame::reliable_stream_frame_extent(&frame)
                     .expect("retained request frame");
                 let Some(gap) =
@@ -1751,6 +1759,7 @@ impl RequestSenderService {
                 PreparedCopyAuthority::ReportedHead {
                     gap,
                     owner,
+                    owner_qualified,
                     assignment_at: timing.assignment_at,
                     expires_at,
                 }
@@ -1848,6 +1857,7 @@ impl RequestSenderService {
             if let PreparedCopyAuthority::ReportedHead {
                 gap,
                 owner,
+                owner_qualified,
                 assignment_at,
                 ..
             } = &candidate.authority
@@ -1858,7 +1868,7 @@ impl RequestSenderService {
                 ) || !gap.matches_frontier(send_stream, range)
                     || frontier.owners[0] != *owner
                     || frontier.owner_assignments.as_slice() != [(*owner, *assignment_at)]
-                    || self.multipath.active_product_qualification(*owner) != Some(false)
+                    || self.multipath.active_product_qualification(*owner) != Some(*owner_qualified)
                     || self.multipath.active_product_qualification(target) != Some(true)
                 {
                     return Err(RuntimeError::SenderServiceBlocked);
@@ -1923,6 +1933,7 @@ impl RequestSenderService {
         #[cfg(feature = "lab-diagnostics")]
         if let PreparedCopyAuthority::ReportedHead {
             owner,
+            owner_qualified,
             assignment_at,
             ..
         } = &candidate.authority
@@ -1930,7 +1941,7 @@ impl RequestSenderService {
             lab_diagnostic(
                 "request_reported_head",
                 format_args!(
-                    "stream_id={} offset={} end={} owner_underlay={:?} owner_index={} target_underlay={:?} target_index={} age_us={}",
+                    "stream_id={} offset={} end={} owner_underlay={:?} owner_index={} target_underlay={:?} target_index={} age_us={} owner_qualified={}",
                     send_stream.stream_id().0,
                     start,
                     end,
@@ -1938,7 +1949,8 @@ impl RequestSenderService {
                     owner.key.index,
                     target.key.underlay,
                     target.key.index,
-                    assignment_at.elapsed().as_micros()
+                    assignment_at.elapsed().as_micros(),
+                    owner_qualified
                 ),
             );
         }

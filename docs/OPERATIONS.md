@@ -1526,10 +1526,14 @@ withhold an unnecessary repair while a live carrier is making progress.
 The local TCP ACK on a terminating proxy cannot prove remote delivery.
 
 At the first missing byte explicitly reported by the receiver, a prepared
-writer in either direction can race an unqualified owner on a qualified,
-faster carrier. A progressing owner retains its normal grace period.
-Requests also need recent native repair on that exact carrier and use at
-most one frame of one assignment. A response may cover up to one bulk
+writer can send one copy on a qualified, faster carrier. For an
+unqualified owner, a progressing transfer retains its usual grace period
+and an upload also needs recent native repair on that exact carrier.
+An established QUIC owner can also be delayed by a standing queue. Its
+measured excess over the minimum round trip must justify the full cost
+of the alternate, even after allowing a baseline round for the original.
+This can cost a duplicate if the extra delay was on the return path.
+An upload uses at most one frame of one assignment. A response may cover up to one bulk
 service quantum when the whole prefix has the same owner, assignment
 and copy status. Accepted recovery records separate clocks for its cause
 and repeat suppression. Eligible Product-queue acceptance may

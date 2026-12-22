@@ -1576,9 +1576,10 @@ or contiguous receipt through that final offset. These rules preserve already
 published Product and ordinary attachment-detach ordering; they do not infer
 which candidate delivered duplicated bytes.
 
-The session initiator allocates nonzero `StreamId` values with checked strict
-monotonicity and never reuses one during the authenticated session. Exhaustion
-fails a new logical open before publication rather than wrapping. Consequently
+The session initiator allocates `StreamId` values starting at zero in
+strictly increasing order. The reference allocator checks that it can
+advance the counter before publishing an ID. Exhaustion fails the new
+logical open. An ID is never reused in the authenticated session. Consequently
 a well-formed delayed frame for an absent or terminal `StreamId` is stale; it
 can never name a future Product stream.
 

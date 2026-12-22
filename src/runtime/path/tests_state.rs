@@ -31,6 +31,25 @@ fn tcp_path_test_context(path_count: usize) -> ClientPathContext {
         .expect("request TCP capacity test context")
 }
 
+#[test]
+fn reliable_stream_ids_start_at_zero_and_cannot_wrap() {
+    let context = tcp_path_test_context(1);
+    assert_eq!(context.allocate_reliable_stream_id().unwrap(), StreamId(0));
+    assert_eq!(context.allocate_reliable_stream_id().unwrap(), StreamId(1));
+
+    *context.state.next_reliable_stream_id.lock().unwrap() = u64::MAX - 1;
+    assert_eq!(
+        context.allocate_reliable_stream_id().unwrap(),
+        StreamId(u64::MAX - 1)
+    );
+    for _ in 0..2 {
+        assert!(matches!(
+            context.allocate_reliable_stream_id(),
+            Err(RuntimeError::Protocol("reliable stream ID overflow"))
+        ));
+    }
+}
+
 fn udp_path_load_test_context() -> ClientPathContext {
     let security = ClientSecurityConfig::for_test(
         SharedSecret::new(b"0123456789abcdef0123456789abcdef".to_vec())

@@ -617,8 +617,8 @@ fn quic_open_loss_changes_a_live_exchange_without_changing_eligibility() {
     assert_eq!(order(), vec![quic, tcp]);
 }
 
-/// A real CREATE election. A secondary placement has a different object to
-/// send and may price committed bytes at the conservative rate prior.
+/// A real CREATE election. Scheduling data on an existing attachment
+/// still prices committed bytes separately from opening a new exchange.
 struct ExchangePair {
     paths: ClientPathContext,
     tcp: PacketPathAttachment,
@@ -946,24 +946,22 @@ fn interactive_create_cannot_use_an_expired_or_superseded_exchange() {
     let clock = PeerRoundTrip::for_test(200., 25.);
     let last = clock.last().unwrap().observed_at;
     let peer = clock.timing_at(last).unwrap();
-    assert_eq!(clock.opening_sample_ms(last, peer), Some(200.));
+    let sample = |at, paired| clock.opening_exchange(at, paired).0;
+    assert_eq!(clock.opening_exchange(last, peer), (Some(200.), Some(last)));
     assert_eq!(
-        clock.opening_sample_ms(last - Duration::from_nanos(1), peer),
-        None
+        clock.opening_exchange(last - Duration::from_nanos(1), peer),
+        (None, None)
     );
-    assert_eq!(
-        clock.opening_sample_ms(last + Duration::from_secs(86_400), peer),
-        None
-    );
+    assert_eq!(sample(last + Duration::from_secs(86_400), peer), None);
     let next = last + Duration::from_millis(100);
     clock.record(
         Duration::from_millis(40),
         next,
         PeerRoundTripSource::Heartbeat,
     );
-    assert_eq!(clock.opening_sample_ms(next, peer), None);
+    assert_eq!(clock.opening_exchange(next, peer), (None, None));
     let updated = clock.timing_at(next).unwrap();
-    assert_eq!(clock.opening_sample_ms(next, updated), Some(40.));
+    assert_eq!(sample(next, updated), Some(40.));
     assert_eq!(updated.srtt_ms(), 180.);
 }
 
@@ -1111,4 +1109,91 @@ fn quic_open_diagnostics_are_scoped_to_the_actual_carrier() {
         c.opened_quic_path_metrics(0, next.path_instance_id)
             .is_some()
     );
+}
+
+#[test]
+fn busy_exchange_requires_a_current_chronological_receipt() {
+    use crate::runtime::path::custody::CarrierCustody;
+    let now = Instant::now();
+    let tick = Duration::from_nanos(1);
+    let received = now - Duration::from_millis(10);
+    let busy = CarrierCustody {
+        delivered_bytes: 100,
+        sent_bytes: 200,
+        progress_at: Some(received),
+        confirmed_marker_at: Some(received - Duration::from_millis(90)),
+        ..Default::default()
+    };
+    assert_eq!(busy.busy_exchange_ms(received, now), Some(90.));
+    assert_eq!(busy.busy_exchange_ms(received + tick, now), None);
+    assert_eq!(busy.busy_exchange_ms(received, received - tick), None);
+    for marker in [None, Some(received), Some(received + tick)] {
+        let invalid = CarrierCustody {
+            confirmed_marker_at: marker,
+            ..busy
+        };
+        assert_eq!(invalid.busy_exchange_ms(received, now), None);
+    }
+}
+
+#[test]
+fn native_flight_can_overlap_a_measured_quic_round_without_an_offer_forecast() {
+    use crate::model::carrier_rate_authority::CarrierRateAuthorityBasis;
+    use crate::runtime::path::model::{ClientPathObservation, opening_projection};
+    let c = ExchangePair::new(40., 200.);
+    let path = &c.paths.udp_paths[0];
+    let mut observation = ClientPathObservation {
+        carrier_srtt_ms: Some(200.),
+        native_carrier_authority_basis: Some(CarrierRateAuthorityBasis::NativeOperational),
+        carrier_current_app_limited: Some(true),
+        carrier_delivery_rate_bps: Some(8_000_000.),
+        carrier_bytes_in_flight_observed: true,
+        carrier_bytes_in_flight: 260_000,
+        carrier_queue_bytes_observed: true,
+        carrier_queue_bytes: 8192,
+        ..Default::default()
+    };
+    // Marked operational service on this pipe, with no durable delivery
+    // window to price the prospective body. A real queue remains payable.
+    let (priced, bytes) = opening_projection(path, 0, observation);
+    assert_eq!(
+        (bytes, priced.bytes_in_flight, priced.queue_bytes),
+        (0, 60_000, 8192)
+    );
+    observation.native_carrier_authority_basis = None;
+    let (unknown, bytes) = opening_projection(path, 0, observation);
+    assert_eq!(
+        (bytes, unknown.bytes_in_flight, unknown.queue_bytes),
+        (0, 260_000, 8192)
+    );
+    observation.carrier_srtt_ms = None;
+    observation.native_carrier_authority_basis = Some(CarrierRateAuthorityBasis::NativeOperational);
+    assert_eq!(
+        opening_projection(path, 0, observation).0.bytes_in_flight,
+        260_000
+    );
+}
+
+#[test]
+fn interactive_recovery_excludes_a_failed_instance_without_changing_create() {
+    let c = ExchangePair::new(40., 200.);
+    {
+        let mut h = c.paths.health().lock().unwrap();
+        assert!(h.tcp[0].mark_data_plane_failure(c.tcp.path_instance_id, Instant::now(), false));
+        h.udp[0].peer_usage = Some(PathUsage::Backup);
+    }
+    assert!(
+        c.paths
+            .reserve_relay_path_load(c.tcp.key, TrafficClass::Latency)
+            .is_none()
+    );
+    let keys = c.paths.ordered_reliable_reinjection_path_keys(
+        None,
+        None,
+        TrafficClass::Latency,
+        PATH_OPEN_SCORE_BYTES,
+    );
+    assert_eq!(keys, [c.quic.key]);
+    // The helper verifies an exact permutation of both frozen ordinals.
+    let _ = c.first();
 }

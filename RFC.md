@@ -3916,8 +3916,20 @@ estimate. Otherwise use the paired estimate or prior. QUIC uses its peer
 SRTT. Keep the paired estimator for recovery and loss. Charge queued work
 even without a payload forecast. Discount only the part of native flight
 that fits in one measured native bandwidth-delay product. This requires
-observed carrier capacity and transport timing. It grants no credit or
-discount on unsent data.
+observed carrier capacity and transport timing. A native sample can
+establish this overlap even when it cannot forecast an application body.
+No discount applies to unsent data and no credit changes.
+
+For an active TCP writer, an authenticated prefix receipt can include
+delay through a busy terminating relay absent from a local ACK or an
+earlier unloaded exchange. Take the larger of the exchange cost and
+this actual elapsed time. The two can include the same wait. Require
+the same physical instance, unconfirmed bytes in the current busy
+period and a marker with a positive measured interval. Its receipt must
+fall within the peer timing lifetime, no later than evaluation and no
+earlier than the current exchange sample. Drain, a new busy origin,
+a replacement or an invalid interval withdraws that witness. Neither
+this comparison nor a new opening updates the recovery clock.
 
 Only an operator rate or this member's own qualified service adds the
 serialization of I_0. An application-limited QUIC sample alone needs
@@ -3925,10 +3937,20 @@ a durable delivery window. A competing measurement cannot force an
 unmeasured service to serialize a hypothetical body at the startup
 prior. Include current loss. Existing reservations describe contention
 but do not establish that an idle writer has work ahead of the opening.
+A stalled interactive attachment can spend its opportunity only on
+a currently reservable slot, including permitted setup. Filter known
+unreservable slots in this same observation. This does not remove any
+elected CREATE ordinal or replace reservation-time revalidation.
 Order by increasing total cost. Break ties by latency-sensitive load,
 total load and stable path order.
 
-Ordinary attachment selection retains its own pricing. With no service
+An additional attachment sought on an interrupted Latency stream also
+needs a first exchange. Use the same estimate within its independent
+recovery inventory. Stall eligibility, the order of previously attempted
+slots, credit, retransmission and nomination on existing outputs retain
+their own rules.
+
+Ordinary capacity discovery retains its own pricing. With no service
 evidence the existing bootstrap order uses a single minimum in each
 class. Costs up to 1.25 times that minimum share a load-balancing group.
 This lets load determine the order among similar initial estimates

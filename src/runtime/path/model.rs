@@ -521,11 +521,11 @@ pub(super) fn opening_projection(
     let forecast = path.metadata.initial_rate != RateHint::Unknown
         || (bulk_candidate_has_bulk_rate_evidence(path, observation)
             && !unproven_quic_application_sample(path, observation));
-    if !forecast {
-        return (snapshot, 0);
-    }
+    // A real native sample can describe the pipe already in flight
+    // even if it cannot support a forecast of the next application body.
     let transport = snapshot.transport_timing();
-    if snapshot.rate_scope == PathRateScope::PathCapacity
+    if bulk_candidate_has_native_carrier_rate_evidence(path, observation)
+        && snapshot.rate_scope == PathRateScope::PathCapacity
         && transport.is_observed()
         && transport.srtt_ms().is_finite()
         && transport.srtt_ms() > 0.0
@@ -537,7 +537,7 @@ pub(super) fn opening_projection(
             (rate.min(snapshot.delivery_rate_bps) * transport.srtt_ms() / 8000.0).floor() as u64;
         snapshot.bytes_in_flight = snapshot.bytes_in_flight.saturating_sub(filled);
     }
-    (snapshot, PATH_OPEN_SCORE_BYTES)
+    (snapshot, if forecast { PATH_OPEN_SCORE_BYTES } else { 0 })
 }
 
 fn unproven_quic_application_sample(path: &PathSpec, observation: ClientPathObservation) -> bool {

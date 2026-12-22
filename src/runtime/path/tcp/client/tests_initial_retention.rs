@@ -753,3 +753,71 @@ async fn tcp_grant_settles_without_another_priority_slot_for_telemetry() {
         .expect("ordered retirement");
     settle_actors(&context).await;
 }
+
+#[tokio::test]
+async fn busy_peer_receipt_prices_both_new_exchanges_on_only_its_live_instance() {
+    use crate::runtime::path::custody::CarrierCustody;
+    use crate::runtime::stream::ReliableRelayReturnCandidate;
+    use std::time::Instant;
+
+    let fixture = Fixture::new().await;
+    let paths = &fixture.context;
+    let slot = |index: usize| ReliableRelayReturnCandidate {
+        ordinal: index as u8,
+        key: RelayPathKey {
+            underlay: UnderlayProtocol::Tcp,
+            index,
+        },
+        path_instance_id: paths.tcp_sessions[index].connection_instance_id(),
+    };
+    let slots = [slot(0), slot(1)];
+    let fast = slots[0].path_instance_id.unwrap();
+    let (writer, _) = paths.tcp_sessions[0].current_ready_session_slot().unwrap();
+    let set_timing = || {
+        let mut health = paths.state.health().lock().unwrap();
+        for (index, ms) in [40., 200.].into_iter().enumerate() {
+            health.tcp[index].set_peer_timing_for_test(ms, ms / 8.);
+        }
+    };
+    let check = |first: usize| {
+        let lane = TrafficClass::Latency;
+        let order = paths.initial_open_order(&slots, lane);
+        assert_eq!(order, [slots[first], slots[1 - first]]);
+        assert_eq!(
+            paths.ordered_reliable_reinjection_path_keys(None, None, lane, 64),
+            [slots[first].key, slots[1 - first].key]
+        );
+    };
+    set_timing();
+    check(0);
+    // Keep an actual ready association and vary only the prefix
+    // publication. No Product proof, rate or local timestamp is invented
+    // from the simulated marker and its receipt.
+    let now = Instant::now();
+    let busy = CarrierCustody {
+        sent_bytes: 4096,
+        delivered_bytes: 2048,
+        progress_at: Some(now),
+        confirmed_marker_at: Some(now - Duration::from_millis(600)),
+        ..Default::default()
+    };
+    writer.commands.publish_tcp_peer_service(fast, None, busy);
+    check(1);
+    writer.commands.publish_tcp_peer_service(
+        fast,
+        None,
+        CarrierCustody {
+            delivered_bytes: busy.sent_bytes,
+            ..busy
+        },
+    );
+    check(0);
+    writer
+        .commands
+        .publish_tcp_peer_service(slots[1].path_instance_id.unwrap(), None, busy);
+    check(0);
+    writer.commands.publish_tcp_peer_service(fast, None, busy);
+    check(1);
+    set_timing();
+    check(0);
+}

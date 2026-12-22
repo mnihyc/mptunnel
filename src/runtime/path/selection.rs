@@ -37,8 +37,15 @@ use crate::transport::RateHint;
 use smallvec::SmallVec;
 use std::time::Instant;
 
-struct OpeningQuote {
-    candidate: ReliableRelayReturnCandidate,
+enum OpeningInventory {
+    FrozenPlan,
+    Recovery,
+}
+
+struct OpeningQuote<T> {
+    candidate: T,
+    key: RelayPathKey,
+    receipt_since: Option<Instant>,
     class: (bool, bool),
     owner: Option<RelayPathLoadOwner>,
     suspect: bool,
@@ -537,33 +544,41 @@ impl ClientPathContext {
             .collect()
     }
 
-    /// One immutable quote per slot of the elected transaction. Price a
-    /// live service only on its frozen instance or a previously empty slot.
-    /// The caller still revalidates the actual reservation.
-    fn latency_open_order(
+    /// CREATE and a new attachment for a stalled interactive exchange
+    /// both need a round trip before the new member is useful. The caller
+    /// owns the inventory and still revalidates the actual reservation.
+    fn latency_open_order<T: Copy>(
         &self,
-        frozen: &[ReliableRelayReturnCandidate],
-    ) -> Vec<ReliableRelayReturnCandidate> {
+        slots: &[T],
+        inventory: OpeningInventory,
+        identify: impl Fn(T) -> (RelayPathKey, Option<CarrierPathInstanceId>),
+    ) -> Vec<T> {
         let health = self.state.health().lock().expect("client path health lock");
         let now = Instant::now();
-        let mut quotes = Vec::with_capacity(frozen.len());
-        for &candidate in frozen {
-            let key = candidate.key;
+        let mut quotes = Vec::with_capacity(slots.len());
+        for &candidate in slots {
+            let (key, frozen_instance) = identify(candidate);
             let record = health.path_record(key).expect("configured return slot");
             let path = match key.underlay {
                 UnderlayProtocol::Tcp => &self.tcp_paths[key.index],
                 UnderlayProtocol::Udp => &self.udp_paths[key.index],
             };
-            let owner = record.available_load_owner_at(now).filter(|_| {
-                candidate
-                    .path_instance_id
-                    .is_none_or(|id| record.path_instance_id() == Some(id))
-            });
+            let owner = record
+                .available_load_owner_at(now)
+                .filter(|_| frozen_instance.is_none_or(|id| record.path_instance_id() == Some(id)));
+            // A CREATE plan accounts for every elected ordinal, even
+            // one that has become unavailable. Recovery can spend only
+            // one turn. Exclude a slot that cannot reserve its load.
+            if owner.is_none() && matches!(inventory, OpeningInventory::Recovery) {
+                continue;
+            }
             let backup = path.metadata.policy.backup
                 || record.peer_usage == Some(crate::protocol::PathUsage::Backup);
             let class = (backup, path.metadata.policy.expensive);
             let mut quote = OpeningQuote {
                 candidate,
+                key,
+                receipt_since: None,
                 class,
                 owner,
                 suspect: false,
@@ -575,13 +590,12 @@ impl ClientPathContext {
                 let (snapshot, bytes) =
                     super::model::opening_projection(path, key.index, observation);
                 let peer = snapshot.peer_timing();
-                let measured = match key.underlay {
-                    UnderlayProtocol::Tcp => record
-                        .peer_timing
-                        .as_ref()
-                        .and_then(|clock| clock.opening_sample_ms(now, peer)),
-                    UnderlayProtocol::Udp => None,
-                };
+                let mut measured = None;
+                if key.underlay == UnderlayProtocol::Tcp
+                    && let Some(clock) = &record.peer_timing
+                {
+                    (measured, quote.receipt_since) = clock.opening_exchange(now, peer);
+                }
                 quote.suspect = snapshot.state == SchedulerPathState::Suspect;
                 quote.cost_ms = scheduler::exchange_cost_ms(
                     snapshot,
@@ -593,8 +607,19 @@ impl ClientPathContext {
             quotes.push(quote);
         }
         drop(health);
+        // Replacement takes the member lock before health. Read the
+        // exact FIFO only after releasing health. Its RTT can already
+        // include waiting charged by the native quote, so take the max.
+        for q in &mut quotes {
+            if let Some(since) = q.receipt_since
+                && let Some(RelayPathLoadOwner::ExactInstance(id)) = q.owner
+                && let Some(ms) = self.tcp_sessions[q.key.index].busy_exchange_ms(id, since, now)
+            {
+                q.cost_ms = q.cost_ms.max(ms);
+            }
+        }
         quotes.sort_unstable_by(|a, b| {
-            let setup = |q: &OpeningQuote| q.owner == Some(RelayPathLoadOwner::ProspectiveOpen);
+            let setup = |q: &OpeningQuote<T>| q.owner == Some(RelayPathLoadOwner::ProspectiveOpen);
             a.class
                 .cmp(&b.class)
                 .then_with(|| a.owner.is_none().cmp(&b.owner.is_none()))
@@ -602,7 +627,7 @@ impl ClientPathContext {
                 .then_with(|| a.suspect.cmp(&b.suspect))
                 .then_with(|| a.cost_ms.total_cmp(&b.cost_ms))
                 .then_with(|| a.load.cmp(&b.load))
-                .then_with(|| self.relay_path_key_order(a.candidate.key, b.candidate.key))
+                .then_with(|| self.relay_path_key_order(a.key, b.key))
         });
         quotes.into_iter().map(|q| q.candidate).collect()
     }
@@ -624,7 +649,9 @@ impl ClientPathContext {
         lane: TrafficClass,
     ) -> Vec<ReliableRelayReturnCandidate> {
         if lane == TrafficClass::Latency {
-            return self.latency_open_order(frozen);
+            return self.latency_open_order(frozen, OpeningInventory::FrozenPlan, |slot| {
+                (slot.key, slot.path_instance_id)
+            });
         }
         let health = self.state.health().lock().expect("client path health lock");
         let now = Instant::now();
@@ -793,6 +820,10 @@ impl ClientPathContext {
                 }),
             )
             .collect::<Vec<_>>();
+        if lane == TrafficClass::Latency {
+            return self
+                .latency_open_order(&candidates, OpeningInventory::Recovery, |key| (key, None));
+        }
         // A telemetry publisher may change the next observation. Price
         // every survivor once, before sorting, on one health read.
         let health = self.state.health().lock().expect("client path health lock");

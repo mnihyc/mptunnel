@@ -1039,6 +1039,22 @@ impl ClientTcpPathSessionHandle {
         }
     }
 
+    /// Caller holds no health lock. Neither a replacement session nor a
+    /// stale publication on the same command queue can supply this quote.
+    pub(in crate::runtime::path) fn busy_exchange_ms(
+        &self,
+        id: CarrierPathInstanceId,
+        since: std::time::Instant,
+        now: std::time::Instant,
+    ) -> Option<f64> {
+        let (slot, instance) = self.current_ready_session_slot()?;
+        if instance != id.as_u64() {
+            return None;
+        }
+        let (_, fifo) = slot.commands.tcp_service_and_custody(id)?;
+        fifo.busy_exchange_ms(since, now)
+    }
+
     fn current_ready_session_slot(&self) -> Option<(ClientTcpPathSessionSlot, u64)> {
         let member = self.member.lock().expect("TCP carrier member lock");
         let current = member

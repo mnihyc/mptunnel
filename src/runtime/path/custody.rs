@@ -132,6 +132,15 @@ impl CarrierCustody {
         self.sent_bytes.saturating_sub(self.delivered_bytes)
     }
 
+    /// One actual peer round on the current busy FIFO. A new busy origin
+    /// has a progress time but no confirmed marker. Drained work cannot
+    /// carry its queue delay over to a future opening.
+    pub(super) fn busy_exchange_ms(self, since: Instant, now: Instant) -> Option<f64> {
+        let (sent, received) = self.confirmed_marker_at.zip(self.progress_at)?;
+        (self.outstanding_bytes() > 0 && sent < received && since <= received && received <= now)
+            .then(|| received.duration_since(sent).as_secs_f64() * 1000.0)
+    }
+
     /// Completion of `bytes` appended to this FIFO now: behind every byte it
     /// already holds, at its pace, and never sooner than one base round trip.
     /// `None` before the first pace sample.

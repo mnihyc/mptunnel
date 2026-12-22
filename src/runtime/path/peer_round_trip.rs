@@ -281,12 +281,33 @@ impl PeerRoundTrip {
             })
     }
 
-    /// Reject samples published after the election instant, including a
-    /// concurrent estimate change. The smoothed recovery clock is unchanged.
-    pub(super) fn opening_sample_ms(&self, now: Instant, paired: PeerTiming) -> Option<f64> {
-        self.fresh_exchange_at(now)
-            .filter(|(_, timing)| *timing == paired)
-            .map(|(last, _)| last.elapsed.as_secs_f64() * 1000.0)
+    /// A busy receipt must be at least as recent as the exchange
+    /// behind this quote. Never combine it with a concurrent revision
+    /// of the paired estimate. Both sources share one lifetime.
+    pub(super) fn opening_exchange(
+        &self,
+        now: Instant,
+        paired: PeerTiming,
+    ) -> (Option<f64>, Option<Instant>) {
+        let threshold = now.checked_sub(self.max_age);
+        let Some((last, timing)) = *self.state.lock().expect("peer timing lock") else {
+            return (None, threshold);
+        };
+        // A publication may have advanced since the health projection.
+        // Do not mistake a future stamp for an expired observation.
+        if last.observed_at > now {
+            return (None, None);
+        }
+        if threshold.is_some_and(|first| last.observed_at < first) {
+            return (None, threshold);
+        }
+        if timing != paired {
+            return (None, None);
+        }
+        (
+            Some(last.elapsed.as_secs_f64() * 1000.0),
+            Some(last.observed_at),
+        )
     }
 
     pub(in crate::runtime) fn timing_or_prior_at(&self, now: Instant) -> PeerTiming {

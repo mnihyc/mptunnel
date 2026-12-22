@@ -140,44 +140,24 @@ impl ResponseOwner {
                 started_epoch: self.epoch,
             };
         }
-        // One indexed inventory visit. A changing source queues a subsequent
-        // finite pass; it never restarts this prefix or grants a copy token.
-        let preferred_slot = self
-            .responses
-            .get(&id)
-            .expect("candidate response")
-            .cursor
-            .preferred;
-        let candidate = {
-            let row = self.responses.get_mut(&id).expect("candidate response");
-            if row.cursor.preferred {
-                row.cursor.preferred = false;
-                row.cursor
-                    .preferred_id
-                    .filter(|route| *route < row.cursor.horizon)
-            } else {
-                let lower = row.cursor.after.map_or(Unbounded, Excluded);
-                let next = self
-                    .routes
-                    .range((lower, Excluded(row.cursor.horizon)))
-                    .next()
-                    .map(|(&id, _)| id);
-                if let Some(next) = next {
-                    row.cursor.after = Some(next);
-                }
-                next
-            }
-        };
+        // Visit one actual source. Rotating on an empty preference lets
+        // the next response use a newly established preference ahead of
+        // this one. Changes to the inventory still wait for another pass.
+        let cursor = &mut row.cursor;
+        let preferred = std::mem::take(&mut cursor.preferred)
+            .then_some(cursor.preferred_id)
+            .flatten()
+            .filter(|id| *id < cursor.horizon);
+        let candidate = preferred.or_else(|| {
+            let lower = cursor.after.map_or(Unbounded, Excluded);
+            let (&next, _) = self
+                .routes
+                .range((lower, Excluded(cursor.horizon)))
+                .next()?;
+            cursor.after = Some(next);
+            Some(next)
+        });
         let Some(route_id) = candidate else {
-            if preferred_slot {
-                self.responses
-                    .get(&id)
-                    .expect("candidate response")
-                    .membership
-                    .schedule();
-                return Ok(());
-            }
-            let row = self.responses.get_mut(&id).expect("candidate response");
             if let Some(next) = row.cursor.tier.next() {
                 row.cursor.tier = next;
                 row.cursor.preferred = true;
@@ -194,9 +174,8 @@ impl ResponseOwner {
             }
             return Ok(());
         };
-        let row = self.responses.get(&id).expect("candidate response");
         // The preferred route is visited once per policy tier, not again by
-        // the stable ordinal walk. A missing preferred route costs one unit.
+        // the stable ordinal walk.
         let duplicate_preferred =
             row.cursor.after == Some(route_id) && row.cursor.preferred_id == Some(route_id);
         let tier = row.cursor.tier;

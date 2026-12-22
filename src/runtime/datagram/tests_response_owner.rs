@@ -975,3 +975,53 @@ async fn response_owner_ack_finishes_after_actual_wait_cancellation_before_unrel
 
 #[path = "tests_response_owner_invalidation.rs"]
 mod invalidation;
+
+/// Target input can win a poll between any two owner turns. Exhaust the
+/// interleavings through first publication for three fresh replies with
+/// one writable route. Real refusals and retries have separate owners.
+#[tokio::test(start_paused = true)]
+async fn first_ready_datagrams_cannot_overtake_during_preference_discovery() {
+    for before_second in 0..=2 {
+        for before_third in 0..=4 {
+            let scope = owner_scope();
+            let mut route = owner_route(&scope, 1, PathUsage::Available, 4);
+            let mut owner = ResponseOwner::new(scope.flow.clone(), MuxLimits::default());
+            owner.attach(route.route.clone()).unwrap();
+            owner_drain(&mut owner).await;
+            let deadline = Instant::now() + OWNER_LIFETIME;
+            owner_insert(&mut owner, 0, deadline);
+            for _ in 0..before_second {
+                owner_turn(&mut owner).await;
+            }
+            owner_insert(&mut owner, 1, deadline);
+            for _ in 0..before_third {
+                owner_turn(&mut owner).await;
+            }
+            owner_insert(&mut owner, 2, deadline);
+            owner_drain(&mut owner).await;
+            let mut published = Vec::new();
+            let mut receipts = Vec::new();
+            let queue = route.queue.as_mut().unwrap();
+            while let Some(command) = try_recv_reliable_path_command(queue) {
+                queue.release_pending_command_bytes(reliable_path_command_pending_bytes(&command));
+                let ReliablePathCommand::SendServerDatagram {
+                    frame: Frame::DatagramData { datagram_id, .. },
+                    expires_at,
+                    settlement,
+                } = command
+                else {
+                    panic!("expected a datagram")
+                };
+                assert_eq!(deadline, expires_at);
+                published.push(datagram_id.0);
+                receipts.push(settlement);
+            }
+            assert_eq!(
+                published,
+                [0, 1, 2],
+                "owner turns between arrivals {before_second}, {before_third}"
+            );
+            drop(receipts);
+        }
+    }
+}

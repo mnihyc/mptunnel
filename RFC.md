@@ -5905,6 +5905,13 @@ that preference until its exact source is retired. A later OPEN-only standby
 MUST NOT displace it merely by arriving. A source still has to be currently
 eligible; neither TCP nor QUIC has a fixed preferred role.
 
+An absent preference consumes no route visit. With no preference the
+same service turn considers the first stable route in the current tier.
+This avoids rotating an older ready response behind a newer response
+merely because a preference appeared between turns. Each turn still
+visits at most one source. Datagrams remain unordered. A real queue or
+transport refusal need not delay an independent eligible datagram.
+
 The pass freezes its admitted-inventory horizon and preserves progress across
 cooperative deferral. New attachments and structural changes request a later
 pass, not a restart of the current prefix. Selected publication MUST recheck

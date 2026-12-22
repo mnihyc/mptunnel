@@ -2161,12 +2161,11 @@ pub(in crate::runtime) struct OpenedReliableCarrierStream {
     pub(in crate::runtime) portable_startup: PathSnapshot,
     pub(in crate::runtime) startup: PathSnapshot,
     /// Native window captured with the attachment's carrier observation.
-    /// Its lifetime is independent from `startup_metrics` delivery-rate age.
+    /// Its lifetime is independent from the delivery-rate sample.
     pub(in crate::runtime) startup_native_window: Option<CarrierNativeWindowSample>,
-    /// Attachment-time carrier metrics retain the immutable native evidence
-    /// lifetime. Fixed Product outputs must not turn their scalar snapshot into
-    /// permanent rate or congestion-window authority.
-    pub(in crate::runtime) startup_metrics: Option<PathMetrics>,
+    /// The observed and expiry instants belong to the carrier, not the
+    /// task that happens to receive the completed open.
+    pub(in crate::runtime) startup_rate_lifetime: Option<(std::time::Instant, std::time::Instant)>,
     pub(in crate::runtime) commands: ReliablePathCommandSender,
     pub(in crate::runtime) mux_limits: MuxLimits,
     pub(in crate::runtime) frames: mpsc::Receiver<Result<Frame, RuntimeError>>,

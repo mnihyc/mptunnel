@@ -302,7 +302,7 @@ async fn accepted_result_keeps_routed_reset_across_obsolete_generation() {
             portable_startup: snapshot,
             startup: snapshot,
             startup_native_window: None,
-            startup_metrics: None,
+            startup_rate_lifetime: None,
             commands,
             mux_limits,
             frames: frames_rx,

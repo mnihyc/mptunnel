@@ -1149,6 +1149,49 @@ fn fixed_partial_copy_combined_ack_counts_one_rate_observation() {
 }
 
 #[test]
+fn receiving_a_late_tcp_grant_does_not_restart_the_carrier_clock() {
+    let mux = MuxLimits::default();
+    let (commands, _rx) = reliable_path_command_channels(1);
+    let at = std::time::Instant::now() - Duration::from_secs(1);
+    let expires = at + Duration::from_millis(10);
+    let mut startup = PathSnapshot::new(PathId(1), UnderlayProtocol::Tcp, 100., 100_000_000.);
+    let prior = startup;
+    startup.carrier_delivery_rate_bps = Some(100_000_000.);
+    startup.carrier_inflight_limit_bytes = 128_000;
+    let sample = CarrierNativeWindowSample {
+        observed_at: at,
+        expires_at: expires,
+        inflight_limit_bytes: 128_000,
+    };
+    for (window, rate) in [(Some(sample), Some((at, expires))), (None, None)] {
+        let ReliablePathStreamOutput::Fixed(output) =
+            ReliablePathStreamOutput::fixed_with_snapshot_and_path_instance(
+                startup,
+                prior,
+                CarrierPathInstanceId::from_raw(1),
+                window,
+                rate,
+                commands.clone(),
+                mux,
+            )
+        else {
+            unreachable!()
+        };
+        assert_eq!(output.native_window_epoch, window);
+        assert_eq!(
+            output
+                .native_rate_epoch
+                .map(|x| (x.observed_at, x.expires_at)),
+            rate
+        );
+        let view =
+            output.send_path_snapshot_at(TrafficClass::Throughput, std::time::Instant::now());
+        assert_eq!(view.carrier_inflight_limit_bytes, 0);
+        assert_eq!(view.carrier_delivery_rate_bps, None);
+    }
+}
+
+#[test]
 fn fixed_native_window_and_rate_evidence_expire_without_rewriting_product_authority() {
     let mux_limits = MuxLimits::default();
     let (commands, _receivers) = reliable_path_command_channels(8);

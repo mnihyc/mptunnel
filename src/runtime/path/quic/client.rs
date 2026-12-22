@@ -2292,7 +2292,7 @@ async fn open_client_udp_stream_on_connection(
         portable_startup: startup,
         startup,
         startup_native_window: None,
-        startup_metrics: None,
+        startup_rate_lifetime: None,
         commands,
         mux_limits: runtime.mux_limits,
         frames: frames_rx,

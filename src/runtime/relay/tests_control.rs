@@ -1746,7 +1746,7 @@ async fn sticky_session_terminal_wins_when_ready_local_read_publishes_pending_re
             portable_startup: snapshot,
             startup: snapshot,
             startup_native_window: None,
-            startup_metrics: None,
+            startup_rate_lifetime: None,
             commands,
             mux_limits: limits,
             frames: frames_rx,

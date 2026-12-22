@@ -24,7 +24,8 @@ use crate::scheduler::TrafficClass;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+#[cfg(feature = "lab-diagnostics")]
+use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 
 pub(in crate::runtime::path::tcp) struct ClientTcpOpenCancellation {
@@ -592,15 +593,6 @@ pub(in crate::runtime::path::tcp) async fn handle_client_tcp_stream_frame(
                     .take()
                     .ok_or(RuntimeError::Protocol("missing TCP stream frame receiver"))?;
                 let evidence = runtime.attachment_evidence(connection);
-                let native_window_observed_at = Instant::now();
-                let native_window = crate::runtime::path::CarrierNativeWindowSample::new(
-                    evidence.metrics.inflight_limit_bytes,
-                    native_window_observed_at,
-                    crate::model::timing::transport_rate_sample_freshness_horizon(
-                        Duration::from_micros(u64::from(evidence.metrics.srtt_us.max(1))),
-                        Duration::from_micros(u64::from(evidence.metrics.rttvar_us)),
-                    ),
-                );
                 let state = streams
                     .get_mut(&stream_id)
                     .expect("pending TCP response has a stream state");
@@ -616,8 +608,8 @@ pub(in crate::runtime::path::tcp) async fn handle_client_tcp_stream_frame(
                     max_frame_payload_bytes: reliable_relay_buffer_len(runtime.mux_limits),
                     portable_startup: connection.startup_snapshot,
                     startup: evidence.snapshot,
-                    startup_native_window: native_window,
-                    startup_metrics: Some(evidence.metrics),
+                    startup_native_window: evidence.native_window,
+                    startup_rate_lifetime: evidence.rate_lifetime,
                     commands: pending
                         .session_commands
                         .with_peer_timing(connection.carrier.peer_timing.reader()),

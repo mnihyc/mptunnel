@@ -138,7 +138,7 @@ pub(super) fn opened_test_relay_stream_with_native_source(
                 portable_startup: startup,
                 startup,
                 startup_native_window: None,
-                startup_metrics: None,
+                startup_rate_lifetime: None,
                 commands,
                 mux_limits: MuxLimits::default(),
                 frames: frame_rx,

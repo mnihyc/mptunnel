@@ -319,12 +319,20 @@ impl ClientPathState {
         &self,
         index: usize,
         path_instance_id: CarrierPathInstanceId,
-    ) -> Option<ClientPathObservation> {
-        self.health
-            .lock()
-            .expect("client path health lock")
-            .tcp_record(index)?
-            .observation_for_instance_at(path_instance_id, Instant::now())
+    ) -> Option<(
+        ClientPathObservation,
+        Option<crate::runtime::path::CarrierNativeWindowSample>,
+    )> {
+        let health = self.health.lock().expect("client path health lock");
+        let record = health.tcp_record(index)?;
+        let at = Instant::now();
+        let observation = record.observation_for_instance_at(path_instance_id, at)?;
+        Some((
+            observation,
+            record
+                .carrier_native_window_sample
+                .filter(|sample| sample.fresh_at(at)),
+        ))
     }
 
     /// Installs the first preference from a newly authenticated carrier. A new

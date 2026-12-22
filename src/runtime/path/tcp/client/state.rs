@@ -45,6 +45,8 @@ pub(in crate::runtime::path::tcp) struct ClientTcpPathConnection {
 pub(in crate::runtime::path::tcp) struct ClientTcpAttachmentEvidence {
     pub(in crate::runtime::path::tcp) snapshot: PathSnapshot,
     pub(in crate::runtime::path::tcp) metrics: PathMetrics,
+    pub(super) native_window: Option<crate::runtime::path::CarrierNativeWindowSample>,
+    pub(super) rate_lifetime: Option<(Instant, Instant)>,
 }
 
 impl ClientTcpPathConnection {
@@ -162,18 +164,24 @@ impl ClientTcpPathSessionRuntime {
         &self,
         connection: &ClientTcpPathConnection,
     ) -> ClientTcpAttachmentEvidence {
-        let Some(observation) = self
+        let Some((observation, native_window)) = self
             .state
             .tcp_path_observation_for_instance(self.path_index, connection.path_instance_id)
         else {
             return ClientTcpAttachmentEvidence {
                 snapshot: connection.startup_snapshot,
                 metrics: connection.startup_metrics,
+                native_window: None,
+                rate_lifetime: None,
             };
         };
         let snapshot = path_snapshot_with_id(self.path(), self.path_id(), observation);
         ClientTcpAttachmentEvidence {
             snapshot,
+            native_window,
+            rate_lifetime: observation
+                .carrier_last_delivery_at
+                .zip(observation.carrier_bulk_proof_expires_at),
             metrics: path_metrics_from_snapshot(
                 snapshot,
                 observation,

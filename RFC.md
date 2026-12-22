@@ -4695,6 +4695,12 @@ costs service time and can cause periodic pauses. Native loss detection and
 existing path failure/requalification remain authoritative; neither an expired
 minimum nor a silent receipt can declare delivery or manufacture healthy state.
 
+A TCP attachment receives the original local window sample and the
+observation and expiry instants of the corresponding rate under the
+same instance read. Neither the carrier grant nor a later handoff to
+the opening task renews them. The diagnostic wire representation cannot
+extend the local evidence lifetime.
+
 The actor also publishes its custody facts with the same identity: cumulative
 written and confirmed prefix bytes, the instant of the latest confirmed
 progress (or of the start of the current busy period), the issuance instant of

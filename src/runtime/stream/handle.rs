@@ -27,7 +27,7 @@ use crate::mux::stream::ReliableSendStream;
 use crate::protocol::PathId;
 use crate::protocol::frame::{normalize_offset_ranges, reliable_stream_frame_extent};
 use crate::protocol::{
-    Frame, OffsetRange, PathMetricDirection, PathMetrics, ResetReason, StreamId, UnderlayProtocol,
+    Frame, OffsetRange, PathMetricDirection, ResetReason, StreamId, UnderlayProtocol,
 };
 use crate::runtime::RuntimeError;
 #[cfg(test)]
@@ -253,7 +253,7 @@ impl ReliablePathStream {
                 opened.portable_startup,
                 opened.path_instance_id,
                 opened.startup_native_window,
-                opened.startup_metrics,
+                opened.startup_rate_lifetime,
                 opened.commands,
                 opened.mux_limits,
             ),
@@ -1222,27 +1222,6 @@ impl FixedNativeRateEpoch {
         })
     }
 
-    fn from_path_metrics_at(
-        snapshot: PathSnapshot,
-        metrics: PathMetrics,
-        captured_at: Instant,
-    ) -> Option<Self> {
-        let rate_bps = (metrics.rate_observed && metrics.rate_valid_for_us > 0)
-            .then_some(snapshot.carrier_delivery_rate_bps)
-            .flatten()
-            .filter(|rate| rate.is_finite() && *rate > 0.0)?;
-        let observed_at = captured_at
-            .checked_sub(Duration::from_micros(u64::from(metrics.metric_age_us)))
-            .unwrap_or(captured_at);
-        let expires_at =
-            captured_at.checked_add(Duration::from_micros(metrics.rate_valid_for_us))?;
-        Some(Self {
-            rate_bps,
-            observed_at,
-            expires_at,
-        })
-    }
-
     fn is_fresh_at(self, now: Instant) -> bool {
         self.observed_at <= now && now < self.expires_at
     }
@@ -2039,25 +2018,39 @@ impl ReliablePathStreamOutput {
         portable_startup: PathSnapshot,
         path_instance_id: CarrierPathInstanceId,
         startup_native_window: Option<CarrierNativeWindowSample>,
-        startup_metrics: Option<PathMetrics>,
+        startup_rate_lifetime: Option<(Instant, Instant)>,
         commands: ReliablePathCommandSender,
         mux_limits: MuxLimits,
     ) -> Self {
-        let captured_at = Instant::now();
-        let native_window_epoch = startup_native_window.or_else(|| {
-            CarrierNativeWindowSample::new(
-                startup.carrier_inflight_limit_bytes,
-                captured_at,
-                fixed_rate_freshness_horizon(
-                    startup.transport_timing().srtt_ms(),
-                    startup.transport_timing().rttvar_ms(),
-                ),
-            )
-        });
-        let native_rate_epoch = startup_metrics.map_or_else(
-            || FixedNativeRateEpoch::from_snapshot_at(startup, captured_at),
-            |metrics| FixedNativeRateEpoch::from_path_metrics_at(startup, metrics, captured_at),
-        );
+        let (native_window_epoch, native_rate_epoch) = match startup.underlay {
+            UnderlayProtocol::Tcp => {
+                let rate = startup_rate_lifetime.and_then(|(observed_at, expires_at)| {
+                    let rate_bps = startup
+                        .carrier_delivery_rate_bps
+                        .filter(|v| v.is_finite() && *v > 0.)?;
+                    (observed_at < expires_at).then_some(FixedNativeRateEpoch {
+                        rate_bps,
+                        observed_at,
+                        expires_at,
+                    })
+                });
+                (startup_native_window, rate)
+            }
+            UnderlayProtocol::Udp => {
+                let at = Instant::now();
+                let window = startup_native_window.or_else(|| {
+                    CarrierNativeWindowSample::new(
+                        startup.carrier_inflight_limit_bytes,
+                        at,
+                        fixed_rate_freshness_horizon(
+                            startup.transport_timing().srtt_ms(),
+                            startup.transport_timing().rttvar_ms(),
+                        ),
+                    )
+                });
+                (window, FixedNativeRateEpoch::from_snapshot_at(startup, at))
+            }
+        };
         Self::Fixed(
             FixedReliablePathOutput::new_with_snapshot_and_path_instance(
                 startup,

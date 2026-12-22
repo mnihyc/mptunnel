@@ -5853,6 +5853,12 @@ or advances an optional repair opportunity; every bound above still applies.
 The following acquisition ordering and request retry clocks apply to
 client-to-server payloads. Server responses use Section 15.3.2.
 
+A completed datagram refusal on a shared TCP carrier returns the
+same post-input command opportunity as any other committed reply.
+An uninterrupted series of refused flow opens cannot reserve all
+output turns. This does not bypass a pending write or make a
+refused flow eligible for delivery.
+
 Datagram payload eligibility is independent of its traffic class: a `no_udp`
 path MUST NOT be a candidate for a datagram classified as `Latency`.
 Candidate policy and ordering inputs are frozen before the mixed-carrier

@@ -67,7 +67,6 @@ enum ServerTcpSessionDisposition {
 enum ServerTcpFrameDisposition {
     Continue,
     BeginPathDrain,
-    SkipCommandPoll,
     Stop,
 }
 
@@ -381,15 +380,6 @@ impl ServerTcpPathSession {
                         ServerTcpFrameDisposition::BeginPathDrain => {
                             return self.run_path_drain().await;
                         }
-                        ServerTcpFrameDisposition::SkipCommandPoll => {
-                            if matches!(
-                                self.service_ready_datagram_work().await?,
-                                ServerTcpSessionDisposition::Stop
-                            ) {
-                                return Ok(());
-                            }
-                            continue;
-                        }
                         ServerTcpFrameDisposition::Stop => return Ok(()),
                     }
                     self.commands_rx.resume_after_input(
@@ -579,15 +569,6 @@ impl ServerTcpPathSession {
                     match self.handle_received_frame(frame).await? {
                         ServerTcpFrameDisposition::Continue
                         | ServerTcpFrameDisposition::BeginPathDrain => {}
-                        ServerTcpFrameDisposition::SkipCommandPoll => {
-                            if matches!(
-                                self.service_ready_datagram_work().await?,
-                                ServerTcpSessionDisposition::Stop
-                            ) {
-                                return Ok(());
-                            }
-                            continue;
-                        }
                         ServerTcpFrameDisposition::Stop => return Ok(()),
                     }
                 }
@@ -629,8 +610,7 @@ impl ServerTcpPathSession {
             if let Some(frame) = self.deferred_input.take() {
                 match self.handle_received_frame(frame).await? {
                     ServerTcpFrameDisposition::Continue
-                    | ServerTcpFrameDisposition::BeginPathDrain
-                    | ServerTcpFrameDisposition::SkipCommandPoll => continue,
+                    | ServerTcpFrameDisposition::BeginPathDrain => continue,
                     ServerTcpFrameDisposition::Stop => return Ok(()),
                 }
             }
@@ -656,8 +636,7 @@ impl ServerTcpPathSession {
                     };
                     match self.handle_received_frame(frame).await? {
                         ServerTcpFrameDisposition::Continue
-                        | ServerTcpFrameDisposition::BeginPathDrain
-                        | ServerTcpFrameDisposition::SkipCommandPoll => {}
+                        | ServerTcpFrameDisposition::BeginPathDrain => {}
                         ServerTcpFrameDisposition::Stop => return Ok(()),
                     }
                 }
@@ -1622,13 +1601,6 @@ impl ServerTcpPathSession {
         match effect {
             ServerTcpDatagramEffect::None => Ok(ServerTcpFrameDisposition::Continue),
             ServerTcpDatagramEffect::Reply(frame) => self.write_reply(frame).await,
-            ServerTcpDatagramEffect::ReplyAndSkipCommandPoll(frame) => {
-                if self.writer.write_frame(&frame).await? {
-                    Ok(ServerTcpFrameDisposition::SkipCommandPoll)
-                } else {
-                    Ok(ServerTcpFrameDisposition::Stop)
-                }
-            }
         }
     }
 

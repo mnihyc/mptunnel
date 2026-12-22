@@ -27,7 +27,6 @@ use tokio::time::Instant;
 pub(in crate::runtime::path::tcp) enum ServerTcpDatagramEffect {
     None,
     Reply(Frame),
-    ReplyAndSkipCommandPoll(Frame),
 }
 
 pub(in crate::runtime::path::tcp) enum ServerTcpDatagramWork {
@@ -343,7 +342,7 @@ fn tombstone_effect(
         ServerDatagramTombstone::Reject
         | ServerDatagramTombstone::CapacityReject
         | ServerDatagramTombstone::Unavailable => {
-            ServerTcpDatagramEffect::ReplyAndSkipCommandPoll(Frame::DatagramClose { flow_id })
+            ServerTcpDatagramEffect::Reply(Frame::DatagramClose { flow_id })
         }
         ServerDatagramTombstone::Drop => ServerTcpDatagramEffect::None,
     }

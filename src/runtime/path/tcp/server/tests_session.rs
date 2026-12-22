@@ -3437,6 +3437,55 @@ async fn server_tcp_blocked_writer_releases_completed_shared_request_leases() {
 }
 
 #[tokio::test]
+async fn repeated_datagram_refusals_return_a_command_opportunity() {
+    use crate::protocol::DatagramFlowId;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut session, mut client, commands, _frames, _relay) =
+            server_tcp_test_session(SessionId(966), PathId(0)).await;
+        let (frames, receiver) = test_path_frame_channel(2);
+        session.path_frames = receiver;
+        session.context.max_udp_flows_per_session = 1;
+        session.datagrams = ServerTcpDatagramState::new(1);
+        session.context.datagrams = Some(ServerDatagramPort::new(Arc::new(
+            ScriptedDatagramBackend::default(),
+        )));
+        let open = |n| Frame::OpenDatagramFlow {
+            flow_id: DatagramFlowId(n),
+            target: TargetAddr::Ip("127.0.0.1:90".parse().unwrap()),
+        };
+        session.handle_frame(open(1)).await.unwrap();
+        for n in [2, 3] {
+            frames.try_send(Ok(open(n))).unwrap();
+        }
+        let supplied = Frame::StreamMaxData {
+            stream_id: StreamId(4),
+            max_offset: 37,
+        };
+        commands
+            .try_enqueue_admitted_frame(supplied.clone(), TrafficClass::Control)
+            .unwrap();
+        let actor = tokio::spawn(async move { session.run_active().await });
+        assert_eq!(
+            client.read_frame().await.unwrap(),
+            Frame::DatagramClose {
+                flow_id: DatagramFlowId(2)
+            }
+        );
+        assert_eq!(client.read_frame().await.unwrap(), supplied);
+        assert_eq!(
+            client.read_frame().await.unwrap(),
+            Frame::DatagramClose {
+                flow_id: DatagramFlowId(3)
+            }
+        );
+        drop(frames);
+        actor.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn server_tcp_unavailable_datagram_opens_preserve_sibling_and_bounded_refusals() {
     use crate::protocol::{DatagramFlowId, DatagramId, OffsetRange};
     tokio::time::timeout(Duration::from_secs(5), async {

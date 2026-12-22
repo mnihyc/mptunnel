@@ -275,7 +275,7 @@ impl Future for ConnectionDriver {
             let span = debug_span!("drive", id = conn.handle.0);
             let _guard = span.enter();
 
-            if let Err(e) = conn.process_conn_events(&this.conn.shared, cx) {
+            if let Err(e) = conn.process_conn_events(&this.conn.shared, &this.sources, cx) {
                 conn.terminate(e, &this.conn.shared);
                 drop(conn);
                 this.sources.close();
@@ -1526,6 +1526,7 @@ impl State {
     fn process_conn_events(
         &mut self,
         shared: &Shared,
+        sources: &TransmitSources,
         cx: &mut Context,
     ) -> Result<(), ConnectionError> {
         loop {
@@ -1556,6 +1557,9 @@ impl State {
                 Poll::Pending => {
                     return Ok(());
                 }
+            }
+            if sources.yield_after_event(cx) {
+                return Ok(());
             }
         }
     }

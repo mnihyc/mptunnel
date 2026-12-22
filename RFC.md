@@ -4269,9 +4269,20 @@ native application-limited classification; retained demand alone MUST NOT forge
 supply, clear a mark, or change pacing. The native driver's existing datagram
 budget spans these inline handoffs instead of restarting for each producer poll.
 Coupled actors also share the driver task's cooperative scheduling budget, so
-the driver MUST NOT offer them in a fixed order: each pass starts one position
-after the previous pass's start, and every signaled actor reaches the front of
-a pass within one rotation instead of waiting behind long-lived producers.
+the driver MUST NOT offer them in a fixed order. A full pass rotates
+the start by one position. Several passes can share one task budget.
+If a signaled actor begins with that budget exhausted and remains pending,
+start the next pass at the first such survivor, following its identity if
+a removal moves its slot. A pass that begins exhausted preserves its
+starting position, including while that actor awaits a deferred wake.
+If the preceding pass had no allowance at entry and a source remains
+ready, the next funded Connection input turn yields to the producers
+after its first complete event or batch. Retain the inbox continuation.
+Continue offering each signaled actor one poll per pass, since even an exhausted poll can complete
+or arrange a wake. This changes neither the executor's replenishment
+rule nor the Native send or expiry budgets. With a stable ready set
+and recurring executor service, every continuously signaled actor
+gets a turn with budget. A turn grants no Native or Product credit.
 
 This coupling moves the whole existing ordinary actor, including partial writes,
 command priority and receive arbitration; it does not grant a second transaction

@@ -49,12 +49,11 @@ pub(super) struct TransmitSources {
     any_ready: Arc<AtomicBool>,
     driver: Arc<Mutex<Option<Waker>>>,
     cached_waker: Option<Waker>,
-    /// First position of the next pass. All sources share one driver turn and
-    /// its cooperative budget; a fixed start would spend that budget on the
-    /// oldest registrations first and could starve a late source for as long
-    /// as earlier ones stay busy. Rotating the start gives every signaled
-    /// source the front of the turn in round-robin order.
+    /// One driver invocation can run several passes on the same executor
+    /// allowance. Keep the first source that missed it at the front.
     cursor: usize,
+    /// The preceding inline pass started with an exhausted task.
+    awaiting_turn: bool,
 }
 
 impl fmt::Debug for TransmitSources {
@@ -63,6 +62,18 @@ impl fmt::Debug for TransmitSources {
             .field("active", &self.sources.len())
             .field("queued", &self.receiver.len())
             .finish()
+    }
+}
+
+#[inline]
+fn service_available() -> bool {
+    #[cfg(feature = "runtime-tokio")]
+    {
+        tokio::task::coop::has_budget_remaining()
+    }
+    #[cfg(not(feature = "runtime-tokio"))]
+    {
+        true
     }
 }
 
@@ -75,6 +86,7 @@ impl TransmitSources {
             driver: Arc::new(Mutex::new(None)),
             cached_waker: None,
             cursor: 0,
+            awaiting_turn: false,
         }
     }
 
@@ -124,8 +136,22 @@ impl TransmitSources {
                 .is_none_or(|old| !old.will_wake(cx.waker()))
     }
 
-    /// Poll each signaled source at most once, with no native mutex held,
-    /// starting from a position that advances by one every pass.
+    /// A constantly replenished inbox could otherwise consume every
+    /// replenishment. Keep the FIFO head first, then offer a previously
+    /// missed source a turn. We have not polled the inbox to Pending,
+    /// so the driver owns the continuation.
+    #[inline]
+    pub(super) fn yield_after_event(&self, cx: &Context<'_>) -> bool {
+        if self.awaiting_turn && self.any_ready.load(Ordering::Acquire) && service_available() {
+            cx.waker().wake_by_ref();
+            return true;
+        }
+        false
+    }
+
+    /// Poll each signaled source at most once, with no native mutex held.
+    /// Even with no remaining allowance, a poll can observe termination or
+    /// register a wake. Such a pass cannot spend a waiting source's turn.
     pub(super) fn poll_ready(&mut self, cx: &mut Context<'_>) {
         let len = self.sources.len();
         if len == 0 {
@@ -144,7 +170,11 @@ impl TransmitSources {
             return;
         }
         let start = self.cursor % len;
-        self.cursor = start + 1;
+        // An executor wake can be deferred until after this whole driver
+        // turn. A pass with no budget may see other sources ready first.
+        // Keep the starting slot even while its wake is still outstanding.
+        self.awaiting_turn = !service_available();
+        let mut missed = self.awaiting_turn.then_some(start);
         let mut completed = Vec::new();
         for step in 0..len {
             let index = (start + step) % len;
@@ -152,6 +182,7 @@ impl TransmitSources {
             if source.wake.ready.load(Ordering::Relaxed)
                 && source.wake.ready.swap(false, Ordering::AcqRel)
             {
+                let empty = missed.is_none() && !service_available();
                 let waker = Waker::from(source.wake.clone());
                 if source
                     .future
@@ -160,14 +191,20 @@ impl TransmitSources {
                     .is_ready()
                 {
                     completed.push(index);
+                } else if empty {
+                    missed = Some(index);
                 }
             }
         }
         // Highest index first keeps every pending swap_remove index valid.
         completed.sort_unstable_by(|left, right| right.cmp(left));
         for index in completed {
+            if missed == Some(self.sources.len() - 1) {
+                missed = Some(index);
+            }
             self.sources.swap_remove(index);
         }
+        self.cursor = missed.unwrap_or(start + 1);
     }
 
     /// Closing the receiver also breaks queued future -> Connection references.
@@ -176,6 +213,7 @@ impl TransmitSources {
         self.receiver.close();
         while self.receiver.try_recv().is_ok() {}
         self.sources.clear();
+        self.awaiting_turn = false;
     }
 }
 

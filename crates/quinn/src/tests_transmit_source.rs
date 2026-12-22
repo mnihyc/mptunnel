@@ -114,3 +114,166 @@ fn a_shared_turn_budget_reaches_every_source_round_robin() {
     progressed.sort_unstable();
     assert_eq!(progressed, vec![0, 1, 2, 3]);
 }
+
+#[cfg(feature = "runtime-tokio")]
+fn spend_remaining(cx: &mut Context<'_>) {
+    while tokio::task::coop::has_budget_remaining() {
+        let turn = tokio::task::coop::consume_budget();
+        assert!(std::pin::pin!(turn).poll(cx).is_ready());
+    }
+}
+
+#[cfg(feature = "runtime-tokio")]
+#[tokio::test]
+async fn empty_inline_passes_cannot_steal_a_real_source_turn() {
+    use tokio::task::coop::has_budget_remaining;
+
+    let progress = tokio::spawn(async {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut sources = TransmitSources::new(rx);
+        let serviced = Arc::new(StdMutex::new(Vec::new()));
+        // Each willing producer can use one entire executor allowance.
+        // A producer can also be polled after a native event in the same
+        // driver turn. This cannot give it another executor allowance.
+        let count = 4;
+        for id in 0..count {
+            let progress = serviced.clone();
+            sources.insert(Box::pin(std::future::poll_fn(move |cx| {
+                if has_budget_remaining() {
+                    progress.lock().unwrap().push(id);
+                    spend_remaining(cx);
+                }
+                cx.waker().wake_by_ref();
+                Poll::<()>::Pending
+            })));
+        }
+        for _ in 0..count {
+            tokio::task::yield_now().await;
+            assert!(has_budget_remaining());
+            // Exactly one cycle of the former pass counter. It returned
+            // to the very same producer at every real executor boundary.
+            for _ in 0..count {
+                sources.poll_ready(&mut Context::from_waker(Waker::noop()));
+            }
+        }
+        let order = serviced.lock().unwrap().clone();
+        order
+    })
+    .await
+    .unwrap();
+    assert_eq!(progress, [0, 1, 2, 3]);
+}
+
+#[cfg(feature = "runtime-tokio")]
+#[tokio::test]
+async fn missed_turn_follows_a_survivor_moved_by_removal() {
+    tokio::spawn(async {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut sources = TransmitSources::new(rx);
+        let serviced = Arc::new(StdMutex::new(Vec::new()));
+        for index in 0..4 {
+            let progress = serviced.clone();
+            sources.insert(Box::pin(std::future::poll_fn(move |cx| {
+                if tokio::task::coop::has_budget_remaining() {
+                    progress.lock().unwrap().push(index);
+                    spend_remaining(cx);
+                }
+                if index == 0 || index == 2 {
+                    Poll::Ready(())
+                } else {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            })));
+        }
+        // 0 consumes the allowance and exits. 1 sleeps through the pass,
+        // 2 can terminate with no budget and 3 is moved to fill its slot,
+        // then to fill 0's slot. A new wake from 1 cannot pass 3.
+        let sleeper = sources.sources[1].wake.clone();
+        sleeper.ready.store(false, Ordering::Release);
+        sources.poll_ready(&mut Context::from_waker(Waker::noop()));
+        assert_eq!(sources.sources.len(), 2);
+        sleeper.wake_by_ref();
+        tokio::task::yield_now().await;
+        sources.poll_ready(&mut Context::from_waker(Waker::noop()));
+        assert_eq!(*serviced.lock().unwrap(), [0, 3]);
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "runtime-tokio")]
+#[tokio::test]
+async fn a_deferred_budget_wake_keeps_its_place_through_an_empty_pass() {
+    tokio::spawn(async {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut sources = TransmitSources::new(rx);
+        let serviced = Arc::new(StdMutex::new(Vec::new()));
+        for index in 0..2 {
+            let progress = serviced.clone();
+            sources.insert(Box::pin(std::future::poll_fn(move |cx| {
+                let turn = tokio::task::coop::consume_budget();
+                if std::pin::pin!(turn).poll(cx).is_ready() {
+                    progress.lock().unwrap().push(index);
+                    spend_remaining(cx);
+                    cx.waker().wake_by_ref();
+                } else if index == 0 {
+                    // The other actor relies on the executor's deferred
+                    // wake. Only this one wakes before the next inline pass.
+                    cx.waker().wake_by_ref();
+                }
+                Poll::<()>::Pending
+            })));
+        }
+        sources.poll_ready(&mut Context::from_waker(Waker::noop()));
+        assert!(sources.sources[0].wake.ready.load(Ordering::Acquire));
+        assert!(!sources.sources[1].wake.ready.load(Ordering::Acquire));
+        sources.poll_ready(&mut Context::from_waker(Waker::noop()));
+        tokio::task::yield_now().await;
+        assert!(sources.sources[1].wake.ready.load(Ordering::Acquire));
+        sources.poll_ready(&mut Context::from_waker(Waker::noop()));
+        assert_eq!(*serviced.lock().unwrap(), [0, 1]);
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "runtime-tokio")]
+#[tokio::test]
+async fn continuous_connection_input_leaves_service_for_waiting_writers() {
+    tokio::spawn(async {
+        let (events, mut inbox) = mpsc::unbounded_channel();
+        events.send(()).unwrap();
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut sources = TransmitSources::new(rx);
+        let serviced = Arc::new(StdMutex::new(Vec::new()));
+        for index in 0..2 {
+            let progress = serviced.clone();
+            sources.insert(Box::pin(std::future::poll_fn(move |cx| {
+                if tokio::task::coop::has_budget_remaining() {
+                    progress.lock().unwrap().push(index);
+                    spend_remaining(cx);
+                }
+                cx.waker().wake_by_ref();
+                Poll::<()>::Pending
+            })));
+        }
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut handled = 0;
+            while let Poll::Ready(Some(())) = inbox.poll_recv(&mut cx) {
+                handled += 1;
+                events.send(()).unwrap();
+                if sources.yield_after_event(&cx) {
+                    break;
+                }
+            }
+            assert!(handled > 0);
+            sources.poll_ready(&mut cx);
+        }
+        assert_eq!(*serviced.lock().unwrap(), [0, 1]);
+    })
+    .await
+    .unwrap();
+}

@@ -1165,7 +1165,7 @@ impl ReliableRecvStream {
     /// A bounded prefix of cumulative evidence. Omission authority stops at
     /// this frame's own highest positive end, never at an omitted later chunk.
     pub fn ack_frame(&self) -> Frame {
-        let ranges = self.ack_ranges_limited(self.limits.max_ack_ranges.max(1));
+        let ranges = self.ack_ranges_limited(self.limits.stream_ack_range_limit().max(1));
         Frame::StreamAck {
             stream_id: self.stream_id,
             scope_start: ranges
@@ -1193,7 +1193,7 @@ impl ReliableRecvStream {
     }
 
     fn scoped_ack_frames(&self, ranges: Vec<OffsetRange>, mut high_water: u64) -> Vec<Frame> {
-        let chunk_size = self.limits.max_ack_ranges.max(1);
+        let chunk_size = self.limits.stream_ack_range_limit().max(1);
         if ranges.is_empty() {
             return vec![Frame::StreamAck {
                 stream_id: self.stream_id,

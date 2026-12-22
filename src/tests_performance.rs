@@ -102,9 +102,10 @@ fn reliable_limits_bound_repeated_records_and_sparse_scoped_acknowledgments() {
         let codec = limits.into();
         assert_eq!(encode_frame(&data, codec).unwrap().len(), frame);
         let mux: crate::mux::MuxLimits = limits.into();
-        assert!(mux.max_ack_ranges > 0);
+        assert_eq!(mux.max_ack_ranges, limits.max_ack_ranges);
+        assert!(mux.stream_ack_range_limit() > 0);
         let start = 1u64 << 63;
-        let ranges = (0..mux.max_ack_ranges as u64)
+        let ranges = (0..mux.stream_ack_range_limit() as u64)
             .map(|k| OffsetRange {
                 start: start + 2 * k,
                 end: start + 2 * k + 1,
@@ -127,5 +128,8 @@ fn reliable_limits_bound_repeated_records_and_sparse_scoped_acknowledgments() {
         max_ack_ranges: usize::MAX,
         ..ResourceLimits::default()
     };
-    assert_eq!(many.stream_ack_range_limit(), u16::MAX as usize);
+    assert_eq!(
+        crate::mux::MuxLimits::from(many).stream_ack_range_limit(),
+        u16::MAX as usize
+    );
 }

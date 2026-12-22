@@ -2560,6 +2560,7 @@ where
 #[test]
 fn reliable_relay_sender_queue_budget_is_resource_gated() {
     let mut mux_limits = MuxLimits {
+        max_frame_bytes: crate::performance::ResourceLimits::default().max_frame_bytes,
         max_payload_bytes: 64 * 1024,
         max_ack_ranges: 256,
         max_datagram_replay_entries: 256,
@@ -3836,6 +3837,7 @@ async fn server_response_sender_dispatches_reinjection_before_data() {
 #[test]
 fn reliable_stream_frame_queue_tracks_relay_chunk_byte_budget() {
     let mux_limits = MuxLimits {
+        max_frame_bytes: crate::performance::ResourceLimits::default().max_frame_bytes,
         max_payload_bytes: 1024 * 1024,
         max_ack_ranges: 256,
         max_datagram_replay_entries: 256,
@@ -3868,6 +3870,7 @@ fn reliable_stream_frame_queue_tracks_relay_chunk_byte_budget() {
 #[test]
 fn reliable_stream_frame_queue_tracks_actual_attachment_payload() {
     let mux_limits = MuxLimits {
+        max_frame_bytes: crate::performance::ResourceLimits::default().max_frame_bytes,
         max_payload_bytes: 1024 * 1024,
         max_ack_ranges: 256,
         max_datagram_replay_entries: 256,
@@ -3903,6 +3906,7 @@ fn reliable_stream_frame_queue_tracks_actual_attachment_payload() {
 #[test]
 fn reliable_path_and_tcp_command_queues_follow_carrier_backpressure_models() {
     let mux_limits = MuxLimits {
+        max_frame_bytes: crate::performance::ResourceLimits::default().max_frame_bytes,
         max_payload_bytes: 1024 * 1024,
         max_ack_ranges: 256,
         max_datagram_replay_entries: 256,
@@ -3950,6 +3954,7 @@ fn reliable_path_and_tcp_command_queues_follow_carrier_backpressure_models() {
 #[test]
 fn reliable_path_command_queue_tracks_actual_payload_quantum() {
     let mux_limits = MuxLimits {
+        max_frame_bytes: crate::performance::ResourceLimits::default().max_frame_bytes,
         max_payload_bytes: 1024 * 1024,
         max_ack_ranges: 256,
         max_datagram_replay_entries: 256,

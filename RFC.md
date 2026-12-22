@@ -1644,7 +1644,10 @@ Bound the payload by the largest applicable fixed overhead, including
 the additional probe ID in a repeated requalification record. Split
 reliable ACKs at their range limit, the 16-bit count or available frame
 space, whichever comes first. Allow for the optional full-width scope
-and both 64-bit boundaries of each interval. An optional PATH_METRICS
+and both 64-bit boundaries of each interval. This per-record limit applies
+only when emitting stream ACKs. Proof correlations and TCP receipt markers
+retain the configured sparse-control count across separate records.
+An optional PATH_METRICS
 that cannot fit the carrier's codec envelope must be omitted before
 submission. Required records retain their validation and error semantics.
 

@@ -11,6 +11,8 @@ use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MuxLimits {
+    /// The encoded record envelope, independent of retained control state.
+    pub max_frame_bytes: usize,
     pub max_payload_bytes: usize,
     pub max_ack_ranges: usize,
     pub max_streams: usize,
@@ -36,6 +38,7 @@ pub struct MuxLimits {
 impl Default for MuxLimits {
     fn default() -> Self {
         Self {
+            max_frame_bytes: ResourceLimits::default().max_frame_bytes,
             max_payload_bytes: 1_048_512,
             max_ack_ranges: 256,
             max_streams: 65_536,
@@ -61,6 +64,18 @@ impl Default for MuxLimits {
 }
 
 impl MuxLimits {
+    /// The sender must be able to encode even a scoped ACK. A u64
+    /// base-128 scope takes up to ten bytes. The codec chooses packed
+    /// ranges only if they cost less than two u64s per interval.
+    pub(crate) fn stream_ack_range_limit(self) -> usize {
+        let header =
+            crate::protocol::codec::FRAME_HEADER_LEN + size_of::<u64>() + 1 + size_of::<u16>();
+        let scope = u64::BITS.div_ceil(7) as usize;
+        self.max_ack_ranges
+            .min(u16::MAX as usize)
+            .min(self.max_frame_bytes.saturating_sub(header + scope) / (2 * size_of::<u64>()))
+    }
+
     /// Application UDP ingress and all supported UDP target sockets use a
     /// 16-bit packet envelope. The larger codec limit also serves streams/IP.
     pub(crate) fn udp_payload_limit(self) -> usize {
@@ -84,7 +99,8 @@ impl From<ResourceLimits> for MuxLimits {
     fn from(value: ResourceLimits) -> Self {
         Self {
             max_payload_bytes: value.max_payload_bytes,
-            max_ack_ranges: value.stream_ack_range_limit(),
+            max_frame_bytes: value.max_frame_bytes,
+            max_ack_ranges: value.max_ack_ranges,
             max_streams: value.max_streams,
             max_quic_concurrent_bidi_streams: value.max_quic_concurrent_bidi_streams,
             max_quic_loss_journal_bytes: value.max_quic_loss_journal_bytes,

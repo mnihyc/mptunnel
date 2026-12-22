@@ -2,6 +2,7 @@ use super::*;
 
 fn limits() -> MuxLimits {
     MuxLimits {
+        max_frame_bytes: crate::performance::ResourceLimits::default().max_frame_bytes,
         max_payload_bytes: 1024,
         max_ack_ranges: 8,
         max_datagram_replay_entries: 8,

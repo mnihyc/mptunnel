@@ -658,11 +658,12 @@ fragments from indefinitely monopolizing the shared partial-message limit.
 The server H3 driver resolves requests in one task and applies bounded-channel backpressure;
 it does not spawn one pre-admission task per request. At runtime, the
 connection authentication permit is acquired before its connection task is
-spawned. After authentication, concurrent product stream actors cannot exceed
-the transport's
-`min(max_quic_concurrent_bidi_streams, max_streams)` per connection. The bound
-is per configured carrier connection and therefore multiplies across the
-configured path count; it is not a process-global stream limit. Listener and
+spawned. For valid settings each authenticated carrier connection has a
+native bidirectional request limit of
+`min(max_quic_concurrent_bidi_streams, 2 * max_streams + 1)`. The second
+term allows a parent and a repair request per logical stream plus the
+carrier control request. These are native request slots. Multiple
+carriers do not multiply the logical stream limit. Listener and
 connection loops reap completed child tasks before accepting more work so
 completed-task outputs cannot accumulate under sustained churn.
 

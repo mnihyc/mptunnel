@@ -3,6 +3,7 @@ use crate::model::capacity::RELIABLE_STREAM_ATTACHMENT_ACCEPT_MAX_OFFSET;
 
 fn limits() -> MuxLimits {
     MuxLimits {
+        max_frame_bytes: crate::performance::ResourceLimits::default().max_frame_bytes,
         max_payload_bytes: 1024,
         max_ack_ranges: 8,
         max_datagram_replay_entries: 8,
@@ -1059,4 +1060,38 @@ fn reorder_chunk_limit_rejection_leaves_receive_state_unchanged() {
     assert_eq!(stream.ack_ranges(), before_ranges);
     assert_eq!(stream.reorder_bytes(), 2);
     assert_eq!(stream.reorder_chunks(), 2);
+}
+
+#[test]
+fn record_width_limits_only_the_ranges_in_each_encoded_stream_ack() {
+    let config = crate::performance::ResourceLimits {
+        max_frame_bytes: 512,
+        max_payload_bytes: 474,
+        max_reliable_relay_chunk_bytes: 474,
+        max_ack_ranges: 256,
+        ..Default::default()
+    };
+    let mut stream = ReliableRecvStream::new(StreamId(7), config.into());
+    for i in 0..64 {
+        stream
+            .receive_data(i * 2, Bytes::from_static(b"x"))
+            .unwrap();
+    }
+    let frames = stream.ack_frames();
+    assert_eq!(frames.len(), 3);
+    let mut total = 0;
+    for frame in frames {
+        let Frame::StreamAck { ref ranges, .. } = frame else {
+            panic!()
+        };
+        total += ranges.len();
+        assert!(ranges.len() <= 30);
+        assert!(
+            crate::protocol::codec::encode_frame(&frame, config.into())
+                .unwrap()
+                .len()
+                <= 512
+        );
+    }
+    assert_eq!(total, 64);
 }

@@ -156,3 +156,30 @@ fn unanswered_path_proof_correlations_follow_the_ack_control_envelope() {
         "a current proof remains usable after bounded eviction"
     );
 }
+
+#[test]
+fn narrow_stream_ack_records_preserve_independent_proof_correlations() {
+    let limits = crate::performance::ResourceLimits {
+        max_frame_bytes: 512,
+        max_payload_bytes: 474,
+        max_reliable_relay_chunk_bytes: 474,
+        max_ack_ranges: 256,
+        ..Default::default()
+    };
+    limits.validate().unwrap();
+    let mux = MuxLimits::from(limits);
+    assert_eq!(mux.stream_ack_range_limit(), 30);
+    assert_eq!(mux.max_ack_ranges, 256);
+    let mut proofs = PathProofTracker::from_limits(mux);
+    for proof_id in 1..=64 {
+        proofs.record_sent_frame(&Frame::PathProofData {
+            path_id: PathId(0),
+            proof_id,
+            payload: Bytes::from_static(b"proof"),
+        });
+    }
+    for proof_id in 1..=64 {
+        assert!(proofs.acknowledge(PathId(0), proof_id, 5).is_some());
+    }
+    assert_eq!(proofs.pending_len(), 0);
+}

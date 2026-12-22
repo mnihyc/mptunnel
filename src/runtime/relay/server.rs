@@ -67,6 +67,7 @@ use crate::runtime::RuntimeError;
 use crate::runtime::error::reliable_path_error_is_migratable;
 use crate::runtime::outbound_registry::{OpenedTcpOutbound, finish_gateway_flow};
 use crate::runtime::path::PathDeliveryStats;
+use crate::runtime::path::custody::QueuedRepair;
 use crate::runtime::product_lifecycle::{ProductFlowActivity, ProductFlowActivityIo};
 use crate::runtime::product_policy::{ClientIngressRouter, ClientPolicyDisposition, ClientRoute};
 use crate::runtime::sender::{
@@ -1187,11 +1188,13 @@ fn enqueue_live_response_retained_frontier_reinjection_with_snapshot(
     let scoring_range = scoring_frontier.range;
     // The owner's carrier custody holds an in-transit frontier back from
     // optional repair (RFC 15.2.4); the prepared repair owns any earlier copy.
-    if let Some(until) = binding.custody_hold_until(
+    if let Some(until) = binding.queued_repair_hold_until(
         scoring_range,
-        path_stream.current_lane(),
-        response_sender.data_bytes(),
-        observed_at,
+        QueuedRepair::new(
+            path_stream.current_lane(),
+            response_sender.data_bytes(),
+            observed_at,
+        ),
     ) {
         return LiveResponseRetainedFrontierEnqueueOutcome {
             frontier_limit: selection_limit,
@@ -1616,12 +1619,31 @@ fn evaluate_server_data_ack_reinjection(
     let custody_hold = match &path_stream.output {
         ReliablePathStreamOutput::Switchable(binding) if candidate_gap_deadline.is_some() => {
             first_proven_ack_gap(ranges).and_then(|(start, end)| {
-                binding.custody_hold_until(
-                    OffsetRange { start, end },
-                    relay_lane,
-                    response_sender.data_bytes(),
-                    observed_at,
-                )
+                let mut review =
+                    QueuedRepair::new(relay_lane, response_sender.data_bytes(), observed_at);
+                let mut range = OffsetRange { start, end };
+                if candidate_gap_deadline.is_some_and(|at| at <= observed_at)
+                    && original_flight.is_some_and(|f| {
+                        f.key.underlay == UnderlayProtocol::Tcp && f.start <= start && start < f.end
+                    })
+                    && let (Some(priced), Some(alternate), Some(fallback)) = (
+                        observation,
+                        target,
+                        progress.original_owner_recovery_deadline(),
+                    )
+                {
+                    // Price the same uniform prefix as the proposed command.
+                    let extent = frontier_limit.min(priced.uniform_frontier_extent_bytes);
+                    range.end = range.end.min(start.saturating_add(extent as u64));
+                    let mut timing = priced.owner_recovery_timing;
+                    timing.fallback_at = timing.fallback_at.min(fallback);
+                    review = review.priced_gap(
+                        timing,
+                        alternate.completion,
+                        send_stream.send_credit_bytes(),
+                    );
+                }
+                binding.queued_repair_hold_until(range, review)
             })
         }
         _ => None,

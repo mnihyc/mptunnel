@@ -23,8 +23,7 @@ use crate::model::requalification::StreamPathQualification;
 use crate::model::response::CarrierPathFlightDebt;
 use crate::model::revision::StateRevision;
 use crate::model::timing::{
-    OrderedCarrierCustodyMark, ReliableDataAckGapTiming, ordered_custody_bulk_regime,
-    ordered_custody_hold_until, ordered_custody_owns_repair, reliable_data_ack_gap_timing,
+    OrderedCarrierCustodyMark, ReliableDataAckGapTiming, reliable_data_ack_gap_timing,
     reliable_data_retransmission_interval,
 };
 #[cfg(test)]
@@ -43,6 +42,7 @@ use crate::protocol::{ConfiguredMemberSlot, Frame, OffsetRange, UnderlayProtocol
 use crate::runtime::RuntimeError;
 use crate::runtime::path::authority::NativeCarrierSchedulingShapeSnapshot;
 use crate::runtime::path::commands::ReliablePathCommandSender;
+use crate::runtime::path::custody::QueuedRepair;
 use crate::runtime::path::writer_boundary::ReliableWriterReadyGuard;
 use crate::runtime::sender::ServerReinjectionOutputIdentity;
 use crate::runtime::stream::flight_overlap::{FlightIndexKey, ProductFlightIndex};
@@ -3126,22 +3126,17 @@ impl ResponseStreamBinding {
         commands.cached_carrier_custody(mark.instance)
     }
 
-    /// Until when the ordered owner's custody holds `range` back from
-    /// optional repair (RFC 15.2.4): Delivered bytes until one more recovery
-    /// interval after the owner's fallback, a Progressing FIFO in the bulk
-    /// regime until custody lapses. `None` leaves the time-threshold epochs.
-    /// Every Original overlapping `range` must carry a mark on one instance.
-    pub(in crate::runtime) fn custody_hold_until(
+    /// Snapshot one exact, continuously covered FIFO position. Resolve the
+    /// physical service after releasing both binding locks.
+    pub(in crate::runtime) fn queued_repair_hold_until(
         &self,
         range: OffsetRange,
-        lane: TrafficClass,
-        waiting_source_bytes: usize,
-        now: Instant,
+        review: QueuedRepair,
     ) -> Option<Instant> {
         if range.is_empty() {
             return None;
         }
-        let (commands, mark, claimed_at, interval) = {
+        let (underlay, commands, mark, claimed_at, interval) = {
             let outputs = self
                 .outputs
                 .lock()
@@ -3153,10 +3148,15 @@ impl ResponseStreamBinding {
             let mut owner = None::<(CarrierPathKey, u64)>;
             let mut mark = None::<OrderedCarrierCustodyMark>;
             let mut claimed_at = None::<Instant>;
-            for (_, entries) in flights.range(..range.end) {
+            let mut covered = range.start;
+            for (&start, entries) in flights.range(..range.end) {
                 for flight in entries.iter().filter(|flight| {
                     flight.kind.is_original_transmission() && flight.end > range.start
                 }) {
+                    if start > covered {
+                        return None;
+                    }
+                    covered = covered.max(flight.end);
                     let flight_mark = flight.owner_custody?;
                     let flight_owner = (flight.key, flight.output_incarnation);
                     if owner.is_some_and(|owner| owner != flight_owner)
@@ -3175,34 +3175,38 @@ impl ResponseStreamBinding {
                 }
             }
             let ((key, incarnation), mark) = owner.zip(mark)?;
-            if !ordered_custody_owns_repair(key.underlay) {
+            if covered < range.end {
                 return None;
             }
+            let interval = review.interval(key.underlay, |lane| {
+                outputs.snapshot_for_instance(key, incarnation, lane, self.mux_limits)
+            })?;
             let entry = outputs.entries.iter().find(|entry| {
                 entry.key == key
                     && entry.incarnation == incarnation
                     && entry.path_instance_id == mark.instance
             })?;
-            let snapshot = outputs.snapshot_for_instance(key, incarnation, lane, self.mux_limits);
+            if key.underlay == crate::protocol::UnderlayProtocol::Tcp
+                && (!entry.commands.product_admission_active()
+                    || entry.qualification.stale_for_original_data())
+            {
+                return None;
+            }
+
             (
+                key.underlay,
                 entry.commands.clone(),
                 mark,
                 claimed_at?,
-                reliable_data_retransmission_interval(Some(key.underlay), snapshot),
+                interval,
             )
         };
-        let custody = commands.carrier_custody(mark.instance)?.project(
-            claimed_at,
+        review.hold_until(
+            underlay,
+            commands.carrier_custody(mark.instance)?,
             mark.fifo_end,
-            interval,
-            now,
-        )?;
-        ordered_custody_hold_until(
-            custody,
             claimed_at,
             interval,
-            ordered_custody_bulk_regime(lane, waiting_source_bytes),
-            now,
         )
     }
 

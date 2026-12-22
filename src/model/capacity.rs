@@ -515,10 +515,10 @@ pub(crate) fn adaptive_reliable_relay_reinjection_bytes(
 ) -> usize {
     // Keep optional cross-carrier repair bounded to one IW10 band
     // (`PATH_OPEN_SCORE_BYTES`, 14,600 B) for Throughput as well as Latency.
-    // Because TCP owners keep time-threshold queued repair without exact
-    // custody holds (RFC 15.2.4), widening speculative repairs to 64 KiB
-    // amplifies harmless cross-carrier reordering on healthy WAN TCP links
-    // into multi-megabyte duplicate cascades.
+    // A TCP prefix can postpone a priced gap but cannot supersede the
+    // original fallback (RFC 15.2.4). Widening a speculative copy to
+    // 64 KiB can amplify reordering on healthy WAN links into many
+    // megabytes of duplicates.
     let reinjection_lane = match lane {
         TrafficClass::Throughput => TrafficClass::Latency,
         other => other,

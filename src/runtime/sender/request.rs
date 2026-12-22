@@ -28,7 +28,7 @@ use crate::model::path::{RelayPathInstance, RelayPathKey};
 use crate::model::requalification::StreamRequalificationProbe;
 use crate::model::timing::{
     OrderedCarrierCustody, OrderedCarrierCustodyMark, ReliableDataAckGapTiming, ReportedHeadRace,
-    ordered_custody_bulk_regime, ordered_custody_hold_until, ordered_custody_owns_repair,
+    ordered_custody_bulk_regime, ordered_custody_owns_repair,
     reliable_data_ack_gap_timing_for_assignments, reliable_data_retransmission_interval,
     reported_head_window,
 };
@@ -54,6 +54,7 @@ use crate::runtime::path::authority::NativeCarrierSchedulingShapeSnapshot;
 use crate::runtime::path::commands::{
     ReliablePathCommandSender, ReliablePathFrameReservation, reliable_path_effective_frame_lane,
 };
+use crate::runtime::path::custody::QueuedRepair;
 use crate::runtime::path::writer_boundary::ReliableWriterReadyGuard;
 use crate::runtime::path::{ClientPathContext, RelayPathLoadLease};
 use crate::runtime::relay::io::{
@@ -468,40 +469,30 @@ impl RequestSenderService {
         self.completion_tail_owner_fallback.deadline()
     }
 
-    /// Until when the ordered owner's carrier custody holds `range` back from
-    /// optional repair (RFC 15.2.4). The queued ACK-gap, tail and retained-
-    /// frontier repairs all hold under it; only the prepared custody
-    /// evaluation may offer an earlier copy.
-    pub(in crate::runtime) fn custody_hold_until(
+    /// Revalidate the retained owner's exact mark before delaying the queue.
+    pub(in crate::runtime) fn queued_repair_hold_until(
         &self,
         context: &ClientPathContext,
         remotes: &ReliableRelayRemoteSet,
         range: OffsetRange,
-        lane: TrafficClass,
-        waiting_source_bytes: usize,
-        now: Instant,
+        review: QueuedRepair,
     ) -> Option<Instant> {
         let (owner, mark, claimed_at) = self.multipath.original_custody_for_range(range)?;
-        if !ordered_custody_owns_repair(owner.key.underlay) {
+        let interval = review.interval(owner.key.underlay, |_| {
+            context.reliable_path_snapshot_for_instance(owner)
+        })?;
+        let stream = &remotes.paths.iter().find(|r| r.instance() == owner)?.stream;
+        if owner.key.underlay == UnderlayProtocol::Tcp
+            && (!stream.product_admission_active() || self.multipath.path_is_stale(owner))
+        {
             return None;
         }
-        let interval = reliable_data_retransmission_interval(
-            Some(owner.key.underlay),
-            context.reliable_path_snapshot_for_instance(owner),
-        );
-        let custody = remotes
-            .paths
-            .iter()
-            .find(|remote| remote.instance() == owner)?
-            .stream
-            .carrier_custody(mark.instance)?
-            .project(claimed_at, mark.fifo_end, interval, now)?;
-        ordered_custody_hold_until(
-            custody,
+        review.hold_until(
+            owner.key.underlay,
+            stream.carrier_custody(mark.instance)?,
+            mark.fifo_end,
             claimed_at,
             interval,
-            ordered_custody_bulk_regime(lane, waiting_source_bytes),
-            now,
         )
     }
 
@@ -2177,15 +2168,20 @@ impl RequestSenderService {
                     // from optional repair; the prepared repair owns any
                     // earlier copy, and this gap's wake follows the hold.
                     let deadline = if deadline <= observed_at {
-                        self.custody_hold_until(
-                            context,
-                            remotes,
-                            scored,
-                            lane,
-                            sender_queue.data_bytes(),
-                            observed_at,
-                        )
-                        .unwrap_or(deadline)
+                        let mut review =
+                            QueuedRepair::new(lane, sender_queue.data_bytes(), observed_at);
+                        if !model.target_service_exhausted
+                            && model.reinjection_target.is_some()
+                            && let Some(alternate) = model.reinjection_completion
+                        {
+                            review = review.priced_gap(
+                                timing,
+                                alternate,
+                                send_stream.send_credit_bytes(),
+                            );
+                        }
+                        self.queued_repair_hold_until(context, remotes, scored, review)
+                            .unwrap_or(deadline)
                     } else {
                         deadline
                     };
@@ -3346,13 +3342,11 @@ impl RequestSenderService {
             if let Some((start, end, _)) =
                 crate::protocol::frame::reliable_stream_frame_extent(&frame)
                 && self
-                    .custody_hold_until(
+                    .queued_repair_hold_until(
                         context,
                         remotes,
                         OffsetRange { start, end },
-                        lane,
-                        sender_queue.data_bytes(),
-                        observed_at,
+                        QueuedRepair::new(lane, sender_queue.data_bytes(), observed_at),
                     )
                     .is_some()
             {
@@ -3490,13 +3484,11 @@ impl RequestSenderService {
         // The owner's carrier custody holds an in-transit frontier back from
         // optional repair (RFC 15.2.4); check before cloning cached frames so a
         // live hold does no wasted frame copies and returns its exact deadline.
-        if let Some(until) = self.custody_hold_until(
+        if let Some(until) = self.queued_repair_hold_until(
             context,
             remotes,
             scoring_range,
-            lane,
-            sender_queue.data_bytes(),
-            observed_at,
+            QueuedRepair::new(lane, sender_queue.data_bytes(), observed_at),
         ) {
             self.completion_tail_owner_fallback.hold_until(until);
             return RequestCompletionTailEnqueueOutcome {

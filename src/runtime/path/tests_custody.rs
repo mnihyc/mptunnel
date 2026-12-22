@@ -274,3 +274,102 @@ fn tcp_prefix_projects_only_measured_progress_and_never_extends_the_owner_clock(
         assert_eq!(check(unavailable, 2048, 100), None);
     }
 }
+
+#[test]
+fn queued_tcp_gap_prices_only_backlogged_live_service_before_fallback() {
+    let start = Instant::now();
+    let review_at = start + ms(130);
+    let timing = ReliableDataAckGapTiming {
+        assignment_at: start,
+        loss_at: Some(start + ms(120)),
+        fallback_at: start + ms(200),
+    };
+    let tcp = UnderlayProtocol::Tcp;
+    let bulk = TrafficClass::Throughput;
+    let fifo = CarrierCustody {
+        sent_bytes: 4096,
+        delivered_bytes: 1024,
+        pace_bps: 1_024_000.0,
+        confirmed_marker_at: Some(start),
+        progress_at: Some(start + ms(110)),
+        min_rtt: Some(ms(40)),
+        sustained: true,
+        ..Default::default()
+    };
+    let price = |at, lane, bytes, credit, eta| {
+        QueuedRepair::new(lane, bytes, at).priced_gap(timing, ms(eta), credit)
+    };
+    let paid = price(review_at, bulk, 1024, 1, 8);
+    let check = |review: QueuedRepair, service, end, claim| {
+        let interval = review.interval(tcp, |_| panic!("TCP must use the retained owner clock"))?;
+        assert_eq!(interval, ms(200));
+        review.hold_until(tcp, service, end, claim, interval)
+    };
+    // 1024 B at 1.024 Mbit/s take exactly 8 ms. The two KiB
+    // accepted behind this position cannot interfere with it.
+    assert_eq!(check(paid, fifo, 2048, start), Some(start + ms(150)));
+    assert_eq!(
+        check(price(review_at, bulk, 1024, 1, 7), fifo, 2048, start),
+        None
+    );
+    assert_eq!(check(paid, fifo, 2048, start + ms(1)), None);
+    assert_eq!(check(paid, fifo, 4097, start), None);
+    assert_eq!(check(paid, fifo, 4096, start), None);
+    assert_eq!(check(paid, fifo, 0, start), None);
+    let delivered = CarrierCustody {
+        delivered_bytes: 2048,
+        ..fifo
+    };
+    assert_eq!(
+        check(paid, delivered, 2048, start),
+        Some(timing.fallback_at)
+    );
+    for skip in [
+        price(review_at, TrafficClass::Latency, 1024, 1, 8),
+        price(review_at, bulk, 0, 1, 8),
+        price(review_at, bulk, 1024, 0, 8),
+        price(timing.fallback_at, bulk, 1024, 1, 8),
+        QueuedRepair::new(bulk, 1024, review_at),
+    ] {
+        for state in [fifo, delivered] {
+            assert_eq!(check(skip, state, 2048, start), None);
+        }
+    }
+    for abstain in [
+        CarrierCustody {
+            sustained: false,
+            ..fifo
+        },
+        CarrierCustody {
+            confirmed_marker_at: None,
+            ..fifo
+        },
+        CarrierCustody {
+            progress_at: Some(start + ms(90)),
+            ..fifo
+        },
+        CarrierCustody {
+            progress_at: Some(review_at + ms(1)),
+            ..fifo
+        },
+        CarrierCustody {
+            native_repair_at: Some(review_at),
+            ..fifo
+        },
+    ] {
+        assert_eq!(check(paid, abstain, 2048, start), None);
+    }
+    // A series of receipts cannot move the queue's original fallback.
+    for n in 131..200 {
+        let past = start + ms(n);
+        let q = price(past, bulk, 1024, 1, 8);
+        let update = CarrierCustody {
+            progress_at: Some(past),
+            ..fifo
+        };
+        assert_eq!(
+            check(q, update, 2048, start),
+            Some((past + ms(40)).min(timing.fallback_at))
+        );
+    }
+}

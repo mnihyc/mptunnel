@@ -990,9 +990,10 @@ fn queued_repair_holds_while_native_owner_custody_vouches() {
     };
     let lane = TrafficClass::Throughput;
     let hold = |now: Instant, waiting: usize| {
-        fixture
-            .binding
-            .custody_hold_until(range, lane, waiting, now)
+        fixture.binding.queued_repair_hold_until(
+            range,
+            crate::runtime::path::custody::QueuedRepair::new(lane, waiting, now),
+        )
     };
     let now = Instant::now() + Duration::from_millis(50);
     assert_eq!(hold(now, 4096), None, "unmarked Originals keep the epochs");
@@ -1049,7 +1050,7 @@ fn queued_repair_holds_while_native_owner_custody_vouches() {
 }
 
 #[test]
-fn tcp_owner_custody_never_holds_queued_repair() {
+fn tcp_prefix_alone_cannot_hold_an_unpriced_queue() {
     use crate::model::timing::OrderedCarrierCustodyMark;
     use crate::runtime::path::custody::CarrierCustody;
     let fixture = credit_frontier_fixture(8193, Duration::ZERO);
@@ -1076,13 +1077,13 @@ fn tcp_owner_custody_never_holds_queued_repair() {
         native_repair_at: None,
         sustained: true,
     };
-    // A TCP carrier's peer prefix spans buffers it cannot see into (split
-    // L7 paths): the queued repairs keep their time thresholds.
+    // An unpriced tail has no alternate service comparison.
     fixture.receivers[0].publish_tcp_peer_service(owner.path_instance_id, None, progressing);
     assert_eq!(
-        fixture
-            .binding
-            .custody_hold_until(range, TrafficClass::Throughput, 4096, now),
+        fixture.binding.queued_repair_hold_until(
+            range,
+            crate::runtime::path::custody::QueuedRepair::new(TrafficClass::Throughput, 4096, now)
+        ),
         None
     );
     fixture.receivers[0].publish_tcp_peer_service(
@@ -1094,9 +1095,10 @@ fn tcp_owner_custody_never_holds_queued_repair() {
         },
     );
     assert_eq!(
-        fixture
-            .binding
-            .custody_hold_until(range, TrafficClass::Throughput, 0, now),
+        fixture.binding.queued_repair_hold_until(
+            range,
+            crate::runtime::path::custody::QueuedRepair::new(TrafficClass::Throughput, 0, now)
+        ),
         None
     );
 }
@@ -2123,4 +2125,66 @@ fn bulk_repair_withholds_slow_ready_target_while_faster_active_peer_is_busy_then
             .is_some_and(|c| c.target.key == slow_ready.key),
         "once faster non-ready peer lapses, bulk repair must fail over cleanly to slow_ready"
     );
+}
+
+#[test]
+fn queued_tcp_response_price_tracks_the_exact_owner_and_its_lifetime() {
+    let f = credit_frontier_fixture(8193, Duration::ZERO);
+    let owner = credit_frontier_target(&f.binding, 0);
+    let range = OffsetRange {
+        start: 4096,
+        end: 8192,
+    };
+    let claimed = f
+        .binding
+        .data_ack_recovery_candidate(range.start)
+        .unwrap()
+        .sent_at;
+    f.binding
+        .mark_original_custody_for_test(crate::model::timing::OrderedCarrierCustodyMark {
+            instance: owner.path_instance_id,
+            fifo_end: 8192,
+        });
+
+    let now = claimed + Duration::from_millis(70);
+    let fallback = claimed + Duration::from_millis(200);
+    let review =
+        crate::runtime::path::custody::QueuedRepair::new(TrafficClass::Throughput, 4096, now)
+            .priced_gap(
+                crate::model::timing::ReliableDataAckGapTiming {
+                    assignment_at: claimed,
+                    loss_at: Some(claimed + Duration::from_millis(50)),
+                    fallback_at: fallback,
+                },
+                Duration::from_millis(50),
+                1,
+            );
+    let fifo = crate::runtime::path::custody::CarrierCustody {
+        sent_bytes: 16_384,
+        delivered_bytes: 4096,
+        confirmed_marker_at: Some(claimed),
+        progress_at: Some(now - Duration::from_millis(1)),
+        min_rtt: Some(Duration::from_millis(40)),
+        pace_bps: 10_000_000.0,
+        sustained: true,
+        ..Default::default()
+    };
+    let expected = Some(now + Duration::from_millis(39));
+
+    f.receivers[0].publish_tcp_peer_service(owner.path_instance_id, None, fifo);
+    let price = |range| f.binding.queued_repair_hold_until(range, review);
+    assert_eq!(price(range), expected);
+    assert_eq!(price(OffsetRange { end: 8193, ..range }), None);
+    let other = credit_frontier_target(&f.binding, 1);
+    f.receivers[0].publish_tcp_peer_service(other.path_instance_id, None, fifo);
+    assert_eq!(price(range), None);
+    f.receivers[0].publish_tcp_peer_service(owner.path_instance_id, None, fifo);
+    assert!(f.binding.mark_output_stale(
+        crate::runtime::sender::ServerReinjectionOutputIdentity {
+            key: owner.key,
+            incarnation: owner.incarnation,
+        },
+        TrafficClass::Throughput
+    ));
+    assert_eq!(price(range), None);
 }

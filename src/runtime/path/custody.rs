@@ -7,11 +7,99 @@
 //! QUIC send stream derives them from native acknowledgements of its own
 //! stream (one FIFO per stream attachment).
 
-use crate::model::timing::OrderedCarrierCustody;
-use crate::protocol::Frame;
+use crate::model::timing::{
+    OrderedCarrierCustody, ReliableDataAckGapTiming, ordered_custody_bulk_regime,
+    ordered_custody_hold_until, ordered_custody_owns_repair,
+};
+use crate::protocol::{Frame, UnderlayProtocol};
+use crate::scheduler::{PathSnapshot, TrafficClass};
 use quinn::SendStreamCustody;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
+
+/// A single queued repair evaluation. A timing estimate can postpone
+/// speculative work. It cannot admit a frame, advance a Data ACK, or
+/// change how an eligible writer compares an earlier copy.
+#[derive(Clone, Copy)]
+pub(in crate::runtime) struct QueuedRepair {
+    lane: TrafficClass,
+    at: Instant,
+    bulk: bool,
+    tcp_gap: Option<(ReliableDataAckGapTiming, Duration)>,
+}
+
+impl QueuedRepair {
+    pub(in crate::runtime) fn new(lane: TrafficClass, waiting: usize, at: Instant) -> Self {
+        Self {
+            lane,
+            at,
+            bulk: ordered_custody_bulk_regime(lane, waiting),
+            tcp_gap: None,
+        }
+    }
+
+    /// The caller has an executable alternate for a reported gap. A tail,
+    /// credit rescue or stalled transfer keeps all its existing authority.
+    pub(in crate::runtime) fn priced_gap(
+        mut self,
+        timing: ReliableDataAckGapTiming,
+        alternate: Duration,
+        credit: usize,
+    ) -> Self {
+        if self.bulk && credit > 0 && self.at < timing.fallback_at {
+            self.tcp_gap = Some((timing, alternate));
+        }
+        self
+    }
+
+    /// Reuse the retained TCP assignment interval. Building a new path
+    /// snapshot here would sample another epoch under the Product lock.
+    pub(in crate::runtime) fn interval(
+        self,
+        owner: UnderlayProtocol,
+        snapshot: impl FnOnce(TrafficClass) -> Option<PathSnapshot>,
+    ) -> Option<Duration> {
+        if ordered_custody_owns_repair(owner) {
+            return Some(crate::model::timing::reliable_data_retransmission_interval(
+                Some(owner),
+                snapshot(self.lane),
+            ));
+        }
+        let (timing, _) = self.tcp_gap?;
+        timing
+            .fallback_at
+            .checked_duration_since(timing.assignment_at)
+    }
+
+    /// A price for sending a new transaction includes every later byte.
+    /// The retained original only waits for bytes through its own mark.
+    /// A TCP receipt can defer the queue for one comparison, never extend
+    /// the owner's original fallback or confer alternate admission.
+    pub(in crate::runtime) fn hold_until(
+        self,
+        underlay: UnderlayProtocol,
+        fifo: CarrierCustody,
+        end: u64,
+        claimed_at: Instant,
+        interval: Duration,
+    ) -> Option<Instant> {
+        if underlay == UnderlayProtocol::Tcp {
+            let (timing, alternate) = self.tcp_gap?;
+            if claimed_at != timing.assignment_at || end == 0 || end > fifo.sent_bytes {
+                return None;
+            }
+            if fifo.delivered_bytes >= end {
+                return Some(timing.fallback_at);
+            }
+            if !fifo.sustained {
+                return None;
+            }
+            return fifo.tcp_prefix_recheck(end, timing, interval, alternate, self.at);
+        }
+        let state = fifo.project(claimed_at, end, interval, self.at)?;
+        ordered_custody_hold_until(state, claimed_at, interval, self.bulk, self.at)
+    }
+}
 
 /// The ordered carrier's custody of written bytes. Recovery projects an
 /// in-transit Original from these facts instead of reading cross-carrier

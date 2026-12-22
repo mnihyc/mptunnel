@@ -7881,7 +7881,7 @@ async fn active_request_retained_hole_recovers_after_partial_ack_beyond_horizon(
 }
 
 #[tokio::test]
-async fn tcp_owner_custody_never_holds_request_repair() {
+async fn tcp_prefix_alone_cannot_hold_an_unpriced_request() {
     use crate::model::timing::OrderedCarrierCustodyMark;
     use crate::runtime::path::custody::CarrierCustody;
     let mut f = PreparedCompletionFixture::new();
@@ -7901,8 +7901,12 @@ async fn tcp_owner_custody_never_holds_request_repair() {
     let lane = TrafficClass::Throughput;
     let now = Instant::now() + Duration::from_millis(50);
     let hold = |f: &PreparedCompletionFixture, now: Instant, waiting: usize| {
-        f.sender
-            .custody_hold_until(&f.context, &f.remotes, range, lane, waiting, now)
+        f.sender.queued_repair_hold_until(
+            &f.context,
+            &f.remotes,
+            range,
+            crate::runtime::path::custody::QueuedRepair::new(lane, waiting, now),
+        )
     };
     let progressing = |now: Instant| CarrierCustody {
         sent_bytes: 16_384,
@@ -7922,8 +7926,7 @@ async fn tcp_owner_custody_never_holds_request_repair() {
             fifo_end: 8192,
         },
     );
-    // A TCP carrier's peer prefix spans buffers it cannot see into (split
-    // L7 paths): progressing bulk custody does not hold the queued repairs.
+    // Generic TCP progress has no authority over an unpriced repair.
     f.owner_receivers
         .publish_tcp_peer_service(f.owner.path_instance_id, None, progressing(now));
     assert_eq!(hold(&f, now, 4096), None);
@@ -9163,4 +9166,74 @@ fn request_repair_exposure_is_scoped_to_outstanding_payload_and_current_interval
     );
     assert_eq!(f.repair_exposure(2000, interval, at), None);
     assert_eq!(f.repair_exposure(2000, Duration::MAX, start), None);
+}
+
+#[tokio::test]
+async fn queued_tcp_request_price_tracks_the_exact_owner_and_its_lifetime() {
+    let mut f = PreparedCompletionFixture::new();
+    let frame = f
+        .send_stream
+        .send_data(Bytes::from(vec![0x5b; 4096]))
+        .unwrap();
+    let range = OffsetRange {
+        start: 4096,
+        end: 8192,
+    };
+    f.sender.multipath.record_marked_original_frame_for_test(
+        f.owner,
+        &frame,
+        crate::model::timing::OrderedCarrierCustodyMark {
+            instance: f.owner.path_instance_id,
+            fifo_end: 8192,
+        },
+    );
+    let (_, _, claimed) = f
+        .sender
+        .multipath
+        .original_custody_for_range(range)
+        .unwrap();
+
+    let now = claimed + Duration::from_millis(70);
+    let fallback = claimed + Duration::from_millis(200);
+    let review =
+        crate::runtime::path::custody::QueuedRepair::new(TrafficClass::Throughput, 4096, now)
+            .priced_gap(
+                crate::model::timing::ReliableDataAckGapTiming {
+                    assignment_at: claimed,
+                    loss_at: Some(claimed + Duration::from_millis(50)),
+                    fallback_at: fallback,
+                },
+                Duration::from_millis(50),
+                1,
+            );
+    let fifo = crate::runtime::path::custody::CarrierCustody {
+        sent_bytes: 16_384,
+        delivered_bytes: 4096,
+        confirmed_marker_at: Some(claimed),
+        progress_at: Some(now - Duration::from_millis(1)),
+        min_rtt: Some(Duration::from_millis(40)),
+        pace_bps: 10_000_000.0,
+        sustained: true,
+        ..Default::default()
+    };
+    let expected = Some(now + Duration::from_millis(39));
+
+    let price = |f: &PreparedCompletionFixture, range| {
+        f.sender
+            .queued_repair_hold_until(&f.context, &f.remotes, range, review)
+    };
+    f.owner_receivers
+        .publish_tcp_peer_service(f.owner.path_instance_id, None, fifo);
+    assert_eq!(price(&f, range), expected);
+    assert_eq!(price(&f, OffsetRange { end: 8193, ..range }), None);
+    f.owner_receivers.publish_tcp_peer_service(
+        f.remotes.paths[1].instance().path_instance_id,
+        None,
+        fifo,
+    );
+    assert_eq!(price(&f, range), None);
+    f.owner_receivers
+        .publish_tcp_peer_service(f.owner.path_instance_id, None, fifo);
+    assert!(f.sender.multipath.mark_path_stale(f.owner));
+    assert_eq!(price(&f, range), None);
 }

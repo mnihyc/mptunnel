@@ -2974,7 +2974,6 @@ impl RequestMultipathController {
             .map(|state| state.product_assignment_qualified())
     }
 
-    #[cfg(test)]
     pub(super) fn path_is_stale(&self, instance: RelayPathInstance) -> bool {
         self.request
             .requalification

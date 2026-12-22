@@ -5783,8 +5783,25 @@ stream's own bytes acknowledged by the peer's transport, with no intermediary.
 A TCP carrier's peer prefix spans kernel and relay buffers it cannot see into;
 on split (L7 relay) paths its FIFO projection can understate how long a hole
 stays open, and holding repair on it delayed interactive transfers beside a
-bulk download. Only exact custody prices an alternate by its FIFO and holds
-the queued repairs below; a TCP owner keeps their time thresholds.
+bulk download. Only exact custody prices an alternate by its FIFO or
+can extend the queued fallback below. A TCP owner retains the scheduler's
+alternate price and its original fallback.
+
+For a due, priced ACK gap on TCP, the queue compares the alternate with
+the position of the original in its own FIFO. Work accepted after this
+position cannot delay it. This comparison applies only to a fully marked
+range on a single active, non-stale output with available peer credit and
+fresh bulk source waiting. The latest claim must match the priced
+assignment epoch. If the confirmed prefix already covers the position,
+the queue waits only until the original fallback. Otherwise, a sustained
+FIFO with a later advancing receipt, a following write, and no recent
+native repair may defer the queue while its projected confirmation is no
+later than the alternate. Recheck by the earlier of the last progress
+instant plus one minimum RTT and the retained fallback. Silence through
+that recheck, a faster alternate or loss of the evidence ends this
+deferral. An actual writer still evaluates its own earlier opportunity.
+This gives no credit for delivery, changes no owner clock, and does not
+apply to a tail, a failure, or a credit rescue.
 
 Exact custody is one decision per range, not one per repair path, and the
 same in both sending directions. While it holds a range (Delivered until its

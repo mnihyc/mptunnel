@@ -566,11 +566,16 @@ impl RequestFlightLedger {
             return None;
         }
         let mut custody = None::<(RelayPathInstance, OrderedCarrierCustodyMark, Instant)>;
-        for (_, flights) in self.flights.range(..range.end) {
+        let mut covered = range.start;
+        for (&start, flights) in self.flights.range(..range.end) {
             for flight in flights
                 .iter()
                 .filter(|flight| flight.kind.is_original_transmission() && flight.end > range.start)
             {
+                if start > covered {
+                    return None;
+                }
+                covered = covered.max(flight.end);
                 let mark = flight.owner_custody?;
                 if mark.instance != flight.instance.path_instance_id {
                     return None;
@@ -589,7 +594,7 @@ impl RequestFlightLedger {
                 };
             }
         }
-        custody
+        custody.filter(|_| covered >= range.end)
     }
 
     /// Stronger than attached-owner coverage: no detached Original may overlap

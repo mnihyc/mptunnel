@@ -308,12 +308,10 @@ pub(crate) fn ordered_custody_bulk_regime(
     lane.is_bulk() && waiting_source_bytes > 0
 }
 
-/// Custody holds optional repair and prices an alternate by its own FIFO only
-/// where it is exact: a native QUIC stream, whose custody is its own bytes
-/// acknowledged by the peer's transport with no intermediary. A TCP carrier's
-/// peer-prefix custody spans kernel and relay buffers it cannot see into
-/// (split L7 paths), so a TCP owner keeps the queued repairs' time thresholds
-/// and the scheduler's completion estimate for an alternate.
+/// Only a native QUIC stream has exact transport custody. Its FIFO can
+/// supersede the fallback and price an alternate by the alternate FIFO.
+/// TCP keeps the scheduler's alternate price and the original fallback
+/// even when an advancing peer prefix defers a speculative queued copy.
 pub(crate) fn ordered_custody_owns_repair(owner: UnderlayProtocol) -> bool {
     owner == UnderlayProtocol::Udp
 }

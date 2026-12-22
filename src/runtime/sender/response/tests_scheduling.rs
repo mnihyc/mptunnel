@@ -3265,6 +3265,10 @@ fn repair_target_selection_and_app_limited_tcp_ecf_reference_avoid_lossy_quic() 
         ));
     let mut lossy_quic = response_target(0, UnderlayProtocol::Udp, 200.0, 0, 512 * 1024, false);
     lossy_quic.observation.snapshot.delivery_rate_bps = 20_000_000.0;
+    lossy_quic.observation.snapshot.bulk_quic_loss = Some(crate::model::timing::QuicBulkLoss {
+        expires_at: now + Duration::from_secs(1),
+        ppm: 80_000,
+    });
     lossy_quic.observation.snapshot.carrier_loss_rate = Some(0.08);
     lossy_quic
         .observation
@@ -3350,6 +3354,10 @@ fn ready_ramping_quic_peers_cannot_simultaneously_withhold_the_same_small_tail()
                 let o = &mut path.observation;
                 o.original_data_acked_bytes = 512 * 1024;
                 o.snapshot.set_rttvar_for_test(1.0);
+                o.snapshot.bulk_quic_loss = Some(crate::model::timing::QuicBulkLoss {
+                    expires_at: now + std::time::Duration::from_secs(1),
+                    ppm: (loss * 1_000_000.0) as u32,
+                });
                 o.snapshot.carrier_loss_rate = Some(loss);
                 o.snapshot.quic_in_startup = true;
                 o.snapshot.delivery_rate_bps = 40_000_000.0;

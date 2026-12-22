@@ -1563,6 +1563,7 @@ impl FixedReliablePathOutput {
             snapshot.bytes_in_flight = shape.bytes_in_flight();
             snapshot.app_limited = shape.app_limited();
             snapshot.quic_in_startup = shape.in_startup();
+            snapshot.bulk_quic_loss = shape.bulk_quic_loss();
             // Shared lineage loss is diagnostic-only and cannot be fused with
             // this activation-stamped Native scheduling bundle.
             snapshot.loss_rate = 0.0;

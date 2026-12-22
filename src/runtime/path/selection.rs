@@ -1260,6 +1260,7 @@ impl ClientPathContext {
                         .max(u64::from(shape.current_mtu()));
                     snapshot.app_limited = shape.app_limited();
                     snapshot.quic_in_startup = shape.in_startup();
+                    snapshot.bulk_quic_loss = shape.bulk_quic_loss();
                 }
                 RequestRelayPathObservation {
                     output: RequestRelayOutputObservation::default(),

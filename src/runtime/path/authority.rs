@@ -16,10 +16,11 @@ use crate::model::carrier_rate_authority::{
     NativeCarrierTransportCurrent, NativeCarrierTransportExhaustion,
 };
 use crate::model::service_rate::{DirectionalServiceRate, ServiceRateModelError};
+use crate::model::timing::QuicBulkLoss;
 use crate::transport::RateHint;
-use crate::transport::quic::NativeControllerShapeSnapshot;
+use crate::transport::quic::{DeclaredQuicLoss, NativeControllerShapeSnapshot};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 /// Failure at the serialized native-authority/transport boundary.
@@ -113,8 +114,9 @@ pub(in crate::runtime) struct NativeCarrierRateDecisionSnapshot {
 ///
 /// `rate_bps` and `basis` come only from the central authority. RTT, window,
 /// flight, pacing, and application-limited state come from the exact active
-/// Quinn `PathData` that owns the matching `(A, I)`. Shared ACK/loss telemetry
-/// is intentionally absent because it can span same-lineage activations.
+/// Quinn `PathData` that owns the matching `(A, I)`. Only the current activation can
+/// contribute a native loss declaration. Detached loss reports never
+/// set its price or its deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use = "native scheduling shape must retain its exact authority stamp"]
 pub(in crate::runtime) struct NativeCarrierSchedulingShapeSnapshot {
@@ -128,6 +130,7 @@ pub(in crate::runtime) struct NativeCarrierSchedulingShapeSnapshot {
     pacing_rate_bps: Option<u64>,
     app_limited: bool,
     in_startup: bool,
+    bulk_quic_loss: Option<QuicBulkLoss>,
 }
 
 impl NativeCarrierRateDecisionSnapshot {
@@ -203,6 +206,10 @@ impl NativeCarrierSchedulingShapeSnapshot {
         self.app_limited
     }
 
+    pub(in crate::runtime) fn bulk_quic_loss(self) -> Option<QuicBulkLoss> {
+        self.bulk_quic_loss
+    }
+
     pub(in crate::runtime) fn in_startup(self) -> bool {
         self.in_startup
     }
@@ -262,6 +269,7 @@ struct CoherentNativeCarrierShape {
     pacing_rate_bps: Option<u64>,
     app_limited: bool,
     in_startup: bool,
+    last_loss: Option<DeclaredQuicLoss>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,6 +284,13 @@ struct ValidatedNativeCarrierShape {
     pacing_rate_bps: Option<u64>,
     app_limited: bool,
     in_startup: bool,
+    loss: Option<NativeLossObservation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NativeLossObservation {
+    event: DeclaredQuicLoss,
+    expires_at: Instant,
 }
 
 #[derive(Debug)]
@@ -325,8 +340,33 @@ impl NativeCarrierSchedulingShapeCache {
                 })
                 .or(prior_timing)
         };
+        // Freeze the first coherent interval for this loss. In particular,
+        // observing the same event with a larger RTT cannot revive it.
+        // Keep the watermark after expiry and across rate changes. A second
+        // in-flight poll can have captured an older shape on this activation.
+        let prior_loss = prior.and_then(|s| s.loss);
+        let loss = match (shape.last_loss, prior_loss) {
+            (Some(event), Some(old))
+                if event.at == old.event.at && event.lost_bytes > old.event.lost_bytes =>
+            {
+                // A timer and queued packets may declare several losses
+                // together. The fraction advances without renewing time.
+                Some(NativeLossObservation { event, ..old })
+            }
+            (Some(event), previous) if previous.is_none_or(|old| event.at > old.event.at) => {
+                let lifetime = crate::model::timing::quic_bulk_proof_freshness_horizon(
+                    shape.srtt,
+                    shape.rttvar,
+                );
+                event
+                    .at
+                    .checked_add(lifetime)
+                    .map(|expires_at| NativeLossObservation { event, expires_at })
+            }
+            _ => prior_loss,
+        };
         let replacement =
-            ValidatedNativeCarrierShape::from_coherent(stamp, shape, directional_timing);
+            ValidatedNativeCarrierShape::from_coherent(stamp, shape, directional_timing, loss);
         self.current = Some(replacement);
         replacement
     }
@@ -337,9 +377,11 @@ impl ValidatedNativeCarrierShape {
         stamp: CarrierRateAuthorityStamp,
         shape: CoherentNativeCarrierShape,
         directional_timing: Option<DirectionalTiming>,
+        loss: Option<NativeLossObservation>,
     ) -> Self {
         Self {
             stamp,
+            loss,
             directional_timing,
             srtt: shape.srtt,
             rttvar: shape.rttvar,
@@ -368,6 +410,10 @@ impl ValidatedNativeCarrierShape {
             pacing_rate_bps: self.pacing_rate_bps,
             app_limited: self.app_limited,
             in_startup: self.in_startup,
+            bulk_quic_loss: self.loss.map(|s| QuicBulkLoss {
+                expires_at: s.expires_at,
+                ppm: s.event.ppm,
+            }),
         }
     }
 }
@@ -595,6 +641,7 @@ impl CoherentNativeCarrierShape {
             pacing_rate_bps: shape.pacing_rate_bps().map(std::num::NonZeroU64::get),
             app_limited: shape.app_limited(),
             in_startup: shape.in_startup(),
+            last_loss: shape.last_loss(),
         })
     }
 
@@ -631,6 +678,7 @@ impl CoherentNativeCarrierShape {
             pacing_rate_bps,
             app_limited,
             in_startup: false,
+            last_loss: None,
         })
     }
 }
@@ -1143,6 +1191,7 @@ impl NativeCarrierRateAuthorityHandle {
                 pacing_rate_bps: None,
                 app_limited: true,
                 in_startup: false,
+                last_loss: None,
             },
         );
         let (accepted_change, _) = watch::channel(coordinator.stamp());

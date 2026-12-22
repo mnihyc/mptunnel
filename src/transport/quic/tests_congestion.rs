@@ -1861,3 +1861,75 @@ fn quic_reordered_ack_batch_cannot_move_send_frontier_backward() {
         "the send frontier must remain at 10 ms rather than regress to 8 ms"
     );
 }
+
+#[tokio::test]
+async fn bulk_loss_clock_belongs_to_the_activated_controller() {
+    let activation = live_test_controller_activation().await;
+    let mut origin = InstrumentedController::new(
+        Box::new(RecordingController(Arc::default())),
+        Arc::new(QuicCarrierTelemetry::default()),
+    );
+    let clock = |c: &InstrumentedController| {
+        c.native_shape_snapshot(
+            Duration::from_millis(80),
+            Duration::from_millis(5),
+            0,
+            1200,
+            true,
+        )
+        .expect("active shape")
+        .last_loss()
+    };
+    let space = quinn::congestion::SpaceId::Data;
+    origin.on_activated(activation);
+    let at = Instant::now();
+    assert_eq!(clock(&origin), None);
+    origin.on_sent(at, 24_000, 4);
+    let received = at - Duration::from_millis(1);
+    origin.on_congestion_event(at, received, false, false, 1200, 2, space);
+    origin.on_congestion_event(received, received, false, false, 1200, 1, space);
+    assert_eq!(
+        clock(&origin),
+        Some(DeclaredQuicLoss {
+            at,
+            lost_bytes: 2400,
+            ppm: 100_000
+        })
+    );
+    let later = at + Duration::from_secs(2);
+    origin.on_congestion_event(later, at, false, true, 0, 3, space);
+    origin.on_end_acks(later, 0, true, Some(3), space);
+    assert_eq!(
+        clock(&origin),
+        Some(DeclaredQuicLoss {
+            at,
+            lost_bytes: 2400,
+            ppm: 100_000
+        }),
+        "neither CE nor a receipt is new packet loss"
+    );
+    let mut restored = origin.clone_box();
+    restored.on_activated(activation);
+    let current = restored
+        .as_any()
+        .unwrap()
+        .downcast_ref::<InstrumentedController>()
+        .unwrap();
+    assert_eq!(clock(current), None);
+    assert_eq!(
+        current.snapshot().lost_bytes,
+        2400,
+        "the diagnostic still reports the shared total"
+    );
+    restored.on_congestion_event(later, at, false, false, 1200, 4, space);
+    assert_eq!(
+        clock(&origin),
+        Some(DeclaredQuicLoss {
+            at,
+            lost_bytes: 2400,
+            ppm: 100_000
+        }),
+        "shared counters cannot retime another controller"
+    );
+    assert_eq!(origin.snapshot().lost_bytes, 3600);
+}

@@ -462,6 +462,26 @@ pub(crate) struct BulkEcfPeer {
     pub(crate) custody_min_rtt: Option<Duration>,
 }
 
+impl BulkEcfPeer {
+    /// A loss price can itself prevent the next ACK. Only an observed
+    /// loss on this activation sustains that price. Both roles must see
+    /// the same expiration and the same independent datagram risk.
+    fn pricing_snapshot(self, now: Instant, next_change: &mut Option<Instant>) -> PathSnapshot {
+        let mut path = self.snapshot;
+        if path.underlay == crate::protocol::UnderlayProtocol::Udp {
+            path.carrier_loss_rate = path
+                .bulk_quic_loss
+                .filter(|loss| now < loss.expires_at && loss.ppm > 0)
+                .map(|loss| {
+                    let end = loss.expires_at;
+                    *next_change = Some(next_change.map_or(end, |old| old.min(end)));
+                    f64::from(loss.ppm) / 1_000_000.0
+                });
+        }
+        path
+    }
+}
+
 /// Result of comparing one ready bulk candidate against faster regular peers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct BulkEcfDecision {
@@ -643,8 +663,10 @@ pub(crate) fn bulk_ecf_candidate_decision<'a>(
     {
         return BulkEcfDecision::default();
     }
+    let mut next_change = candidate.candidate_rate_expires_at;
+    let priced = candidate.pricing_snapshot(now, &mut next_change);
     let Some(candidate_eta_ms) = (if candidate.candidate_has_measured_rate {
-        ecf_marginal_completion_ms(candidate.snapshot, lane, candidate_payload_bytes)
+        ecf_marginal_completion_ms(priced, lane, candidate_payload_bytes)
     } else {
         // A path that can suppress another must price the same quantum
         // in either role. Its floor cannot exceed its own marginal price,
@@ -656,7 +678,7 @@ pub(crate) fn bulk_ecf_candidate_decision<'a>(
         } else {
             reliable_bulk_carrier_feed_quantum_bytes(mux_limits).max(candidate_payload_bytes)
         };
-        ecf_latency_floor_ms(candidate.snapshot, lane, floor_quantum)
+        ecf_latency_floor_ms(priced, lane, floor_quantum)
     }) else {
         return BulkEcfDecision::default();
     };
@@ -678,7 +700,6 @@ pub(crate) fn bulk_ecf_candidate_decision<'a>(
     let mut best: Option<Reference<'_>> = None;
     let mut sum_faster_rate_bps = 0.0;
     let mut sum_faster_bdp_bytes = 0u64;
-    let mut next_change = candidate.candidate_rate_expires_at;
     // Only a reference whose price is still flat can pass a rising one.
     // Keep its end of grace, with no end for an already ready peer.
     let mut flat = SmallVec::<[(f64, Option<Instant>); 4]>::new();
@@ -726,9 +747,11 @@ pub(crate) fn bulk_ecf_candidate_decision<'a>(
         } else {
             (0.0, None)
         };
-        let Some(base_ms) =
-            ecf_marginal_completion_ms(peer.snapshot, lane, candidate_payload_bytes)
-        else {
+        let Some(base_ms) = ecf_marginal_completion_ms(
+            peer.pricing_snapshot(now, &mut next_change),
+            lane,
+            candidate_payload_bytes,
+        ) else {
             continue;
         };
         if !base_ms.is_finite() {

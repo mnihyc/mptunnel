@@ -4050,6 +4050,26 @@ Native transmission and Product confirmation can each take multiple RTTs.
    potentially different physical hop, so they cannot supply this end-to-end
    QUIC loss term.
 
+   Only a positive lost-byte declaration on the current native controller
+   activation can make the native fraction current in this comparison.
+   Take the cumulative fraction of lost over sent bytes on the declaring
+   controller lineage with the event. The time and fraction travel
+   together. A delayed or detached metric cannot replace either half.
+   Anchor its lifetime at that declaration. Freeze the same three-PTO
+   interval as for native delivery evidence on its first coherent timing
+   observation. A later receipt, poll, rate change or ECN indication
+   without loss cannot renew it. An activation change clears it, including
+   restoration of an older controller. Retain the observation watermark
+   after expiry. A delayed poll cannot move it backward.
+
+   In both roles, omit the native increment at or beyond this deadline,
+   and bound an outstanding comparison by the next contributing expiry.
+   Suppression can prevent the very data that would dilute a cumulative
+   loss fraction. The deadline permits another comparison without such
+   data. It grants no capacity or credit. Preserve independent datagram
+   loss, the first exchange and repair rules, and the reported native
+   totals. Repeated declarations on a damaged path renew the price.
+
    A peer can serve as a reference using a fresh TCP receipt rate if it has
    qualified on this stream or reached a sustained rate. A demand-limited
    sample can supply a conservative reference rate. A QUIC reference needs

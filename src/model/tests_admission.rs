@@ -4063,6 +4063,10 @@ fn ecf_does_not_starve_high_bw_higher_rtt_tcp_on_round1_iw10_rate() {
     };
     let mut lossy_quic = PathSnapshot::new(PathId(1), UnderlayProtocol::Udp, 200.0, mbps(20.0));
     lossy_quic.loss_rate = 0.08;
+    lossy_quic.bulk_quic_loss = Some(crate::model::timing::QuicBulkLoss {
+        expires_at: now + Duration::from_secs(1),
+        ppm: 80_000,
+    });
     lossy_quic.carrier_loss_rate = Some(0.08);
     let lossy_peer = BulkEcfPeer {
         snapshot: lossy_quic,
@@ -4193,6 +4197,10 @@ fn ecf_uses_unqualified_candidate_measured_rate_without_granting_reference_autho
     };
     let mut severely_lossy_snap =
         PathSnapshot::new(PathId(5), UnderlayProtocol::Udp, 200.0, mbps(0.6));
+    severely_lossy_snap.bulk_quic_loss = Some(crate::model::timing::QuicBulkLoss {
+        expires_at: now + Duration::from_secs(1),
+        ppm: 80_000,
+    });
     severely_lossy_snap.carrier_loss_rate = Some(0.08);
     let severely_lossy = BulkEcfPeer {
         snapshot: severely_lossy_snap,
@@ -4227,6 +4235,10 @@ fn ecf_uses_unqualified_candidate_measured_rate_without_granting_reference_autho
     // 20 Mbps / 100 ms / 8% loss QUIC peer MUST NEVER starve it via its app-limited rate.
     let mut impaired_ref_snap =
         PathSnapshot::new(PathId(6), UnderlayProtocol::Udp, 100.0, mbps(20.0));
+    impaired_ref_snap.bulk_quic_loss = Some(crate::model::timing::QuicBulkLoss {
+        expires_at: now + Duration::from_secs(1),
+        ppm: 80_000,
+    });
     impaired_ref_snap.carrier_loss_rate = Some(0.08);
     let impaired_ref = BulkEcfPeer {
         snapshot: impaired_ref_snap,
@@ -4278,6 +4290,10 @@ fn ecf_uses_unqualified_candidate_measured_rate_without_granting_reference_autho
         custody_min_rtt: Some(Duration::from_millis(30)),
     };
     let mut lossy_100_snap = PathSnapshot::new(PathId(9), UnderlayProtocol::Udp, 100.0, mbps(20.0));
+    lossy_100_snap.bulk_quic_loss = Some(crate::model::timing::QuicBulkLoss {
+        expires_at: now + Duration::from_secs(1),
+        ppm: 80_000,
+    });
     lossy_100_snap.carrier_loss_rate = Some(0.08);
     lossy_100_snap.app_limited = true;
     let lossy_100 = BulkEcfPeer {
@@ -4398,6 +4414,10 @@ fn ecf_ramping_qualified_tcp_and_local_tcp_info_retrans_do_not_self_suppress_or_
     let mut lossy_quic_snap =
         PathSnapshot::new(PathId(3), UnderlayProtocol::Udp, 120.0, mbps(100.0));
     lossy_quic_snap.set_timing(crate::model::timing::PathTiming::startup(120.0, 10.0));
+    lossy_quic_snap.bulk_quic_loss = Some(crate::model::timing::QuicBulkLoss {
+        expires_at: now + Duration::from_secs(1),
+        ppm: 100_000,
+    });
     lossy_quic_snap.carrier_loss_rate = Some(0.10);
     let lossy_quic = BulkEcfPeer {
         snapshot: lossy_quic_snap,
@@ -4743,4 +4763,108 @@ fn ecf_rechecks_a_switch_in_the_leading_reference_before_either_exits() {
         evaluate(&[a], 0).crossing_deadline,
         Some(now + Duration::from_millis(425))
     );
+}
+
+#[test]
+fn bulk_loss_cannot_wait_for_the_traffic_it_suppresses() {
+    let now = Instant::now();
+    let end = now + Duration::from_millis(4);
+    let tcp = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(1), UnderlayProtocol::Tcp, 40., mbps(75.)),
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: None,
+    };
+    let mut quic = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(2), UnderlayProtocol::Udp, 200., mbps(75.)),
+        ..tcp
+    };
+    quic.snapshot.carrier_loss_rate = Some(0.08);
+    quic.snapshot.bulk_quic_loss = Some(crate::model::timing::QuicBulkLoss {
+        expires_at: end,
+        ppm: 80_000,
+    });
+    let offer = |data, at| {
+        bulk_ecf_candidate_decision(
+            data,
+            65536,
+            &[tcp],
+            8 * 1024 * 1024,
+            TrafficClass::Throughput,
+            MuxLimits::default(),
+            at,
+        )
+    };
+    for known in [true, false] {
+        quic.candidate_has_measured_rate = known;
+        quic.has_bulk_rate_evidence = known;
+        let live = offer(quic, now);
+        assert!(live.suppressed);
+        assert_eq!(live.crossing_deadline, Some(end));
+        let mut unrelated = quic;
+        unrelated.snapshot.carrier_loss_rate = Some(0.0);
+        assert!(
+            offer(unrelated, now).suppressed,
+            "a detached metric cannot erase a loss event"
+        );
+        assert!(!offer(quic, end).suppressed);
+        let mut detached = quic;
+        detached.snapshot.bulk_quic_loss = None;
+        assert!(!offer(detached, now).suppressed);
+        detached.snapshot.loss_rate = 0.08;
+        assert!(
+            offer(detached, end).suppressed,
+            "application feedback is independent"
+        );
+        assert_eq!(quic.snapshot.carrier_loss_rate, Some(0.08));
+    }
+}
+
+#[test]
+fn loss_expiry_reprices_both_roles_without_promoting_a_probe() {
+    let now = Instant::now();
+    let end = now + Duration::from_millis(5);
+    let tcp = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(4), UnderlayProtocol::Tcp, 200., mbps(80.)),
+        candidate_has_measured_rate: true,
+        has_bulk_rate_evidence: true,
+        candidate_rate_expires_at: None,
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: None,
+    };
+    let mut quic = BulkEcfPeer {
+        snapshot: PathSnapshot::new(PathId(3), UnderlayProtocol::Udp, 80., mbps(80.)),
+        ..tcp
+    };
+    quic.snapshot.carrier_loss_rate = Some(0.08);
+    quic.snapshot.bulk_quic_loss = Some(crate::model::timing::QuicBulkLoss {
+        expires_at: end,
+        ppm: 80_000,
+    });
+    let wait = |a, b, at| {
+        bulk_ecf_candidate_decision(
+            a,
+            65536,
+            &[b],
+            65536,
+            TrafficClass::Throughput,
+            MuxLimits::default(),
+            at,
+        )
+        .suppressed
+    };
+    assert!(!wait(tcp, quic, now));
+    assert!(wait(tcp, quic, end));
+    assert!(!wait(quic, tcp, end));
+    quic.has_bulk_rate_evidence = false;
+    assert!(!wait(tcp, quic, end));
+    quic.has_bulk_rate_evidence = true;
+    quic.candidate_rate_expires_at = Some(end);
+    assert!(!wait(tcp, quic, end));
 }

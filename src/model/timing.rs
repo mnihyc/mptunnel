@@ -561,6 +561,14 @@ pub(crate) fn transport_rate_sample_freshness_horizon(
         .saturating_mul(QUIC_PERSISTENT_CONGESTION_THRESHOLD)
 }
 
+/// A positive native declaration makes the observed fraction available
+/// to the two bulk comparison roles until a fixed observation deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct QuicBulkLoss {
+    pub(crate) expires_at: Instant,
+    pub(crate) ppm: u32,
+}
+
 pub(crate) fn quic_bulk_proof_freshness_horizon(srtt: Duration, rttvar: Duration) -> Duration {
     transport_rate_sample_freshness_horizon(srtt, rttvar)
 }

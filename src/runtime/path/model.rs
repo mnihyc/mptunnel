@@ -765,6 +765,9 @@ pub(in crate::runtime) fn path_snapshot_with_id(
     snapshot.carrier_inflight_limit_bytes = observation.carrier_inflight_limit_bytes;
     snapshot.confidence = confidence;
     snapshot.app_limited = observation.carrier_current_app_limited == Some(true);
+    snapshot.bulk_quic_loss = observation
+        .native_scheduling_shape
+        .and_then(|shape| shape.bulk_quic_loss());
     snapshot.quic_in_startup = observation.native_scheduling_shape.is_some_and(
         crate::runtime::path::authority::NativeCarrierSchedulingShapeSnapshot::in_startup,
     );

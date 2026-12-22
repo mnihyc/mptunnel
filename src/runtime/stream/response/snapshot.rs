@@ -842,6 +842,7 @@ pub(super) fn server_native_bulk_output_snapshot_at(
             .max(u64::from(shape.current_mtu()));
         snapshot.app_limited = shape.app_limited();
         snapshot.quic_in_startup = shape.in_startup();
+        snapshot.bulk_quic_loss = shape.bulk_quic_loss();
         snapshot.confidence = if shape.basis() == CarrierRateAuthorityBasis::NativeOperational {
             1.0
         } else {

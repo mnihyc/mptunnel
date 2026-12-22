@@ -655,3 +655,125 @@ fn generic_command_senders_default_to_no_native_authority() {
     assert!(commands.native_rate_authority().is_none());
     assert!(commands.clone().native_rate_authority().is_none());
 }
+
+#[test]
+fn fresh_loss_evidence_cannot_be_renewed_by_a_timing_refresh() {
+    let key = scope(181, PathMetricDirection::ClientToServer);
+    let handle = authority(key, source(1, 9, Some(80)));
+    let at = Instant::now();
+    let mut original = shape(1, 9, Some(80), 80, 64_000, 12_000);
+    original.last_loss = Some(DeclaredQuicLoss {
+        at,
+        lost_bytes: 1200,
+        ppm: 80_000,
+    });
+    let interval =
+        crate::model::timing::quic_bulk_proof_freshness_horizon(original.srtt, original.rttvar);
+    let first = handle.scheduling_shape_for_test(key, original).unwrap();
+    assert_eq!(
+        first.bulk_quic_loss().map(|loss| loss.expires_at),
+        Some(at + interval)
+    );
+    let mut changed = shape(1, 9, Some(80), 320, 64_000, 0);
+    changed.last_loss = Some(DeclaredQuicLoss {
+        at,
+        lost_bytes: 2400,
+        ppm: 100_000,
+    });
+    let paired = handle
+        .scheduling_shape_for_test(key, changed)
+        .unwrap()
+        .bulk_quic_loss()
+        .unwrap();
+    assert_eq!(paired.ppm, 100_000);
+    assert_eq!(paired.expires_at, at + interval);
+    assert_eq!(
+        handle
+            .scheduling_shape_for_test(key, original)
+            .unwrap()
+            .bulk_quic_loss(),
+        Some(paired)
+    );
+    changed.last_loss = Some(DeclaredQuicLoss {
+        at,
+        lost_bytes: 1200,
+        ppm: 80_000,
+    });
+    let updated = handle.scheduling_shape_for_test(key, changed).unwrap();
+    assert_eq!(
+        updated.bulk_quic_loss().map(|loss| loss.expires_at),
+        first.bulk_quic_loss().map(|loss| loss.expires_at)
+    );
+    changed.last_loss = Some(DeclaredQuicLoss {
+        at: at + interval,
+        lost_bytes: 1200,
+        ppm: 10_000,
+    });
+    let fresh = handle.scheduling_shape_for_test(key, changed).unwrap();
+    assert!(
+        fresh.bulk_quic_loss().map(|loss| loss.expires_at)
+            > first.bulk_quic_loss().map(|loss| loss.expires_at)
+    );
+    assert_eq!(
+        handle
+            .scheduling_shape_for_test(key, original)
+            .unwrap()
+            .bulk_quic_loss()
+            .map(|loss| loss.expires_at),
+        fresh.bulk_quic_loss().map(|loss| loss.expires_at),
+        "an outstanding older capture cannot rewind the loss clock"
+    );
+    handle.publish_observation_for_test(2, 9, Some(80)).unwrap();
+    let restored = handle
+        .scheduling_shape_for_test(key, shape(2, 9, Some(80), 320, 64_000, 0))
+        .unwrap();
+    assert_eq!(
+        restored.bulk_quic_loss().map(|loss| loss.expires_at),
+        None,
+        "new activation, same controller lineage"
+    );
+}
+
+#[test]
+fn bulk_loss_rollback_tracks_the_activation_instead_of_ordering_lineages() {
+    let key = scope(182, PathMetricDirection::ServerToClient);
+    let handle = authority(key, source(1, 1, Some(80)));
+    let at = Instant::now();
+    let mut origin = shape(1, 1, Some(80), 40, 64_000, 0);
+    origin.last_loss = Some(DeclaredQuicLoss {
+        at,
+        lost_bytes: 1200,
+        ppm: 70_000,
+    });
+    let measured = |s| {
+        handle
+            .scheduling_shape_for_test(key, s)
+            .unwrap()
+            .bulk_quic_loss()
+            .map(|price| price.ppm)
+    };
+    assert_eq!(measured(origin), Some(70_000));
+    handle
+        .publish_observation_for_test(2, 2, Some(160))
+        .unwrap();
+    let mut second = shape(2, 2, Some(160), 150, 64_000, 0);
+    second.last_loss = Some(DeclaredQuicLoss {
+        at,
+        lost_bytes: 1200,
+        ppm: 1_000,
+    });
+    assert_eq!(measured(second), Some(1_000));
+
+    handle.publish_observation_for_test(3, 1, Some(80)).unwrap();
+    let mut restored = shape(3, 1, Some(80), 60, 64_000, 0);
+    assert_eq!(measured(restored), None);
+    assert!(handle.scheduling_shape_for_test(key, second).is_err());
+    restored.last_loss = Some(DeclaredQuicLoss {
+        at: at + Duration::from_secs(2),
+        lost_bytes: 1200,
+        ppm: 65_000,
+    });
+    assert_eq!(measured(restored), Some(65_000));
+    assert!(handle.scheduling_shape_for_test(key, second).is_err());
+    assert_eq!(measured(restored), Some(65_000));
+}

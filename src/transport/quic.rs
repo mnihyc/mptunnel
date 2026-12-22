@@ -16,7 +16,7 @@ mod socket;
 mod stream;
 
 pub use congestion::CongestionMetrics;
-pub(crate) use congestion::NativeControllerShapeSnapshot;
+pub(crate) use congestion::{DeclaredQuicLoss, NativeControllerShapeSnapshot};
 #[cfg(test)]
 pub(crate) use congestion::{NativeControllerAuthoritySnapshot, NativeControllerObservationKind};
 pub use driven_source::{DrivenSource, NativeSourceRegistration, NativeSourceStopped};

@@ -136,6 +136,15 @@ impl NativeControllerAuthoritySnapshot {
     }
 }
 
+/// The latest positive loss declaration on the active controller.
+/// Cumulative lost bytes order coalesced callbacks with one timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeclaredQuicLoss {
+    pub(crate) at: Instant,
+    pub(crate) lost_bytes: u64,
+    pub(crate) ppm: u32,
+}
+
 /// Activation-coherent native scheduling shape for one exact active QUIC path.
 ///
 /// Every field in this value belongs to the same installed controller
@@ -158,6 +167,7 @@ pub(crate) struct NativeControllerShapeSnapshot {
     pacing_rate_bps: Option<NonZeroU64>,
     app_limited: bool,
     in_startup: bool,
+    last_loss: Option<DeclaredQuicLoss>,
 }
 
 impl NativeControllerShapeSnapshot {
@@ -199,6 +209,10 @@ impl NativeControllerShapeSnapshot {
 
     pub(crate) fn app_limited(self) -> bool {
         self.app_limited
+    }
+
+    pub(crate) fn last_loss(self) -> Option<DeclaredQuicLoss> {
+        self.last_loss
     }
 
     pub(crate) fn in_startup(self) -> bool {
@@ -355,6 +369,9 @@ pub(super) struct InstrumentedController {
     pub(super) telemetry: Arc<QuicCarrierTelemetry>,
     path_telemetry: Arc<QuicPathTelemetry>,
     native_activation: Option<quinn::congestion::ControllerActivation>,
+    // Only the active controller's declared losses can restrict future
+    // service. The shared path counters can outlive an activation.
+    last_loss: Option<DeclaredQuicLoss>,
     startup_authority: StartupAuthorityState,
     last_bandwidth_sample_revision: Option<NonZeroU64>,
     last_valid_operational_rate_bps: Option<u64>,
@@ -500,6 +517,17 @@ impl QuicPathTelemetry {
         }
     }
 
+    // Reading the loss counters never takes or advances the ACK cursor.
+    fn loss_sample(&self) -> (u64, Option<u32>) {
+        let sent_bytes = self.sent_bytes.load(Ordering::Relaxed);
+        let lost_bytes = self.lost_bytes.load(Ordering::Relaxed);
+        let loss_ppm = (sent_bytes > 0).then(|| {
+            let ratio = (lost_bytes as f64 / sent_bytes as f64).clamp(0.0, 1.0);
+            (ratio * 1_000_000.0).round() as u32
+        });
+        (lost_bytes, loss_ppm)
+    }
+
     pub(super) fn snapshot(&self) -> QuicCarrierTelemetrySnapshot {
         let mut cursor = self
             .ack_snapshot_cursor
@@ -522,12 +550,7 @@ impl QuicPathTelemetry {
         let timed_non_app_limited_delivery_sample_count = totals.timed_non_app_limited_sample_count;
         *cursor = totals;
         drop(cursor);
-        let sent_bytes = self.sent_bytes.load(Ordering::Relaxed);
-        let lost_bytes = self.lost_bytes.load(Ordering::Relaxed);
-        let loss_ppm = (sent_bytes > 0).then(|| {
-            let ratio = (lost_bytes as f64 / sent_bytes as f64).clamp(0.0, 1.0);
-            (ratio * 1_000_000.0).round() as u32
-        });
+        let (lost_bytes, loss_ppm) = self.loss_sample();
         QuicCarrierTelemetrySnapshot {
             path_epoch: self.path_epoch,
             delivery_clock_epoch: totals.delivery_clock_epoch,
@@ -666,6 +689,7 @@ impl InstrumentedController {
             telemetry,
             path_telemetry,
             native_activation: None,
+            last_loss: None,
             startup_authority,
             last_bandwidth_sample_revision,
             last_valid_operational_rate_bps,
@@ -760,6 +784,7 @@ impl InstrumentedController {
             .and_then(NonZeroU64::new),
             app_limited,
             in_startup: self.inner.in_startup(),
+            last_loss: self.last_loss,
         })
     }
 
@@ -1003,6 +1028,7 @@ impl quinn::congestion::Controller for InstrumentedController {
 
     fn on_activated(&mut self, activation: quinn::congestion::ControllerActivation) {
         self.native_activation = Some(activation);
+        self.last_loss = None;
         // A retained clone may have become inactive before the one active
         // clone received application readiness. Reconcile only PreReady here;
         // clones that already own a floor, armed round, or operational latch
@@ -1145,6 +1171,17 @@ impl quinn::congestion::Controller for InstrumentedController {
         space: quinn::congestion::SpaceId,
     ) {
         self.path_telemetry.add_lost(lost_bytes);
+        if lost_bytes > 0 {
+            // Capture the fraction on this lineage at declaration. A
+            // queued ACK may predate a timer already processed here.
+            let at = self.last_loss.map_or(now, |old| old.at.max(now));
+            let (lost_bytes, ppm) = self.path_telemetry.loss_sample();
+            self.last_loss = ppm.map(|ppm| DeclaredQuicLoss {
+                at,
+                lost_bytes,
+                ppm,
+            });
+        }
         self.inner.on_congestion_event(
             now,
             sent,
@@ -1241,6 +1278,7 @@ impl quinn::congestion::Controller for InstrumentedController {
             telemetry: self.telemetry.clone(),
             path_telemetry: self.path_telemetry.clone(),
             native_activation: self.native_activation,
+            last_loss: self.last_loss,
             startup_authority: self.startup_authority,
             last_bandwidth_sample_revision: self.last_bandwidth_sample_revision,
             last_valid_operational_rate_bps: self.last_valid_operational_rate_bps,

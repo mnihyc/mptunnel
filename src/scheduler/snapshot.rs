@@ -44,6 +44,9 @@ pub struct PathSnapshot {
     /// price multi-packet transport retransmission delay without conflating
     /// QUIC stream loss with MPP datagram loss or Product pruning.
     pub carrier_loss_rate: Option<f64>,
+    /// Native loss observation and lifetime for bulk admission.
+    /// No such event is required for separate diagnostic and repair uses.
+    pub(crate) bulk_quic_loss: Option<crate::model::timing::QuicBulkLoss>,
     /// Bytes waiting in the carrier-owned writer/socket queue.
     pub queue_bytes: u64,
     /// MPP bytes waiting above the carrier queue.
@@ -115,6 +118,7 @@ impl PathSnapshot {
             has_durable_product_progress: false,
             loss_rate: 0.0,
             carrier_loss_rate: None,
+            bulk_quic_loss: None,
             queue_bytes: 0,
             data_level_queue_bytes: 0,
             bytes_in_flight: 0,

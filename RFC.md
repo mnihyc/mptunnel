@@ -6539,6 +6539,30 @@ or reverse delay, so this signal cannot classify individual packet losses.
 The configured `p0`, residual congestion objective and burst accounting
 below remain independent. Setting `p0` to zero disables the correction.
 
+The compensated profile also bounds Startup pacing when a data delivery
+sample has positive measured delivery, a queue indication and loss in
+the same interval. Require a previous low-delay observation and a positive
+non-application-limited full-pipe search baseline obtained in the Data
+packet space. A handshake-only baseline cannot price the first application
+flight. This is a reason for more cautious exploration,
+not a loss classification or authority to exit Startup. While that search
+persists and a positive operational rate exists, reprice pacing from the
+operational rate using at most the controller's ProbeBW Up gain. Preserve
+any lower phase gain and the normal pacing margin. The provisional
+Startup pace can fall here. A ProbeRTT excursion alone cannot restart
+the old burst. Reset this limit with the full-pipe search, including on
+renewed qualifying growth. A transition to raw loss processing also
+clears the limit without itself changing the current rate. Once full
+bandwidth is reached the ordinary phase rules govern pacing.
+
+The policy changes no congestion window directly and does not qualify an
+application-limited round. The existing model can continue to learn a
+higher rate. If the delay signal was unrelated to the loss, discovery
+can take more rounds. The generic uncompensated controller retains its
+ordinary pacing rule. This is a sender policy beyond the BBR draft,
+which specifies the full-pipe test and the underlying probe and pacing
+rules.
+
 Loss-only observations also cannot distinguish an arbitrarily correlated
 erasure burst from a drop-only policer. A nonzero `p0` profile therefore needs
 an explicit burst envelope. For exact mathematical reasoning let:

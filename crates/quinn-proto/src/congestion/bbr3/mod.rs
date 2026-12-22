@@ -2,6 +2,8 @@ mod max_filter;
 
 #[cfg(test)]
 mod tests_ack_cleanup;
+#[cfg(test)]
+mod tests_acquisition;
 
 use std::any::Any;
 use std::collections::{BTreeMap, VecDeque};
@@ -181,6 +183,16 @@ enum ProbeBwSubstate {
     /// Acceleration: sends faster than delivery rate to probe for more bandwidth
     /// equivalent to ProbeBW_UP <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.4>
     Up,
+}
+
+/// What the current full-pipe search has established about Data service.
+/// A bandwidth baseline measured only on handshake traffic cannot price
+/// the first flight of a new application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupPace {
+    Initial,
+    Measured,
+    Probing,
 }
 
 /// State Machine description from BBR3
@@ -629,6 +641,7 @@ pub struct Bbr3 {
     full_bw: f64,
     /// equivalent to BBR.full_bw_count: The number of non-app-limited round trips without large increases in BBR.full_bw.
     full_bw_count: u64,
+    startup_pace: StartupPace,
     /// equivalent to BBR.min_rtt_stamp: The wall clock time at which the current BBR.min_rtt sample was obtained.
     min_rtt_stamp: Option<Instant>,
     /// Robust experienced delay used to provision ordinary flight. Raw
@@ -967,6 +980,7 @@ impl Bbr3 {
             full_bw_now: false,
             full_bw: 0.0,
             full_bw_count: 0,
+            startup_pace: StartupPace::Initial,
             min_rtt_stamp: None,
             inflight_rtt: Duration::from_secs(u64::MAX),
             inflight_rtt_filter: VecDeque::with_capacity(OPERATIONAL_RTT_FILTER_SAMPLES),
@@ -1403,6 +1417,7 @@ impl Bbr3 {
             "BBR3 loss compensation journal exhausted its storage or arithmetic authority; using raw loss semantics for this path epoch"
         );
         self.loss_journal_raw_only = true;
+        self.startup_pace = StartupPace::Initial;
         self.loss_compensation_floor = 0.0;
         self.loss_budget_records = VecDeque::new();
         self.loss_budget_epochs = LossBudgetEpochQueue::new();
@@ -1968,6 +1983,17 @@ impl Bbr3 {
         let is_standing_queue = ref_rtt.is_some_and(|base| rate_sample.rtt > base.mul_f64(1.25));
         let is_strict_low_queue = ref_rtt.is_none_or(|base| rate_sample.rtt <= base.mul_f64(1.15));
         if is_standing_queue {
+            // Loss alone may be an authorized erasure. An inflated
+            // data RTT alone may reflect a path change. A joint signal
+            // after a real baseline changes only the pace of exploration.
+            if !self.full_bw_reached
+                && self.startup_pace == StartupPace::Measured
+                && self.has_low_queue_sample
+                && rate_sample.lost > 0
+                && rate_sample.delivery_rate > 0.0
+            {
+                self.startup_pace = StartupPace::Probing;
+            }
             self.seen_standing_queue = true;
             self.saw_standing_queue_in_round = true;
             self.consecutive_low_queue_rounds = 0;
@@ -2200,6 +2226,13 @@ impl Bbr3 {
             if model_delivery_rate >= self.full_bw * FULL_BW_GROWTH {
                 self.reset_full_bw();
                 self.full_bw = model_delivery_rate;
+                if !self.full_bw_reached
+                    && self.loss_compensation_floor > 0.0
+                    && rate_sample.last_packet.space == SpaceId::Data
+                    && model_delivery_rate > 0.0
+                {
+                    self.startup_pace = StartupPace::Measured;
+                }
                 return;
             }
         }
@@ -2769,6 +2802,7 @@ impl Bbr3 {
 
     /// equivalent to BBRResetFullBW <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.1.2-4>
     fn reset_full_bw(&mut self) {
+        self.startup_pace = StartupPace::Initial;
         self.full_bw = 0.0;
         self.full_bw_count = 0;
         self.full_bw_now = false;
@@ -3013,8 +3047,19 @@ impl Bbr3 {
 
     /// equivalent to BBRSetPacingRateWithGain <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.6.2-7>
     fn set_pacing_rate_with_gain(&mut self, gain: f64) {
+        // The provisional pace can exceed the measured pipe indefinitely
+        // while application limitation prevents a full-pipe conclusion.
+        // Rebase at the existing upward probe gain, retaining a positive
+        // capacity probe and any lower gain such as ProbeRTT.
+        let bounded =
+            self.startup_pace == StartupPace::Probing && !self.full_bw_reached && self.bw > 0.0;
+        let gain = if bounded {
+            gain.min(self.probe_bw_up_pacing_gain)
+        } else {
+            gain
+        };
         let rate = gain * self.bw * (100.0 - self.pacing_margin_percent) / 100.0;
-        if self.full_bw_reached || rate > self.pacing_rate {
+        if self.full_bw_reached || bounded || rate > self.pacing_rate {
             self.pacing_rate = rate;
         }
     }
@@ -4246,7 +4291,7 @@ impl Bbr3Config {
     }
 
     /// Compensate an operator-authorized fraction of aligned packet loss in delivery and inflight
-    /// estimates. MPTUNNEL selects 10% by default as an aggressive traffic policy. Overstating
+    /// estimates. MPTUNNEL selects 20% by default as an aggressive traffic policy. Overstating
     /// this value can conceal genuine congestion; this is policy, not an inferred path fact.
     pub fn loss_compensation_floor(&mut self, value: f64) -> &mut Self {
         assert!(value.is_finite() && (0.0..1.0).contains(&value));
@@ -4609,7 +4654,7 @@ mod test {
         assert_eq!(fresh.latest_bandwidth_sample(), None);
     }
 
-    fn max_bw_epoch_sample(now: Instant, is_app_limited: bool) -> BbrRateSample {
+    pub(super) fn max_bw_epoch_sample(now: Instant, is_app_limited: bool) -> BbrRateSample {
         let packet = BbrPacket {
             delivered: 0,
             delivered_time: now,

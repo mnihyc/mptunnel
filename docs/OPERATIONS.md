@@ -698,6 +698,13 @@ built-in 20; accepted-recovery accounting uses node performance, `[flow]`, then
 the built-in 20. Each endpoint resolves its local sending direction
 independently.
 
+With loss compensation enabled, a QUIC sender that has measured service
+can reduce its initial pacing rate when it observes both an increased
+data RTT and loss over the same delivery interval. It keeps probing for
+additional capacity. This can prevent a burst each time a paused transfer
+resumes. A changing route with unrelated loss can also trigger it and
+take longer to reach peak speed.
+
 Use `mptunnel --help` and subcommand help as the complete option and environment
 variable reference. Validate configs in the target binary whenever possible;
 cross-target parsing can also be smoke-tested under Wine.

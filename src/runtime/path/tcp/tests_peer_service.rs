@@ -38,7 +38,7 @@ fn copies_remain_charged_until_exact_ordered_receipt() {
         panic!()
     };
     // Every frame above used the same DSN. Physical service counts copies.
-    assert_eq!(service.sent, service.floor);
+    assert_eq!(service.sent, service.startup_floor);
     assert!(
         service
             .acknowledge(
@@ -161,7 +161,7 @@ fn unusable_receipt_time_releases_a_full_prefix_without_fabricating_service() {
         assert_eq!(service.sent, service.delivered);
         assert!(service.markers.is_empty());
         assert!(service.allows_handoff());
-        assert_eq!(service.window, service.floor);
+        assert_eq!(service.window, service.startup_floor);
         assert_eq!(service.rate_bps, 0.0);
         assert!(service.min_rtt.is_none());
         assert!(service.rounds.is_empty());
@@ -1372,7 +1372,7 @@ fn drained_idle_retires_only_old_aggregation_credit() {
         let current = service.snapshot().unwrap();
         let last = service.delivered_at.unwrap();
         let rtt = service.min_rtt.unwrap();
-        let pipe = service.supply_window(0);
+        let pipe = service.supply_window(0, last);
         let before = service.window;
         let clock = service.round_count;
         let stored = service.rate_rounds.clone();
@@ -1417,7 +1417,7 @@ fn delayed_outstanding_prefix_and_clipped_pipe_preserve_their_allowance() {
     confirm(&mut service, &next, now + rtt * 6);
     // Previous excess may be partly or completely hidden by the ceiling.
     // The restart must keep every byte the pipe itself still warrants.
-    service.ceiling = service.supply_window(0);
+    service.ceiling = service.supply_window(0, now + rtt * 6);
     service.window = service.ceiling;
     let _ = write_quantum(&mut service, now + rtt * 7);
     assert_eq!(service.window, service.ceiling);
@@ -1506,4 +1506,61 @@ fn a_zero_time_receipt_retires_bytes_without_lending_an_earlier_pace() {
     );
     confirm(&mut service, &second, resume + Duration::from_millis(40));
     assert_eq!(service.custody().outstanding_bytes(), 0);
+}
+
+#[test]
+fn measured_supply_releases_the_startup_allowance_without_revoking_custody() {
+    let now = Instant::now();
+    for q in [4096, 32768, 65536] {
+        let mut service = TcpPeerService::new(MuxLimits {
+            max_payload_bytes: q,
+            ..MuxLimits::default()
+        });
+        let reserve = service.quantum;
+        assert_eq!(reserve, q as u64);
+        service.min_rtt = Some(Duration::from_millis(125));
+        service.rate_bps = reserve as f64 * 64.;
+        service.rate_observed_at = Some(now);
+        // The observed pipe holds exactly one maximum turn. Even a
+        // perfectly timed but source-limited receipt cannot shrink it.
+        assert_eq!(service.supply_window(0, now), service.startup_floor);
+        service.has_non_app_limited_rate = true;
+        let old = service.startup_floor;
+        service.sent = old;
+        service.window = service.supply_window(0, now);
+        assert_eq!(service.window, 3 * reserve);
+        assert!(!service.allows_handoff());
+        assert_eq!(service.sent, old);
+        service.delivered = old - 2 * reserve;
+        assert!(service.allows_handoff());
+        service.delivered -= 1;
+        assert!(!service.allows_handoff());
+        assert_eq!(service.supply_window(2 * reserve, now), 4 * reserve);
+        assert_eq!(service.supply_window(u64::MAX, now), service.ceiling);
+        assert_eq!(
+            service.supply_window(0, now + TCP_PEER_SERVICE_RATE_FRESHNESS_HORIZON),
+            old
+        );
+        assert_eq!(service.supply_window(0, now - Duration::from_nanos(1)), old);
+        service.rate_bps = (old * 64) as f64;
+        assert_eq!(service.supply_window(0, now), old * 2);
+        service.round_count = SUSTAINED_BUSY_ROUNDS;
+        assert_eq!(service.supply_window(0, now), old * 5 / 4);
+    }
+}
+
+#[test]
+fn small_path_ceilings_remain_the_limit_after_service_is_learned() {
+    let now = Instant::now();
+    let mut service = TcpPeerService::new(MuxLimits {
+        max_path_flight_bytes: 4096,
+        ..MuxLimits::default()
+    });
+    service.min_rtt = Some(Duration::from_millis(25));
+    service.rate_bps = 1.;
+    service.rate_observed_at = Some(now);
+    service.has_non_app_limited_rate = true;
+    service.window = service.supply_window(0, now);
+    assert_eq!(service.window, 4096);
+    assert!(service.allows_handoff());
 }

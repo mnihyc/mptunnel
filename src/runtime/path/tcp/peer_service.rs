@@ -159,7 +159,7 @@ pub(in crate::runtime) struct TcpPeerService {
     aggregation_start: Option<Instant>,
     aggregation_bytes: u64,
     window: u64,
-    floor: u64,
+    startup_floor: u64,
     ceiling: u64,
     quantum: u64,
     markers: VecDeque<Marker>,
@@ -209,7 +209,7 @@ impl TcpPeerService {
             aggregation_start: None,
             aggregation_bytes: 0,
             window: floor,
-            floor,
+            startup_floor: floor,
             ceiling,
             quantum,
             markers: VecDeque::new(),
@@ -298,7 +298,7 @@ impl TcpPeerService {
                     // old pipe without that surplus before the next receipt
                     // can update the gain. No outstanding work is revoked.
                     self.rounds.clear();
-                    self.window = self.supply_window(0);
+                    self.window = self.supply_window(0, now);
                     self.pace_bps = 0.0;
                     self.busy_round_start = self.round_count;
                     self.supply_busy_round_start = self.round_count;
@@ -574,7 +574,7 @@ impl TcpPeerService {
             .map(|round| round.extra_acked)
             .max()
             .unwrap_or(0);
-        self.window = self.supply_window(extra);
+        self.window = self.supply_window(extra, now);
         #[cfg(feature = "lab-diagnostics")]
         crate::lab_diagnostics::lab_diagnostic(
             "tcp_peer_service",
@@ -709,10 +709,23 @@ impl TcpPeerService {
 
     // Reconstruct from the actual pipe. Simply subtracting a remembered
     // excess from a clamped allowance could cut into the underlying BDP.
-    fn supply_window(&self, extra: u64) -> u64 {
+    fn supply_window(&self, extra: u64, now: Instant) -> u64 {
         let rtt = self.min_rtt.expect("timed TCP service");
-        let pipe = (self.rate_bps * rtt.as_secs_f64() / 8.0 * self.pipe_gain()).ceil() as u64;
-        pipe.saturating_add(extra).clamp(self.floor, self.ceiling)
+        let pipe = self.rate_bps * rtt.as_secs_f64() / 8.0;
+        // The startup allowance is useful only before observing a
+        // backlogged pipe. A partial write awaiting its marker and the
+        // next indivisible reservation can each consume one quantum.
+        let floor = if self.has_non_app_limited_rate
+            && self.rate_observed_at.is_some_and(|at| at <= now)
+            && !self.rate_expired_at(now)
+        {
+            self.startup_floor
+                .min((pipe.ceil() as u64).saturating_add(self.quantum.saturating_mul(2)))
+        } else {
+            self.startup_floor
+        };
+        let target = (pipe * self.pipe_gain()).ceil() as u64;
+        target.saturating_add(extra).clamp(floor, self.ceiling)
     }
 
     /// The supply clock counts completed flights from its own anchor.

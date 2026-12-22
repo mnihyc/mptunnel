@@ -4690,8 +4690,20 @@ instantaneous observed delivery burst.
 
 Before a prepared acquisition, reserve its maximum writer quantum against:
 
-    clamp(G * rate_bytes_per_second * minimum_rtt_seconds + extra_receipt_bytes,
-          startup_floor_bytes, path_flight_ceiling_bytes)
+    pipe = rate_bytes_per_second * minimum_rtt_seconds
+    floor = min(startup_floor_bytes, ceil(pipe) + 2 * writer_quantum_bytes)
+    target = clamp(ceil(G * pipe) + extra_receipt_bytes,
+                   floor, path_flight_ceiling_bytes)
+
+Use this measured floor only after a backlogged measurement in the
+current rate history and while that history is fresh. Before that,
+or on expiry, use the startup floor. One quantum covers a partial
+transaction awaiting its marker and one covers the next indivisible
+writer reservation. Receipt aggregation and the pipe gain still apply.
+This changes only the lower bound. Recompute at the ordinary receipt
+and idle restart boundaries. If the allowance falls below committed
+work, wait for the corresponding peer receipts. Do not recall, discard
+or refund bytes already assigned.
 
 The supply gain `G` is 2 for the first four completed-flight rounds and
 5/4 thereafter. A write to an empty pipe at least one minimum RTT after

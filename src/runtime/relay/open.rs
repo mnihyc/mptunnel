@@ -935,9 +935,6 @@ pub(in crate::runtime) async fn open_remote_stream_on_path(
         underlay: UnderlayProtocol::Tcp,
         index: path_index,
     };
-    let load_lease = context
-        .reserve_relay_path_load(key, lane)
-        .ok_or(RuntimeError::NoSchedulableTcpPath)?;
     let open_timeouts = reliable_relay_attach_open_timeouts(context, key);
     let open_deadlines = ClientTcpOpenDeadlines::from_timeouts(
         tokio::time::Instant::now(),
@@ -955,7 +952,7 @@ pub(in crate::runtime) async fn open_remote_stream_on_path(
     )
     .await;
     match open_result {
-        Ok(opened) => Ok(opened.with_load_lease(load_lease)),
+        Ok(opened) => Ok(opened),
         Err(err) if !matches!(err, RuntimeError::PathOpenTimedOut) => Err(err),
         Err(RuntimeError::PathOpenTimedOut) => {
             #[cfg(feature = "lab-diagnostics")]
@@ -1111,12 +1108,9 @@ pub(in crate::runtime) async fn open_remote_stream_on_udp_path(
         underlay: UnderlayProtocol::Udp,
         index: path_index,
     };
-    let load_lease = context
-        .reserve_relay_path_load(key, lane)
-        .ok_or(RuntimeError::NoSchedulableUdpPath)?;
     let open_timeout = reliable_relay_attach_open_timeouts(context, key).setup;
     let open_deadline = tokio::time::Instant::now() + open_timeout;
-    match relay_path_open_with_deadline(
+    relay_path_open_with_deadline(
         open_deadline,
         open_remote_stream_on_preselected_udp_path(
             context,
@@ -1129,10 +1123,6 @@ pub(in crate::runtime) async fn open_remote_stream_on_udp_path(
         ),
     )
     .await
-    {
-        Ok(opened) => Ok(opened.with_load_lease(load_lease)),
-        Err(err) => Err(err),
-    }
 }
 
 /// Selects the concrete carrier open transaction after attachment policy has
@@ -1143,16 +1133,29 @@ pub(in crate::runtime) async fn open_remote_stream_for_relay_path(
     spec: &ReliableRelayOpenSpec,
     lane: TrafficClass,
     key: RelayPathKey,
+    discovery_lease: Option<RelayPathLoadLease>,
 ) -> Result<OpenedRemoteStream, RuntimeError> {
     let opening = async {
-        match key.underlay {
+        let reserved = discovery_lease.is_some();
+        let mut lease = discovery_lease
+            .or_else(|| context.reserve_relay_path_load(key, lane))
+            .ok_or(match key.underlay {
+                UnderlayProtocol::Tcp => RuntimeError::NoSchedulableTcpPath,
+                UnderlayProtocol::Udp => RuntimeError::NoSchedulableUdpPath,
+            })?;
+        let opened = match key.underlay {
             UnderlayProtocol::Tcp => {
                 open_remote_stream_on_path(context, stream_id, spec, lane, key.index).await
             }
             UnderlayProtocol::Udp => {
                 open_remote_stream_on_udp_path(context, stream_id, spec, lane, key.index).await
             }
+        }?;
+        if reserved && !lease.bind_to_instance(opened.path_instance_id()) {
+            opened.retire_uncommitted();
+            return Err(RuntimeError::ReliablePathRetired);
         }
+        Ok(opened.with_load_lease(lease))
     };
     // This scope is owned outside both transport and outer attempt deadlines.
     // A deadline may drop a raw accepted result, but not its routed RESET.

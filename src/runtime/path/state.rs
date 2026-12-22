@@ -1471,11 +1471,33 @@ impl ClientPathContext {
         key: RelayPathKey,
         lane: TrafficClass,
     ) -> Option<RelayPathLoadLease> {
+        self.reserve_reliable_invitation(key, lane, None)
+    }
+
+    /// The last discovery slot is conditional. Two independent stream
+    /// selectors can both see a carrier used only by datagrams. Only the
+    /// first claimant can take that opportunity on this exact instance.
+    pub(in crate::runtime) fn reserve_reliable_invitation(
+        &self,
+        key: RelayPathKey,
+        lane: TrafficClass,
+        datagram_only: Option<CarrierPathInstanceId>,
+    ) -> Option<RelayPathLoadLease> {
         let now = Instant::now();
         let owner = self
             .commit_if_session_active(|| {
                 self.state
-                    .mutate_path_eligibility(key, |record| record.reserve_current_load(lane, now))
+                    .mutate_path_eligibility(key, |record| {
+                        if let Some(expected) = datagram_only
+                            && (record.path_instance_id() != Some(expected)
+                                || !record.datagram_load_only()
+                                || record.path_proof_success
+                                || record.peer_usage == Some(crate::protocol::PathUsage::Backup))
+                        {
+                            return None;
+                        }
+                        record.reserve_current_load(lane, now)
+                    })
                     .flatten()
             })
             .ok()??;

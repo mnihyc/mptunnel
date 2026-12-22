@@ -1116,12 +1116,10 @@ async fn bulk_discovery_rechecks_a_vacated_pool_member_after_full_attachment() {
     };
     let (mut remotes, _input) = ReliableRelayRemoteSet::new(member(tcp0), 8);
     let candidates = |remotes: &ReliableRelayRemoteSet| {
-        reliable_relay_additional_path_open_candidates(
-            &context,
-            remotes,
-            TrafficClass::Throughput,
-            crate::model::capacity::PATH_OPEN_SCORE_BYTES,
-        )
+        reliable_relay_additional_path_open_candidates(&context, remotes)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>()
     };
     assert_eq!(
         remotes.attach_candidate(member(quic)),
@@ -2169,15 +2167,7 @@ async fn unattached_automatic_bulk_path_ignores_backup_and_non_bulk_paths() {
         !has_unattached_automatic_bulk_path(&context, &remotes),
         "once the sole automatic-bulk path is attached, backup and non-bulk paths must not trigger preopen discovery"
     );
-    assert!(
-        reliable_relay_additional_path_open_candidates(
-            &context,
-            &remotes,
-            TrafficClass::Throughput,
-            64 * 1024,
-        )
-        .is_empty()
-    );
+    assert!(reliable_relay_additional_path_open_candidates(&context, &remotes).is_empty());
     // Detaching the regular path restores eligibility immediately.
     remotes.remove_path_at(0);
     assert!(has_unattached_automatic_bulk_path(&context, &remotes));
@@ -2323,4 +2313,105 @@ fn alternating_holes_keep_independent_recovery_passes() {
     }
     assert!(pass.at(RecoveryFrontier::Request(9)).is_empty());
     assert_eq!(pass.at(response).len(), 2);
+}
+
+#[tokio::test]
+async fn datagram_lease_cannot_hide_a_reliable_invitation_or_grant_payload_credit() {
+    use crate::model::capacity::{MAX_RELIABLE_SERVICE_QUANTUM_BYTES, PATH_OPEN_SCORE_BYTES};
+    let context = ClientPathContext::new(
+        [
+            "tcp://127.0.0.1:12300?max-tcp-carriers=1",
+            "tcp://127.0.0.1:12301?max-tcp-carriers=1&expensive=true",
+            "tcp://127.0.0.1:12302?max-tcp-carriers=1&allow-bulk=false",
+            "tcp://127.0.0.1:12303?max-tcp-carriers=1&backup=true",
+            "quic://127.0.0.1:12304",
+        ]
+        .into_iter()
+        .map(|s| s.parse::<PathSpec>().unwrap())
+        .collect(),
+        ClientSecurityConfig::for_test(
+            SharedSecret::new(b"0123456789abcdef0123456789abcdef".to_vec()).unwrap(),
+        ),
+        ResourceLimits::default(),
+    )
+    .unwrap();
+    let tcp = relay_key(UnderlayProtocol::Tcp, 0);
+    let quic = relay_key(UnderlayProtocol::Udp, 0);
+    let (main_tx, _main_rx) = reliable_path_command_channels(8);
+    let main = OpenedRemoteStream::pending(
+        test_stream(
+            StreamId(41),
+            quic.underlay,
+            0,
+            main_tx,
+            TrafficClass::Throughput,
+        ),
+        0,
+    );
+    let (mut remotes, _input) = ReliableRelayRemoteSet::new(main, 4);
+    context.install_relay_path_instance_for_test(remotes.path_instance_for_key(quic).unwrap());
+    for index in 0..4 {
+        context.install_relay_path_instance_for_test(RelayPathInstance {
+            key: relay_key(UnderlayProtocol::Tcp, index),
+            path_instance_id: next_carrier_path_instance_id(),
+            attachment_id: 0,
+        });
+    }
+    {
+        let mut h = context.health().lock().unwrap();
+        let q = &mut h.udp[0];
+        let now = std::time::Instant::now();
+        q.carrier_srtt_ms = Some(200.);
+        q.carrier_delivery_rate_bps = Some(75_000_000.);
+        q.carrier_delivery_samples = 1;
+        q.carrier_delivery_sample_bytes = MAX_RELIABLE_SERVICE_QUANTUM_BYTES as u64;
+        q.carrier_last_delivery_at = Some(now);
+        q.carrier_bulk_proof_expires_at = Some(now + Duration::from_secs(60));
+        q.carrier_ack_derived_data_seen = true;
+        h.tcp[0].set_peer_timing_for_test(40., 1.);
+    }
+    let discover = |remotes: &ReliableRelayRemoteSet| {
+        reliable_relay_additional_path_open_candidates(&context, remotes)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>()
+    };
+    let admitted = || context.ordered_reliable_bulk_striping_path_keys(PATH_OPEN_SCORE_BYTES);
+    assert_eq!(admitted(), [quic]);
+    assert_eq!(discover(&remotes), [tcp]);
+    let other = context
+        .reserve_relay_path_load(tcp, TrafficClass::RealtimeDatagram)
+        .unwrap();
+    assert_eq!(admitted(), [quic]);
+    assert_eq!(
+        discover(&remotes),
+        [tcp],
+        "an unrelated datagram lease hid the only untried reliable member"
+    );
+    let lat = context
+        .reserve_relay_path_load(tcp, TrafficClass::Latency)
+        .unwrap();
+    assert!(
+        discover(&remotes).is_empty(),
+        "a pending reliable claimant can supply proof"
+    );
+    {
+        let h = context.health().lock().unwrap();
+        assert_eq!(h.tcp[0].active_flows, 2);
+        assert!(!h.tcp[0].path_proof_success);
+    }
+    drop(lat);
+    assert_eq!(discover(&remotes), [tcp]);
+    drop(other);
+    assert_eq!(discover(&remotes), [tcp]);
+    let (tx, _rx) = reliable_path_command_channels(8);
+    let accepted = OpenedRemoteStream::pending(
+        test_stream(StreamId(41), tcp.underlay, 0, tx, TrafficClass::Throughput),
+        0,
+    );
+    assert_eq!(
+        remotes.attach_candidate(accepted),
+        ReliableRelayAttachOutcome::Attached
+    );
+    assert!(discover(&remotes).is_empty());
 }

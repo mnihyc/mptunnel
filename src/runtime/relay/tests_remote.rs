@@ -923,12 +923,15 @@ fn attachment_scoring_uses_bounded_demand_quanta() {
     );
 
     let striping_quantum = reliable_relay_bulk_striping_payload_bytes(&send_stream, mux_limits);
-    let proof_quantum = reliable_relay_additional_path_open_payload_bytes(&send_stream, mux_limits);
     assert_eq!(
         striping_quantum,
         adaptive_reliable_relay_chunk_bytes(None, TrafficClass::Throughput, mux_limits)
     );
-    assert!(proof_quantum >= PATH_OPEN_SCORE_BYTES);
-    assert!(proof_quantum <= relay_lane_startup_chunk_bytes(TrafficClass::Latency, mux_limits));
-    assert!(proof_quantum <= striping_quantum);
+    // An ordinary invitation prices the opening, independently of
+    // pending stream data and the subsequent striping quantum.
+    assert_eq!(
+        relay_lane_startup_chunk_bytes(TrafficClass::Latency, mux_limits),
+        PATH_OPEN_SCORE_BYTES
+    );
+    assert!(PATH_OPEN_SCORE_BYTES <= striping_quantum);
 }

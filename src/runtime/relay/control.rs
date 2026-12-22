@@ -1832,7 +1832,6 @@ where
                         ReliableRelayPathLanes::new(TrafficClass::Throughput, request_lane),
                         invitations,
                         remotes,
-                        send_stream,
                         &state.recovery.path_open_suppressions,
                         &mut state.recovery.pending_additional_path_opens,
                         &additional_path_open_tx,

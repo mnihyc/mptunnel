@@ -118,6 +118,9 @@ pub(in crate::runtime) struct ClientPathHealthRecord {
     pub(in crate::runtime) failed_until: Option<Instant>,
     pub(in crate::runtime) active_flows: u32,
     pub(in crate::runtime) active_latency_sensitive_flows: u32,
+    /// Subset of active flows bound to this instance that cannot
+    /// initiate a reliable path proof. Prospective opens never qualify.
+    bound_datagrams: u32,
     prospective_active_flows: u32,
     prospective_active_latency_sensitive_flows: u32,
     pub(in crate::runtime) relay_bytes_in_flight: u64,
@@ -284,6 +287,7 @@ impl Default for ClientPathHealthRecord {
             failed_until: None,
             active_flows: 0,
             active_latency_sensitive_flows: 0,
+            bound_datagrams: 0,
             prospective_active_flows: 0,
             prospective_active_latency_sensitive_flows: 0,
             relay_bytes_in_flight: 0,
@@ -1534,6 +1538,25 @@ impl ClientPathHealthRecord {
         self.reserve_load_for_owner(owner, lane, now)
     }
 
+    pub(super) fn datagram_load_only(&self) -> bool {
+        self.bound_datagrams > 0 && self.active_flows == self.bound_datagrams
+    }
+
+    fn add_bound_lane(&mut self, lane: TrafficClass) {
+        if lane == TrafficClass::RealtimeDatagram {
+            self.bound_datagrams += 1;
+        }
+    }
+
+    fn release_bound_lane(&mut self, lane: TrafficClass) {
+        if lane == TrafficClass::RealtimeDatagram {
+            self.bound_datagrams = self
+                .bound_datagrams
+                .checked_sub(1)
+                .expect("datagram load must balance its physical lease");
+        }
+    }
+
     pub(super) fn reserve_current_load(
         &mut self,
         lane: TrafficClass,
@@ -1572,6 +1595,8 @@ impl ClientPathHealthRecord {
                     .prospective_active_latency_sensitive_flows
                     .saturating_add(1);
             }
+        } else {
+            self.add_bound_lane(lane);
         }
         true
     }
@@ -1623,6 +1648,7 @@ impl ClientPathHealthRecord {
                 if self.path_instance_id != Some(path_instance_id) {
                     return false;
                 }
+                self.release_bound_lane(lane);
             }
         }
         self.active_flows = self
@@ -1657,6 +1683,10 @@ impl ClientPathHealthRecord {
                 return false;
             }
             RelayPathLoadOwner::ProspectiveOpen | RelayPathLoadOwner::ExactInstance(_) => {}
+        }
+        if matches!(owner, RelayPathLoadOwner::ExactInstance(_)) {
+            self.release_bound_lane(from);
+            self.add_bound_lane(to);
         }
         if from.is_latency_sensitive() && !to.is_latency_sensitive() {
             self.active_latency_sensitive_flows = self
@@ -1703,6 +1733,7 @@ impl ClientPathHealthRecord {
                         .checked_sub(1)
                         .expect("bound prospective latency load must exist");
                 }
+                self.add_bound_lane(lane);
                 true
             }
             RelayPathLoadOwner::ExactInstance(_) => false,
@@ -2151,6 +2182,7 @@ impl ClientPathHealthRecord {
         // Configured slots do not own Product load. Preserve only cold opens
         // that have not authenticated a carrier yet; predecessor-incarnation
         // demand must never be projected onto its successor.
+        self.bound_datagrams = 0;
         self.active_flows = self.prospective_active_flows;
         self.active_latency_sensitive_flows = self.prospective_active_latency_sensitive_flows;
         self.relay_bytes_in_flight = 0;

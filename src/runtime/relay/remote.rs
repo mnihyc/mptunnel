@@ -11,8 +11,7 @@ use super::open::{
     relay_path_open_error_is_retryable,
 };
 use crate::model::capacity::{
-    PATH_OPEN_SCORE_BYTES, adaptive_reliable_relay_chunk_bytes, relay_lane_startup_chunk_bytes,
-    reliable_relay_buffer_len,
+    PATH_OPEN_SCORE_BYTES, adaptive_reliable_relay_chunk_bytes, reliable_relay_buffer_len,
 };
 use crate::model::path::{CarrierPathInstanceId, RelayPathKey};
 use crate::mux::MuxLimits;
@@ -143,6 +142,7 @@ impl ReliableRelayAttachAttempt {
             &self.spec,
             self.output_lane,
             self.key,
+            None,
         )
         .await;
         ReliableRelayAttachCompletion {
@@ -431,18 +431,6 @@ pub(in crate::runtime) fn reliable_relay_bulk_striping_payload_bytes(
         .min(decision_quantum)
         .min(stream_window)
         .max(PATH_OPEN_SCORE_BYTES)
-}
-
-pub(in crate::runtime) fn reliable_relay_additional_path_open_payload_bytes(
-    send_stream: &ReliableSendStream,
-    mux_limits: MuxLimits,
-) -> usize {
-    let proof_ceiling = relay_lane_startup_chunk_bytes(TrafficClass::Latency, mux_limits);
-    let proof_payload = reliable_relay_bulk_striping_payload_bytes(send_stream, mux_limits)
-        .min(proof_ceiling)
-        .max(PATH_OPEN_SCORE_BYTES);
-    let stream_window = usize::try_from(mux_limits.max_stream_window_bytes).unwrap_or(usize::MAX);
-    proof_payload.min(stream_window).max(PATH_OPEN_SCORE_BYTES)
 }
 
 #[cfg(test)]

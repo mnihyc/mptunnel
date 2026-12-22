@@ -9,9 +9,7 @@ use crate::lab_diagnostics::lab_diagnostic;
 use crate::model::admission::{
     BulkPathCandidate, bulk_scheduling_horizon_bytes, bulk_striping_admitted_candidates,
 };
-use crate::model::capacity::{
-    PATH_OPEN_SCORE_BYTES, relay_lane_startup_chunk_bytes, reliable_bulk_product_windows,
-};
+use crate::model::capacity::{PATH_OPEN_SCORE_BYTES, reliable_bulk_product_windows};
 use crate::model::carrier_rate_authority::CarrierRateAuthorityStamp;
 use crate::model::path::{
     CarrierPathInstanceId, RelayPathInstance, RelayPathKey, RelayPathProofEpoch,
@@ -609,6 +607,13 @@ impl ClientPathContext {
         quotes.into_iter().map(|q| q.candidate).collect()
     }
 
+    fn path_slot_index(&self, key: RelayPathKey) -> usize {
+        match key.underlay {
+            UnderlayProtocol::Tcp => key.index,
+            UnderlayProtocol::Udp => self.tcp_paths.len() + key.index,
+        }
+    }
+
     /// Initial CREATE uses every elected ordinal. Ordinary discovery can
     /// exclude all backups while a regular carrier is still establishing.
     /// Latency prices the elected exchanges. Other lanes retain their
@@ -624,13 +629,9 @@ impl ClientPathContext {
         let health = self.state.health().lock().expect("client path health lock");
         let now = Instant::now();
         let ranked = self.ranked_reliable_paths(&health, now, lane, PATH_OPEN_SCORE_BYTES);
-        let position = |key: RelayPathKey| match key.underlay {
-            UnderlayProtocol::Tcp => key.index,
-            UnderlayProtocol::Udp => self.tcp_paths.len() + key.index,
-        };
         let mut priorities = vec![None; self.tcp_paths.len() + self.udp_paths.len()];
         for (i, row) in ranked.iter().enumerate() {
-            priorities[position(row.key)] = Some(i);
+            priorities[self.path_slot_index(row.key)] = Some(i);
         }
         let mut rows = frozen
             .iter()
@@ -650,7 +651,7 @@ impl ClientPathContext {
                         .path_instance_id
                         .is_none_or(|id| record.path_instance_id() == Some(id))
                 });
-                let priority = priorities[position(key)]
+                let priority = priorities[self.path_slot_index(key)]
                     .unwrap_or(ranked.len() + usize::from(candidate.ordinal));
                 (priority, class, owner, candidate)
             })
@@ -825,8 +826,19 @@ impl ClientPathContext {
         &self,
         payload_bytes: usize,
     ) -> Vec<RelayPathKey> {
+        let health = self.state.health().lock().expect("client path health lock");
+        let candidates = self.reliable_bulk_path_candidates(&health, payload_bytes);
+        drop(health);
+        self.admitted_bulk_keys(candidates, payload_bytes)
+    }
+
+    fn admitted_bulk_keys(
+        &self,
+        candidates: SmallVec<[BulkPathCandidate; 4]>,
+        payload_bytes: usize,
+    ) -> Vec<RelayPathKey> {
         bulk_striping_admitted_candidates(
-            self.ordered_reliable_bulk_path_candidates(payload_bytes),
+            candidates,
             payload_bytes,
             self.mux_limits,
             |left, right| self.relay_path_key_order(left, right),
@@ -836,47 +848,79 @@ impl ClientPathContext {
         .collect()
     }
 
-    pub(in crate::runtime) fn ordered_reliable_unproven_bulk_path_keys(
+    /// One observation supplies both the established opening order and
+    /// the remaining opportunities to acquire a proof. A reliable
+    /// claimant can acquire proof. A datagram lease cannot, even though
+    /// its load and priority still count in every service decision.
+    pub(in crate::runtime) fn reliable_bulk_invitations(
         &self,
-        payload_bytes: usize,
-    ) -> Vec<RelayPathKey> {
-        let payload_bytes = payload_bytes
-            .min(relay_lane_startup_chunk_bytes(
-                TrafficClass::Latency,
-                self.mux_limits,
-            ))
-            .max(PATH_OPEN_SCORE_BYTES);
-        let mut candidates = self.ordered_reliable_bulk_path_candidates(payload_bytes);
-        if candidates
+    ) -> (
+        Vec<RelayPathKey>,
+        Vec<(RelayPathKey, CarrierPathInstanceId)>,
+    ) {
+        let health = self.state.health().lock().expect("client path health lock");
+        let candidates = self.reliable_bulk_path_candidates(&health, PATH_OPEN_SCORE_BYTES);
+        let regular = candidates
             .iter()
-            .any(|candidate| !scheduler::path_is_backup(candidate.snapshot))
-        {
-            candidates.retain(|candidate| !scheduler::path_is_backup(candidate.snapshot));
-        }
-        candidates.sort_by(|left, right| {
-            scheduler::path_is_backup(left.snapshot)
-                .cmp(&scheduler::path_is_backup(right.snapshot))
-                .then_with(|| left.eta_ms.total_cmp(&right.eta_ms))
-                .then_with(|| self.relay_path_key_order(left.key, right.key))
-        });
-        let admitted = candidates
-            .into_iter()
-            .filter(|candidate| {
-                !candidate.has_bulk_rate_evidence && candidate.snapshot.active_flows == 0
+            .any(|c| !scheduler::path_is_backup(c.snapshot));
+        let mut unmeasured = candidates
+            .iter()
+            .filter(|c| {
+                !c.has_bulk_rate_evidence && (!regular || !scheduler::path_is_backup(c.snapshot))
             })
-            .collect::<Vec<_>>();
-        admitted
+            .filter(|c| {
+                c.snapshot.active_flows == 0
+                    || (!c.has_path_proof_evidence
+                        && health
+                            .path_record(c.key)
+                            .is_some_and(ClientPathHealthRecord::datagram_load_only))
+            })
+            .map(|c| {
+                (
+                    c.key,
+                    c.eta_ms,
+                    c.snapshot.active_flows == 0,
+                    health
+                        .path_record(c.key)
+                        .and_then(|record| record.path_instance_id()),
+                )
+            })
+            .collect::<SmallVec<[_; 4]>>();
+        drop(health);
+        let mut ranked = self.admitted_bulk_keys(candidates, PATH_OPEN_SCORE_BYTES);
+        if unmeasured.is_empty() {
+            return (ranked, Vec::new());
+        }
+        unmeasured.sort_unstable_by(|a, b| {
+            a.1.total_cmp(&b.1)
+                .then_with(|| self.relay_path_key_order(a.0, b.0))
+        });
+        let mut named: SmallVec<[bool; 16]> =
+            smallvec::smallvec![false; self.tcp_paths.len() + self.udp_paths.len()];
+        let mut claim = |key| !std::mem::replace(&mut named[self.path_slot_index(key)], true);
+        let mut first = Vec::with_capacity(ranked.len() + unmeasured.len());
+        for &(key, _, idle, _) in &unmeasured {
+            if idle && claim(key) {
+                first.push(key);
+            }
+        }
+        ranked.retain(|&key| claim(key));
+        first.extend(ranked);
+        // Keep these behind every existing choice, including the usual
+        // preferred transport. Only spare invitations can reach them.
+        let remaining = unmeasured
             .into_iter()
-            .map(|candidate| candidate.key)
-            .collect()
+            .filter_map(|(key, _, _, instance)| claim(key).then_some((key, instance?)))
+            .collect();
+        (first, remaining)
     }
 
-    fn ordered_reliable_bulk_path_candidates(
+    fn reliable_bulk_path_candidates(
         &self,
+        health: &ClientPathHealth,
         payload_bytes: usize,
     ) -> SmallVec<[BulkPathCandidate; 4]> {
         let now = Instant::now();
-        let health = self.state.health().lock().expect("client path health lock");
         let tcp_observations = health_observations_inline(&health.tcp, now);
         let udp_observations = health_observations_inline(&health.udp, now);
         self.reliable_bulk_path_candidates_and_snapshots_from_observations(

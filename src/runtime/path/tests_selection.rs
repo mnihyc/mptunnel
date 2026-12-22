@@ -705,6 +705,125 @@ fn interactive_create_keeps_an_idle_fast_peer_across_competing_rate_epochs() {
 }
 
 #[test]
+fn datagram_interest_binds_once_and_does_not_follow_a_replacement() {
+    use TrafficClass::{Latency, RealtimeDatagram, Throughput};
+    for underlay in [UnderlayProtocol::Tcp, UnderlayProtocol::Udp] {
+        let c = packet_path_context(&[
+            "tcp://127.0.0.1:4122?max-tcp-carriers=1",
+            "quic://127.0.0.1:4123",
+        ]);
+        let key = RelayPathKey { underlay, index: 0 };
+        let check = |all, priority, only| {
+            let h = c.health().lock().unwrap();
+            let x = h.path_record(key).unwrap();
+            assert_eq!(
+                (
+                    x.active_flows,
+                    x.active_latency_sensitive_flows,
+                    x.datagram_load_only()
+                ),
+                (all, priority, only)
+            );
+        };
+        let mut pending = c.reserve_relay_path_load(key, RealtimeDatagram).unwrap();
+        check(1, 1, false);
+        let first = install_packet_attachment(&c, key, PathUsage::Available);
+        check(1, 1, false);
+        assert!(pending.bind_to_instance(first.path_instance_id));
+        assert!(pending.bind_to_instance(first.path_instance_id));
+        check(1, 1, true);
+        let second = c.reserve_relay_path_load(key, RealtimeDatagram).unwrap();
+        check(2, 2, true);
+        pending.set_recorded_lane(Latency);
+        check(2, 2, false);
+        pending.set_recorded_lane(Throughput);
+        check(2, 1, false);
+        pending.set_recorded_lane(RealtimeDatagram);
+        check(2, 2, true);
+        let _next = install_packet_attachment(&c, key, PathUsage::Available);
+        check(0, 0, false);
+        let current = c.reserve_relay_path_load(key, RealtimeDatagram).unwrap();
+        pending.set_recorded_lane(Latency);
+        drop((pending, second));
+        check(1, 1, true);
+        drop(current);
+        check(0, 0, false);
+    }
+}
+
+#[test]
+fn shared_unproven_services_keep_their_turn_behind_established_members() {
+    for occupying_tcp in [true, false] {
+        let c = ExchangePair::new(40., 200.);
+        let (occupied, measured) = if occupying_tcp {
+            (c.tcp, c.quic)
+        } else {
+            (c.quic, c.tcp)
+        };
+        c.seed(measured, 80.);
+        let lease = c
+            .paths
+            .reserve_relay_path_load(occupied.key, TrafficClass::RealtimeDatagram)
+            .unwrap();
+        let check = || c.paths.reliable_bulk_invitations();
+        assert_eq!(
+            check(),
+            (
+                vec![measured.key],
+                vec![(occupied.key, occupied.path_instance_id)]
+            )
+        );
+        let (_, second) = check();
+        let reserve = || {
+            c.paths.reserve_reliable_invitation(
+                second[0].0,
+                TrafficClass::Throughput,
+                Some(second[0].1),
+            )
+        };
+        let first = reserve().unwrap();
+        assert!(
+            reserve().is_none(),
+            "a second preselected proposal lost the same position"
+        );
+        drop(first);
+        // A peer backup, a disabled path and an already verified service
+        // cannot use the unmeasured, occupied slot to bypass other rules.
+        let update = |usage, disabled, proof| {
+            let mut health = c.paths.health().lock().unwrap();
+            let entry = health.path_record_mut(occupied.key).unwrap();
+            entry.peer_usage = Some(usage);
+            entry.manual_disabled = disabled;
+            entry.path_proof_success = proof;
+        };
+        update(PathUsage::Backup, false, false);
+        assert_eq!(check(), (vec![measured.key], vec![]));
+        update(PathUsage::Available, true, false);
+        assert_eq!(check(), (vec![measured.key], vec![]));
+        update(PathUsage::Available, false, true);
+        let (ranked, tail) = check();
+        assert!(tail.is_empty());
+        assert_eq!(
+            ranked,
+            c.paths
+                .ordered_reliable_bulk_striping_path_keys(PATH_OPEN_SCORE_BYTES)
+        );
+        update(PathUsage::Available, false, false);
+        drop(lease);
+        assert_eq!(check(), (vec![occupied.key, measured.key], vec![]));
+        let _replacement = install_packet_attachment(&c.paths, occupied.key, PathUsage::Available);
+        let _on_new = c
+            .paths
+            .reserve_relay_path_load(occupied.key, TrafficClass::RealtimeDatagram)
+            .unwrap();
+        assert!(
+            reserve().is_none(),
+            "a replacement cannot inherit the earlier invitation"
+        );
+    }
+}
+
+#[test]
 fn interactive_create_still_prices_real_backlog_and_respects_peer_reserve() {
     let c = ExchangePair::new(40., 200.);
     c.seed(c.quic, 200.);

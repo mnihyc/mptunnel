@@ -11,8 +11,7 @@ use super::open::{
 use super::remote::{
     ReliableRelayAttachInput, ReliableRelayAttachMode, ReliableRelayAttachPlan,
     ReliableRelayPathLanes, begin_reliable_relay_attach_with_claims_and_suppressions,
-    reliable_relay_additional_path_open_payload_bytes, reliable_relay_attach_payload_bytes,
-    reliable_relay_path_open_candidates_after_suppression,
+    reliable_relay_attach_payload_bytes, reliable_relay_path_open_candidates_after_suppression,
     reliable_relay_reinjection_path_candidates,
 };
 #[cfg(feature = "lab-diagnostics")]
@@ -805,9 +804,9 @@ impl BlockedWriteOpenTestIngress {
     }
 }
 
-#[derive(Clone, Copy)]
 struct RelayAdditionalPathOpenCandidate {
     key: RelayPathKey,
+    discovery_lease: Option<crate::runtime::path::RelayPathLoadLease>,
     startup_ordinal: Option<u8>,
     startup_expected_instance: Option<CarrierPathInstanceId>,
 }
@@ -826,6 +825,7 @@ fn classify_reliable_relay_open_candidate(
     let startup_ordinal = startup.begin_candidate_for_open(key, current_instance);
     RelayAdditionalPathOpenCandidate {
         key,
+        discovery_lease: None,
         startup_ordinal,
         startup_expected_instance: startup_ordinal
             .and_then(|ordinal| startup.bound_instance(ordinal)),
@@ -861,7 +861,6 @@ pub(super) fn spawn_reliable_relay_additional_path_opens(
     lanes: ReliableRelayPathLanes,
     invitations: super::discovery::Invitations,
     remotes: &ReliableRelayRemoteSet,
-    send_stream: &ReliableSendStream,
     path_open_suppressions: &ClientRelayPathOpenSuppressions,
     pending: &mut HashMap<RelayPathKey, RelayAdditionalPathOpenTask>,
     result_tx: &mpsc::Sender<RelayAdditionalPathOpenResult>,
@@ -875,27 +874,30 @@ pub(super) fn spawn_reliable_relay_additional_path_opens(
         return Ok(false);
     }
     let stream_id = remotes.stream_id();
-    let payload_bytes =
-        reliable_relay_additional_path_open_payload_bytes(send_stream, context.mux_limits);
-    let candidates = reliable_relay_additional_path_open_candidates(
-        context,
-        remotes,
-        lanes.selection,
-        payload_bytes,
-    );
-    let mut candidates =
-        eligible_additional_opens(context, candidates, path_open_suppressions, pending);
-    if let super::discovery::Invitations::AtMost(remaining) = invitations {
-        // Suppressed or already owned names cannot consume a new invitation.
-        candidates.truncate(remaining);
-    }
-    if candidates.is_empty() {
-        return Ok(false);
-    }
-    let candidates = candidates
+    let limit = match invitations {
+        super::discovery::Invitations::AtMost(remaining) => remaining,
+        super::discovery::Invitations::All => usize::MAX,
+    };
+    let now = tokio::time::Instant::now();
+    let candidates = reliable_relay_additional_path_open_candidates(context, remotes)
         .into_iter()
-        .map(|key| classify_reliable_relay_open_candidate(context, startup, key))
-        .collect::<Vec<_>>();
+        .filter(|(key, _)| {
+            !pending.contains_key(key) && !path_open_suppressions.blocks(context, *key, now)
+        })
+        .filter_map(|(key, datagram_only)| {
+            // Reserve a conditional invitation before advancing a startup
+            // ordinal or spending a slot. A losing proposal costs neither.
+            let discovery_lease = if datagram_only.is_some() {
+                Some(context.reserve_reliable_invitation(key, lanes.output, datagram_only)?)
+            } else {
+                None
+            };
+            let mut candidate = classify_reliable_relay_open_candidate(context, startup, key);
+            candidate.discovery_lease = discovery_lease;
+            Some(candidate)
+        })
+        .take(limit)
+        .collect();
     Ok(spawn_reliable_relay_path_opens(
         context,
         spec,
@@ -1105,11 +1107,26 @@ fn spawn_reliable_relay_path_opens(
             let result = if fail_response_startup_open {
                 Err(RuntimeError::NoSchedulableTcpPath)
             } else {
-                open_remote_stream_for_relay_path(&context, stream_id, &spec, lane, key).await
+                open_remote_stream_for_relay_path(
+                    &context,
+                    stream_id,
+                    &spec,
+                    lane,
+                    key,
+                    candidate.discovery_lease,
+                )
+                .await
             };
             #[cfg(not(test))]
-            let result =
-                open_remote_stream_for_relay_path(&context, stream_id, &spec, lane, key).await;
+            let result = open_remote_stream_for_relay_path(
+                &context,
+                stream_id,
+                &spec,
+                lane,
+                key,
+                candidate.discovery_lease,
+            )
+            .await;
             // h withdraws the generation, not this future. Native settlement
             // and terminal publication remain owned until logical termination.
             let message = RelayAdditionalPathOpenResult {
@@ -1199,9 +1216,7 @@ pub(super) fn has_unattached_automatic_bulk_path(
 fn reliable_relay_additional_path_open_candidates(
     context: &ClientPathContext,
     remotes: &ReliableRelayRemoteSet,
-    lane: TrafficClass,
-    payload_bytes: usize,
-) -> Vec<RelayPathKey> {
+) -> Vec<(RelayPathKey, Option<CarrierPathInstanceId>)> {
     // Each configured automatic-bulk key can be attached only once. When all
     // automatic-bulk-eligible TCP members and QUIC paths are already attached,
     // discovery cannot add another carrier without acquiring the health lock.
@@ -1209,29 +1224,26 @@ fn reliable_relay_additional_path_open_candidates(
     if !has_unattached_automatic_bulk_path(context, remotes) {
         return Vec::new();
     }
-    // Admission gives unproven OriginalData only to an idle carrier. Offer the
-    // same candidates first here; otherwise the one-shot opener can attach an
-    // occupied measured path that startup policy must immediately reject.
-    let mut candidates = context
-        .ordered_reliable_unproven_bulk_path_keys(payload_bytes)
+    let (mut first, remaining) = context.reliable_bulk_invitations();
+    first.retain(|key| !remotes.contains_path_key(*key));
+    let candidates = prefer_current_underlay_additional_path_open_candidate(
+        first,
+        remotes.preferred_path_underlay(
+            context,
+            TrafficClass::Throughput,
+            crate::model::capacity::PATH_OPEN_SCORE_BYTES,
+        ),
+    );
+    candidates
         .into_iter()
-        .chain(context.ordered_reliable_bulk_striping_path_keys(payload_bytes))
-        .collect::<Vec<_>>();
-    let mut unique_candidates = Vec::with_capacity(candidates.len());
-    for candidate in candidates.drain(..) {
-        if !unique_candidates.contains(&candidate) {
-            unique_candidates.push(candidate);
-        }
-    }
-    let candidates = unique_candidates;
-    let candidates = candidates
-        .into_iter()
-        .filter(|key| !remotes.contains_path_key(*key))
-        .collect::<Vec<_>>();
-    prefer_current_underlay_additional_path_open_candidate(
-        candidates,
-        remotes.preferred_path_underlay(context, lane, payload_bytes),
-    )
+        .map(|key| (key, None))
+        .chain(
+            remaining
+                .into_iter()
+                .filter(|(key, _)| !remotes.contains_path_key(*key))
+                .map(|(key, id)| (key, Some(id))),
+        )
+        .collect()
 }
 
 fn prefer_current_underlay_additional_path_open_candidate(

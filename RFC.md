@@ -1486,6 +1486,23 @@ of those three amounts. The response must still be open with no known
 final offset. This additional opportunity uses the same slot limit.
 An old burst or a polling wake cannot create this opportunity.
 
+A flow registration describes shared load. It is neither the membership
+of this reliable stream nor proof of reliable service. For ordinary
+capacity discovery, use one eligible inventory for the existing idle
+exploration and admitted choices. After those choices, include a still
+unmeasured, unvalidated service if all its load belongs to datagrams
+bound to this instance. They cannot request a reliable stream's proof.
+An outstanding reliable or prospective claim retains the ordinary
+protection against parallel speculative setup. Reclassification, binding,
+release and physical replacement must preserve this distinction.
+A conditional discovery proposal identifies the observed physical
+instance. Recheck it and the absence of other reliable claims in the
+same operation that charges the lease. A losing proposal consumes
+neither an invitation nor a startup ordinal.
+Keep the same automatic-use and backup policy and name each slot at most
+once. This last invitation can acquire an attachment and request proof.
+It supplies no measurement, qualification or admission of payload.
+
 Besides the original attachment, allow one ordinary slot for each full
 minimum service quantum of that work. Count accepted attachments and
 pending attempts once each. Spend only remaining slots on distinct

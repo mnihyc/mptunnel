@@ -4384,3 +4384,30 @@ async fn server_tcp_real_reader_stalled_open_and_full_data_custody_keep_ping_and
     .await
     .expect("real protected TCP retained OPEN watchdog");
 }
+
+#[tokio::test]
+async fn server_tcp_deferred_input_observes_last_committed_payload_position() {
+    let (mut session, mut client, commands, _frames, _relay) =
+        server_tcp_test_session(SessionId(817), PathId(0)).await;
+    let instance = session.path_registration.path_instance_id();
+    // Model an ACK run that stopped at a non-feedback boundary. There
+    // will be no intervening ordinary event receive or peer receipt.
+    session.deferred_input = Some(ReceivedPathFrame::Frame(Frame::SessionClose {
+        reason: CloseReason::Normal,
+    }));
+    let head = Frame::StreamData {
+        stream_id: StreamId(15),
+        offset: 0,
+        payload: Bytes::from_static(b"first"),
+    };
+    commands
+        .try_enqueue_admitted_frame(head.clone(), TrafficClass::Throughput)
+        .unwrap();
+    let command = recv_reliable_path_command(&mut session.commands_rx)
+        .await
+        .unwrap();
+    session.drain_commands(command).await.unwrap();
+    assert_eq!(client.read_frame().await.unwrap(), head);
+    session.run_active().await.unwrap();
+    assert_eq!(commands.carrier_fifo_position(instance), Some(5));
+}

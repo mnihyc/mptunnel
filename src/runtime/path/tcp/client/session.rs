@@ -730,6 +730,7 @@ async fn run_client_tcp_path_session_active(
                                 handle_client_tcp_path_frame(
                                     frame,
                                     connection,
+                                    Some(commands),
                                     &mut state.streams,
                                     &mut state.closed_streams,
                                     &mut state.datagrams,
@@ -744,6 +745,7 @@ async fn run_client_tcp_path_session_active(
                             frame => handle_client_tcp_path_frame(
                                 frame,
                                 connection,
+                                Some(commands),
                                 &mut state.streams,
                                 &mut state.closed_streams,
                                 &mut state.datagrams,
@@ -906,9 +908,7 @@ async fn run_client_tcp_path_session_active(
                                 carrier_readiness.current_instance_raw(),
                                 runtime.mux_limits,
                                 pending_frames,
-                                need_handoff_poll
-                                    && native_handoff_allowed
-                                    && connection.peer_service.allows_handoff(),
+                                has_reliable_work && need_handoff_poll && native_handoff_allowed && connection.peer_service.allows_handoff(),
                             )
                             .await
                         };
@@ -1337,6 +1337,7 @@ async fn apply_client_tcp_drain_frame(
             handle_client_tcp_path_frame(
                 frame,
                 connection,
+                None,
                 streams,
                 closed_streams,
                 datagrams,

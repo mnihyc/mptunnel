@@ -52,6 +52,7 @@ pub(in crate::runtime) struct ReliablePathCommandSender {
     prepared_waits: mpsc::UnboundedSender<PreparedOriginalWait>,
     retirement: mpsc::UnboundedSender<ReliablePathRetirementCommand>,
     control: mpsc::Sender<QueuedReliablePathCommand>,
+    feedback: mpsc::Sender<QueuedReliablePathCommand>,
     priority: mpsc::Sender<QueuedReliablePathCommand>,
     reinjection: mpsc::Sender<QueuedReliablePathCommand>,
     data: mpsc::Sender<QueuedReliablePathCommand>,
@@ -86,6 +87,10 @@ impl RefusedSources {
         // before growing, even if a carrier remains blocked across many opens.
         if lane.len() == lane.capacity() {
             lane.retain(PreparedOriginalWork::registration_live);
+            // Keep at least one free slot per survivor. A near-full lane
+            // with one short-lived registration must not rescan all live
+            // waiters on every arrival.
+            lane.reserve(lane.len());
         }
         lane.push_back(work);
     }
@@ -104,6 +109,7 @@ pub(in crate::runtime) struct ReliablePathCommandReceivers {
     retirement: mpsc::UnboundedReceiver<ReliablePathRetirementCommand>,
     pending_retirement_close: Option<(StreamId, bool)>,
     control: mpsc::Receiver<QueuedReliablePathCommand>,
+    feedback: mpsc::Receiver<QueuedReliablePathCommand>,
     priority: mpsc::Receiver<QueuedReliablePathCommand>,
     reinjection: Option<mpsc::Receiver<QueuedReliablePathCommand>>,
     repair_owner: Option<(StreamId, tokio::sync::watch::Sender<bool>)>,
@@ -120,6 +126,7 @@ pub(in crate::runtime) struct ReliablePathCommandReceivers {
 enum ReliablePathCommandDrainPhase {
     Retirement,
     Control,
+    Feedback,
     Priority,
     Reinjection,
     Data,
@@ -209,6 +216,7 @@ impl Drop for ReliablePathLoadRegistrationInner {
 /// this value, but only the command owner may resolve a sender and enqueue.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::runtime) struct ReliablePathCommandQueueSnapshot {
+    control_ready: bool,
     priority_ready: bool,
     reinjection_ready: bool,
     data_ready: bool,
@@ -216,7 +224,9 @@ pub(in crate::runtime) struct ReliablePathCommandQueueSnapshot {
 
 impl ReliablePathCommandQueueSnapshot {
     fn queue_ready(self, lane: TrafficClass) -> bool {
-        if reliable_path_frame_uses_priority_queue(lane) {
+        if lane == TrafficClass::Control {
+            self.control_ready
+        } else if reliable_path_frame_uses_priority_queue(lane) {
             self.priority_ready
         } else {
             self.data_ready
@@ -329,8 +339,23 @@ impl std::hash::Hash for ServerDatagramPriorityQueue {
     }
 }
 
+// A Tokio reservation may already own the semaphore grant while its
+// future is still pending. On cancellation the channel releases its
+// grant before ordinary admission waiters get this notification.
+struct CapacityReturn(Option<Weak<ReliablePathCommandQueueMetrics>>);
+
+impl Drop for CapacityReturn {
+    fn drop(&mut self) {
+        if let Some(metrics) = self.0.take().and_then(|owner| owner.upgrade()) {
+            metrics.capacity_released.notify_waiters();
+        }
+    }
+}
+
 pub(in crate::runtime) struct ServerDatagramPrioritySlot {
+    // Drop order matters on refusal and cancellation.
     permit: mpsc::OwnedPermit<QueuedReliablePathCommand>,
+    returned: CapacityReturn,
 }
 
 impl ServerDatagramPriorityQueue {
@@ -348,11 +373,12 @@ impl ServerDatagramPriorityQueue {
             .queue
             .upgrade()
             .ok_or(RuntimeError::ReliablePathSessionClosed)?;
+        let returned = CapacityReturn(Some(self.identity));
         let permit = queue
             .reserve_owned()
             .await
             .map_err(|_| RuntimeError::ReliablePathSessionClosed)?;
-        Ok(ServerDatagramPrioritySlot { permit })
+        Ok(ServerDatagramPrioritySlot { permit, returned })
     }
 }
 
@@ -464,6 +490,8 @@ impl ReliablePathFrameReservation<'_> {
 impl Drop for ReliablePathFrameReservation<'_> {
     fn drop(&mut self) {
         if let Some(accounted_bytes) = self.accounted_bytes.take() {
+            // Return the slot before a cancelled reservation wakes a retry.
+            drop(self.permit.take());
             self.metrics.release_accounted_bytes(accounted_bytes as u64);
         }
     }
@@ -1036,7 +1064,9 @@ impl QueuedReliablePathCommand {
 
 impl Drop for QueuedReliablePathCommand {
     fn drop(&mut self) {
-        if self.accounted_bytes > 0 {
+        if self.accounted_bytes > 0
+            || matches!(&self.command,Some(ReliablePathCommand::SendFrame(frame)) if reliable_path_effective_frame_lane(frame, TrafficClass::Throughput)==TrafficClass::Control)
+        {
             self.metrics
                 .release_accounted_bytes(self.accounted_bytes as u64);
         }
@@ -1498,6 +1528,7 @@ impl ReliablePathCommandReceivers {
         while self.prepared_waits.try_recv().is_ok() {}
         self.retirement.close();
         self.control.close();
+        self.feedback.close();
         self.priority.close();
         if let Some(receiver) = &mut self.reinjection {
             receiver.close();
@@ -1521,6 +1552,38 @@ impl ReliablePathCommandReceivers {
         self.metrics.has_prepared_activity.load(Ordering::Acquire)
     }
 
+    fn current_turn(&self, instance: CarrierPathInstanceId) -> bool {
+        self.writer_ready.as_ref().is_some_and(|guard| {
+            let receipt = guard.receipt();
+            receipt.instance() == instance && receipt.is_current()
+        })
+    }
+
+    /// A native check belongs only to the initial selection at the
+    /// matching writer boundary. A separately visited idle epoch does
+    /// not establish that the socket still has room.
+    pub(in crate::runtime) fn tcp_prepared_handoff(
+        &mut self,
+        work: PreparedOriginalWork,
+        instance: CarrierPathInstanceId,
+        verified: bool,
+        mut can_handoff: impl FnMut() -> Result<bool, RuntimeError>,
+    ) -> Result<Option<(PreparedOriginalWork, &ReliableWriterReadyGuard)>, RuntimeError> {
+        let work = if (verified && self.current_turn(instance)) || can_handoff()? {
+            work
+        } else {
+            let Some(work) =
+                self.park_refused_prepared_work(work, || can_handoff().map(|ready| !ready))?
+            else {
+                return Ok(None);
+            };
+            work
+        };
+        Ok(self
+            .writer_ready_boundary(instance)
+            .map(|ready| (work, ready)))
+    }
+
     pub(in crate::runtime) fn writer_ready_boundary(
         &mut self,
         instance: CarrierPathInstanceId,
@@ -1529,11 +1592,7 @@ impl ReliablePathCommandReceivers {
             self.withdraw_writer_ready();
             return None;
         }
-        let current = self.writer_ready.as_ref().is_some_and(|guard| {
-            let receipt = guard.receipt();
-            receipt.instance() == instance && receipt.is_current()
-        });
-        if !current {
+        if !self.current_turn(instance) {
             if self.metrics.writer_boundary.replaces_instance(instance) {
                 // A new carrier incarnation takes over this queue. The old
                 // one will not return to anything it answered for alone.
@@ -1622,6 +1681,12 @@ impl ReliablePathCommandReceivers {
         &mut self,
         queued: QueuedReliablePathCommand,
     ) -> Option<ReliablePathCommand> {
+        // A parked or stale notice may never have a writer byte
+        // receipt. An actual control transaction retains its normal
+        // completion wake, including one with no pacing debt.
+        if matches!(queued.command(), ReliablePathCommand::PreparedOriginal(_)) {
+            self.metrics.capacity_released.notify_waiters();
+        }
         if matches!(queued.command(), ReliablePathCommand::PreparedOriginal(_))
             && !self.metrics.lifecycle.is_active()
         {
@@ -1645,6 +1710,12 @@ impl ReliablePathCommandReceivers {
         // queue without a published handoff. New work cannot take the place
         // of a previously refused notice. Control and repair still pass.
         if let ReliablePathCommand::PreparedOriginal(work) = command {
+            // A just-completed permit wait can fill the only slot. Offer
+            // that slot to older pending reservations before a winner
+            // can publish its own successor.
+            if !self.prepared_waits.is_empty() || !self.deferred_prepared.is_empty() {
+                poll_ready_prepared_waits(self);
+            }
             if let Some(waiting) = &mut self.refused
                 && waiting.precedes(work.lane())
             {
@@ -2075,12 +2146,14 @@ impl ReliablePathCommandSender {
                 let metrics = self.metrics.clone();
                 let attachment = self.attachment.clone();
                 let wait: PreparedOriginalWait = Box::pin(async move {
+                    let mut returned = CapacityReturn(Some(Arc::downgrade(&metrics)));
                     tokio::select! {
                         biased;
                         () = cancelled => {}
                         permit = queue.reserve_owned() => {
                             if let Ok(permit) = permit
                                 && metrics.lifecycle.admits_new_command(true) {
+                                returned.0=None;
                                 permit.send(QueuedReliablePathCommand::new(
                                     ReliablePathCommand::PreparedOriginal(work), 0, metrics, attachment,
                                 ));
@@ -2184,6 +2257,9 @@ impl ReliablePathCommandSender {
         let priority_open = !self.priority.is_closed();
         let data_open = !self.data.is_closed();
         ReliablePathCommandQueueSnapshot {
+            control_ready: product_open
+                && !self.feedback.is_closed()
+                && self.feedback.capacity() > 0,
             priority_ready: product_open && priority_open && self.priority.capacity() > 0,
             reinjection_ready: product_open
                 && !self.reinjection.is_closed()
@@ -2245,6 +2321,7 @@ impl ReliablePathCommandSender {
                 return None;
             }
 
+            let mut returned = CapacityReturn(Some(Arc::downgrade(&self.metrics)));
             tokio::select! {
                 permit = queue.reserve() => {
                     let permit = permit.ok()?;
@@ -2253,6 +2330,7 @@ impl ReliablePathCommandSender {
                         .lifecycle
                         .admits_new_command(requires_product_admission)
                     {
+                        returned.0=None;
                         return Some(permit);
                     }
                     drop(permit);
@@ -2770,7 +2848,9 @@ impl ReliablePathCommandSender {
     ) -> Result<ReliablePathFrameReservation<'_>, RuntimeError> {
         let effective_lane = effective_lane_override
             .unwrap_or_else(|| reliable_path_effective_frame_lane(&frame, lane));
-        let (queue, queue_name) = if reliable_path_frame_uses_priority_queue(effective_lane) {
+        let (queue, queue_name) = if effective_lane == TrafficClass::Control {
+            (&self.feedback, "feedback")
+        } else if reliable_path_frame_uses_priority_queue(effective_lane) {
             (&self.priority, "priority")
         } else {
             (&self.data, "data")
@@ -2866,7 +2946,7 @@ impl ReliablePathCommandSender {
     /// exact current queue and frame, then use the ordinary final flow fence.
     pub(in crate::runtime) fn bind_datagram_priority_slot(
         &self,
-        slot: ServerDatagramPrioritySlot,
+        mut slot: ServerDatagramPrioritySlot,
         frame: Frame,
     ) -> Result<ReliablePathFrameReservation<'_>, RuntimeError> {
         if !matches!(frame, Frame::DatagramData { .. }) {
@@ -2884,13 +2964,15 @@ impl ReliablePathCommandSender {
         if self.priority.is_closed() {
             return Err(RuntimeError::ReliablePathSessionClosed);
         }
-        self.bind_frame_permit(
+        let reserved = self.bind_frame_permit(
             frame,
             TrafficClass::RealtimeDatagram,
             TrafficClass::RealtimeDatagram,
             "priority",
             FrameQueuePermit::Owned(slot.permit),
-        )
+        )?;
+        slot.returned.0 = None;
+        Ok(reserved)
     }
 
     fn bind_frame_permit<'a>(
@@ -2970,7 +3052,7 @@ impl ReliablePathCommandSender {
     }
 
     pub(in crate::runtime) fn control_frame_admission_is_closed(&self) -> bool {
-        self.priority.is_closed() || !self.metrics.lifecycle.admits_new_command(false)
+        self.feedback.is_closed() || !self.metrics.lifecycle.admits_new_command(false)
     }
 
     pub(in crate::runtime) fn reinjection_frame_queue_is_closed(&self) -> bool {
@@ -2997,6 +3079,7 @@ impl ReliablePathCommandSender {
     pub(in crate::runtime) fn is_closed(&self) -> bool {
         self.retirement.is_closed()
             && self.control.is_closed()
+            && self.feedback.is_closed()
             && self.priority.is_closed()
             && self.reinjection.is_closed()
             && self.data.is_closed()
@@ -3022,6 +3105,7 @@ impl ReliablePathCommandSender {
     pub(in crate::runtime) fn same_channel(&self, other: &Self) -> bool {
         self.retirement.same_channel(&other.retirement)
             && self.control.same_channel(&other.control)
+            && self.feedback.same_channel(&other.feedback)
             && self.priority.same_channel(&other.priority)
             && self.reinjection.same_channel(&other.reinjection)
             && self.data.same_channel(&other.data)
@@ -3045,6 +3129,9 @@ pub(in crate::runtime) fn reliable_path_effective_frame_lane(
         | Frame::StreamRequalifyData { .. }
         | Frame::PathCapacityData { .. }
         | Frame::PathCapacityFinish { .. } => stream_lane,
+        Frame::DatagramClose { .. } if stream_lane == TrafficClass::RealtimeDatagram => {
+            TrafficClass::RealtimeDatagram
+        }
         Frame::DatagramData { .. } | Frame::DatagramFeedback { .. } | Frame::IpPacket { .. } => {
             TrafficClass::RealtimeDatagram
         }
@@ -3117,6 +3204,7 @@ pub(in crate::runtime) fn reliable_path_command_channels(
     let queue = queue.max(1);
     let (retirement_tx, retirement_rx) = mpsc::unbounded_channel();
     let (control_tx, control_rx) = mpsc::channel(queue);
+    let (feedback_tx, feedback_rx) = mpsc::channel(queue);
     let (priority_tx, priority_rx) = mpsc::channel(queue);
     let reinjection_queue = reliable_path_priority_headroom_frames().min(queue).max(1);
     let (reinjection_tx, reinjection_rx) = mpsc::channel(reinjection_queue);
@@ -3128,6 +3216,7 @@ pub(in crate::runtime) fn reliable_path_command_channels(
             prepared_waits: prepared_waits_tx,
             retirement: retirement_tx,
             control: control_tx,
+            feedback: feedback_tx,
             priority: priority_tx,
             reinjection: reinjection_tx,
             data: data_tx,
@@ -3144,6 +3233,7 @@ pub(in crate::runtime) fn reliable_path_command_channels(
             retirement: retirement_rx,
             pending_retirement_close: None,
             control: control_rx,
+            feedback: feedback_rx,
             priority: priority_rx,
             reinjection: Some(reinjection_rx),
             repair_owner: None,
@@ -3191,6 +3281,7 @@ impl std::future::Future for CooperativePreparedWait {
 }
 
 enum PreparedWaitLimit<'a> {
+    #[cfg(test)]
     Unlimited,
     StopWhenQueued(
         &'a mpsc::Receiver<QueuedReliablePathCommand>,
@@ -3231,6 +3322,7 @@ fn poll_prepared_waits(
             break;
         }
         match limit {
+            #[cfg(test)]
             PreparedWaitLimit::Unlimited => {}
             PreparedWaitLimit::StopWhenQueued(priority, data) => {
                 if !priority.is_empty() || !data.is_empty() {
@@ -3256,7 +3348,7 @@ fn poll_ready_prepared_waits(receivers: &mut ReliablePathCommandReceivers) {
     let _ = poll_prepared_waits(
         &mut receivers.prepared_waits,
         &mut receivers.deferred_prepared,
-        PreparedWaitLimit::Unlimited,
+        PreparedWaitLimit::StopWhenQueued(&receivers.priority, &receivers.data),
         &mut cx,
     );
 }
@@ -3287,6 +3379,7 @@ pub(in crate::runtime) fn reliable_path_receivers_closed(
     receivers.pending_retirement_close.is_none()
         && !retirement_receiver_may_recv(&receivers.retirement)
         && !path_command_receiver_may_recv(&receivers.control)
+        && !path_command_receiver_may_recv(&receivers.feedback)
         && !path_command_receiver_may_recv(&receivers.priority)
         && !repair_receiver_may_recv(receivers)
         && !path_command_receiver_may_recv(&receivers.data)
@@ -3312,7 +3405,7 @@ pub(in crate::runtime) async fn recv_reliable_path_command(
         // A ready priority lane must not bypass every cooperative checkpoint.
         // The existing executor budget also preserves multiple commands/turn.
         tokio::task::coop::consume_budget().await;
-        if let Some(command) = recv_ready_priority_command(receivers) {
+        if let Some(command) = recv_ready_control_command(receivers) {
             return Some(command);
         }
         if !receivers.prepared_waits.is_empty() || !receivers.deferred_prepared.is_empty() {
@@ -3326,9 +3419,9 @@ pub(in crate::runtime) async fn recv_reliable_path_command(
                 Poll::Ready(())
             })
             .await;
-            if let Some(command) = recv_ready_priority_command(receivers) {
-                return Some(command);
-            }
+        }
+        if let Some(command) = recv_ready_priority_command(receivers) {
+            return Some(command);
         }
         // Metadata can spend the remaining cooperative budget. Still admit
         // one already queued data command before the next turn; otherwise a
@@ -3349,6 +3442,7 @@ pub(in crate::runtime) async fn recv_reliable_path_command(
         }
         let retirement_may_recv = retirement_receiver_may_recv(&receivers.retirement);
         let control_may_recv = path_command_receiver_may_recv(&receivers.control);
+        let feedback_may_recv = path_command_receiver_may_recv(&receivers.feedback);
         let priority_may_recv = path_command_receiver_may_recv(&receivers.priority);
         let reinjection_may_recv = repair_receiver_may_recv(receivers);
         let data_may_recv = path_command_receiver_may_recv(&receivers.data);
@@ -3361,6 +3455,9 @@ pub(in crate::runtime) async fn recv_reliable_path_command(
                 ReceivedCommand::Retirement(command)
             }
             command = receivers.control.recv(), if control_may_recv => {
+                ReceivedCommand::Queued(command)
+            }
+            command = receivers.feedback.recv(), if feedback_may_recv => {
                 ReceivedCommand::Queued(command)
             }
             command = receivers.priority.recv(), if priority_may_recv => {
@@ -3430,6 +3527,16 @@ pub(in crate::runtime) async fn recv_reliable_path_command_during_drain(
                     }
                 }
                 None => {
+                    receivers.path_drain_phase = Some(ReliablePathCommandDrainPhase::Feedback);
+                }
+            },
+            ReliablePathCommandDrainPhase::Feedback => match receivers.feedback.recv().await {
+                Some(command) => {
+                    if let Some(command) = receivers.take_live_queued_command(command) {
+                        return Some(command);
+                    }
+                }
+                None => {
                     receivers.path_drain_phase = Some(ReliablePathCommandDrainPhase::Priority);
                 }
             },
@@ -3473,7 +3580,7 @@ pub(in crate::runtime) async fn recv_reliable_path_command_during_drain(
 pub(in crate::runtime) fn try_recv_reliable_path_command(
     receivers: &mut ReliablePathCommandReceivers,
 ) -> Option<ReliablePathCommand> {
-    if let Some(command) = recv_ready_priority_command(receivers) {
+    if let Some(command) = recv_ready_control_command(receivers) {
         return Some(command);
     }
     poll_ready_prepared_waits(receivers);
@@ -3506,14 +3613,13 @@ pub(in crate::runtime) fn reliable_path_feedback_frame(frame: &Frame) -> bool {
 /// a bound keeps one write from deferring lifecycle lanes for long.
 pub(in crate::runtime) const RELIABLE_PATH_FEEDBACK_COALESCE_FRAMES: usize = 64;
 
-/// Next already-ready priority command after a feedback head. Feedback joins
-/// the open transaction (`Ok`); any other command is returned unchanged as the
-/// caller's next head (`Err`), so lane order is exactly what the actor's next
-/// arbitration would have produced.
+/// Only the Control lane participates in an open feedback transaction.
+/// Stop at its next non-feedback head. Leave prepared work and repair
+/// to the next arbitration after the protected write.
 pub(in crate::runtime) fn try_recv_reliable_path_feedback_command(
     receivers: &mut ReliablePathCommandReceivers,
 ) -> Option<Result<(Frame, usize), ReliablePathCommand>> {
-    let command = try_recv_reliable_path_priority_command(receivers)?;
+    let command = recv_ready_control_command(receivers)?;
     let pending_bytes = reliable_path_command_pending_bytes(&command);
     Some(match command {
         ReliablePathCommand::SendFrame(frame) if reliable_path_feedback_frame(&frame) => {
@@ -3526,7 +3632,7 @@ pub(in crate::runtime) fn try_recv_reliable_path_feedback_command(
 pub(in crate::runtime) fn try_recv_reliable_path_priority_command(
     receivers: &mut ReliablePathCommandReceivers,
 ) -> Option<ReliablePathCommand> {
-    if let Some(command) = recv_ready_priority_command(receivers) {
+    if let Some(command) = recv_ready_control_command(receivers) {
         return Some(command);
     }
     poll_ready_prepared_waits(receivers);
@@ -3673,7 +3779,7 @@ fn reliable_path_writer_lane_count() -> usize {
         .saturating_add(1)
 }
 
-fn recv_ready_priority_command(
+fn recv_ready_control_command(
     receivers: &mut ReliablePathCommandReceivers,
 ) -> Option<ReliablePathCommand> {
     loop {
@@ -3686,17 +3792,32 @@ fn recv_ready_priority_command(
             }
             continue;
         }
-        let queued = if let Ok(control) = receivers.control.try_recv() {
-            control
-        } else if let Some(priority) = receivers.refused_source(true) {
+        let queued = receivers
+            .control
+            .try_recv()
+            .or_else(|_| receivers.feedback.try_recv())
+            .ok()?;
+        if let Some(command) = receivers.take_live_queued_command(queued) {
+            return Some(command);
+        }
+    }
+}
+
+fn recv_ready_priority_command(
+    receivers: &mut ReliablePathCommandReceivers,
+) -> Option<ReliablePathCommand> {
+    loop {
+        if let Some(command) = recv_ready_control_command(receivers) {
+            return Some(command);
+        }
+        if let Some(priority) = receivers.refused_source(true) {
             return Some(priority);
-        } else {
-            receivers
-                .priority
-                .try_recv()
-                .ok()
-                .or_else(|| receivers.reinjection.as_mut()?.try_recv().ok())?
-        };
+        }
+        let queued = receivers
+            .priority
+            .try_recv()
+            .ok()
+            .or_else(|| receivers.reinjection.as_mut()?.try_recv().ok())?;
         if let Some(command) = receivers.take_live_queued_command(queued) {
             return Some(command);
         }
@@ -4008,6 +4129,32 @@ mod datagram_priority_slot_tests {
         assert_eq!(commands.pending_bytes(), 0);
     }
 
+    #[tokio::test]
+    async fn raw_slot_release_wakes_the_frame_lane_even_before_reserve_returns() {
+        for collected in [true, false] {
+            let (commands, mut rx) = reliable_path_command_channels(1);
+            let queue = commands.datagram_priority_queue();
+            let held = queue.clone().reserve().await.unwrap();
+            let mut pending = Box::pin(queue.reserve());
+            assert!(futures::poll!(&mut pending).is_pending());
+            drop(held);
+            // The grant is assigned but the future has not been polled.
+            let mut wait = std::pin::pin!(
+                commands.enqueue_admitted_frame(response(1), TrafficClass::RealtimeDatagram)
+            );
+            assert!(futures::poll!(&mut wait).is_pending());
+            if collected {
+                drop(pending.await.unwrap());
+            } else {
+                drop(pending);
+            }
+            assert!(matches!(
+                futures::poll!(wait),
+                std::task::Poll::Ready(Ok(()))
+            ));
+            assert!(try_recv_reliable_path_command(&mut rx).is_some());
+        }
+    }
     #[tokio::test]
     async fn cancelling_pending_and_ready_response_slots_returns_exact_credit() {
         let (commands, mut receivers) = reliable_path_command_channels(1);

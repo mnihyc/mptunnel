@@ -2989,6 +2989,25 @@ at the writer, including command service following input. It guarantees
 opportunities on a progressing writer, without promising equal rates
 across applications or overriding a failed carrier.
 
+A bounded lane for admitted Control frames follows lifecycle work
+and precedes real-time and latency payload. It uses the same item
+limit as each ordinary channel. It grants no payload capacity.
+A real-time datagram close follows its ordered data. Explicitly
+ordered actions still follow their prerequisites. A feedback batch can
+take its next control head but leaves prepared notices and repairs for
+arbitration after the write. Before another reservation in a class can
+consume every newly available slot, its older queued waiters must get
+an opportunity to register. Return a queue slot even for a notice that
+never produces a payload. Cancellation returns its permit before waking
+another writer. This slot and the outstanding byte charge are separate.
+
+A native handoff check is reusable only for the first selected
+command at the matching published writer turn. Even an idle turn
+does not by itself establish current native writability. Publish
+the latest physical position before arbitration after deferred input,
+and the received peer prefix before post-input work. Neither a stale
+native permit nor an earlier FIFO position can cross a writer transaction.
+
 A path measurement MUST remain available to the next service decision.
 Concurrent publications advance the observed revision atomically, even
 while a writer is between observing the revision and subscribing.

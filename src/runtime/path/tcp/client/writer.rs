@@ -61,7 +61,7 @@ pub(in crate::runtime::path::tcp) async fn handle_connected_client_tcp_command_r
     carrier_instance: u64,
     mux_limits: MuxLimits,
     pending_frames: &mut Vec<Frame>,
-    mut handoff_verified: bool,
+    mut first_verified: bool,
 ) -> Result<(), RuntimeError> {
     #[cfg(feature = "lab-diagnostics")]
     let drain_started = Instant::now();
@@ -79,6 +79,7 @@ pub(in crate::runtime::path::tcp) async fn handle_connected_client_tcp_command_r
     let mut deferred_frame = None;
 
     loop {
+        let verified = std::mem::take(&mut first_verified);
         let Some(command) = next_command.take().or_else(|| {
             POLL_ADDITIONAL
                 .then(|| try_recv_reliable_path_command(commands))
@@ -117,27 +118,15 @@ pub(in crate::runtime::path::tcp) async fn handle_connected_client_tcp_command_r
                 {
                     break;
                 }
-                let already_verified = std::mem::replace(&mut handoff_verified, false);
-                let work = if !already_verified
-                    && (!connection.peer_service.allows_handoff()
-                        || !connection.carrier.allows_original_handoff()?)
-                {
-                    // Preserve the notice's position, releasing any exclusive
-                    // responsibility before the fresh handoff check.
-                    let Some(work) = commands.park_refused_prepared_work(work, || {
-                        Ok::<_, RuntimeError>(
-                            !connection.peer_service.allows_handoff()
-                                || !connection.carrier.allows_original_handoff()?,
-                        )
-                    })?
-                    else {
-                        break;
-                    };
-                    work
-                } else {
-                    work
-                };
-                let Some(ready) = commands.writer_ready_boundary(connection.path_instance_id)
+                let Some((work, ready)) = commands.tcp_prepared_handoff(
+                    work,
+                    connection.path_instance_id,
+                    verified,
+                    || {
+                        Ok(connection.peer_service.allows_handoff()
+                            && connection.carrier.allows_original_handoff()?)
+                    },
+                )?
                 else {
                     break;
                 };
@@ -410,6 +399,7 @@ pub(in crate::runtime::path::tcp) async fn handle_connected_client_tcp_command_r
                     handle_client_tcp_path_frame(
                         frame,
                         connection,
+                        Some(commands),
                         streams,
                         closed_streams,
                         datagrams,
@@ -562,6 +552,7 @@ async fn commit_client_tcp_command_frame_transaction(
         handle_client_tcp_path_frame(
             ReceivedPathFrame::Frame(frame),
             connection,
+            Some(commands),
             streams,
             closed_streams,
             datagrams,

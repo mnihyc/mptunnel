@@ -1834,6 +1834,231 @@ mod refused_sources {
     }
 
     #[tokio::test]
+    async fn refused_sources_cannot_overtake_a_real_ack_or_credit() {
+        for waiting in [false, true] {
+            let (commands, mut rx) = reliable_path_command_channels(4);
+            let id = CarrierPathInstanceId::from_raw(71);
+            let first = register(&commands, id, 11, TrafficClass::Latency);
+            let later = register(&commands, id, 12, TrafficClass::Latency);
+            first.notify();
+            if waiting {
+                refuse(&mut rx);
+            }
+            later.notify();
+            let feedback = [
+                Frame::StreamAck {
+                    stream_id: StreamId(19),
+                    scope_start: None,
+                    ranges: Vec::new(),
+                },
+                Frame::StreamMaxData {
+                    stream_id: StreamId(19),
+                    max_offset: 8192,
+                },
+            ];
+            for frame in &feedback {
+                commands
+                    .try_enqueue_admitted_frame(frame.clone(), TrafficClass::Control)
+                    .unwrap();
+            }
+            rx.writer_ready_boundary(id).unwrap();
+            assert!(matches!(try_recv_reliable_path_command(&mut rx),
+                Some(ReliablePathCommand::SendFrame(frame)) if frame == feedback[0]));
+            rx.withdraw_writer_ready();
+            assert!(
+                matches!(super::super::try_recv_reliable_path_feedback_command(&mut rx),
+                Some(Ok((frame,_))) if frame == feedback[1])
+            );
+            // No priority work can be taken past the feedback transaction.
+            assert!(super::super::try_recv_reliable_path_feedback_command(&mut rx).is_none());
+            rx.writer_ready_boundary(id).unwrap();
+            assert_eq!(next(&mut rx).stream_id(), StreamId(11));
+            assert_eq!(next(&mut rx).stream_id(), StreamId(12));
+        }
+    }
+
+    #[tokio::test]
+    async fn control_capacity_is_independent_of_unrelated_lifecycle_and_payload() {
+        let (commands, mut rx) = reliable_path_command_channels(1);
+        let id = CarrierPathInstanceId::from_raw(7);
+        let work = register(&commands, id, 10, TrafficClass::Latency);
+        work.notify();
+        commands
+            .send_control(ReliablePathCommand::SendFrame(Frame::Ping { nonce: 39 }))
+            .await
+            .unwrap();
+        let data = Frame::StreamMaxData {
+            stream_id: StreamId(6),
+            max_offset: 100,
+        };
+        assert!(commands.can_enqueue_frame_now(&data, TrafficClass::Control));
+        assert!(!commands.can_enqueue_lane_now(TrafficClass::Latency));
+        commands
+            .try_enqueue_admitted_frame(data.clone(), TrafficClass::Control)
+            .unwrap();
+        assert!(!commands.can_enqueue_frame_now(&data, TrafficClass::Control));
+        assert!(matches!(
+            recv_reliable_path_command(&mut rx).await,
+            Some(ReliablePathCommand::SendFrame(Frame::Ping { nonce: 39 }))
+        ));
+        assert!(matches!(recv_reliable_path_command(&mut rx).await,
+            Some(ReliablePathCommand::SendFrame(frame)) if frame==data));
+        assert_eq!(next(&mut rx).stream_id(), StreamId(10));
+    }
+
+    #[tokio::test]
+    async fn feedback_transaction_spends_the_prior_handoff_opportunity() {
+        let (commands, mut rx) = reliable_path_command_channels(2);
+        let id = CarrierPathInstanceId::from_raw(72);
+        let source = register(&commands, id, 15, TrafficClass::Latency);
+        rx.writer_ready_boundary(id).unwrap();
+        commands
+            .try_enqueue_admitted_frame(
+                Frame::StreamMaxData {
+                    stream_id: StreamId(12),
+                    max_offset: 4096,
+                },
+                TrafficClass::Control,
+            )
+            .unwrap();
+        source.notify();
+        assert!(matches!(
+            recv_reliable_path_command(&mut rx).await,
+            Some(ReliablePathCommand::SendFrame(Frame::StreamMaxData { .. }))
+        ));
+        rx.withdraw_writer_ready();
+        let work = next(&mut rx);
+        let mut attempts = 0;
+        assert!(
+            rx.tcp_prepared_handoff(work, id, true, || {
+                attempts += 1;
+                Ok(false)
+            })
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(
+            attempts, 2,
+            "fresh check and independent post-refusal check"
+        );
+        assert!(try_recv_reliable_path_command(&mut rx).is_none());
+        rx.resume_after_input(id, || Ok(true)).unwrap();
+        let work = next(&mut rx);
+        assert!(
+            rx.tcp_prepared_handoff(work, id, true, || panic!(
+                "current guard supplies this opportunity"
+            ))
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_sources_release_slots_even_without_a_write() {
+        for lane in [TrafficClass::Throughput, TrafficClass::Latency] {
+            for cancelled in [false, true] {
+                let (commands, mut rx) = reliable_path_command_channels(1);
+                let id = CarrierPathInstanceId::from_raw(101);
+                let mut reg = Some(register(&commands, id, 11, lane));
+                reg.as_ref().unwrap().notify();
+                let mut wait =
+                    std::pin::pin!(commands.enqueue_admitted_frame(stream_data_frame(7, 42), lane));
+                assert!(futures::poll!(&mut wait).is_pending());
+                let capacity = commands.capacity_versioned_notify();
+                let before = capacity.generation();
+                if cancelled {
+                    drop(reg.take());
+                    drop(try_recv_reliable_path_command(&mut rx));
+                } else {
+                    refuse(&mut rx);
+                }
+                assert_ne!(
+                    before,
+                    capacity.generation(),
+                    "no payload transaction follows this notice"
+                );
+                assert!(futures::poll!(wait).is_ready());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_sources_compaction_leaves_room_for_churn() {
+        let (commands, mut rx) = reliable_path_command_channels(8);
+        let id = CarrierPathInstanceId::from_raw(81);
+        let mut live = vec![register(&commands, id, 1, TrafficClass::Throughput)];
+        live[0].notify();
+        refuse(&mut rx);
+        let initial = rx.refused.as_ref().unwrap().data.capacity();
+        // Keep all but one slot in a full deque alive. Replacing just
+        // the dead tail must not cause another full scan per arrival.
+        for n in 1..initial - 1 {
+            live.push(register(
+                &commands,
+                id,
+                n as u64 + 1,
+                TrafficClass::Throughput,
+            ));
+            live[n].notify();
+            assert!(try_recv_reliable_path_command(&mut rx).is_none());
+        }
+        let mut scans = 0;
+        for n in 0..initial * 8 {
+            let lane = &rx.refused.as_ref().unwrap().data;
+            if lane.len() == lane.capacity() {
+                scans += lane.len();
+            }
+            let next = register(
+                &commands,
+                id,
+                (n + initial) as u64,
+                TrafficClass::Throughput,
+            );
+            next.notify();
+            assert!(try_recv_reliable_path_command(&mut rx).is_none());
+        }
+        assert!(
+            scans <= initial * 16,
+            "{scans} checks for {} registrations",
+            initial * 8
+        );
+        rx.writer_ready_boundary(id).unwrap();
+        for n in 1..initial {
+            assert_eq!(next(&mut rx).stream_id(), StreamId(n as u64));
+        }
+        assert!(try_recv_reliable_path_command(&mut rx).is_none());
+    }
+
+    #[tokio::test]
+    async fn refused_sources_full_priority_queue_services_an_older_waiter() {
+        for receive in 0..3 {
+            let (commands, mut rx) = reliable_path_command_channels(1);
+            let id = CarrierPathInstanceId::from_raw(83);
+            let first = register(&commands, id, 101, TrafficClass::Latency);
+            let second = register(&commands, id, 102, TrafficClass::Latency);
+            first.notify();
+            second.notify();
+            for expected in [101, 102, 101, 102] {
+                tokio::task::yield_now().await;
+                let command = match receive {
+                    0 => try_recv_reliable_path_command(&mut rx),
+                    1 => recv_reliable_path_command(&mut rx).await,
+                    _ => super::super::try_recv_reliable_path_priority_command(&mut rx),
+                };
+                let Some(ReliablePathCommand::PreparedOriginal(work)) = command else {
+                    panic!("both sources are ready")
+                };
+                assert_eq!(
+                    work.stream_id(),
+                    StreamId(expected),
+                    "receive mode {receive}"
+                );
+                work.requeue();
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn refused_sources_resume_in_order_before_a_winners_second_turn() {
         let (commands, mut rx) = reliable_path_command_channels(8);
         let id = CarrierPathInstanceId::from_raw(1);

@@ -35,6 +35,7 @@ fn client_tcp_inbound_frame_is_product_stream(frame: &Frame) -> bool {
 pub(in crate::runtime::path::tcp) async fn handle_client_tcp_path_frame(
     frame: ReceivedPathFrame,
     connection: &mut ClientTcpPathConnection,
+    commands: Option<&mut crate::runtime::path::commands::ReliablePathCommandReceivers>,
     streams: &mut ClientTcpPathStreams,
     closed_streams: &mut RecentIdCache<StreamId>,
     datagrams: &mut ClientTcpDatagramState,
@@ -124,6 +125,15 @@ pub(in crate::runtime::path::tcp) async fn handle_client_tcp_path_frame(
                     .peer_service
                     .acknowledge(path_id, proof_id, payload_bytes, now)
             {
+                // A post-input transaction can run before the next
+                // receive. Publish this prefix before that handoff.
+                if let Some(commands) = commands {
+                    commands.publish_tcp_peer_service(
+                        connection.path_instance_id,
+                        connection.peer_service.snapshot(),
+                        connection.peer_service.custody(),
+                    );
+                }
                 // A separated request can be the only fresh exchange on a
                 // recovered carrier. Preserve its timing without granting
                 // path validation, Product qualification or another receipt.

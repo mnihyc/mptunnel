@@ -287,16 +287,19 @@ impl ServerTcpPathSession {
             // event receive. Cooperate between completed writer runs, before
             // taking deferred input or synchronously queued priority work.
             tokio::task::coop::consume_budget().await;
-            let mut handoff_verified = false;
+            // Deferred input can grant the next command immediately. It
+            // needs the preceding transaction's complete physical position
+            // just as much as an event from the receiver does.
+            self.commands_tx.publish_tcp_peer_service(
+                self.path_registration.path_instance_id(),
+                self.evidence.peer_service.snapshot(),
+                self.evidence.peer_service.custody(),
+            );
+            let mut first_verified = false;
             let event = if let Some(frame) = self.deferred_input.take() {
                 self.commands_rx.withdraw_writer_ready();
                 Some(ServerTcpPathEvent::Frame(frame))
             } else {
-                self.commands_tx.publish_tcp_peer_service(
-                    self.path_registration.path_instance_id(),
-                    self.evidence.peer_service.snapshot(),
-                    self.evidence.peer_service.custody(),
-                );
                 let has_reliable_work =
                     !self.streams.is_empty() || self.commands_rx.has_prepared_activity();
                 let peer_handoff = self.evidence.peer_service.allows_handoff();
@@ -312,8 +315,8 @@ impl ServerTcpPathSession {
                 } else {
                     peer_handoff && !has_reliable_work
                 };
-                handoff_verified = need_handoff_poll && may_handoff;
-                if has_reliable_work && may_handoff {
+                first_verified = has_reliable_work && need_handoff_poll && may_handoff;
+                if first_verified {
                     let _ = self
                         .commands_rx
                         .writer_ready_boundary(self.path_registration.path_instance_id());
@@ -365,7 +368,7 @@ impl ServerTcpPathSession {
             match event {
                 ServerTcpPathEvent::Command(command) => {
                     if matches!(
-                        self.write_command_run::<true>(command, handoff_verified)
+                        self.write_command_run::<true>(command, first_verified)
                             .await?,
                         ServerTcpSessionDisposition::Stop
                     ) {
@@ -1076,7 +1079,7 @@ impl ServerTcpPathSession {
     async fn write_command_run<const POLL_READY: bool>(
         &mut self,
         first_command: ReliablePathCommand,
-        mut handoff_verified: bool,
+        mut first_verified: bool,
     ) -> Result<ServerTcpSessionDisposition, RuntimeError> {
         #[cfg(feature = "lab-diagnostics")]
         let drain_started = Instant::now();
@@ -1092,6 +1095,7 @@ impl ServerTcpPathSession {
         let mut writer_pending_bytes = 0usize;
 
         loop {
+            let verified = std::mem::take(&mut first_verified);
             let Some(command) = next_command.take().or_else(|| {
                 POLL_READY
                     .then(|| try_recv_reliable_path_command(&mut self.commands_rx))
@@ -1131,30 +1135,13 @@ impl ServerTcpPathSession {
                     {
                         break;
                     }
-                    let already_verified = std::mem::replace(&mut handoff_verified, false);
-                    let work = if !already_verified
-                        && (!self.evidence.peer_service.allows_handoff()
-                            || !self.writer.allows_original_handoff()?)
-                    {
-                        // Preserve the notice's position, releasing any exclusive
-                        // responsibility before the fresh handoff check.
-                        let peer_service = &self.evidence.peer_service;
-                        let writer = &self.writer;
-                        let Some(work) =
-                            self.commands_rx.park_refused_prepared_work(work, || {
-                                Ok::<_, RuntimeError>(
-                                    !peer_service.allows_handoff()
-                                        || !writer.allows_original_handoff()?,
-                                )
+                    let Some((work, ready)) =
+                        self.commands_rx
+                            .tcp_prepared_handoff(work, instance, verified, || {
+                                Ok(self.evidence.peer_service.allows_handoff()
+                                    && self.writer.allows_original_handoff()?)
                             })?
-                        else {
-                            break;
-                        };
-                        work
-                    } else {
-                        work
-                    };
-                    let Some(ready) = self.commands_rx.writer_ready_boundary(instance) else {
+                    else {
                         break;
                     };
                     match work.try_claim(ready) {

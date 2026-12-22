@@ -91,14 +91,6 @@ impl NativeObserver {
         }
     }
 
-    fn custody(&self) -> Result<SendStreamCustody, SendStreamObservationError> {
-        match self {
-            Self::Quic(observer) => observer.custody(),
-            #[cfg(test)]
-            Self::Controlled(observer) => observer.custody(),
-        }
-    }
-
     fn custody_revision_handle(&self) -> Arc<std::sync::atomic::AtomicU64> {
         match self {
             Self::Quic(observer) => observer.custody_revision_handle(),
@@ -183,12 +175,14 @@ impl NativeOperationCommitment {
         if !matches!(frame, Frame::StreamData { .. }) {
             return;
         }
-        let native = self.observer.custody().ok();
+        let native = self.observer.snapshot_and_custody();
         let now = Instant::now();
         let mut custody = self.custody.lock().expect("native FIFO custody");
         match native {
-            Some(native) => custody.observe(native),
-            None => {
+            Ok((progress, Some(native))) => {
+                custody.observe_at_cursor(native, progress.first_unpacketized)
+            }
+            _ => {
                 custody.clear_observed();
                 return;
             }
@@ -221,7 +215,7 @@ impl NativeOperationCommitment {
 
     /// What the peer acknowledged of this FIFO, as carrier custody.
     pub(in crate::runtime) fn carrier_custody(&self) -> Option<CarrierCustody> {
-        let Ok(native) = self.observer.custody() else {
+        let Ok((progress, Some(native))) = self.observer.snapshot_and_custody() else {
             self.custody
                 .lock()
                 .expect("native FIFO custody")
@@ -232,7 +226,7 @@ impl NativeOperationCommitment {
             self.custody
                 .lock()
                 .expect("native FIFO custody")
-                .observe(native),
+                .observe_at_cursor(native, progress.first_unpacketized),
         )
     }
 
@@ -284,7 +278,7 @@ impl NativeOperationCommitment {
             self.custody
                 .lock()
                 .expect("native FIFO custody")
-                .observe(native);
+                .observe_at_cursor(native, progress.first_unpacketized);
         }
         Ok(NativeCommitmentView {
             observer: self.observer.clone(),

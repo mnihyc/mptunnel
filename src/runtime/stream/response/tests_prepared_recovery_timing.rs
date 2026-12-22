@@ -144,3 +144,94 @@ fn completion_copy_opportunity_survives_expiry_detach_and_sparse_ack() {
         })
     );
 }
+
+#[test]
+fn queued_native_prefix_uses_the_mature_extents_clock_separately_from_the_head_wake() {
+    use crate::runtime::path::native_commitment::tests::fixture as native_fixture;
+    use quinn::{SendStreamCustody, SendStreamDelivery, SendStreamProgress};
+
+    let (binding, owner, mut receivers) = binding_for_underlay(UnderlayProtocol::Udp);
+    let (commitment, native) = native_fixture();
+    receivers
+        .bind_native_commitment(commitment.clone())
+        .unwrap();
+    let first = stream_data_frame_at(0, 4096);
+    let second = stream_data_frame_at(4096, 4096);
+    let lane = TrafficClass::Throughput;
+    let snapshot = binding.sender_path_targets(lane, 4096)[0]
+        .observation
+        .snapshot;
+    let period = crate::model::timing::reliable_data_retransmission_interval(
+        Some(UnderlayProtocol::Udp),
+        Some(snapshot),
+    );
+    binding.record_original_flight(owner, &first);
+    binding.age_original_flights_for_test(period * 2);
+    binding.record_original_flight(owner, &second);
+    for (pos, frame) in [(4160, &first), (8320, &second)] {
+        native.publish(Ok(SendStreamProgress {
+            accepted_end: pos,
+            first_unpacketized: pos,
+        }));
+        commitment.record_written(std::slice::from_ref(frame));
+    }
+    binding.mark_original_custody_for_test(OrderedCarrierCustodyMark {
+        instance: binding.output_path_instance_for_test(owner).unwrap(),
+        fifo_end: 8192,
+    });
+    let range = OffsetRange {
+        start: 0,
+        end: 8192,
+    };
+    let (combined, _, _) = binding
+        .observe_prepared_recovery_clock(range, |_| Some(snapshot))
+        .unwrap();
+    let now = combined.fallback_at + period / 4;
+    let candidate = binding
+        .observe_live_owner_retained_frontier(range, lane, now)
+        .unwrap();
+    let quoted = candidate.mature_frontier.unwrap().range;
+    assert_eq!(quoted, range);
+    assert!(candidate.owner_fallback_deadline < combined.assignment_at);
+    let (clock, _, _) = binding
+        .observe_prepared_recovery_clock(quoted, |_| Some(snapshot))
+        .unwrap();
+    let advance = clock.fallback_at - period / 8;
+    native.publish_custody(SendStreamCustody {
+        delivery: SendStreamDelivery {
+            accepted_end: 8320,
+            acked_end: 512,
+            acked_at: Some(advance),
+            prefix_acked_at: Some(advance),
+            lost_at: Some(advance),
+        },
+        min_rtt: period / 4,
+    });
+    let queue = QueuedRepair::new(lane, 4096, now).with_credit(1);
+    let expected = advance + (clock.fallback_at - clock.assignment_at);
+    assert!(expected > now);
+    assert_eq!(
+        binding.queued_repair_hold_until(range, queue),
+        Some(expected)
+    );
+    assert_eq!(
+        binding.queued_repair_hold_until(
+            OffsetRange {
+                start: 0,
+                end: 4096
+            },
+            queue
+        ),
+        None
+    );
+    assert_eq!(
+        binding.queued_repair_hold_until(
+            OffsetRange {
+                start: 4096,
+                end: 8192
+            },
+            queue
+        ),
+        Some(expected)
+    );
+}

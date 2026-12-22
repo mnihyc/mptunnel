@@ -26,7 +26,8 @@ pub(in crate::runtime) struct QueuedRepair {
     at: Instant,
     bulk: bool,
     tcp_gap: Option<(ReliableDataAckGapTiming, Duration)>,
-    unreported_bulk: bool,
+    retained_fallback: Option<Instant>,
+    credit: bool,
 }
 
 impl QueuedRepair {
@@ -36,15 +37,32 @@ impl QueuedRepair {
             at,
             bulk: ordered_custody_bulk_regime(lane, waiting),
             tcp_gap: None,
-            unreported_bulk: false,
+            retained_fallback: None,
+            credit: false,
         }
     }
 
-    /// Completion-tail fallback is independent of the reported-gap
-    /// queue. A stream out of send credit keeps the original deadline.
-    pub(in crate::runtime) fn retained_tail(mut self, credit: usize) -> Self {
-        self.unreported_bulk = self.bulk && credit > 0;
+    pub(in crate::runtime) fn with_credit(mut self, bytes: usize) -> Self {
+        self.credit = bytes > 0;
         self
+    }
+
+    /// The original clock applies to delivery even during a final drain.
+    /// Only the additional advancing-prefix refusal needs active credit.
+    pub(in crate::runtime) fn with_fallback(mut self, fallback: Instant) -> Self {
+        self.retained_fallback = Some(
+            self.retained_fallback
+                .map_or(fallback, |at| at.min(fallback)),
+        );
+        self
+    }
+
+    pub(in crate::runtime) fn credited(self, credit: usize, fallback: Instant) -> Self {
+        self.with_credit(credit).with_fallback(fallback)
+    }
+
+    fn prefix_fallback(self) -> Option<Instant> {
+        self.retained_fallback.filter(|_| self.bulk && self.credit)
     }
 
     /// The caller has an executable alternate for a reported gap. A tail,
@@ -105,18 +123,22 @@ impl QueuedRepair {
             }
             return fifo.tcp_prefix_recheck(end, timing, interval, alternate, self.at);
         }
-        fifo.project(claimed_at, end, interval, self.at)
-            .and_then(|state| {
-                ordered_custody_hold_until(state, claimed_at, interval, self.bulk, self.at)
-            })
-            .or_else(|| {
-                if self.unreported_bulk {
-                    fifo.prefix_recheck(claimed_at, end, interval, self.at)
-                } else {
-                    None
-                }
-            })
+        let state =
+            fifo.recovery_state(claimed_at, end, interval, self.at, self.prefix_fallback())?;
+        let owner_interval = self
+            .retained_fallback
+            .map_or(interval, |at| at.saturating_duration_since(claimed_at));
+        ordered_custody_hold_until(state, claimed_at, owner_interval, self.bulk, self.at)
     }
+}
+
+/// Position and clock are sampled together. Staging a later transaction
+/// cannot invalidate service or silence of an earlier written mark.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::runtime) struct NativePrefix {
+    at: Instant,
+    written: u64,
+    packetizing_at: Option<Instant>,
 }
 
 /// The ordered carrier's custody of written bytes. Recovery projects an
@@ -141,57 +163,61 @@ pub(in crate::runtime) struct CarrierCustody {
     /// Latest native observation that saw this socket retransmit. Bytes
     /// queued behind a loss repair are not served at the receipt pace.
     pub(in crate::runtime) native_repair_at: Option<Instant>,
-    /// Advancement of this QUIC stream's contiguous prefix while busy.
-    /// Never supplied by a TCP proxy, an isolated ACK or a new busy origin.
-    pub(in crate::runtime) native_prefix_at: Option<Instant>,
+    /// Contiguous native receipt during this stream's current busy period.
+    pub(in crate::runtime) native_prefix: Option<NativePrefix>,
     /// Backlog has lasted the sustained horizon since the last idle restart.
     pub(in crate::runtime) sustained: bool,
 }
 
 impl CarrierCustody {
-    /// An actual prefix movement need not have crossed an entire
-    /// transaction. It can defer a tail copy but cannot confirm payload.
-    fn prefix_recheck(
+    /// Resolve service of an outstanding mark once for both producers.
+    /// A native loss and a contiguous prefix advance can coexist. Only
+    /// the latter proves forward motion in the busy period. An ACK of
+    /// disjoint bytes cannot restart service of the ordered prefix.
+    pub(in crate::runtime) fn recovery_state(
         self,
         claim: Instant,
         end: u64,
-        period: Duration,
+        interval: Duration,
         now: Instant,
-    ) -> Option<Instant> {
-        let at = self.native_prefix_at?;
-        if end <= self.delivered_bytes
-            || end > self.sent_bytes
-            || at <= claim
-            || at > now
-            || self
-                .native_repair_at
-                .is_some_and(|loss| now.saturating_duration_since(loss) < period)
+        active_fallback: Option<Instant>,
+    ) -> Option<OrderedCarrierCustody> {
+        if let (Some(prefix), Some(fallback)) = (self.native_prefix, active_fallback)
+            && self.delivered_bytes < end
         {
-            return None;
+            if end > prefix.written {
+                return None;
+            }
+            let at = prefix.at;
+            if at <= claim || at > now {
+                return self.project(claim, end, interval, now);
+            }
+            let period = fallback.saturating_duration_since(claim);
+            // An assignment can spend more than an owner interval waiting
+            // for the shared packetizer. Give real receipts during that
+            // service their own interval. After handoff respect the same
+            // backstop as Delivered, plus any grace already earned.
+            let origin = fallback.max(prefix.packetizing_at.unwrap_or(fallback));
+            let until = at.min(origin).checked_add(period).unwrap_or(fallback);
+            return Some(if now < until {
+                OrderedCarrierCustody::Advancing { until }
+            } else {
+                OrderedCarrierCustody::Stalled
+            });
         }
-        at.checked_add(period).filter(|until| *until > now)
+        self.project(claim, end, interval, now)
     }
 
-    /// Lower bound before either prepared writer extracts an unreported
-    /// bulk range. Only a credited, still backlogged stream can postpone
-    /// speculative work for advancing native bytes.
+    /// Avoid extracting unreported frames before a bulk fallback.
+    /// A reported gap retains its independent earlier loss epoch.
     pub(in crate::runtime) fn unreported_bulk_deadline(
         timing: ReliableDataAckGapTiming,
         projected: Option<OrderedCarrierCustody>,
-        owner: Option<(Self, u64)>,
-        interval: Duration,
         waiting: usize,
-        credit: usize,
         now: Instant,
     ) -> Instant {
-        if waiting > 0
-            && credit > 0
-            && let Some((fifo, end)) = owner
-            && let Some(until) = fifo.prefix_recheck(timing.assignment_at, end, interval, now)
-        {
-            return until.max(timing.fallback_at);
-        }
         match projected {
+            Some(OrderedCarrierCustody::Advancing { until }) => until,
             Some(OrderedCarrierCustody::Delivered) => {
                 timing.custody_deadline(None, OrderedCarrierCustody::Delivered, false, now)
             }
@@ -399,6 +425,7 @@ pub(in crate::runtime) struct NativeFifoCustody {
     observed: bool,
     last_acked_at: Option<Instant>,
     prefix_acked_at: Option<Instant>,
+    packetizing_prefix_at: Option<Instant>,
     last_min_rtt: Option<Duration>,
     last_lost_at: Option<Instant>,
 }
@@ -450,8 +477,18 @@ impl NativeFifoCustody {
         }
     }
 
-    /// Applies one native observation and returns the stream's custody.
-    pub(in crate::runtime) fn observe(&mut self, native: SendStreamCustody) -> CarrierCustody {
+    #[cfg(test)]
+    fn observe(&mut self, native: SendStreamCustody) -> CarrierCustody {
+        // Tests interested only in delivery assume complete packetization.
+        self.observe_at_cursor(native, u64::MAX)
+    }
+
+    /// The cursor and acknowledgment come from a single native observation.
+    pub(in crate::runtime) fn observe_at_cursor(
+        &mut self,
+        native: SendStreamCustody,
+        first_unpacketized: u64,
+    ) -> CarrierCustody {
         let delivery = native.delivery;
         let before = self.delivered;
         while let Some(&(native_end, payload_end)) = self.written.front() {
@@ -483,6 +520,19 @@ impl NativeFifoCustody {
         if self.fifo_position() == self.delivered {
             self.busy_since = None;
         }
+        // A later transaction queued behind a fully submitted head
+        // cannot extend that head's recovery. A newly confirmed head
+        // removes its witness, even if the FIFO remains busy.
+        if self.delivered != before || self.written.is_empty() {
+            self.packetizing_prefix_at = None;
+        }
+        if self
+            .written
+            .front()
+            .is_some_and(|(end, _)| *end > first_unpacketized)
+        {
+            self.packetizing_prefix_at = self.packetizing_prefix_at.max(delivery.prefix_acked_at);
+        }
         self.observed = true;
         self.prefix_acked_at = delivery.prefix_acked_at;
         self.last_acked_at = delivery.acked_at;
@@ -513,9 +563,14 @@ impl NativeFifoCustody {
             pace_bps: self.pace_bps,
             min_rtt: self.last_min_rtt,
             native_repair_at: self.last_lost_at,
-            native_prefix_at: self
+            native_prefix: self
                 .prefix_acked_at
-                .filter(|at| self.staged == 0 && self.busy_since.is_some_and(|since| *at > since)),
+                .filter(|at| self.busy_since.is_some_and(|since| *at > since))
+                .map(|at| NativePrefix {
+                    at,
+                    written: self.sent,
+                    packetizing_at: self.packetizing_prefix_at,
+                }),
             sustained: true,
         }
     }

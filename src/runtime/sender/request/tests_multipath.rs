@@ -7910,7 +7910,7 @@ async fn tcp_prefix_alone_cannot_hold_an_unpriced_request() {
         )
     };
     let progressing = |now: Instant| CarrierCustody {
-        native_prefix_at: None,
+        native_prefix: None,
         sent_bytes: 16_384,
         delivered_bytes: 4096,
         progress_at: Some(now - Duration::from_millis(1)),
@@ -9238,4 +9238,118 @@ async fn queued_tcp_request_price_tracks_the_exact_owner_and_its_lifetime() {
         .publish_tcp_peer_service(f.owner.path_instance_id, None, fifo);
     assert!(f.sender.multipath.mark_path_stale(f.owner));
     assert_eq!(price(&f, range), None);
+}
+
+#[tokio::test]
+async fn request_native_gap_and_tail_observe_the_same_advancing_owner() {
+    use crate::model::timing::OrderedCarrierCustodyMark;
+    use crate::runtime::path::custody::QueuedRepair;
+    use crate::runtime::path::native_commitment::tests::fixture as native_fixture;
+    use quinn::{SendStreamCustody, SendStreamDelivery, SendStreamProgress};
+
+    let context = client_test_context_with_paths(&[
+        "tcp://127.0.0.1:10431?initial-srtt-s=0.02&initial-rate-mbps=200",
+        "tcp://127.0.0.1:10432?initial-srtt-s=0.02&initial-rate-mbps=200",
+        "quic://127.0.0.1:10433?initial-srtt-s=0.02&initial-rate-mbps=200",
+    ]);
+    let mut f = PreparedCompletionFixture::with_initial_credit(context, 16384, 4096);
+    let (commands, mut receivers) = reliable_path_command_channels(8);
+    let (commitment, native) = native_fixture();
+    receivers
+        .bind_native_commitment(commitment.clone())
+        .unwrap();
+    let (opened, _) = opened_test_relay_stream_with_native_source(
+        f.remotes.stream_id(),
+        UnderlayProtocol::Udp,
+        0,
+        commands,
+        crate::transport::RateHint::BitsPerSecond(200_000_000),
+        31,
+        Some(200_000_000),
+    );
+    f.remotes.attach_candidate(opened);
+    consume_client_path_proof_for_test(&mut receivers);
+    let owner = f
+        .remotes
+        .paths
+        .iter()
+        .find(|r| r.key().underlay == UnderlayProtocol::Udp)
+        .unwrap()
+        .instance();
+    let target = f.target;
+    for id in [owner, target] {
+        seed_client_bulk_evidence_for_test(&f.context, id);
+    }
+    f.sender
+        .multipath
+        .request
+        .path_states
+        .qualify_product_assignment_for_test(target);
+    let frame = f.send_stream.send_data(Bytes::from(vec![2; 4096])).unwrap();
+    f.sender.multipath.record_marked_original_frame_for_test(
+        owner,
+        &frame,
+        OrderedCarrierCustodyMark {
+            instance: owner.path_instance_id,
+            fifo_end: 4096,
+        },
+    );
+    let native_end = 4096 + 64;
+    native.publish(Ok(SendStreamProgress {
+        accepted_end: native_end,
+        first_unpacketized: native_end,
+    }));
+    commitment.record_written(&[frame]);
+    f.ack(
+        None,
+        vec![
+            OffsetRange {
+                start: 0,
+                end: 4096,
+            },
+            OffsetRange {
+                start: 6144,
+                end: 8192,
+            },
+        ],
+    );
+    f.queue.push_data(Bytes::from_static(b"pending upload"));
+    let gap = OffsetRange {
+        start: 4096,
+        end: 6144,
+    };
+    let (timing, _) = f
+        .sender
+        .multipath
+        .observe_original_recovery_clock_for_range(gap, |id| {
+            f.context.reliable_path_snapshot_for_instance(id)
+        })
+        .unwrap();
+    let now = timing.fallback_at;
+    let at = now - Duration::from_millis(1);
+    let until = at + (timing.fallback_at - timing.assignment_at);
+    let lane = TrafficClass::Throughput;
+    native.publish_custody(SendStreamCustody {
+        delivery: SendStreamDelivery {
+            accepted_end: native_end,
+            acked_end: 512,
+            prefix_acked_at: Some(at),
+            acked_at: Some(at),
+            lost_at: Some(at),
+        },
+        min_rtt: Duration::from_millis(20),
+    });
+    let queued = |f: &PreparedCompletionFixture, at| {
+        let q = QueuedRepair::new(lane, f.queue.data_bytes(), at)
+            .credited(f.send_stream.send_credit_bytes(), timing.fallback_at);
+        f.sender
+            .queued_repair_hold_until(&f.context, &f.remotes, gap, None, q)
+    };
+    assert_eq!(queued(&f, now), Some(until));
+    let assessment = f.query(lane, &[target], now);
+    assert!(assessment.candidate.is_none());
+    assert_eq!(queued(&f, until), None);
+    assert!(f.query(lane, &[target], until).candidate.is_some());
+    assert!(f.sender.multipath.mark_path_stale(owner));
+    assert_eq!(queued(&f, now), None);
 }

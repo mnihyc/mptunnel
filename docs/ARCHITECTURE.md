@@ -238,6 +238,12 @@ fallback clock based on that owner's RTO or PTO.
 
 Ordered custody can distinguish a queued Original from a lost one. In
 sustained bulk service an advancing owner can delay a speculative copy.
+For QUIC, a contiguous acknowledgment on that exact stream is useful even
+during native recovery. Before completing the first pending transaction,
+the writer can still be waiting for packetization. The sender checks that
+cursor and the acknowledged prefix together. Both repair producers use
+the same retained owner clock, which selective acknowledgments cannot
+extend. A later write cannot keep an earlier submitted transaction waiting.
 For queued repairs only QUIC provides exact transport custody. A TCP proxy
 can acknowledge locally before the far endpoint receives anything. A
 prepared writer can also race an unqualified owner at a

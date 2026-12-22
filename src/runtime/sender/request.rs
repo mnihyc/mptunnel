@@ -483,9 +483,7 @@ impl RequestSenderService {
             context.reliable_path_snapshot_for_instance(owner)
         })?;
         let stream = &remotes.paths.iter().find(|r| r.instance() == owner)?.stream;
-        if owner.key.underlay == UnderlayProtocol::Tcp
-            && (!stream.product_admission_active() || self.multipath.path_is_stale(owner))
-        {
+        if !stream.product_admission_active() || self.multipath.path_is_stale(owner) {
             return None;
         }
         review.hold_until(
@@ -1111,6 +1109,7 @@ impl RequestSenderService {
             });
             let fast_deadline = match effective_custody {
                 None | Some(OrderedCarrierCustody::Stalled) => Some(timing.fallback_at),
+                Some(OrderedCarrierCustody::Advancing { until }) => Some(until),
                 Some(OrderedCarrierCustody::Delivered) => Some(
                     timing
                         .fallback_at
@@ -1390,6 +1389,26 @@ impl RequestSenderService {
                 .iter()
                 .any(|gap| gap.start <= scored.start && gap.end >= scored.end);
             let owner = frontier.owners[0];
+            let bulk = ordered_custody_bulk_regime(lane, sender_queue.data_bytes());
+            let credited = bulk && send_stream.send_credit_bytes() > 0;
+            let live_native =
+                owner.key.underlay != UnderlayProtocol::Udp || !self.multipath.path_is_stale(owner);
+            let owner_position = |mark: OrderedCarrierCustodyMark| {
+                if credit_frontier || !live_native || mark.instance != owner.path_instance_id {
+                    return None;
+                }
+                let stream = &remotes.paths.iter().find(|r| r.instance() == owner)?.stream;
+                if owner.key.underlay == UnderlayProtocol::Udp && !stream.product_admission_active()
+                {
+                    return None;
+                }
+                let custody = if use_cached_custody {
+                    stream.cached_carrier_custody(mark.instance)?
+                } else {
+                    stream.carrier_custody(mark.instance)?
+                };
+                Some((custody, mark.fifo_end))
+            };
             // Fast path for steady-state bulk without an ACK gap: check the
             // owner recovery clock and custody before extracting frames or
             // scoring all alternate targets.
@@ -1403,34 +1422,24 @@ impl RequestSenderService {
                 else {
                     return result;
                 };
-                let owner_fifo = custody_mark
-                    .filter(|mark| mark.instance == owner.path_instance_id)
-                    .and_then(|mark| {
-                        let stream = &remotes
-                            .paths
-                            .iter()
-                            .find(|remote| remote.instance() == owner)?
-                            .stream;
-                        let custody = if use_cached_custody {
-                            stream.cached_carrier_custody(mark.instance)?
-                        } else {
-                            stream.carrier_custody(mark.instance)?
-                        };
-                        Some((custody, mark.fifo_end))
-                    });
                 let interval =
                     reliable_data_retransmission_interval(Some(owner.key.underlay), owner_timing);
-                let projected = owner_fifo.and_then(|(fifo, end)| {
-                    fifo.project(timing.assignment_at, end, interval, observed_at)
-                });
+                let projected = custody_mark
+                    .and_then(owner_position)
+                    .and_then(|(fifo, end)| {
+                        fifo.recovery_state(
+                            timing.assignment_at,
+                            end,
+                            interval,
+                            observed_at,
+                            credited.then_some(timing.fallback_at),
+                        )
+                    });
                 let deadline =
                     crate::runtime::path::custody::CarrierCustody::unreported_bulk_deadline(
                         timing,
                         projected,
-                        owner_fifo,
-                        interval,
                         sender_queue.data_bytes(),
-                        send_stream.send_credit_bytes(),
                         observed_at,
                     );
                 if deadline > observed_at {
@@ -1485,31 +1494,22 @@ impl RequestSenderService {
             // completing transfer keeps the time-threshold race unless the
             // owner has delivered or stalled. Credit-frontier repair keeps
             // its own fallback authority.
-            let owner_fifo = custody_mark
-                .filter(|mark| !credit_frontier && mark.instance == owner.path_instance_id)
-                .and_then(|mark| {
-                    let stream = &remotes
-                        .paths
-                        .iter()
-                        .find(|remote| remote.instance() == owner)?
-                        .stream;
-                    let custody = if use_cached_custody {
-                        stream.cached_carrier_custody(mark.instance)?
-                    } else {
-                        stream.carrier_custody(mark.instance)?
-                    };
-                    Some((custody, mark.fifo_end))
-                });
+            let owner_fifo = custody_mark.and_then(owner_position);
             let interval = reliable_data_retransmission_interval(
                 Some(owner.key.underlay),
                 model.original_path_timing,
             );
             let owner_custody = owner_fifo.and_then(|(fifo, end)| {
-                fifo.project(timing.assignment_at, end, interval, observed_at)
+                fifo.recovery_state(
+                    timing.assignment_at,
+                    end,
+                    interval,
+                    observed_at,
+                    credited.then_some(timing.fallback_at),
+                )
             });
             let effective_custody = owner_custody.filter(|custody| {
-                ordered_custody_bulk_regime(lane, sender_queue.data_bytes())
-                    || !matches!(custody, OrderedCarrierCustody::Progressing { .. })
+                bulk || !matches!(custody, OrderedCarrierCustody::Progressing { .. })
             });
             let deadline = match effective_custody {
                 Some(custody) => {
@@ -2154,7 +2154,8 @@ impl RequestSenderService {
                     // earlier copy, and this gap's wake follows the hold.
                     let deadline = if deadline <= observed_at {
                         let mut review =
-                            QueuedRepair::new(lane, sender_queue.data_bytes(), observed_at);
+                            QueuedRepair::new(lane, sender_queue.data_bytes(), observed_at)
+                                .credited(send_stream.send_credit_bytes(), timing.fallback_at);
                         if !model.target_service_exhausted
                             && model.reinjection_target.is_some()
                             && let Some(alternate) = model.reinjection_completion
@@ -3328,22 +3329,33 @@ impl RequestSenderService {
             if owner_keys.len() != expected_owner_keys.len() {
                 break;
             }
-            // The owner's carrier custody holds an in-transit tail back from
-            // optional repair.
+            // Use this exact assignment's retained clock. A later poll
+            // can tighten the interval but cannot restart the grace.
             if let Some((start, end, _)) =
                 crate::protocol::frame::reliable_stream_frame_extent(&frame)
-                && self
-                    .queued_repair_hold_until(
-                        context,
-                        remotes,
-                        OffsetRange { start, end },
-                        None,
-                        QueuedRepair::new(lane, sender_queue.data_bytes(), observed_at)
-                            .retained_tail(send_stream.send_credit_bytes()),
-                    )
-                    .is_some()
+                && let [owner] = expected_owner_instances.as_slice()
+                && owner.key.underlay == UnderlayProtocol::Udp
             {
-                break;
+                let range = OffsetRange { start, end };
+                let credit = send_stream.send_credit_bytes();
+                let mut review = QueuedRepair::new(lane, sender_queue.data_bytes(), observed_at);
+                if let Some((timing, _)) =
+                    self.multipath
+                        .observe_original_recovery_clock_for_range(range, |id| {
+                            live_snapshots
+                                .iter()
+                                .find(|(i, _)| *i == id)
+                                .map(|(_, snap)| *snap)
+                        })
+                {
+                    review = review.credited(credit, timing.fallback_at);
+                }
+                if self
+                    .queued_repair_hold_until(context, remotes, range, None, review)
+                    .is_some()
+                {
+                    break;
+                }
             }
             if sender_queue.has_queued_reinjection_overlap(&frame) {
                 break;
@@ -3450,17 +3462,24 @@ impl RequestSenderService {
         {
             return RequestCompletionTailEnqueueOutcome::default();
         }
-        let Some(owner_recovery_timing) = reliable_data_ack_gap_timing_for_assignments(
-            &scoring_frontier.owner_assignments,
-            |instance| {
-                let snap = live_snapshots
-                    .iter()
-                    .find(|(id, _)| *id == instance)
-                    .map(|(_, s)| *s)
-                    .or_else(|| context.reliable_path_snapshot_for_instance(instance));
-                (instance.key.underlay, snap)
-            },
-        ) else {
+        let snapshot = |instance| {
+            live_snapshots
+                .iter()
+                .find(|(id, _)| *id == instance)
+                .map(|(_, s)| *s)
+                .or_else(|| context.reliable_path_snapshot_for_instance(instance))
+        };
+        let retained = if scoring_frontier.owners[0].key.underlay == UnderlayProtocol::Udp {
+            self.multipath
+                .observe_original_recovery_clock_for_range(scoring_range, snapshot)
+                .map(|(timing, _)| timing)
+        } else {
+            reliable_data_ack_gap_timing_for_assignments(
+                &scoring_frontier.owner_assignments,
+                |instance| (instance.key.underlay, snapshot(instance)),
+            )
+        };
+        let Some(owner_recovery_timing) = retained else {
             return RequestCompletionTailEnqueueOutcome::default();
         };
         let owner_recovery_deadline = self.completion_tail_owner_fallback.observe(
@@ -3483,7 +3502,7 @@ impl RequestSenderService {
             scoring_range,
             None,
             QueuedRepair::new(lane, sender_queue.data_bytes(), observed_at)
-                .retained_tail(send_stream.send_credit_bytes()),
+                .credited(send_stream.send_credit_bytes(), owner_recovery_deadline),
         ) {
             self.completion_tail_owner_fallback.hold_until(until);
             return RequestCompletionTailEnqueueOutcome {

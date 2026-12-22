@@ -88,7 +88,9 @@ impl SendStreamObserver {
     ) -> Result<(SendStreamProgress, SendStreamCustody), SendStreamObservationError> {
         let mut state = self.conn.state.lock("send_stream_snapshot_and_custody");
         let progress = progress(&mut state, self.stream)?;
-        let delivery = delivery(&mut state, self.stream)?;
+        // The lifetime and STOP_SENDING checks above cover both reads
+        // under this guard. Do not query packetization a second time.
+        let delivery = state.inner.send_stream(self.stream).delivery_progress()?;
         Ok((
             progress,
             SendStreamCustody {

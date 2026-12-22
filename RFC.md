@@ -6022,18 +6022,44 @@ deferral. An actual writer still evaluates its own earlier opportunity.
 This gives no credit for delivery, changes no owner clock, and does not
 apply to a tail, a failure, or a credit rescue.
 
-A native QUIC prefix can advance before a whole transaction has
-a delivery-rate sample. For an unreported Throughput tail with fresh
-source and positive send credit, keep the optional repeat behind
-one recovery interval of silence measured from that advance. Apply
-this to both the prepared comparison and the independent tail queue.
-Require a written, unresolved mark on that exact stream, a contiguous
-ACK advance after assignment in this busy period, and no native loss
-observation within the interval. Disjoint ACKs, a new busy origin
-and repeated observation cannot renew this evidence. An explicit
-gap comparison, credit repair, closure and completing work keep
-their existing clocks. A partial advance supplies neither a Data ACK
-nor a confirmation of the transaction's payload.
+A native QUIC stream can advance its contiguous acknowledged prefix
+before completing a whole transaction, even if some packets were also
+declared lost. For ordinary backlogged Throughput with positive send
+credit, resolve that stronger observation first for both the reported
+gap and unreported tail. Both the prepared writer and the independent
+queues use the actual ranked prefix, including a gap that spans more
+than one owner. Require a live, non-stale exact FIFO with a written
+unconfirmed mark and a contiguous prefix advance after the latest
+assignment in this busy period. Count staged bytes for ordering, but
+only written positions can use this evidence. Staging later bytes
+neither revokes nor renews an earlier mark's service. This evidence
+alone neither confirms a payload nor releases credit.
+
+For both Delivered and **Advancing** use the interval from the immutable
+assignment to its retained fallback. Its duration may tighten on new
+observations, never grow merely because the measured RTT changed. Use the
+latest retained fallback and latest claim over the same selected extent.
+The wake for its first byte can have an earlier deadline. Retain the
+delivery clock even when source or credit is exhausted.
+A positive prefix advance can postpone a copy by one such interval.
+As with Delivered, limit protection to one further interval past
+the retained fallback, with one distinction for initial packetization.
+A transaction can spend that whole interval waiting for service of its
+own bytes by a shared packetizer. Retain the last contiguous ACK instant
+observed while the packetization cursor was still below the native
+end of the oldest unconfirmed transaction. That ACK keeps its earned
+interval even after packetization. With latest prefix time `p`, retained
+fallback `f`, interval `R = f - c` and this optional time `s`, recheck at
+`min(p, max(f, s)) + R`, taking `f` when `s` is absent.
+
+A pending write behind a completed one cannot extend the latter's
+service. Remove the packetization observation when its transaction is
+confirmed. A poll, a new busy origin, a disjoint ACK, an additional
+loss report or local packet construction alone cannot restart this
+clock. When it lapses use the retained Stalled rule for that decision.
+A later selective ACK cannot substitute the more general pace projection.
+Closure, stale placement, finishing or interactive work, and the separate
+credit-frontier proof keep their own recovery opportunities.
 
 Exact custody is one decision per range, not one per repair path, and the
 same in both sending directions. While it holds a range (Delivered until its

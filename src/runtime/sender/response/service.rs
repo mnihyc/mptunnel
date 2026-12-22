@@ -469,6 +469,7 @@ impl ServerResponseSenderService {
             });
             let fast_deadline = match effective_custody {
                 None | Some(OrderedCarrierCustody::Stalled) => Some(timing.fallback_at),
+                Some(OrderedCarrierCustody::Advancing { until }) => Some(until),
                 Some(OrderedCarrierCustody::Delivered) => Some(
                     timing
                         .fallback_at
@@ -760,32 +761,42 @@ impl ServerResponseSenderService {
             // completing transfer keeps the time-threshold race unless the
             // owner has delivered or stalled. Credit-frontier repair keeps
             // its own fallback authority.
-            let owner_fifo = custody_mark.filter(|_| !credit_frontier).and_then(|mark| {
-                let custody = if use_cached_custody {
-                    binding.output_cached_carrier_custody(owner, mark)?
-                } else {
-                    binding.output_carrier_custody(owner, mark)?
-                };
-                Some((custody, mark.fifo_end))
-            });
+            let live = owner.key.underlay != crate::protocol::UnderlayProtocol::Udp
+                || owner_target.is_some_and(|t| {
+                    t.product_admission_active && !t.observation.stale_for_original_data
+                });
+            let owner_fifo = custody_mark
+                .filter(|_| !credit_frontier && live)
+                .and_then(|mark| {
+                    let custody = if use_cached_custody {
+                        binding.output_cached_carrier_custody(owner, mark)?
+                    } else {
+                        binding.output_carrier_custody(owner, mark)?
+                    };
+                    Some((custody, mark.fifo_end))
+                });
             let interval =
                 reliable_data_retransmission_interval(Some(owner.key.underlay), owner_snapshot);
+            let bulk = ordered_custody_bulk_regime(lane, self.data_bytes());
+            let credited = bulk && send_stream.send_credit_bytes() > 0;
             let owner_custody = owner_fifo.and_then(|(custody, fifo_end)| {
-                custody.project(timing.assignment_at, fifo_end, interval, observed_at)
+                custody.recovery_state(
+                    timing.assignment_at,
+                    fifo_end,
+                    interval,
+                    observed_at,
+                    credited.then_some(timing.fallback_at),
+                )
             });
             let effective_custody = owner_custody.filter(|custody| {
-                ordered_custody_bulk_regime(lane, self.data_bytes())
-                    || !matches!(custody, OrderedCarrierCustody::Progressing { .. })
+                bulk || !matches!(custody, OrderedCarrierCustody::Progressing { .. })
             });
             let fast_deadline = (!proven && !credit_frontier && lane == TrafficClass::Throughput)
                 .then(|| {
                     crate::runtime::path::custody::CarrierCustody::unreported_bulk_deadline(
                         timing,
                         effective_custody,
-                        owner_fifo,
-                        interval,
                         self.data_bytes(),
-                        send_stream.send_credit_bytes(),
                         observed_at,
                     )
                 });

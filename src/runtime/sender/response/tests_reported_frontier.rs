@@ -391,7 +391,7 @@ fn a_tcp_prefix_wait_needs_a_reported_lower_hole_and_ends_on_head_advance() {
         owner.path_instance_id,
         None,
         CarrierCustody {
-            native_prefix_at: None,
+            native_prefix: None,
             sent_bytes: 16_384,
             delivered_bytes: 4096,
             progress_at: Some(progress),
@@ -459,7 +459,7 @@ fn active_tcp_alternate(
         .set_output_peer_timing_for_test(target.key, 40.0, 0.0);
     // One 100 Mbps x 40 ms pipe is outside the sender's local queue.
     let fifo = CarrierCustody {
-        native_prefix_at: None,
+        native_prefix: None,
         sent_bytes: 1_000_000,
         delivered_bytes: 500_000,
         progress_at: Some(now - Duration::from_millis(1)),
@@ -705,7 +705,7 @@ fn bulk_ordered_owner_custody_replaces_reorder_and_age_repair() {
         .unwrap();
     let loss_at = timing.loss_at.unwrap();
     let progressing = |now: Instant| CarrierCustody {
-        native_prefix_at: None,
+        native_prefix: None,
         sent_bytes: 16_384,
         delivered_bytes: 4096,
         progress_at: Some(now - Duration::from_millis(1)),
@@ -948,6 +948,30 @@ fn bulk_native_owner_custody_replaces_reorder_and_age_repair() {
             "a later ACK and the assignment's age are not loss while the stream progresses"
         );
     }
+    // A native retransmission invalidates the old projection, but the
+    // post-claim contiguous receipt still proves this owner is working.
+    // The prepared and independent queued producers must agree even at
+    // the original fallback and for a gap scoped above the frontier.
+    let now = timing.fallback_at;
+    let advanced = now - Duration::from_millis(1);
+    let mut partial = acknowledged((2 << 20) + 129, advanced);
+    partial.delivery.prefix_acked_at = Some(advanced);
+    partial.delivery.lost_at = Some(advanced);
+    native.publish_custody(partial);
+    let credit = fixture.stream.send_credit_bytes();
+    assert!(credit > 0);
+    assert!(observe(&fixture, now).is_none());
+    let queued_until = |at| {
+        fixture.binding.queued_repair_hold_until(
+            range,
+            crate::runtime::path::custody::QueuedRepair::new(lane, fixture.sender.data_bytes(), at)
+                .credited(credit, timing.fallback_at),
+        )
+    };
+    let until = advanced + (timing.fallback_at - timing.assignment_at);
+    assert_eq!(queued_until(now), Some(until));
+    assert_eq!(queued_until(until), None);
+    assert!(observe(&fixture, until).is_some());
     let stalled_at = timing.fallback_at + Duration::from_secs(8);
     native.publish_custody(acknowledged(
         (2 << 20) + 128,
@@ -1073,7 +1097,7 @@ fn tcp_prefix_alone_cannot_hold_an_unpriced_queue() {
         });
     let now = Instant::now() + Duration::from_millis(50);
     let progressing = CarrierCustody {
-        native_prefix_at: None,
+        native_prefix: None,
         sent_bytes: 16_384,
         delivered_bytes: 4096,
         progress_at: Some(now - Duration::from_millis(1)),

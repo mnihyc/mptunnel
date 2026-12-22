@@ -376,7 +376,7 @@ fn queued_tcp_gap_prices_only_backlogged_live_service_before_fallback() {
 }
 
 #[test]
-fn partial_native_receipt_holds_only_a_credited_backlogged_tail() {
+fn partial_native_receipt_needs_a_credited_backlogged_source() {
     let claim = Instant::now();
     let interval = ms(60);
     let at = claim + ms(50);
@@ -393,17 +393,11 @@ fn partial_native_receipt_holds_only_a_credited_backlogged_tail() {
         fallback_at: claim + interval,
     };
     let due = |state: CarrierCustody, at: Instant, waiting, credit| {
-        let queue = QueuedRepair::new(TrafficClass::Throughput, waiting, at).retained_tail(credit);
+        let queue = QueuedRepair::new(TrafficClass::Throughput, waiting, at)
+            .credited(credit, timing.fallback_at);
         let queued = queue.hold_until(UnderlayProtocol::Udp, state, 1000, claim, interval);
-        let prepared = CarrierCustody::unreported_bulk_deadline(
-            timing,
-            None,
-            Some((state, 1000)),
-            interval,
-            waiting,
-            credit,
-            at,
-        );
+        let observed = state.recovery_state(claim, 1000, interval, at, queue.prefix_fallback());
+        let prepared = CarrierCustody::unreported_bulk_deadline(timing, observed, waiting, at);
         assert_eq!(queued, (prepared > at).then_some(prepared));
         queued
     };
@@ -425,12 +419,15 @@ fn partial_native_receipt_holds_only_a_credited_backlogged_tail() {
             1,
             1
         ),
-        None
+        Some(at + interval)
     );
     assert_eq!(
         due(
             CarrierCustody {
-                native_prefix_at: Some(claim),
+                native_prefix: Some(NativePrefix {
+                    at: claim,
+                    ..service.native_prefix.unwrap()
+                }),
                 ..service
             },
             now,
@@ -442,7 +439,10 @@ fn partial_native_receipt_holds_only_a_credited_backlogged_tail() {
     assert_eq!(
         due(
             CarrierCustody {
-                native_prefix_at: Some(now + ms(1)),
+                native_prefix: Some(NativePrefix {
+                    at: now + ms(1),
+                    ..service.native_prefix.unwrap()
+                }),
                 ..service
             },
             now,
@@ -461,4 +461,188 @@ fn partial_native_receipt_holds_only_a_credited_backlogged_tail() {
         ),
         None
     );
+}
+
+#[test]
+fn prefix_deadline_is_independent_of_later_rtt_or_disjoint_ack() {
+    let start = Instant::now();
+    let mut fifo = NativeFifoCustody::default();
+    fifo.record_written(&[data(1024)], 1088, start);
+    let sample = fifo.observe(native(1088, Some(start + ms(40))));
+    assert!(sample.pace_bps > 0.0);
+    let claim = start + ms(60);
+    fifo.record_written(&[data(1024)], 2176, claim);
+    let interval = ms(80);
+    let fallback = claim + interval;
+    let advance = claim + ms(60);
+    let mut record = native(1300, Some(advance));
+    record.delivery.prefix_acked_at = Some(advance);
+    record.delivery.lost_at = Some(advance);
+    let service = fifo.observe(record);
+    let until = advance + interval;
+    let price = |state: CarrierCustody, now: Instant, period: Duration| {
+        let queued = QueuedRepair::new(TrafficClass::Throughput, 1024, now).credited(1, fallback);
+        let decision = state.recovery_state(claim, 2048, period, now, queued.prefix_fallback());
+        (
+            decision,
+            queued.hold_until(UnderlayProtocol::Udp, state, 2048, claim, period),
+        )
+    };
+    assert_eq!(
+        price(service, fallback, interval),
+        (
+            Some(OrderedCarrierCustody::Advancing { until }),
+            Some(until)
+        )
+    );
+    // A changed timer and later selective ACK make the old throughput
+    // projection appear live without changing the oldest unresolved byte.
+    record.delivery.acked_at = Some(until - ms(1));
+    record.delivery.lost_at = None;
+    let selective = fifo.observe(record);
+    assert!(matches!(
+        selective.project(claim, 2048, ms(300), until),
+        Some(OrderedCarrierCustody::Progressing { .. })
+    ));
+    assert_eq!(
+        price(selective, until, ms(300)),
+        (Some(OrderedCarrierCustody::Stalled), None)
+    );
+    // Staging the next transaction must neither clear nor restart
+    // service of this earlier, fully written position.
+    fifo.stage(&data(256), until - ms(1));
+    let staged = fifo.observe(record);
+    assert_eq!(price(staged, until - ms(1), ms(300)).1, Some(until));
+    assert_eq!(
+        price(staged, until, ms(300)),
+        (Some(OrderedCarrierCustody::Stalled), None)
+    );
+    assert_eq!(
+        staged.recovery_state(claim, 2304, ms(300), until - ms(1), Some(fallback)),
+        None
+    );
+    let mut confirmed = native(2176, Some(until));
+    confirmed.delivery.prefix_acked_at = Some(until);
+    let delivered = fifo.observe(confirmed);
+    let timing = ReliableDataAckGapTiming {
+        assignment_at: claim,
+        loss_at: None,
+        fallback_at: fallback,
+    };
+    let backstop = timing.custody_deadline(None, OrderedCarrierCustody::Delivered, true, until);
+    for credit in [0, 1] {
+        for waiting in [0, 256] {
+            for at in [backstop - ms(1), backstop, backstop + ms(1)] {
+                let queue = QueuedRepair::new(TrafficClass::Throughput, waiting, at)
+                    .credited(credit, fallback);
+                assert_eq!(
+                    queue.hold_until(UnderlayProtocol::Udp, delivered, 2048, claim, ms(300)),
+                    (at < backstop).then_some(backstop)
+                );
+            }
+        }
+    }
+    // The same-clock event cannot defer a genuine earlier rescue.
+    assert_eq!(
+        service.recovery_state(claim, 2048, interval, fallback, None),
+        None
+    );
+    assert_eq!(price(service, advance - ms(1), interval), (None, None));
+}
+
+#[test]
+fn a_new_receipt_does_not_restart_the_submitted_positions_outer_deadline() {
+    let claim = Instant::now();
+    let interval = ms(80);
+    let fallback = claim + interval;
+    let backstop = fallback + interval;
+    let service = CarrierCustody {
+        sent_bytes: 2048,
+        delivered_bytes: 1024,
+        native_prefix: Some(NativePrefix {
+            at: backstop - ms(1),
+            written: 2048,
+            packetizing_at: None,
+        }),
+        ..Default::default()
+    };
+    let state = |now| service.recovery_state(claim, 2048, ms(300), now, Some(fallback));
+    assert_eq!(
+        state(backstop - ms(1)),
+        Some(OrderedCarrierCustody::Advancing { until: backstop })
+    );
+    assert_eq!(state(backstop), Some(OrderedCarrierCustody::Stalled));
+    assert_eq!(
+        service.recovery_state(claim, 2049, interval, backstop, Some(fallback)),
+        None
+    );
+    assert_eq!(
+        service.recovery_state(claim, 1024, interval, backstop, Some(fallback)),
+        Some(OrderedCarrierCustody::Delivered)
+    );
+}
+
+#[test]
+fn pending_first_transaction_keeps_only_earned_prefix_service() {
+    let claim = Instant::now();
+    let period = ms(80);
+    let fallback = claim + period;
+    let mut fifo = NativeFifoCustody::default();
+    fifo.record_written(&[data(1000)], 1040, claim);
+    let late = claim + period * 3;
+    let mut sample = native(300, Some(late));
+    sample.delivery.prefix_acked_at = Some(late);
+    let state = fifo.observe_at_cursor(sample, 400);
+    let service = |snapshot: CarrierCustody, now: Instant| {
+        snapshot.recovery_state(claim, 1000, period, now, Some(fallback))
+    };
+    let until = late + period;
+    assert_eq!(
+        service(state, late),
+        Some(OrderedCarrierCustody::Advancing { until })
+    );
+    // Handing off the rest does not revoke a real ACK that arrived
+    // during packetization, or start a fresh grace for the same head.
+    sample.delivery.acked_at = Some(late + ms(10));
+    let handed = fifo.observe_at_cursor(sample, 1040);
+    assert_eq!(
+        service(handed, late + ms(10)),
+        Some(OrderedCarrierCustody::Advancing { until })
+    );
+    fifo.record_written(&[data(1000)], 2080, late + ms(15));
+    sample.delivery.acked_end = 800;
+    sample.delivery.acked_at = Some(until - ms(1));
+    sample.delivery.prefix_acked_at = sample.delivery.acked_at;
+    let later = fifo.observe_at_cursor(sample, 1500);
+    assert_eq!(
+        service(later, until),
+        Some(OrderedCarrierCustody::Stalled),
+        "pending later work cannot extend the older transaction"
+    );
+    sample.delivery.acked_end = 2080;
+    sample.delivery.acked_at = Some(until);
+    sample.delivery.prefix_acked_at = Some(until);
+    let delivered = fifo.observe_at_cursor(sample, 2080);
+    assert_eq!(delivered.native_prefix, None);
+    assert_eq!(
+        service(delivered, until),
+        Some(OrderedCarrierCustody::Delivered)
+    );
+}
+
+#[test]
+fn local_packetization_without_a_peer_prefix_earns_no_service_interval() {
+    let mut fifo = NativeFifoCustody::default();
+    let claim = Instant::now();
+    fifo.record_written(&[data(1000)], 1040, claim);
+    let later = claim + ms(300);
+    let sample = native(0, Some(later));
+    for cursor in [0, 50, 1000, 1040] {
+        let v = fifo.observe_at_cursor(sample, cursor);
+        assert_eq!(v.native_prefix, None);
+        assert!(!matches!(
+            v.recovery_state(claim, 1000, ms(60), later, Some(claim + ms(60))),
+            Some(OrderedCarrierCustody::Advancing { .. })
+        ));
+    }
 }

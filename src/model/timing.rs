@@ -231,6 +231,7 @@ impl ReliableDataAckGapTiming {
         };
         match custody {
             OrderedCarrierCustody::Stalled => epoch,
+            OrderedCarrierCustody::Advancing { until } => until,
             OrderedCarrierCustody::Delivered => self
                 .fallback_at
                 .checked_add(
@@ -285,6 +286,9 @@ pub(crate) enum OrderedCarrierCustody {
     /// Bytes remain outstanding and no progress was confirmed within the
     /// carrier's own recovery interval; custody no longer vouches.
     Stalled,
+    /// A native contiguous prefix is moving inside the bounded grace
+    /// for this exact written range. It proves service, not delivery.
+    Advancing { until: Instant },
     /// Progressing: `base` projects the assignment's confirmation from its
     /// FIFO position and current pace; silence longer than `grace` after
     /// `progress_at` extends it; custody lapses at `lapses_at`.
@@ -329,6 +333,7 @@ pub(crate) fn ordered_custody_hold_until(
 ) -> Option<Instant> {
     let until = match custody {
         OrderedCarrierCustody::Delivered => claimed_at.checked_add(interval.saturating_mul(2))?,
+        OrderedCarrierCustody::Advancing { until } if bulk_regime => until,
         OrderedCarrierCustody::Progressing { lapses_at, .. } if bulk_regime => lapses_at,
         _ => return None,
     };
@@ -645,11 +650,16 @@ pub(crate) fn reported_head_window(
     alternate_completion: Duration,
     now: Instant,
 ) -> Option<ReportedHeadRace> {
-    if matches!(owner_custody, Some(OrderedCarrierCustody::Delivered)) {
+    if matches!(
+        owner_custody,
+        Some(OrderedCarrierCustody::Delivered | OrderedCarrierCustody::Advancing { .. })
+    ) {
         return None;
     }
     let (owner, silence_gate) = match effective_custody {
-        Some(OrderedCarrierCustody::Delivered) => return None,
+        Some(OrderedCarrierCustody::Delivered | OrderedCarrierCustody::Advancing { .. }) => {
+            return None;
+        }
         Some(OrderedCarrierCustody::Progressing {
             base,
             progress_at,

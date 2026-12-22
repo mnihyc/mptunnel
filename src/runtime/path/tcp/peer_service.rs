@@ -696,7 +696,7 @@ impl TcpPeerService {
             pace_bps: self.pace_bps,
             min_rtt: self.min_rtt,
             native_repair_at: self.native_repair_at,
-            native_prefix_at: None,
+            native_prefix: None,
             sustained: self.sustained(),
         }
     }

@@ -1190,7 +1190,7 @@ fn enqueue_live_response_retained_frontier_reinjection_with_snapshot(
             response_sender.data_bytes(),
             observed_at,
         )
-        .retained_tail(send_stream.send_credit_bytes()),
+        .with_credit(send_stream.send_credit_bytes()),
     ) {
         return LiveResponseRetainedFrontierEnqueueOutcome {
             frontier_limit: selection_limit,
@@ -1618,26 +1618,27 @@ fn evaluate_server_data_ack_reinjection(
                 let mut review =
                     QueuedRepair::new(relay_lane, response_sender.data_bytes(), observed_at);
                 let mut range = OffsetRange { start, end };
-                if candidate_gap_deadline.is_some_and(|at| at <= observed_at)
-                    && original_flight.is_some_and(|f| {
-                        f.key.underlay == UnderlayProtocol::Tcp && f.start <= start && start < f.end
-                    })
-                    && let (Some(priced), Some(alternate), Some(fallback)) = (
-                        observation,
-                        target,
-                        progress.original_owner_recovery_deadline(),
-                    )
-                {
-                    // Price the same uniform prefix as the proposed command.
-                    let extent = frontier_limit.min(priced.uniform_frontier_extent_bytes);
-                    range.end = range.end.min(start.saturating_add(extent as u64));
-                    let mut timing = priced.owner_recovery_timing;
-                    timing.fallback_at = timing.fallback_at.min(fallback);
-                    review = review.priced_gap(
-                        timing,
-                        alternate.completion,
-                        send_stream.send_credit_bytes(),
-                    );
+                if let Some(fallback) = progress.original_owner_recovery_deadline() {
+                    let credit = send_stream.send_credit_bytes();
+                    review = review.credited(credit, fallback);
+                    if let Some(priced) = observation {
+                        // Resolve the command's exact ranked prefix even when
+                        // the full omission crosses a second carrier.
+                        let extent = frontier_limit.min(priced.uniform_frontier_extent_bytes);
+                        range.end = range.end.min(start.saturating_add(extent as u64));
+                        if candidate_gap_deadline.is_some_and(|at| at <= observed_at)
+                            && original_flight.is_some_and(|f| {
+                                f.key.underlay == UnderlayProtocol::Tcp
+                                    && f.start <= start
+                                    && start < f.end
+                            })
+                            && let Some(alternate) = target
+                        {
+                            let mut timing = priced.owner_recovery_timing;
+                            timing.fallback_at = timing.fallback_at.min(fallback);
+                            review = review.priced_gap(timing, alternate.completion, credit);
+                        }
+                    }
                 }
                 binding.queued_repair_hold_until(range, review)
             })

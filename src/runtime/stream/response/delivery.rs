@@ -3142,6 +3142,7 @@ impl ResponseStreamBinding {
         if range.is_empty() {
             return None;
         }
+        let mut review = review;
         let (underlay, commands, mark, claimed_at, interval) = {
             let outputs = self
                 .outputs
@@ -3154,6 +3155,8 @@ impl ResponseStreamBinding {
             let mut owner = None::<(CarrierPathKey, u64)>;
             let mut mark = None::<OrderedCarrierCustodyMark>;
             let mut claimed_at = None::<Instant>;
+            let mut retained = None::<Instant>;
+            let mut complete_clock = true;
             let mut covered = range.start;
             for (&start, entries) in flights.range(..range.end) {
                 for flight in entries.iter().filter(|flight| {
@@ -3178,9 +3181,21 @@ impl ResponseStreamBinding {
                         }),
                     });
                     claimed_at = claimed_at.max(Some(flight.sent_at));
+                    // The wake at the first missing byte can precede
+                    // the latest assignment in the charged prefix.
+                    let deadline = flight
+                        .owner_fallback_deadline
+                        .into_iter()
+                        .chain(flight.original_recovery_timing.map(|t| t.fallback_at))
+                        .min();
+                    complete_clock &= deadline.is_some();
+                    retained = retained.max(deadline);
                 }
             }
             let ((key, incarnation), mark) = owner.zip(mark)?;
+            if complete_clock && let Some(at) = retained {
+                review = review.with_fallback(at);
+            }
             if covered < range.end {
                 return None;
             }
@@ -3192,9 +3207,8 @@ impl ResponseStreamBinding {
                     && entry.incarnation == incarnation
                     && entry.path_instance_id == mark.instance
             })?;
-            if key.underlay == crate::protocol::UnderlayProtocol::Tcp
-                && (!entry.commands.product_admission_active()
-                    || entry.qualification.stale_for_original_data())
+            if !entry.commands.product_admission_active()
+                || entry.qualification.stale_for_original_data()
             {
                 return None;
             }

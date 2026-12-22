@@ -1653,6 +1653,14 @@ because that logical work is slow. The endpoint's logical Product-open deadline
 still bounds the operation. A concrete attachment refusal or carrier failure
 MAY select another carrier, but every retry MUST reuse the same `StreamId`.
 
+The original election also fixes any already known physical identity.
+Every backend generation checks that constraint before submitting its
+OPEN, including after a retry on the same configured slot. A cold ordinal
+can bind during setup. At positive-credit election, the result must
+still name the elected physical carrier when one was specified, and the
+returned stream and exact carrier must still permit Product admission.
+A subsequent retirement belongs to the established stream's lifecycle.
+
 Initial acquisition uses the caller's original absolute logical-open deadline
 `T` and the same frozen candidate order. At a candidate's actual entry, freeze
 its whole cold-setup allowance `A_i` and one path-open PTO `P_i` from the same

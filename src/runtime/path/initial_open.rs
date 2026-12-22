@@ -32,6 +32,9 @@ enum Phase {
 
 struct Slot {
     key: RelayPathKey,
+    // An elected carrier survives backend-generation changes as a
+    // constraint. Only a genuinely cold slot may choose a new identity.
+    expected: Option<CarrierPathInstanceId>,
     // Immutable setup/unretained S, also inherited by later backend generations.
     nominal: Instant,
     // Monotone alternative-start D; Setup and exhausted alternatives mask it.
@@ -421,10 +424,32 @@ pub(in crate::runtime) struct InitialOpenLaunch {
 }
 
 impl InitialOpenLaunch {
+    #[cfg(test)]
     pub(in crate::runtime) fn begin(
         &self,
         ordinal: u8,
         key: RelayPathKey,
+        budget: Duration,
+        admission_budget: Duration,
+        may_start_successor: bool,
+        predecessor: Option<u8>,
+    ) -> Result<Option<InitialOpenAttempt>, RuntimeError> {
+        self.begin_candidate(
+            crate::runtime::stream::ReliableRelayReturnCandidate {
+                ordinal,
+                key,
+                path_instance_id: None,
+            },
+            budget,
+            admission_budget,
+            may_start_successor,
+            predecessor,
+        )
+    }
+
+    pub(in crate::runtime) fn begin_candidate(
+        &self,
+        candidate: crate::runtime::stream::ReliableRelayReturnCandidate,
         budget: Duration,
         admission_budget: Duration,
         may_start_successor: bool,
@@ -439,6 +464,11 @@ impl InitialOpenLaunch {
         if state.closed || now >= inner.deadline {
             return Err(RuntimeError::PathOpenTimedOut);
         }
+        let crate::runtime::stream::ReliableRelayReturnCandidate {
+            key,
+            ordinal,
+            path_instance_id: expected,
+        } = candidate;
         let live_admission = state
             .slots
             .iter()
@@ -507,6 +537,7 @@ impl InitialOpenLaunch {
         let nominal = (now + budget).min(inner.deadline);
         let slot = Slot {
             key,
+            expected,
             nominal,
             decision: nominal,
             budget,
@@ -711,7 +742,9 @@ impl InitialOpenBackend {
         carrier: CarrierPathInstanceId,
     ) -> Result<(), RuntimeError> {
         self.with_slot(|_, slot, _, _| {
-            if slot.carrier.is_some_and(|bound| bound != carrier) {
+            if slot.expected.is_some_and(|id| id != carrier)
+                || slot.carrier.is_some_and(|bound| bound != carrier)
+            {
                 return Err(RuntimeError::ReliablePathRetired);
             }
             if Instant::now() >= slot.nominal || slot.phase != Phase::Setup {

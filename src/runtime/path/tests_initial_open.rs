@@ -1098,3 +1098,53 @@ async fn fresh_peer_bounds_only_the_next_competing_open_after_the_flush() {
             .is_none()
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn backend_retries_keep_the_frozen_create_identity() {
+    for underlay in [UnderlayProtocol::Tcp, UnderlayProtocol::Udp] {
+        let owner = InitialOpenAcquisition::new(
+            SessionId(910),
+            StreamId(11),
+            Instant::now() + Duration::from_secs(30),
+            2,
+        );
+        let id = next_carrier_path_instance_id();
+        let other = next_carrier_path_instance_id();
+        let candidate = crate::runtime::stream::ReliableRelayReturnCandidate {
+            key: RelayPathKey { underlay, index: 0 },
+            path_instance_id: Some(id),
+            ordinal: 0,
+        };
+        let attempt = owner
+            .launch_handle()
+            .begin_candidate(
+                candidate,
+                Duration::from_secs(10),
+                Duration::from_secs(3),
+                true,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let first = attempt.begin_backend().unwrap();
+        assert!(matches!(
+            first.bind(other),
+            Err(RuntimeError::ReliablePathRetired)
+        ));
+        first.bind(id).unwrap();
+        first.submitted().unwrap();
+        let next = attempt.begin_backend().unwrap();
+        assert!(matches!(
+            next.bind(other),
+            Err(RuntimeError::ReliablePathRetired)
+        ));
+        assert!(next.submitted().is_err());
+        assert!(next.admission().is_err());
+        assert!(first.admission().is_err());
+        assert!(!owner.has_admission());
+        next.bind(id).unwrap();
+        next.submitted().unwrap();
+        next.admission().unwrap();
+        assert!(owner.has_admission());
+    }
+}

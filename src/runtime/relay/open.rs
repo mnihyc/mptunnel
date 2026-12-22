@@ -540,9 +540,13 @@ pub(in crate::runtime) async fn open_remote_stream(
     target: TargetAddr,
     lane: TrafficClass,
 ) -> Result<OpenedRemoteStream, RuntimeError> {
-    let opening = open_remote_stream_active(context, target, lane, None);
-    tokio::pin!(opening);
-    context.complete_session_operation(opening.as_mut()).await
+    open_remote_stream_until(
+        context,
+        target,
+        lane,
+        tokio::time::Instant::now() + crate::config::DEFAULT_OUTBOUND_CONNECT_TIMEOUT,
+    )
+    .await
 }
 
 pub(in crate::runtime) async fn open_remote_stream_until(
@@ -551,7 +555,7 @@ pub(in crate::runtime) async fn open_remote_stream_until(
     lane: TrafficClass,
     deadline: tokio::time::Instant,
 ) -> Result<OpenedRemoteStream, RuntimeError> {
-    let opening = open_remote_stream_active(context, target, lane, Some(deadline));
+    let opening = open_remote_stream_active(context, target, lane, deadline);
     tokio::pin!(opening);
     context.complete_session_operation(opening.as_mut()).await
 }
@@ -560,7 +564,7 @@ async fn open_remote_stream_active(
     context: &ClientPathContext,
     target: TargetAddr,
     lane: TrafficClass,
-    deadline: Option<tokio::time::Instant>,
+    deadline: tokio::time::Instant,
 ) -> Result<OpenedRemoteStream, RuntimeError> {
     let stream_id = context.allocate_reliable_stream_id()?;
     let (terminal, owner) = crate::runtime::path::ClientStreamTerminalScope::for_open(
@@ -589,99 +593,44 @@ async fn open_remote_stream_in_scope(
     lane: TrafficClass,
     stream_id: StreamId,
     terminal: crate::runtime::path::ClientStreamTerminalScope,
-    deadline: Option<tokio::time::Instant>,
+    deadline: tokio::time::Instant,
 ) -> Result<OpenedRemoteStream, RuntimeError> {
     let election = freeze_reliable_relay_return_plan(context, lane);
-    let startup_plan = match deadline {
-        Some(at) => tokio::time::timeout_at(at, election).await.map_err(|_| {
+    let startup_plan = tokio::time::timeout_at(deadline, election)
+        .await
+        .map_err(|_| {
             RuntimeError::OutboundConnect(crate::outbound::OutboundConnectError::ConnectTimeout)
-        })??,
-        None => election.await?,
-    };
+        })??;
     let base_spec = ReliableRelayOpenSpec::for_initial_plan(target, lane, startup_plan.clone())
         .with_terminal_scope(Some(terminal.clone()));
-    let mut failed_ordinals = Vec::new();
-    let mut last_retryable_error = None;
     let opening_candidates = context.initial_open_order(startup_plan.candidates(), lane);
-    if let Some(deadline) = deadline {
-        return open_submitted_initial_candidates(
-            context,
-            stream_id,
-            lane,
-            terminal,
-            startup_plan,
-            base_spec,
-            opening_candidates,
-            deadline,
-        )
-        .await;
-    }
-    for (position, candidate) in opening_candidates.iter().copied().enumerate() {
-        terminal.ensure_active()?;
-        let Some(attempt) =
-            reserve_reliable_initial_plan_attempt(context, stream_id, lane, candidate)
-        else {
-            failed_ordinals.push(candidate.ordinal);
-            continue;
-        };
-        let key = candidate.key;
-        let has_unattempted_alternative = position + 1 < opening_candidates.len();
-        let attempt_spec = base_spec.for_creation_ordinal(candidate.ordinal);
-        let open = open_reliable_initial_attempt(
-            context,
-            attempt,
-            &attempt_spec,
-            lane,
-            has_unattempted_alternative,
-        )
-        .await;
-        terminal.ensure_active()?;
-        let open = match open {
-            Ok(mut opened) => {
-                match await_reliable_initial_target_acceptance(opened.stream_mut()).await {
-                    Ok(()) => Ok(opened),
-                    Err(err) => {
-                        opened.retire_uncommitted();
-                        Err(err)
-                    }
-                }
-            }
-            Err(err) => Err(err),
-        };
-        match open {
-            Ok(opened)
-                if candidate
-                    .path_instance_id
-                    .is_none_or(|frozen| opened.path_instance_id() == frozen) =>
-            {
-                return Ok(opened.with_startup(startup_plan, candidate.ordinal, failed_ordinals));
-            }
-            Ok(opened) => {
-                // The frozen physical owner disappeared while its open was in
-                // flight. A same-slot successor is ordinary later topology;
-                // it cannot inherit this candidate's startup ordinal.
-                opened.retire_uncommitted();
-                failed_ordinals.push(candidate.ordinal);
-                last_retryable_error = Some(RuntimeError::ReliablePathRetired);
-            }
-            Err(
-                err @ (RuntimeError::ReliablePathAttachmentRefused
-                | RuntimeError::ReliablePathRetired),
-            ) => {
-                // Refusal or retirement is scoped to this exact attachment.
-                // Preserve the logical ID and try another carrier without
-                // turning target-establishment delay into path failure.
-                last_retryable_error = Some(err);
-                failed_ordinals.push(candidate.ordinal);
-            }
-            Err(err) if relay_path_open_error_is_retryable(key.underlay, &err) => {
-                last_retryable_error = Some(err);
-                failed_ordinals.push(candidate.ordinal);
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Err(last_retryable_error.unwrap_or_else(|| no_schedulable_reliable_path_error(context)))
+    open_submitted_initial_candidates(
+        context,
+        stream_id,
+        lane,
+        terminal,
+        startup_plan,
+        base_spec,
+        opening_candidates,
+        deadline,
+    )
+    .await
+}
+
+/// A zero grant and a positive grant may be separated by target setup.
+/// The earlier carrier acceptance does not authorize an election after
+/// replacement or withdrawal while the second event was in the inbox.
+fn initial_credit_is_current(
+    context: &ClientPathContext,
+    candidate: ReliableRelayReturnCandidate,
+    opened: &OpenedRemoteStream,
+) -> bool {
+    let instance = opened.path_instance_id();
+    candidate
+        .path_instance_id
+        .is_none_or(|expected| expected == instance)
+        && opened.stream().product_admission_active()
+        && context.try_commit_initial_carrier(candidate.key, instance)
 }
 
 struct InitialCandidateCompletion {
@@ -725,9 +674,8 @@ async fn open_initial_candidate(
         let Some(initial) = ({
             let (budget, admission_budget) =
                 reliable_initial_open_budgets(context, candidate.key, has_unattempted_alternative);
-            launch.begin(
-                candidate.ordinal,
-                candidate.key,
+            launch.begin_candidate(
+                candidate,
                 budget,
                 admission_budget,
                 has_unattempted_alternative,
@@ -834,11 +782,7 @@ async fn open_submitted_initial_candidates(
                 acquisition.unstarted_predecessor(candidate.ordinal, predecessor);
             cancellations[usize::from(candidate.ordinal)] = None;
             let result = match result {
-                Ok(Some(opened))
-                    if candidate
-                        .path_instance_id
-                        .is_some_and(|expected| opened.path_instance_id() != expected) =>
-                {
+                Ok(Some(opened)) if !initial_credit_is_current(context, candidate, &opened) => {
                     opened.retire_uncommitted();
                     Err(RuntimeError::ReliablePathRetired)
                 }

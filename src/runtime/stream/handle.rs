@@ -594,6 +594,10 @@ impl ReliablePathStream {
         self.output.subscribe_updates()
     }
 
+    pub(in crate::runtime) fn product_admission_active(&self) -> bool {
+        self.output.product_admission_active()
+    }
+
     pub(in crate::runtime) fn has_live_output(&self) -> bool {
         self.output.has_live_output()
     }

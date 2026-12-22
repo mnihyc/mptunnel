@@ -1358,6 +1358,40 @@ async fn initial_open_promotes_recoverable_carriers_without_crossing_cost_or_ide
     }
 }
 
+#[tokio::test]
+async fn positive_grant_cannot_elect_an_already_replaced_output() {
+    for underlay in [UnderlayProtocol::Tcp, UnderlayProtocol::Udp] {
+        let c = cold_regular_context(false);
+        let (opened, _commands) = pending_stream_for_test(StreamId(73), underlay, 0);
+        let key = RelayPathKey { underlay, index: 0 };
+        let instance = RelayPathInstance {
+            key,
+            path_instance_id: opened.path_instance_id(),
+            attachment_id: 1,
+        };
+        c.install_relay_path_instance_for_test(instance);
+        let candidate = ReliableRelayReturnCandidate {
+            key,
+            ordinal: 0,
+            path_instance_id: Some(instance.path_instance_id),
+        };
+        assert!(initial_credit_is_current(&c, candidate, &opened));
+        c.install_relay_path_instance_for_test(RelayPathInstance {
+            path_instance_id: next_carrier_path_instance_id(),
+            ..instance
+        });
+        assert!(!initial_credit_is_current(&c, candidate, &opened));
+        assert!(!initial_credit_is_current(
+            &c,
+            ReliableRelayReturnCandidate {
+                path_instance_id: None,
+                ..candidate
+            },
+            &opened
+        ));
+    }
+}
+
 fn cold_regular_context(backup: bool) -> ClientPathContext {
     let extra = if backup { "&backup=true" } else { "" };
     let quic = if backup { "?backup=true" } else { "" };

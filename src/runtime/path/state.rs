@@ -1450,6 +1450,14 @@ impl ClientPathContext {
     }
 
     /// Returns the only owner of the newly published scheduler load.
+    pub(in crate::runtime) fn try_commit_initial_carrier(
+        &self,
+        key: RelayPathKey,
+        instance: CarrierPathInstanceId,
+    ) -> bool {
+        self.state.try_commit_path_instance(key, instance)
+    }
+
     pub(in crate::runtime) fn reserve_relay_path_load(
         &self,
         key: RelayPathKey,

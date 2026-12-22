@@ -1813,9 +1813,9 @@ async fn pre_model_red_tcp_session_close_interrupts_a_backpressured_ordered_writ
         )
         .await
         .expect("open TCP product stream");
-    let max_frame_payload_bytes = opened.carrier.max_frame_payload_bytes;
-    let commands = opened.carrier.commands.clone();
-    let mut inbound_frames = opened.carrier.frames;
+    let max_frame_payload_bytes = opened.max_frame_payload_bytes;
+    let commands = opened.commands.clone();
+    let mut inbound_frames = opened.frames;
     let flood_commands = commands.clone();
     let flood = tokio::spawn(async move {
         let payload = Bytes::from(vec![0x5a; max_frame_payload_bytes]);
@@ -1920,9 +1920,9 @@ async fn pre_model_red_tcp_queued_open_observes_sticky_session_terminal() {
         )
         .await
         .expect("open first TCP product stream");
-    let max_frame_payload_bytes = opened.carrier.max_frame_payload_bytes;
-    let commands = opened.carrier.commands.clone();
-    let _inbound_frames = opened.carrier.frames;
+    let max_frame_payload_bytes = opened.max_frame_payload_bytes;
+    let commands = opened.commands.clone();
+    let _inbound_frames = opened.frames;
     let flood_commands = commands.clone();
     let flood = tokio::spawn(async move {
         let payload = Bytes::from(vec![0x7c; max_frame_payload_bytes]);
@@ -2069,9 +2069,9 @@ async fn pre_model_red_tcp_sibling_session_close_interrupts_a_backpressured_acto
         .expect("prepare sibling carrier B");
     assert_eq!(client.authenticated_carriers.snapshot().live_count, 2);
 
-    let max_frame_payload_bytes = opened.carrier.max_frame_payload_bytes;
-    let commands = opened.carrier.commands.clone();
-    let mut inbound_frames = opened.carrier.frames;
+    let max_frame_payload_bytes = opened.max_frame_payload_bytes;
+    let commands = opened.commands.clone();
+    let mut inbound_frames = opened.frames;
     let flood_commands = commands.clone();
     let flood = tokio::spawn(async move {
         let payload = Bytes::from(vec![0x6b; max_frame_payload_bytes]);

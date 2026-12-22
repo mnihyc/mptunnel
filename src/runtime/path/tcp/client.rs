@@ -39,9 +39,10 @@ use crate::protocol::{
 use crate::runtime::error::RuntimeError;
 use crate::runtime::path::WebhookProbeTrigger;
 use crate::runtime::path::commands::{
-    ClientTcpOpenDeadlines, ClientTcpOpenResponse, ClientTcpOpenedStream, ReliablePathCommand,
-    ReliablePathCommandSender, reliable_path_command_channels, reliable_path_command_queue,
+    ClientTcpOpenDeadlines, ClientTcpOpenResponse, ReliablePathCommand, ReliablePathCommandSender,
+    reliable_path_command_channels, reliable_path_command_queue,
 };
+use crate::runtime::path::ports::OpenedReliableCarrierStream;
 use crate::scheduler::TrafficClass;
 use bytes::Bytes;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -270,7 +271,7 @@ impl ClientTcpPathSessionHandle {
         return_plan: crate::protocol::StreamReturnPlan,
         open_deadlines: ClientTcpOpenDeadlines,
         advertised_recv_max_offset: u64,
-    ) -> Result<ClientTcpOpenedStream, RuntimeError> {
+    ) -> Result<OpenedReliableCarrierStream, RuntimeError> {
         self.open_stream_with_deadlines_scoped(
             stream_id,
             target,
@@ -297,7 +298,7 @@ impl ClientTcpPathSessionHandle {
         advertised_recv_max_offset: u64,
         terminal: Option<crate::runtime::path::ClientStreamTerminalScope>,
         initial: Option<crate::runtime::path::InitialOpenAttempt>,
-    ) -> Result<ClientTcpOpenedStream, RuntimeError> {
+    ) -> Result<OpenedReliableCarrierStream, RuntimeError> {
         if let Some(initial) = &initial {
             initial.validate(self.runtime.session_id, stream_id)?;
         }
@@ -322,7 +323,7 @@ impl ClientTcpPathSessionHandle {
             self.complete_session_operation(terminal.complete(opening.as_mut()))
                 .await
         }?;
-        opened.carrier.terminal_owner = owner;
+        opened.terminal_owner = owner;
         Ok(opened)
     }
 
@@ -339,7 +340,7 @@ impl ClientTcpPathSessionHandle {
         advertised_recv_max_offset: u64,
         terminal: &crate::runtime::path::ClientStreamTerminalScope,
         initial: Option<&crate::runtime::path::InitialOpenAttempt>,
-    ) -> Result<ClientTcpOpenedStream, RuntimeError> {
+    ) -> Result<OpenedReliableCarrierStream, RuntimeError> {
         let mut changes = self.runtime.carrier_groups.subscribe();
         loop {
             terminal.ensure_active()?;
@@ -410,18 +411,16 @@ impl ClientTcpPathSessionHandle {
                     // The response now leaves the cancellation guard's custody.
                     // Preserve ordered retirement if a logical terminal or an
                     // outer owner discards this accepted value before attach.
-                    opened.carrier = opened.carrier.guard_retirement();
+                    opened = opened.guard_retirement();
                     cancellation.disarm();
-                    if self
-                        .try_commit_opened_stream(session.path_id, opened.carrier.path_instance_id)
-                    {
+                    if self.try_commit_opened_stream(session.path_id, opened.path_instance_id) {
                         return Ok(opened);
                     }
                     // The actor accepted the stream on N, but exact native
                     // failure published N+1 before this owner received the
                     // response. Retire only N's accepted attachment and retry
                     // within the existing setup deadline.
-                    let _ = opened.carrier.retire_uncommitted();
+                    let _ = opened.retire_uncommitted();
                     continue;
                 }
                 ClientTcpOpenResponse::RejectedWithoutOpen(_)

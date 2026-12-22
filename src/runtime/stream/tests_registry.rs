@@ -4439,3 +4439,113 @@ async fn two_initial_create_ordinals_share_one_actual_target_owner() {
     }
     drop(registrations);
 }
+
+#[test]
+fn client_upload_diagnostics_never_invalidate_response_bindings() {
+    let registry = constrained_registry(2, 2);
+    let port = registry.path_port();
+    let session_id = SessionId(612);
+    let path_id = PathId(0);
+    let underlay = UnderlayProtocol::Tcp;
+    let opening = port
+        .register_carrier_path(
+            session_id,
+            underlay,
+            path_id,
+            ServerLocalPathProperties::default(),
+            PrincipalPermit::for_test("test-peer"),
+        )
+        .unwrap();
+    let instance = opening.path_instance_id();
+    let hint = PathMetrics {
+        underlay,
+        direction: PathMetricDirection::ClientToServer,
+        ..native_quic_test_metrics(path_id)
+    };
+    port.record_peer_path_metrics(&opening, hint);
+    assert!(
+        registry
+            .stored_path_metrics(session_id, underlay, path_id, instance)
+            .is_some()
+    );
+    assert!(
+        registry
+            .initial_path_metrics(session_id, underlay, path_id, instance, None)
+            .is_none()
+    );
+    let (commands, _rx) = reliable_path_command_channels(8);
+    let ServerReliableStreamOpen::New(accepted, _) = registry
+        .open_or_attach(ServerStreamOpenRequest {
+            session_id,
+            stream_id: StreamId(0),
+            target: TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], 80))),
+            initial_demand: StreamDemandHint::Latency,
+            return_plan: Default::default(),
+            mux_limits: MuxLimits::default(),
+            attachment: ServerStreamPathAttachment {
+                path_registration: opening.clone(),
+                commands,
+                max_frame_payload_bytes: MuxLimits::default().max_payload_bytes,
+            },
+        })
+        .unwrap()
+    else {
+        panic!("new response")
+    };
+    let ReliablePathStreamOutput::Switchable(binding) = &accepted.stream().output else {
+        panic!("switchable binding")
+    };
+    let generation = || {
+        (
+            binding.response_model_generation(),
+            binding.evidence_generation(),
+        )
+    };
+    let before = generation();
+    let mut updates = binding.subscribe_updates();
+    let _ = updates.borrow_and_update();
+    port.record_peer_path_metrics(
+        &opening,
+        PathMetrics {
+            srtt_us: 900_000,
+            ..hint
+        },
+    );
+    assert_eq!(generation(), before);
+    assert!(!updates.has_changed().unwrap());
+    // A genuine observation for the correct direction still follows
+    // the existing evidence and notification path.
+    port.record_peer_path_metrics(
+        &opening,
+        PathMetrics {
+            direction: PathMetricDirection::ServerToClient,
+            srtt_us: 40_000,
+            ..hint
+        },
+    );
+    assert_ne!(generation(), before);
+    assert!(updates.has_changed().unwrap());
+
+    let eligible = || {
+        registry
+            .initial_path_metrics(session_id, underlay, path_id, instance, None)
+            .unwrap()
+    };
+    let reply = eligible();
+    let recorded = generation();
+    let _ = updates.borrow_and_update();
+    port.record_peer_path_metrics(&opening, hint);
+    port.record_peer_path_metrics(
+        &opening,
+        PathMetrics {
+            underlay: UnderlayProtocol::Udp,
+            direction: PathMetricDirection::ServerToClient,
+            ..hint
+        },
+    );
+    let retained = eligible();
+    assert_eq!(retained.metrics, reply.metrics);
+    assert_eq!(retained.recorded_at, reply.recorded_at);
+    assert_eq!(generation(), recorded);
+    assert!(!updates.has_changed().unwrap());
+}

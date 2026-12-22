@@ -956,3 +956,40 @@ fn initial_open_tiers_precede_a_discovery_rank_even_when_both_members_are_live()
         assert_eq!(chosen, [members[1], members[0]]);
     }
 }
+
+#[test]
+fn quic_open_diagnostics_are_scoped_to_the_actual_carrier() {
+    let c = packet_path_context(&["quic://127.0.0.1:52100"]);
+    let key = RelayPathKey {
+        underlay: UnderlayProtocol::Udp,
+        index: 0,
+    };
+    let first = RelayPathInstance {
+        key,
+        path_instance_id: next_carrier_path_instance_id(),
+        attachment_id: 1,
+    };
+    let next = RelayPathInstance {
+        key,
+        path_instance_id: next_carrier_path_instance_id(),
+        attachment_id: 2,
+    };
+    assert!(
+        c.opened_quic_path_metrics(0, first.path_instance_id)
+            .is_none()
+    );
+    c.install_relay_path_instance_for_test(first);
+    let m = c
+        .opened_quic_path_metrics(0, first.path_instance_id)
+        .unwrap();
+    assert_eq!(m.direction, PathMetricDirection::ClientToServer);
+    c.install_relay_path_instance_for_test(next);
+    assert!(
+        c.opened_quic_path_metrics(0, first.path_instance_id)
+            .is_none()
+    );
+    assert!(
+        c.opened_quic_path_metrics(0, next.path_instance_id)
+            .is_some()
+    );
+}

@@ -2911,6 +2911,19 @@ merged with NativeOperational authority by taking an unqualified maximum.
 Peer PATH_METRICS is detached diagnostic evidence and cannot serialize or
 replace a local native-controller lifetime.
 
+A stream grant MUST NOT depend on finding a second command slot for
+diagnostics. The TCP writer supplies one current, instance-scoped
+measurement in its existing opening prelude. The accepted stream returns
+directly to the opener. QUIC may offer a current measurement on the
+accepted stream, omitting the sample under queue pressure or on instance
+replacement. This never masks a terminal result or changes reliable
+control obligations. A client-to-server diagnostic can appear in the
+carrier inventory but cannot update server-to-client response prices,
+invalidate their evidence, evict a response observation needed for
+later attachments or wake every response on the session. A report
+naming another transport supplies no evidence for the receiving
+carrier.
+
 Native ACK evidence may establish native transport service within its carrier.
 Only unambiguous MPP Data ACK coverage establishes unique Product delivery on
 an output. Data ACK coverage of duplicated bytes MUST NOT be attributed to

@@ -1130,24 +1130,13 @@ pub(in crate::runtime) async fn open_remote_stream_on_preselected_tcp_path(
             spec.initial.clone(),
         )
         .await?;
-    let path_instance_id = opened.carrier.path_instance_id;
-    let path_metrics = opened.path_metrics;
-    let open_deadline = opened.open_deadline;
-    let pending = OpenedRemoteStream::from_opened_carrier(
-        opened.carrier,
-        path_index,
-        advertised_recv_max_offset,
-    );
+    let path_instance_id = opened.path_instance_id;
+    let pending =
+        OpenedRemoteStream::from_opened_carrier(opened, path_index, advertised_recv_max_offset);
     #[cfg(test)]
     context
         .pause_reliable_tcp_settlement_for_test(path_index)
         .await;
-    tokio::time::timeout_at(
-        open_deadline,
-        send_open_path_metrics(pending.stream(), Some(path_metrics)),
-    )
-    .await
-    .map_err(|_| RuntimeError::PathOpenTimedOut)??;
     let elapsed = started_at.elapsed();
     context.mark_tcp_path_reserved_open_success_for_instance(path_index, path_instance_id, elapsed);
     #[cfg(feature = "lab-diagnostics")]
@@ -1292,11 +1281,9 @@ pub(in crate::runtime) async fn open_remote_stream_on_preselected_udp_path(
         elapsed,
         true,
     );
-    send_open_path_metrics(
-        pending.stream(),
-        context.relay_path_metrics(UnderlayProtocol::Udp, path_index),
-    )
-    .await?;
+    if let Some(metrics) = context.opened_quic_path_metrics(path_index, path_instance_id) {
+        publish_quic_open_metrics(pending.stream(), metrics)?;
+    }
     #[cfg(feature = "lab-diagnostics")]
     lab_diagnostic(
         "reliable_stream_open_success",
@@ -1311,14 +1298,17 @@ pub(in crate::runtime) async fn open_remote_stream_on_preselected_udp_path(
     Ok(pending)
 }
 
-async fn send_open_path_metrics(
+/// QUIC uses the accepted request stream for detached path diagnostics.
+/// Its priority lane can fill before the logical opener resumes. Yield
+/// that slot to reliable work while retaining real lifetime errors.
+fn publish_quic_open_metrics(
     stream: &ReliablePathStream,
-    metrics: Option<PathMetrics>,
+    metrics: PathMetrics,
 ) -> Result<(), RuntimeError> {
-    let Some(metrics) = metrics else {
-        return Ok(());
-    };
-    stream.try_enqueue_request_control_frame(Frame::PathMetrics { metrics })
+    match stream.try_enqueue_request_control_frame(Frame::PathMetrics { metrics }) {
+        Err(RuntimeError::SenderServiceBlocked) => Ok(()),
+        result => result,
+    }
 }
 
 pub(in crate::runtime) fn stream_open_error_is_path_retryable(err: &RuntimeError) -> bool {

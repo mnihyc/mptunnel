@@ -677,3 +677,79 @@ async fn tcp_initial_logical_deadline_is_not_path_nominal_timeout() {
 async fn tcp_initial_routed_reset_precedes_logical_deadline() {
     logical_deadline_with_terminal(true).await;
 }
+
+/// Reserve every priority permit only after the actual OPEN and its
+/// initial credit have arrived. Neither an unaccepted request nor a
+/// failed carrier can explain a failure beyond this point.
+#[tokio::test]
+async fn tcp_grant_settles_without_another_priority_slot_for_telemetry() {
+    let Fixture { context, peers } = Fixture::new_with_path_count(1).await;
+    let peer = peers.into_iter().next().unwrap();
+    let opening = open_remote_stream_until(
+        &context,
+        TargetAddr::Ip(([127, 0, 0, 1], 80).into()),
+        TrafficClass::Latency,
+        tokio::time::Instant::now() + Duration::from_secs(10),
+    );
+    tokio::pin!(opening);
+    let (mut peer, _, stream_id, _) = tokio::time::timeout(PEER_GUARD, async {
+        tokio::select! {
+            submitted=submitted_peer(peer,0)=>submitted,
+            _=&mut opening=>panic!("cannot settle without positive target credit")
+        }
+    })
+    .await
+    .expect("authenticated submission");
+    let (slot, active) = context.tcp_sessions[0]
+        .current_ready_session_slot()
+        .unwrap();
+    let mut reservations = Vec::new();
+    loop {
+        match slot
+            .commands
+            .try_reserve_admitted_frame(Frame::Ping { nonce: 1 }, TrafficClass::Control)
+        {
+            Ok(reserved) => reservations.push(reserved),
+            Err(RuntimeError::SenderServiceBlocked) => break,
+            Err(error) => panic!("a live priority lane must report only exhaustion: {error}"),
+        }
+    }
+    assert!(!reservations.is_empty());
+    grant(
+        &mut peer,
+        stream_id,
+        context.mux_limits.max_stream_window_bytes,
+    )
+    .await;
+    let opened = tokio::time::timeout(PEER_GUARD, &mut opening)
+        .await
+        .expect("diagnostic publication must not wait for capacity")
+        .expect("the accepted logical stream must survive telemetry pressure");
+    assert_eq!(opened.stream().stream_id, stream_id);
+    assert_eq!(
+        opened.stream().max_offset,
+        context.mux_limits.max_stream_window_bytes
+    );
+    assert!(matches!(
+        opened
+            .stream()
+            .try_enqueue_request_control_frame(Frame::Ping { nonce: 2 }),
+        Err(RuntimeError::SenderServiceBlocked)
+    ));
+    drop(reservations);
+    assert_eq!(
+        context.tcp_sessions[0]
+            .connection_instance_id()
+            .unwrap()
+            .as_u64(),
+        active
+    );
+    tokio::time::timeout(PEER_GUARD, routed(&mut peer, 3))
+        .await
+        .expect("same carrier remains usable");
+    opened.retire_uncommitted();
+    tokio::time::timeout(PEER_GUARD, detached(&mut peer, stream_id))
+        .await
+        .expect("ordered retirement");
+    settle_actors(&context).await;
+}

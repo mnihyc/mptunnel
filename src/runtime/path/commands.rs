@@ -338,12 +338,6 @@ impl ClientTcpOpenDeadlines {
     }
 }
 
-pub(in crate::runtime) struct ClientTcpOpenedStream {
-    pub(in crate::runtime) carrier: OpenedReliableCarrierStream,
-    pub(in crate::runtime) open_deadline: tokio::time::Instant,
-    pub(in crate::runtime) path_metrics: crate::protocol::PathMetrics,
-}
-
 #[derive(Debug, Clone, Copy)]
 pub(in crate::runtime) struct ClientTcpOpenedDatagramAttachment {
     pub(in crate::runtime) path_instance_id: CarrierPathInstanceId,
@@ -354,7 +348,7 @@ pub(in crate::runtime) struct ClientTcpOpenedDatagramAttachment {
 // avoids allocating every successful TCP stream open solely to equalize errors.
 #[allow(clippy::large_enum_variant)]
 pub(in crate::runtime) enum ClientTcpOpenResponse {
-    Opened(ClientTcpOpenedStream),
+    Opened(OpenedReliableCarrierStream),
     RejectedWithoutOpen(RuntimeError),
     FailedAfterOpen(RuntimeError),
 }

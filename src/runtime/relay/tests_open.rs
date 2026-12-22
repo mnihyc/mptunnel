@@ -1506,3 +1506,46 @@ fn return_plan_keeps_a_ready_last_slot_at_the_wire_boundary() {
         assert_eq!(plan.candidates()[at].path_instance_id, Some(last));
     }
 }
+
+#[tokio::test]
+async fn quic_open_metrics_yield_to_real_control_pressure_but_preserve_closure() {
+    let (opened, mut rx) = pending_stream_for_test(StreamId(35), UnderlayProtocol::Udp, 0);
+    let stream = opened.stream();
+    let metrics = crate::runtime::path::model::path_startup_metrics(
+        &"quic://127.0.0.1:4120".parse().unwrap(),
+        PathId(0),
+        crate::protocol::PathMetricDirection::ClientToServer,
+    );
+    let mut queued = 0;
+    loop {
+        match stream.try_enqueue_request_control_frame(Frame::Ping { nonce: queued }) {
+            Ok(()) => queued += 1,
+            Err(RuntimeError::SenderServiceBlocked) => break,
+            Err(err) => panic!("unexpected queue result {err}"),
+        }
+    }
+    assert!(queued > 0);
+    publish_quic_open_metrics(stream, metrics).unwrap();
+    // An advisory miss neither displaces existing frames nor changes
+    // the contract for reliable control.
+    assert!(matches!(
+        stream.try_enqueue_request_control_frame(Frame::StreamFin {
+            stream_id: stream.stream_id,
+            final_offset: 0
+        }),
+        Err(RuntimeError::SenderServiceBlocked)
+    ));
+    for i in 0..queued {
+        assert!(matches!(try_recv_reliable_path_command(&mut rx),
+            Some(ReliablePathCommand::SendFrame(Frame::Ping{nonce}))if nonce==i));
+    }
+    assert!(try_recv_reliable_path_command(&mut rx).is_none());
+    publish_quic_open_metrics(stream, metrics).unwrap();
+    assert!(matches!(try_recv_reliable_path_command(&mut rx),
+        Some(ReliablePathCommand::SendFrame(Frame::PathMetrics{metrics:m}))if m==metrics));
+    drop(rx);
+    assert!(matches!(
+        publish_quic_open_metrics(stream, metrics),
+        Err(RuntimeError::ReliablePathSessionClosed)
+    ));
+}

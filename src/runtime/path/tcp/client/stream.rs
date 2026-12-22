@@ -13,8 +13,7 @@ use crate::protocol::{
 };
 use crate::runtime::error::RuntimeError;
 use crate::runtime::path::commands::{
-    ClientTcpOpenAttemptId, ClientTcpOpenResponse, ClientTcpOpenedStream, ReliablePathCommand,
-    ReliablePathCommandSender,
+    ClientTcpOpenAttemptId, ClientTcpOpenResponse, ReliablePathCommand, ReliablePathCommandSender,
 };
 use crate::runtime::path::ports::OpenedReliableCarrierStream;
 use crate::runtime::path::tcp::client::state::{
@@ -332,7 +331,7 @@ pub(in crate::runtime::path::tcp) async fn open_client_tcp_stream_on_connection(
     open: ClientTcpOpenStreamRequest,
     streams: &mut ClientTcpPathStreams,
     closed_streams: &mut RecentIdCache<StreamId>,
-    stream_frame_queue: usize,
+    runtime: &ClientTcpPathSessionRuntime,
 ) -> Result<(), RuntimeError> {
     let ClientTcpOpenStreamRequest {
         stream_id,
@@ -366,7 +365,7 @@ pub(in crate::runtime::path::tcp) async fn open_client_tcp_stream_on_connection(
         let _ = response.send(ClientTcpOpenResponse::RejectedWithoutOpen(error));
         return Ok(());
     }
-    let (frames_tx, frames_rx) = mpsc::channel(stream_frame_queue);
+    let (frames_tx, frames_rx) = mpsc::channel(runtime.stream_frame_queue);
     streams.insert_pending(
         stream_id,
         ClientTcpPathStreamState {
@@ -384,12 +383,14 @@ pub(in crate::runtime::path::tcp) async fn open_client_tcp_stream_on_connection(
         },
     );
     let send_open = async {
+        // This actor owns both the carrier and its existing metrics prelude.
+        // Capture at submission. Reporting it again after peer admission
+        // would require priority credit unrelated to the accepted stream.
+        let metrics = runtime.attachment_evidence(connection).metrics;
         connection
             .carrier
             .writer
-            .write_frame(&Frame::PathMetrics {
-                metrics: connection.startup_metrics,
-            })
+            .write_frame(&Frame::PathMetrics { metrics })
             .await?;
         connection
             .carrier
@@ -566,30 +567,26 @@ pub(in crate::runtime::path::tcp) async fn handle_client_tcp_stream_frame(
             stream_id,
             max_offset,
         } => {
-            let admitted_deadline = streams
+            let admission = streams
                 .pending_open(&stream_id)
                 .and_then(|pending| pending.initial.as_ref())
                 .map(|initial| initial.admission())
                 .transpose();
-            let admitted_deadline = match admitted_deadline {
-                Ok(deadline) => deadline,
-                Err(error) => {
-                    retire_client_tcp_pending_open(
-                        connection,
-                        streams,
-                        closed_streams,
-                        stream_id,
-                        error,
-                    )
-                    .await?;
-                    return Ok(());
-                }
-            };
+            if let Err(error) = admission {
+                retire_client_tcp_pending_open(
+                    connection,
+                    streams,
+                    closed_streams,
+                    stream_id,
+                    error,
+                )
+                .await?;
+                return Ok(());
+            }
             if streams.is_pending(&stream_id) {
                 let mut pending = streams
                     .take_pending_open(&stream_id)
                     .expect("checked pending TCP response");
-                let open_deadline = admitted_deadline.unwrap_or(pending.open_deadline);
                 let frames = pending
                     .frames
                     .take()
@@ -629,11 +626,7 @@ pub(in crate::runtime::path::tcp) async fn handle_client_tcp_stream_frame(
                 };
                 if pending
                     .response
-                    .send(ClientTcpOpenResponse::Opened(ClientTcpOpenedStream {
-                        carrier,
-                        open_deadline,
-                        path_metrics: evidence.metrics,
-                    }))
+                    .send(ClientTcpOpenResponse::Opened(carrier))
                     .is_err()
                 {
                     streams.remove(&stream_id);

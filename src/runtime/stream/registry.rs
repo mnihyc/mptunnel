@@ -2238,6 +2238,11 @@ impl ServerReliableStreamRegistry {
         else {
             return;
         };
+        // The receiving registration, never a peer field, identifies
+        // the carrier. A contradictory report cannot describe it.
+        if metrics.underlay != underlay {
+            return;
+        }
         let metrics = PathMetrics { path_id, ..metrics };
         if source == ServerPathMetricsSource::LocalSender
             && underlay == UnderlayProtocol::Udp
@@ -2256,9 +2261,9 @@ impl ServerReliableStreamRegistry {
             carrier_delivery_rate_sample: delivery_rate_sample,
             recorded_at: Instant::now(),
         };
-        // One registry slot cannot represent both directions. Preserve local
-        // sender authority for future attachments; peer hints still update each
-        // live binding's independent peer slot below.
+        // Preserve the most relevant direction for *future* attachments
+        // too. An upload diagnostic cannot evict a usable response hint.
+        // Live bindings retain separate peer and local sender slots.
         // For NativeMode QUIC paths, routine rate/RTT polls remain diagnostics-only
         // on live bindings, but local native loss transitions propagate so ECF
         // ordered-quantum loss pricing sees live carrier loss on already-open
@@ -2272,13 +2277,17 @@ impl ServerReliableStreamRegistry {
         let skip_binding_broadcast = previous.is_some_and(|prev| {
             (native_quic_diagnostics_only
                 && prev.source == source
+                && prev.metrics.direction == metrics.direction
                 && (source != ServerPathMetricsSource::LocalSender
                     || !super::response::server_path_metrics_loss_changed(prev, entry)))
                 || super::response::server_path_metrics_entries_scheduling_equivalent(prev, entry)
         });
-        if source == ServerPathMetricsSource::LocalSender
-            || previous.is_none_or(|entry| entry.source != ServerPathMetricsSource::LocalSender)
-        {
+        if previous.is_none_or(|old| {
+            !old.informs_response()
+                || (entry.informs_response()
+                    && (source == ServerPathMetricsSource::LocalSender
+                        || old.source == ServerPathMetricsSource::PeerHint))
+        }) {
             path_metrics.insert(instance_key, entry);
         }
         drop(path_metrics);
@@ -2303,7 +2312,11 @@ impl ServerReliableStreamRegistry {
                 metrics.data_sample_bytes,
             ),
         );
-        if skip_binding_broadcast {
+        // The dashboard may retain a peer's upload diagnostic. A response
+        // output can consume only its own direction. Broadcasting each
+        // upload report through every stream would also invalidate real
+        // scheduling observations without changing any usable input.
+        if skip_binding_broadcast || !entry.informs_response() {
             return;
         }
         let bindings = self.session_bindings(session_id);
@@ -2335,7 +2348,9 @@ impl ServerReliableStreamRegistry {
         path_instance_id: CarrierPathInstanceId,
         initial_metrics: Option<PathMetrics>,
     ) -> Option<ServerPathMetricsEntry> {
-        let stored = self.stored_path_metrics(session_id, underlay, path_id, path_instance_id);
+        let stored = self
+            .stored_path_metrics(session_id, underlay, path_id, path_instance_id)
+            .filter(ServerPathMetricsEntry::informs_response);
         let initial = initial_metrics.map(|metrics| {
             let recorded_at = Instant::now();
             let metrics = PathMetrics { path_id, ..metrics };

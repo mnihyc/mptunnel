@@ -1452,40 +1452,24 @@ impl ClientPathContext {
         })
     }
 
-    pub(in crate::runtime) fn relay_path_metrics(
+    /// Never label an accepted QUIC request with the replacement
+    /// carrier's locally observed metrics.
+    pub(in crate::runtime) fn opened_quic_path_metrics(
         &self,
-        underlay: UnderlayProtocol,
         index: usize,
+        instance: CarrierPathInstanceId,
     ) -> Option<PathMetrics> {
-        let now = Instant::now();
-        let (path, observation) = match underlay {
-            UnderlayProtocol::Tcp => {
-                let path = self.tcp_path_spec(index)?;
-                let observation = self
-                    .state
-                    .health()
-                    .lock()
-                    .expect("client path health lock")
-                    .tcp_record(index)?
-                    .observation_at(now);
-                (path, observation)
-            }
-            UnderlayProtocol::Udp => {
-                let path = self.udp_paths.get(index)?;
-                let observation = self
-                    .state
-                    .health()
-                    .lock()
-                    .expect("client path health lock")
-                    .udp
-                    .get(index)?
-                    .observation_at(now);
-                (path, observation)
-            }
-        };
-        let snapshot = path_snapshot(path, index, observation);
+        let path = self.udp_paths.get(index)?;
+        let observation = self
+            .state
+            .health()
+            .lock()
+            .expect("client path health lock")
+            .udp
+            .get(index)?
+            .observation_for_instance_at(instance, Instant::now())?;
         Some(path_metrics_from_snapshot(
-            snapshot,
+            path_snapshot(path, index, observation),
             observation,
             PathMetricDirection::ClientToServer,
         ))

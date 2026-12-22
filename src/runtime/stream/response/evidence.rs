@@ -59,6 +59,12 @@ pub(super) fn server_output_local_path_metrics(
     })
 }
 
+impl ServerPathMetricsEntry {
+    pub(in crate::runtime) fn informs_response(&self) -> bool {
+        self.metrics.direction == PathMetricDirection::ServerToClient
+    }
+}
+
 pub(super) fn server_output_peer_path_metrics(
     entry: &ResponseStreamOutputEntry,
 ) -> Option<ServerPathMetricsEntry> {

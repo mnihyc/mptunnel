@@ -787,7 +787,6 @@ async fn run_client_tcp_path_session_active(
                                 &mut state.datagrams,
                                 runtime,
                                 carrier_readiness.current_instance_raw(),
-                                runtime.stream_frame_queue,
                                 runtime.mux_limits,
                                 pending_frames,
                                 false,
@@ -905,7 +904,6 @@ async fn run_client_tcp_path_session_active(
                                 &mut state.datagrams,
                                 runtime,
                                 carrier_readiness.current_instance_raw(),
-                                runtime.stream_frame_queue,
                                 runtime.mux_limits,
                                 pending_frames,
                                 need_handoff_poll
@@ -1213,7 +1211,6 @@ async fn handle_draining_client_tcp_command(
                 datagrams,
                 runtime,
                 carrier_instance,
-                runtime.stream_frame_queue,
                 runtime.mux_limits,
                 pending_frames,
                 false,
@@ -1575,7 +1572,7 @@ async fn handle_disconnected_client_tcp_command(
                         open,
                         &mut state.streams,
                         &mut state.closed_streams,
-                        runtime.stream_frame_queue,
+                        runtime,
                     )
                     .await;
                     if let Err(err) = result {

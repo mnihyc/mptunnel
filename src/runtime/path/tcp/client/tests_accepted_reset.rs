@@ -257,7 +257,6 @@ async fn tcp_accepted_slot_reset_survives_real_carrier_replacement() {
     let returned_error = match result {
         Ok(opened) => {
             opened
-                .carrier
                 .retire_uncommitted()
                 .expect("retire unexpected successful reopen");
             None
@@ -283,32 +282,25 @@ async fn tcp_accepted_slot_reset_survives_real_carrier_replacement() {
     .await
     .expect("sibling open guard")
     .expect("real successor accepts sibling");
-    assert_eq!(
-        sibling.carrier.path_instance_id,
-        replacement.successor_instance_id
-    );
+    assert_eq!(sibling.path_instance_id, replacement.successor_instance_id);
     let data = Frame::StreamData {
         stream_id: StreamId(1401),
         offset: 0,
         payload: Bytes::from_static(b"alive"),
     };
     sibling
-        .carrier
         .commands
         .try_enqueue_admitted_frame(data.clone(), TrafficClass::Latency)
         .expect("send real sibling payload");
     assert_eq!(
-        tokio::time::timeout(PEER_GUARD, sibling.carrier.frames.recv())
+        tokio::time::timeout(PEER_GUARD, sibling.frames.recv())
             .await
             .expect("sibling payload guard")
             .expect("sibling input stays live")
             .expect("authenticated sibling response"),
         data
     );
-    sibling
-        .carrier
-        .retire_uncommitted()
-        .expect("retire sibling once");
+    sibling.retire_uncommitted().expect("retire sibling once");
 
     let (current_terminal, predecessor_terminal) = {
         let member = handle.member.lock().expect("actual member state");
@@ -429,7 +421,7 @@ async fn tcp_accepted_stream_detach_reopens_same_id_on_live_carrier() {
     .await
     .expect("initial OPEN/MAX acceptance");
     let old = old_result.expect("initial stream accepted");
-    assert_eq!(old.carrier.path_instance_id, carrier_instance);
+    assert_eq!(old.path_instance_id, carrier_instance);
 
     let sibling_id = StreamId(1501);
     let (sibling_result, ()) = tokio::time::timeout(PEER_GUARD, async {
@@ -458,14 +450,13 @@ async fn tcp_accepted_stream_detach_reopens_same_id_on_live_carrier() {
     .await
     .expect("sibling OPEN/MAX acceptance");
     let sibling = sibling_result.expect("sibling stream accepted");
-    assert_eq!(sibling.carrier.path_instance_id, carrier_instance);
+    assert_eq!(sibling.path_instance_id, carrier_instance);
 
     // Keep the old command capability so a late duplicate retirement can be
     // issued after the replacement is live. The real peer must see DETACH
     // exactly once for the old attachment.
-    let old_commands = old.carrier.commands.clone();
-    old.carrier
-        .retire_uncommitted()
+    let old_commands = old.commands.clone();
+    old.retire_uncommitted()
         .expect("retire accepted predecessor");
     assert_eq!(
         tokio::time::timeout(PEER_GUARD, peer.read_frame())
@@ -501,7 +492,7 @@ async fn tcp_accepted_stream_detach_reopens_same_id_on_live_carrier() {
     .await
     .expect("same-ID replacement OPEN/MAX acceptance");
     let replacement = replacement_result.expect("same-ID replacement accepted");
-    assert_eq!(replacement.carrier.path_instance_id, carrier_instance);
+    assert_eq!(replacement.path_instance_id, carrier_instance);
     assert_eq!(handle.connection_instance_id(), Some(carrier_instance));
 
     // A late retirement from the predecessor must not detach the live
@@ -515,7 +506,6 @@ async fn tcp_accepted_stream_detach_reopens_same_id_on_live_carrier() {
         payload: Bytes::from_static(b"replacement"),
     };
     replacement
-        .carrier
         .commands
         .try_enqueue_admitted_frame(replacement_data.clone(), TrafficClass::Latency)
         .expect("queue replacement data");
@@ -551,7 +541,6 @@ async fn tcp_accepted_stream_detach_reopens_same_id_on_live_carrier() {
         payload: Bytes::from_static(b"sibling"),
     };
     sibling
-        .carrier
         .commands
         .try_enqueue_admitted_frame(sibling_data.clone(), TrafficClass::Latency)
         .expect("queue sibling data");
@@ -564,13 +553,9 @@ async fn tcp_accepted_stream_detach_reopens_same_id_on_live_carrier() {
     );
 
     replacement
-        .carrier
         .retire_uncommitted()
         .expect("retire replacement once");
-    sibling
-        .carrier
-        .retire_uncommitted()
-        .expect("retire sibling once");
+    sibling.retire_uncommitted().expect("retire sibling once");
     handle
         .runtime
         .state

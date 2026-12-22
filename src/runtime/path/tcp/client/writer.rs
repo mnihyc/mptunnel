@@ -44,7 +44,6 @@ use tokio::sync::mpsc;
 #[derive(Clone, Copy)]
 struct ClientTcpCommandOptions {
     carrier_instance: u64,
-    stream_frame_queue: usize,
     flush_after_frame: bool,
 }
 
@@ -60,7 +59,6 @@ pub(in crate::runtime::path::tcp) async fn handle_connected_client_tcp_command_r
     datagrams: &mut ClientTcpDatagramState,
     runtime: &ClientTcpPathSessionRuntime,
     carrier_instance: u64,
-    stream_frame_queue: usize,
     mux_limits: MuxLimits,
     pending_frames: &mut Vec<Frame>,
     mut handoff_verified: bool,
@@ -458,7 +456,6 @@ pub(in crate::runtime::path::tcp) async fn handle_connected_client_tcp_command_r
                     runtime,
                     ClientTcpCommandOptions {
                         carrier_instance,
-                        stream_frame_queue,
                         flush_after_frame: false,
                     },
                 )
@@ -1064,7 +1061,6 @@ async fn handle_connected_client_tcp_command(
 ) -> Result<(), RuntimeError> {
     let ClientTcpCommandOptions {
         carrier_instance,
-        stream_frame_queue,
         flush_after_frame,
     } = options;
     match command {
@@ -1108,7 +1104,7 @@ async fn handle_connected_client_tcp_command(
                 open,
                 streams,
                 closed_streams,
-                stream_frame_queue,
+                runtime,
             )
             .await?;
             Ok(())

@@ -391,6 +391,7 @@ fn a_tcp_prefix_wait_needs_a_reported_lower_hole_and_ends_on_head_advance() {
         owner.path_instance_id,
         None,
         CarrierCustody {
+            native_prefix_at: None,
             sent_bytes: 16_384,
             delivered_bytes: 4096,
             progress_at: Some(progress),
@@ -458,6 +459,7 @@ fn active_tcp_alternate(
         .set_output_peer_timing_for_test(target.key, 40.0, 0.0);
     // One 100 Mbps x 40 ms pipe is outside the sender's local queue.
     let fifo = CarrierCustody {
+        native_prefix_at: None,
         sent_bytes: 1_000_000,
         delivered_bytes: 500_000,
         progress_at: Some(now - Duration::from_millis(1)),
@@ -703,6 +705,7 @@ fn bulk_ordered_owner_custody_replaces_reorder_and_age_repair() {
         .unwrap();
     let loss_at = timing.loss_at.unwrap();
     let progressing = |now: Instant| CarrierCustody {
+        native_prefix_at: None,
         sent_bytes: 16_384,
         delivered_bytes: 4096,
         progress_at: Some(now - Duration::from_millis(1)),
@@ -895,6 +898,7 @@ fn bulk_native_owner_custody_replaces_reorder_and_age_repair() {
     let loss_at = timing.loss_at.unwrap();
     let acknowledged = |acked_end: u64, acked_at: Instant| SendStreamCustody {
         delivery: SendStreamDelivery {
+            prefix_acked_at: None,
             accepted_end: native_end,
             acked_end,
             acked_at: Some(acked_at),
@@ -1017,6 +1021,7 @@ fn queued_repair_holds_while_native_owner_custody_vouches() {
         });
     let acknowledged = |acked_end: u64, acked_at: Instant| SendStreamCustody {
         delivery: SendStreamDelivery {
+            prefix_acked_at: None,
             accepted_end: native_end,
             acked_end,
             acked_at: Some(acked_at),
@@ -1068,6 +1073,7 @@ fn tcp_prefix_alone_cannot_hold_an_unpriced_queue() {
         });
     let now = Instant::now() + Duration::from_millis(50);
     let progressing = CarrierCustody {
+        native_prefix_at: None,
         sent_bytes: 16_384,
         delivered_bytes: 4096,
         progress_at: Some(now - Duration::from_millis(1)),
@@ -1537,6 +1543,7 @@ fn reported_unqualified_quic_head_races_slow_progressing_custody_but_not_fast_or
     let min_rtt = Duration::from_millis(250);
     native.publish_custody(SendStreamCustody {
         delivery: SendStreamDelivery {
+            prefix_acked_at: None,
             accepted_end: native_end,
             acked_end: seed_native_end,
             acked_at: Some(now + Duration::from_millis(300)),
@@ -1651,6 +1658,7 @@ fn reported_unqualified_quic_head_races_slow_progressing_custody_but_not_fast_or
     let fast_now = Instant::now();
     fast_native.publish_custody(SendStreamCustody {
         delivery: SendStreamDelivery {
+            prefix_acked_at: None,
             accepted_end: fast_native_end,
             acked_end: fast_seed_end,
             acked_at: Some(fast_now + Duration::from_millis(300)),
@@ -1678,6 +1686,7 @@ fn reported_unqualified_quic_head_races_slow_progressing_custody_but_not_fast_or
     // Once native peer delivery is confirmed (`Delivered`), head_race must stop immediately.
     native.publish_custody(SendStreamCustody {
         delivery: SendStreamDelivery {
+            prefix_acked_at: None,
             accepted_end: native_end,
             acked_end: native_end,
             acked_at: Some(slow_now),

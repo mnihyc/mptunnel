@@ -249,6 +249,7 @@ impl<'a> SendStream<'a> {
                 accepted_end: stream.pending.offset(),
                 acked_end: stream.pending.acked_end(),
                 acked_at: stream.acked_at,
+                prefix_acked_at: stream.prefix_acked_at,
                 lost_at: stream.lost_at,
             }),
             Some(None) => Ok(SendStreamDelivery::default()),
@@ -619,6 +620,8 @@ pub struct SendStreamDelivery {
     pub acked_end: u64,
     /// Latest instant an ACK acknowledged bytes of this stream.
     pub acked_at: Option<Instant>,
+    /// Instant the contiguous prefix last advanced on this stream.
+    pub prefix_acked_at: Option<Instant>,
     /// Latest instant bytes of this stream were declared lost.
     pub lost_at: Option<Instant>,
 }

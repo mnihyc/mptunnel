@@ -7910,6 +7910,7 @@ async fn tcp_prefix_alone_cannot_hold_an_unpriced_request() {
         )
     };
     let progressing = |now: Instant| CarrierCustody {
+        native_prefix_at: None,
         sent_bytes: 16_384,
         delivered_bytes: 4096,
         progress_at: Some(now - Duration::from_millis(1)),

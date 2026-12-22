@@ -768,50 +768,27 @@ impl ServerResponseSenderService {
                 };
                 Some((custody, mark.fifo_end))
             });
+            let interval =
+                reliable_data_retransmission_interval(Some(owner.key.underlay), owner_snapshot);
             let owner_custody = owner_fifo.and_then(|(custody, fifo_end)| {
-                custody.project(
-                    timing.assignment_at,
-                    fifo_end,
-                    reliable_data_retransmission_interval(Some(owner.key.underlay), owner_snapshot),
-                    observed_at,
-                )
+                custody.project(timing.assignment_at, fifo_end, interval, observed_at)
             });
             let effective_custody = owner_custody.filter(|custody| {
                 ordered_custody_bulk_regime(lane, self.data_bytes())
                     || !matches!(custody, OrderedCarrierCustody::Progressing { .. })
             });
-            // Fast path for steady-state bulk without an ACK gap or
-            // progressing custody: deadline depends solely on `timing` (and
-            // delivered/stalled custody), so return before extracting frames
-            // or scoring all alternates.
-            let fast_deadline = if !proven && !credit_frontier && lane == TrafficClass::Throughput {
-                match effective_custody {
-                    None | Some(OrderedCarrierCustody::Stalled) => Some(timing.fallback_at),
-                    Some(OrderedCarrierCustody::Delivered) => Some(
-                        timing
-                            .fallback_at
-                            .checked_add(
-                                timing
-                                    .fallback_at
-                                    .saturating_duration_since(timing.assignment_at),
-                            )
-                            .unwrap_or(timing.fallback_at),
-                    ),
-                    // For Progressing custody with !proven, `custody_deadline`
-                    // is always >= `timing.fallback_at.min(lapses_at)` for any
-                    // alternate completion. When source bytes are present (no
-                    // refusal proof is built), check that lower bound before
-                    // extracting frames or scoring all alternates.
-                    Some(OrderedCarrierCustody::Progressing { lapses_at, .. })
-                        if self.data_bytes() > 0 =>
-                    {
-                        Some(timing.fallback_at.min(lapses_at))
-                    }
-                    Some(OrderedCarrierCustody::Progressing { .. }) => None,
-                }
-            } else {
-                None
-            };
+            let fast_deadline = (!proven && !credit_frontier && lane == TrafficClass::Throughput)
+                .then(|| {
+                    crate::runtime::path::custody::CarrierCustody::unreported_bulk_deadline(
+                        timing,
+                        effective_custody,
+                        owner_fifo,
+                        interval,
+                        self.data_bytes(),
+                        send_stream.send_credit_bytes(),
+                        observed_at,
+                    )
+                });
             if let Some(deadline) = fast_deadline.filter(|&deadline| deadline > observed_at) {
                 result.next_deadline = Some(
                     result

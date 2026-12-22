@@ -5923,6 +5923,19 @@ deferral. An actual writer still evaluates its own earlier opportunity.
 This gives no credit for delivery, changes no owner clock, and does not
 apply to a tail, a failure, or a credit rescue.
 
+A native QUIC prefix can advance before a whole transaction has
+a delivery-rate sample. For an unreported Throughput tail with fresh
+source and positive send credit, keep the optional repeat behind
+one recovery interval of silence measured from that advance. Apply
+this to both the prepared comparison and the independent tail queue.
+Require a written, unresolved mark on that exact stream, a contiguous
+ACK advance after assignment in this busy period, and no native loss
+observation within the interval. Disjoint ACKs, a new busy origin
+and repeated observation cannot renew this evidence. An explicit
+gap comparison, credit repair, closure and completing work keep
+their existing clocks. A partial advance supplies neither a Data ACK
+nor a confirmation of the transaction's payload.
+
 Exact custody is one decision per range, not one per repair path, and the
 same in both sending directions. While it holds a range (Delivered until its
 backstop; Progressing in the bulk regime until it lapses), the separately

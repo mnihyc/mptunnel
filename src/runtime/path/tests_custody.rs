@@ -24,6 +24,7 @@ fn control() -> Frame {
 fn native(acked_end: u64, acked_at: Option<Instant>) -> SendStreamCustody {
     SendStreamCustody {
         delivery: SendStreamDelivery {
+            prefix_acked_at: None,
             accepted_end: 0,
             acked_end,
             acked_at,
@@ -372,4 +373,92 @@ fn queued_tcp_gap_prices_only_backlogged_live_service_before_fallback() {
             Some((past + ms(40)).min(timing.fallback_at))
         );
     }
+}
+
+#[test]
+fn partial_native_receipt_holds_only_a_credited_backlogged_tail() {
+    let claim = Instant::now();
+    let interval = ms(60);
+    let at = claim + ms(50);
+    let now = claim + ms(81);
+    let mut fifo = NativeFifoCustody::default();
+    fifo.record_written(&[data(1000)], 1040, claim);
+    let mut observation = native(300, Some(at));
+    observation.delivery.prefix_acked_at = Some(at);
+    let service = fifo.observe(observation);
+    assert_eq!(service.delivered_bytes, 0);
+    let timing = ReliableDataAckGapTiming {
+        assignment_at: claim,
+        loss_at: None,
+        fallback_at: claim + interval,
+    };
+    let due = |state: CarrierCustody, at: Instant, waiting, credit| {
+        let queue = QueuedRepair::new(TrafficClass::Throughput, waiting, at).retained_tail(credit);
+        let queued = queue.hold_until(UnderlayProtocol::Udp, state, 1000, claim, interval);
+        let prepared = CarrierCustody::unreported_bulk_deadline(
+            timing,
+            None,
+            Some((state, 1000)),
+            interval,
+            waiting,
+            credit,
+            at,
+        );
+        assert_eq!(queued, (prepared > at).then_some(prepared));
+        queued
+    };
+    assert_eq!(due(service, now, 1, 1), Some(at + interval));
+    assert_eq!(due(service, now, 0, 1), None);
+    assert_eq!(due(service, now, 1, 0), None);
+    assert_eq!(due(service, at + interval, 1, 1), None);
+    // A later disjoint ACK cannot renew the prefix observation.
+    observation.delivery.acked_at = Some(now);
+    let selective = fifo.observe(observation);
+    assert_eq!(due(selective, at + interval, 1, 1), None);
+    assert_eq!(
+        due(
+            CarrierCustody {
+                native_repair_at: Some(at),
+                ..service
+            },
+            now,
+            1,
+            1
+        ),
+        None
+    );
+    assert_eq!(
+        due(
+            CarrierCustody {
+                native_prefix_at: Some(claim),
+                ..service
+            },
+            now,
+            1,
+            1
+        ),
+        None
+    );
+    assert_eq!(
+        due(
+            CarrierCustody {
+                native_prefix_at: Some(now + ms(1)),
+                ..service
+            },
+            now,
+            1,
+            1
+        ),
+        None
+    );
+    assert_eq!(
+        QueuedRepair::new(TrafficClass::Throughput, 100, now).hold_until(
+            UnderlayProtocol::Udp,
+            service,
+            1000,
+            claim,
+            interval
+        ),
+        None
+    );
 }

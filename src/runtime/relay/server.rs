@@ -1191,7 +1191,8 @@ fn enqueue_live_response_retained_frontier_reinjection_with_snapshot(
             path_stream.current_lane(),
             response_sender.data_bytes(),
             observed_at,
-        ),
+        )
+        .retained_tail(send_stream.send_credit_bytes()),
     ) {
         return LiveResponseRetainedFrontierEnqueueOutcome {
             frontier_limit: selection_limit,

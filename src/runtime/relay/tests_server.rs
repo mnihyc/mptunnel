@@ -8356,6 +8356,7 @@ fn retained_frontier_custody_hold_survives_partial_ack_and_releases_on_native_lo
     // Publish live progressing QUIC custody with no native loss yet.
     native.publish_custody(SendStreamCustody {
         delivery: SendStreamDelivery {
+            prefix_acked_at: None,
             accepted_end: native_end,
             acked_end: 4096 + 64,
             acked_at: Some(now - Duration::from_millis(1)),
@@ -8403,6 +8404,7 @@ fn retained_frontier_custody_hold_survives_partial_ack_and_releases_on_native_lo
     // position but leaves the loss revision and the admission stamp alone.
     let partial = SendStreamCustody {
         delivery: SendStreamDelivery {
+            prefix_acked_at: None,
             accepted_end: native_end,
             acked_end: 4096 + 64 + 1,
             acked_at: Some(now),

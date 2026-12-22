@@ -198,6 +198,7 @@ fn delivery_progress_follows_the_contiguous_acknowledged_prefix() {
     let gap = delivery(&mut state);
     assert_eq!(gap.acked_end, 0);
     assert_eq!(gap.acked_at, Some(start));
+    assert_eq!(gap.prefix_acked_at, None);
     let lost = start + Duration::from_millis(5);
     state.retransmit_at(frames[0].clone(), lost);
     assert_eq!(delivery(&mut state).lost_at, Some(lost));
@@ -206,6 +207,7 @@ fn delivery_progress_follows_the_contiguous_acknowledged_prefix() {
     let prefix = delivery(&mut state);
     assert_eq!(prefix.acked_end, frames[1].offsets.end);
     assert_eq!(prefix.acked_at, Some(repaired));
+    assert_eq!(prefix.prefix_acked_at, Some(repaired));
     assert_eq!(prefix.lost_at, Some(lost));
 }
 

@@ -1536,6 +1536,7 @@ async fn ecf_suppressed_response_writer_ignores_fast_path_commits_and_wakes_on_s
         .record_written(&[fast_frame]);
     native.publish_custody(quinn::SendStreamCustody {
         delivery: quinn::SendStreamDelivery {
+            prefix_acked_at: None,
             accepted_end: 200_000,
             acked_end: 100_000,
             acked_at: Some(now),

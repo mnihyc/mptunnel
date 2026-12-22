@@ -21,6 +21,8 @@ pub(super) struct Send {
     pub(super) packetization_target: Option<u64>,
     /// Latest instant an ACK acknowledged bytes of this stream.
     pub(super) acked_at: Option<Instant>,
+    /// Latest receipt covering the first unacknowledged byte.
+    pub(super) prefix_acked_at: Option<Instant>,
     /// Latest instant bytes of this stream were declared lost.
     pub(super) lost_at: Option<Instant>,
     /// Optional per-stream revision counter bumped whenever `lost_at` advances.
@@ -39,6 +41,7 @@ impl Send {
             stop_reason: None,
             packetization_target: None,
             acked_at: None,
+            prefix_acked_at: None,
             lost_at: None,
             custody_revision: None,
         })

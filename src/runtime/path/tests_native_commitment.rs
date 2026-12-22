@@ -386,6 +386,7 @@ fn terminal_observer_error_clears_cached_carrier_custody() {
     native.publish(Ok(progress(200, 200)));
     native.publish_custody(SendStreamCustody {
         delivery: SendStreamDelivery {
+            prefix_acked_at: None,
             accepted_end: 200,
             acked_end: 100,
             acked_at: Some(now),
@@ -417,6 +418,7 @@ fn terminal_observer_error_clears_cached_carrier_custody() {
     native2.publish(Ok(progress(200, 200)));
     native2.publish_custody(SendStreamCustody {
         delivery: SendStreamDelivery {
+            prefix_acked_at: None,
             accepted_end: 200,
             acked_end: 100,
             acked_at: Some(now),
@@ -445,6 +447,7 @@ fn terminal_observer_error_clears_cached_carrier_custody() {
     native3.publish(Ok(progress(200, 200)));
     native3.publish_custody(SendStreamCustody {
         delivery: SendStreamDelivery {
+            prefix_acked_at: None,
             accepted_end: 200,
             acked_end: 100,
             acked_at: Some(now),
@@ -466,6 +469,7 @@ fn terminal_observer_error_clears_cached_carrier_custody() {
     native4.publish(Ok(progress(200, 200)));
     native4.publish_custody(SendStreamCustody {
         delivery: SendStreamDelivery {
+            prefix_acked_at: None,
             accepted_end: 200,
             acked_end: 100,
             acked_at: Some(now),

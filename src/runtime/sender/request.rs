@@ -1403,7 +1403,7 @@ impl RequestSenderService {
                 else {
                     return result;
                 };
-                let owner_custody = custody_mark
+                let owner_fifo = custody_mark
                     .filter(|mark| mark.instance == owner.path_instance_id)
                     .and_then(|mark| {
                         let stream = &remotes
@@ -1416,40 +1416,24 @@ impl RequestSenderService {
                         } else {
                             stream.carrier_custody(mark.instance)?
                         };
-                        custody.project(
-                            timing.assignment_at,
-                            mark.fifo_end,
-                            reliable_data_retransmission_interval(
-                                Some(owner.key.underlay),
-                                owner_timing,
-                            ),
-                            observed_at,
-                        )
+                        Some((custody, mark.fifo_end))
                     });
-                let effective_custody = owner_custody.filter(|custody| {
-                    ordered_custody_bulk_regime(lane, sender_queue.data_bytes())
-                        || !matches!(custody, OrderedCarrierCustody::Progressing { .. })
+                let interval =
+                    reliable_data_retransmission_interval(Some(owner.key.underlay), owner_timing);
+                let projected = owner_fifo.and_then(|(fifo, end)| {
+                    fifo.project(timing.assignment_at, end, interval, observed_at)
                 });
-                let fast_deadline = match effective_custody {
-                    None | Some(OrderedCarrierCustody::Stalled) => Some(timing.fallback_at),
-                    Some(OrderedCarrierCustody::Delivered) => Some(
-                        timing
-                            .fallback_at
-                            .checked_add(
-                                timing
-                                    .fallback_at
-                                    .saturating_duration_since(timing.assignment_at),
-                            )
-                            .unwrap_or(timing.fallback_at),
-                    ),
-                    Some(OrderedCarrierCustody::Progressing { lapses_at, .. })
-                        if sender_queue.data_bytes() > 0 =>
-                    {
-                        Some(timing.fallback_at.min(lapses_at))
-                    }
-                    Some(OrderedCarrierCustody::Progressing { .. }) => None,
-                };
-                if let Some(deadline) = fast_deadline.filter(|&deadline| deadline > observed_at) {
+                let deadline =
+                    crate::runtime::path::custody::CarrierCustody::unreported_bulk_deadline(
+                        timing,
+                        projected,
+                        owner_fifo,
+                        interval,
+                        sender_queue.data_bytes(),
+                        send_stream.send_credit_bytes(),
+                        observed_at,
+                    );
+                if deadline > observed_at {
                     result.next_deadline = Some(
                         result
                             .next_deadline
@@ -3354,7 +3338,8 @@ impl RequestSenderService {
                         remotes,
                         OffsetRange { start, end },
                         None,
-                        QueuedRepair::new(lane, sender_queue.data_bytes(), observed_at),
+                        QueuedRepair::new(lane, sender_queue.data_bytes(), observed_at)
+                            .retained_tail(send_stream.send_credit_bytes()),
                     )
                     .is_some()
             {
@@ -3497,7 +3482,8 @@ impl RequestSenderService {
             remotes,
             scoring_range,
             None,
-            QueuedRepair::new(lane, sender_queue.data_bytes(), observed_at),
+            QueuedRepair::new(lane, sender_queue.data_bytes(), observed_at)
+                .retained_tail(send_stream.send_credit_bytes()),
         ) {
             self.completion_tail_owner_fallback.hold_until(until);
             return RequestCompletionTailEnqueueOutcome {

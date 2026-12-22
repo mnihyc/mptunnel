@@ -26,6 +26,7 @@ pub(in crate::runtime) struct QueuedRepair {
     at: Instant,
     bulk: bool,
     tcp_gap: Option<(ReliableDataAckGapTiming, Duration)>,
+    unreported_bulk: bool,
 }
 
 impl QueuedRepair {
@@ -35,7 +36,15 @@ impl QueuedRepair {
             at,
             bulk: ordered_custody_bulk_regime(lane, waiting),
             tcp_gap: None,
+            unreported_bulk: false,
         }
+    }
+
+    /// Completion-tail fallback is independent of the reported-gap
+    /// queue. A stream out of send credit keeps the original deadline.
+    pub(in crate::runtime) fn retained_tail(mut self, credit: usize) -> Self {
+        self.unreported_bulk = self.bulk && credit > 0;
+        self
     }
 
     /// The caller has an executable alternate for a reported gap. A tail,
@@ -96,8 +105,17 @@ impl QueuedRepair {
             }
             return fifo.tcp_prefix_recheck(end, timing, interval, alternate, self.at);
         }
-        let state = fifo.project(claimed_at, end, interval, self.at)?;
-        ordered_custody_hold_until(state, claimed_at, interval, self.bulk, self.at)
+        fifo.project(claimed_at, end, interval, self.at)
+            .and_then(|state| {
+                ordered_custody_hold_until(state, claimed_at, interval, self.bulk, self.at)
+            })
+            .or_else(|| {
+                if self.unreported_bulk {
+                    fifo.prefix_recheck(claimed_at, end, interval, self.at)
+                } else {
+                    None
+                }
+            })
     }
 }
 
@@ -123,11 +141,67 @@ pub(in crate::runtime) struct CarrierCustody {
     /// Latest native observation that saw this socket retransmit. Bytes
     /// queued behind a loss repair are not served at the receipt pace.
     pub(in crate::runtime) native_repair_at: Option<Instant>,
+    /// Advancement of this QUIC stream's contiguous prefix while busy.
+    /// Never supplied by a TCP proxy, an isolated ACK or a new busy origin.
+    pub(in crate::runtime) native_prefix_at: Option<Instant>,
     /// Backlog has lasted the sustained horizon since the last idle restart.
     pub(in crate::runtime) sustained: bool,
 }
 
 impl CarrierCustody {
+    /// An actual prefix movement need not have crossed an entire
+    /// transaction. It can defer a tail copy but cannot confirm payload.
+    fn prefix_recheck(
+        self,
+        claim: Instant,
+        end: u64,
+        period: Duration,
+        now: Instant,
+    ) -> Option<Instant> {
+        let at = self.native_prefix_at?;
+        if end <= self.delivered_bytes
+            || end > self.sent_bytes
+            || at <= claim
+            || at > now
+            || self
+                .native_repair_at
+                .is_some_and(|loss| now.saturating_duration_since(loss) < period)
+        {
+            return None;
+        }
+        at.checked_add(period).filter(|until| *until > now)
+    }
+
+    /// Lower bound before either prepared writer extracts an unreported
+    /// bulk range. Only a credited, still backlogged stream can postpone
+    /// speculative work for advancing native bytes.
+    pub(in crate::runtime) fn unreported_bulk_deadline(
+        timing: ReliableDataAckGapTiming,
+        projected: Option<OrderedCarrierCustody>,
+        owner: Option<(Self, u64)>,
+        interval: Duration,
+        waiting: usize,
+        credit: usize,
+        now: Instant,
+    ) -> Instant {
+        if waiting > 0
+            && credit > 0
+            && let Some((fifo, end)) = owner
+            && let Some(until) = fifo.prefix_recheck(timing.assignment_at, end, interval, now)
+        {
+            return until.max(timing.fallback_at);
+        }
+        match projected {
+            Some(OrderedCarrierCustody::Delivered) => {
+                timing.custody_deadline(None, OrderedCarrierCustody::Delivered, false, now)
+            }
+            Some(OrderedCarrierCustody::Progressing { lapses_at, .. }) if waiting > 0 => {
+                timing.fallback_at.min(lapses_at)
+            }
+            _ => timing.fallback_at,
+        }
+    }
+
     pub(in crate::runtime) fn outstanding_bytes(self) -> u64 {
         self.sent_bytes.saturating_sub(self.delivered_bytes)
     }
@@ -324,6 +398,7 @@ pub(in crate::runtime) struct NativeFifoCustody {
     /// Quinn's `conn.state` mutex.
     observed: bool,
     last_acked_at: Option<Instant>,
+    prefix_acked_at: Option<Instant>,
     last_min_rtt: Option<Duration>,
     last_lost_at: Option<Instant>,
 }
@@ -409,6 +484,7 @@ impl NativeFifoCustody {
             self.busy_since = None;
         }
         self.observed = true;
+        self.prefix_acked_at = delivery.prefix_acked_at;
         self.last_acked_at = delivery.acked_at;
         self.last_min_rtt = min_rtt;
         self.last_lost_at = delivery.lost_at;
@@ -437,6 +513,9 @@ impl NativeFifoCustody {
             pace_bps: self.pace_bps,
             min_rtt: self.last_min_rtt,
             native_repair_at: self.last_lost_at,
+            native_prefix_at: self
+                .prefix_acked_at
+                .filter(|at| self.staged == 0 && self.busy_since.is_some_and(|since| *at > since)),
             sustained: true,
         }
     }

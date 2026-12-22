@@ -677,6 +677,11 @@ impl StreamsState {
         if frame.offsets.start < frame.offsets.end {
             if let Some(Some(stream)) = self.send.get_mut(&frame.id) {
                 stream.acked_at = Some(now);
+                // The prefix moves iff this range covers its current
+                // edge. Selective progress beyond a hole is independent.
+                if frame.offsets.contains(&stream.pending.acked_end()) {
+                    stream.prefix_acked_at = Some(now);
+                }
             }
         }
         self.received_ack_of(frame);

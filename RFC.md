@@ -1500,7 +1500,11 @@ instance. Recheck it and the absence of other reliable claims in the
 same operation that charges the lease. A losing proposal consumes
 neither an invitation nor a startup ordinal.
 Keep the same automatic-use and backup policy and name each slot at most
-once. This last invitation can acquire an attachment and request proof.
+once. When the peer marks all automatically eligible paths as backups,
+those backups remain eligible. Recheck that no regular path has become
+eligible before charging this conditional backup invitation. This does
+not override a local operator exclusion.
+This last invitation can acquire an attachment and request proof.
 It supplies no measurement, qualification or admission of payload.
 
 Besides the original attachment, allow one ordinary slot for each full
@@ -1513,6 +1517,12 @@ remain and the response has advanced at least one minimum service quantum.
 A small isolated reply does not by itself start an invitation pass. An actual interruption can therefore seek a
 new owner before the full response volume trigger. No new timer or wire
 message is implied by the work estimate.
+
+Both Latency and Throughput recovery compare only slots that can
+take a load reservation. A failed instance may still be marked Suspect.
+That status does not make the instance reservable. A prospective slot
+may still initiate setup. This check is independent of the frozen
+CREATE inventory.
 
 During an interruption, a stream can seek one additional recovery
 attachment at each existing stall opportunity. Prefer the first

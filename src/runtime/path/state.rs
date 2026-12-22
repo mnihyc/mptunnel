@@ -214,7 +214,19 @@ impl ClientPathState {
         key: RelayPathKey,
         mutation: impl FnOnce(&mut ClientPathHealthRecord) -> R,
     ) -> Option<R> {
+        self.mutate_eligible_path_if(key, |_| true, mutation)
+    }
+
+    fn mutate_eligible_path_if<R>(
+        &self,
+        key: RelayPathKey,
+        eligible: impl FnOnce(&ClientPathHealth) -> bool,
+        mutation: impl FnOnce(&mut ClientPathHealthRecord) -> R,
+    ) -> Option<R> {
         let mut health = self.health.lock().expect("client path health lock");
+        if !eligible(&health) {
+            return None;
+        }
         let record = health.path_record_mut(key)?;
         let cooling = record.live_carrier_cooldown().is_some();
         let result = record.mutate_eligibility(mutation);
@@ -1483,21 +1495,18 @@ impl ClientPathContext {
         lane: TrafficClass,
         datagram_only: Option<CarrierPathInstanceId>,
     ) -> Option<RelayPathLoadLease> {
-        let now = Instant::now();
         let owner = self
             .commit_if_session_active(|| {
                 self.state
-                    .mutate_path_eligibility(key, |record| {
-                        if let Some(expected) = datagram_only
-                            && (record.path_instance_id() != Some(expected)
-                                || !record.datagram_load_only()
-                                || record.path_proof_success
-                                || record.peer_usage == Some(crate::protocol::PathUsage::Backup))
-                        {
-                            return None;
-                        }
-                        record.reserve_current_load(lane, now)
-                    })
+                    .mutate_eligible_path_if(
+                        key,
+                        |health| {
+                            datagram_only.is_none_or(|expected| {
+                                self.can_claim_datagram_invitation(health, key, expected)
+                            })
+                        },
+                        |record| record.reserve_current_load(lane, Instant::now()),
+                    )
                     .flatten()
             })
             .ok()??;

@@ -835,11 +835,11 @@ impl ClientPathContext {
                     UnderlayProtocol::Tcp => self.tcp_path_spec(key.index)?,
                     UnderlayProtocol::Udp => self.udp_paths.get(key.index)?,
                 };
-                let snapshot = path_snapshot(
-                    path,
-                    key.index,
-                    health.path_record(key)?.observation_at(now),
-                );
+                let record = health.path_record(key)?;
+                // A failed exact instance can still be Suspect. A
+                // prospective OPEN, unlike that instance, can take a lease.
+                record.available_load_owner_at(now)?;
+                let snapshot = path_snapshot(path, key.index, record.observation_at(now));
                 let score = scheduler::score_path(snapshot, lane, payload_bytes)?;
                 Some((key, scheduler::path_tier(snapshot), score.eta_ms))
             })
@@ -944,6 +944,51 @@ impl ClientPathContext {
             .filter_map(|(key, _, _, instance)| claim(key).then_some((key, instance?)))
             .collect();
         (first, remaining)
+    }
+
+    /// Revalidate the conditional tail offer while holding the same
+    /// health lock that will charge the lease. A peer can change its
+    /// preference between the invitation and this attempt.
+    pub(super) fn can_claim_datagram_invitation(
+        &self,
+        health: &ClientPathHealth,
+        key: RelayPathKey,
+        expected: CarrierPathInstanceId,
+    ) -> bool {
+        let Some(record) = health.path_record(key) else {
+            return false;
+        };
+        if record.path_instance_id() != Some(expected)
+            || !record.datagram_load_only()
+            || record.path_proof_success
+        {
+            return false;
+        }
+        let Some(path) = (match key.underlay {
+            UnderlayProtocol::Tcp => self.tcp_path_spec(key.index),
+            UnderlayProtocol::Udp => self.udp_paths.get(key.index),
+        }) else {
+            return false;
+        };
+        let now = Instant::now();
+        let observed = record.observation_at(now);
+        if !path_can_be_auto_discovered(path, observed)
+            || bulk_candidate_has_bulk_rate_evidence(path, observed)
+        {
+            return false;
+        }
+        // Only a peer backup depends on every other available choice.
+        // Test the same eligibility as discovery, without sorting again.
+        record.peer_usage != Some(crate::protocol::PathUsage::Backup)
+            || !self
+                .tcp_paths
+                .iter()
+                .zip(&health.tcp)
+                .chain(self.udp_paths.iter().zip(&health.udp))
+                .any(|(path, candidate)| {
+                    candidate.peer_usage != Some(crate::protocol::PathUsage::Backup)
+                        && path_can_be_auto_discovered(path, candidate.observation_at(now))
+                })
     }
 
     fn reliable_bulk_path_candidates(

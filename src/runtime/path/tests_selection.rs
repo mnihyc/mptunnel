@@ -1197,3 +1197,68 @@ fn interactive_recovery_excludes_a_failed_instance_without_changing_create() {
     // The helper verifies an exact permutation of both frozen ordinals.
     let _ = c.first();
 }
+
+#[test]
+fn discovery_rechecks_the_current_peer_backup_set_when_charging_the_last_slot() {
+    for active_tcp in [true, false] {
+        let c = ExchangePair::new(40., 200.);
+        let (measured, occupied) = if active_tcp {
+            (c.tcp, c.quic)
+        } else {
+            (c.quic, c.tcp)
+        };
+        c.seed(measured, 80.);
+        let _bound = c
+            .paths
+            .reserve_relay_path_load(occupied.key, TrafficClass::RealtimeDatagram)
+            .unwrap();
+        let change = |key, usage| {
+            c.paths
+                .health()
+                .lock()
+                .unwrap()
+                .path_record_mut(key)
+                .unwrap()
+                .peer_usage = Some(usage);
+        };
+        change(occupied.key, PathUsage::Backup);
+        let reserve = || {
+            c.paths.reserve_reliable_invitation(
+                occupied.key,
+                TrafficClass::Throughput,
+                Some(occupied.path_instance_id),
+            )
+        };
+        assert!(reserve().is_none(), "regular service still present");
+        change(measured.key, PathUsage::Backup);
+        let (_, spare) = c.paths.reliable_bulk_invitations();
+        assert_eq!(spare, [(occupied.key, occupied.path_instance_id)]);
+        let claim = reserve().expect("an all-peer-backup inventory must admit its own choice");
+        assert!(reserve().is_none(), "one reliable claimant at most");
+        drop(claim);
+        change(measured.key, PathUsage::Available);
+        assert!(
+            reserve().is_none(),
+            "a regular service returned before reservation"
+        );
+    }
+}
+
+#[test]
+fn bulk_recovery_preserves_a_reservable_backup_when_the_regular_instance_has_failed() {
+    let c = ExchangePair::new(40., 200.);
+    {
+        let mut h = c.paths.health().lock().unwrap();
+        assert!(h.tcp[0].mark_data_plane_failure(c.tcp.path_instance_id, Instant::now(), false));
+        h.udp[0].peer_usage = Some(PathUsage::Backup);
+    }
+    for lane in [TrafficClass::Latency, TrafficClass::Throughput] {
+        assert!(c.paths.reserve_relay_path_load(c.tcp.key, lane).is_none());
+        let keys =
+            c.paths
+                .ordered_reliable_reinjection_path_keys(None, None, lane, PATH_OPEN_SCORE_BYTES);
+        assert_eq!(keys, [c.quic.key], "{lane:?}");
+        assert!(c.paths.reserve_relay_path_load(keys[0], lane).is_some());
+    }
+    let _ = c.first();
+}

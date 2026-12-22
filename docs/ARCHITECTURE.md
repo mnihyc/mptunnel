@@ -384,7 +384,10 @@ measured receipt aggregation. The supply estimator uses a gain of two
 during growth and 5/4 after four flight rounds. A new measurement history
 can restart supply growth separately from ordered custody. A larger
 unpaced allowance can increase the standing queue in front of interactive
-traffic. Both the startup floor and the aggregate carrier ceiling apply.
+traffic. Once the sender has a fresh backlogged measurement, it limits
+the startup floor to the smaller of the original floor and one measured
+pipe rounded up to bytes plus two writer quanta. The aggregate carrier
+ceiling still applies.
 A fully drained interval of at least one minimum RTT retires the previous
 receipt surplus. The first resumed supply uses the preceding pipe without
 that excess. New receipts can rebuild the allowance.

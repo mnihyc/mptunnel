@@ -82,6 +82,7 @@ pub(in crate::runtime) struct ReliableRelayFlowDemandTracker {
     next_rebalance_at: Instant,
     last_rebalance_interval: Duration,
     last_observed_offset: u64,
+    filled_grant_bytes: usize,
     product_rate_bps: f64,
 }
 
@@ -107,8 +108,21 @@ impl ReliableRelayFlowDemandTracker {
             next_rebalance_at: now,
             last_rebalance_interval: reliable_flow_rebalance_interval(None),
             last_observed_offset: 0,
+            filled_grant_bytes: 0,
             product_rate_bps: 0.0,
         }
+    }
+
+    /// A shared-buffer grant can be smaller than the local read offer.
+    /// Then the source cannot exhibit a whole queued window in one read.
+    /// Retain the run of fully used, constrained grants. A partial read,
+    /// an unconstrained read or an actual Pending poll ends the run.
+    pub(super) fn observe_read(&mut self, requested: usize, granted: usize, read: usize) {
+        self.filled_grant_bytes = if granted < requested && read == granted {
+            self.filled_grant_bytes.saturating_add(read)
+        } else {
+            0
+        };
     }
 
     pub(in crate::runtime) fn current_lane(&self) -> TrafficClass {
@@ -168,6 +182,7 @@ impl ReliableRelayFlowDemandTracker {
         if idle_gap {
             self.epoch_started_at = None;
             self.epoch_bytes = 0;
+            self.filled_grant_bytes = 0;
             self.product_rate_bps = 0.0;
         }
         let flow_age = self
@@ -212,7 +227,11 @@ impl ReliableRelayFlowDemandTracker {
         let queued_demand_floor = PATH_OPEN_SCORE_BYTES
             .min(reliable_relay_buffer_len(mux_limits))
             .max(1);
-        let buffered_bulk = signals.queued_unsent_bytes >= queued_demand_floor
+        // A new local read can demonstrate the same sustained demand
+        // through a series of smaller shared grants. These two witnesses
+        // can overlap. Never add them or promote from a timer/ACK alone.
+        let buffered_bulk = (signals.queued_unsent_bytes >= queued_demand_floor
+            || (product_delta > 0 && self.filled_grant_bytes >= queued_demand_floor))
             && self.epoch_bytes >= path_open_threshold;
         let sustained_bulk = byte_proven_bulk || rate_proven_sustained_bulk || buffered_bulk;
         let lane = if !idle_gap && (self.current == TrafficClass::Throughput || sustained_bulk) {

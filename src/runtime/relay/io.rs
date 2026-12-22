@@ -632,6 +632,7 @@ pub(super) async fn read_admitted_payload<S: AsyncRead + Unpin>(
     local: &mut S,
     buffer: &mut bytes::BytesMut,
     waiter: &mut crate::runtime::stream::SessionSendBufferWaiter,
+    demand: &mut super::flow::ReliableRelayFlowDemandTracker,
     maximum: usize,
 ) -> (
     std::io::Result<(usize, Option<Bytes>)>,
@@ -643,9 +644,15 @@ pub(super) async fn read_admitted_payload<S: AsyncRead + Unpin>(
         .poll_with_capacity(maximum, |cx, bytes| {
             #[cfg(feature = "lab-diagnostics")]
             started.get_or_insert_with(Instant::now);
-            std::pin::pin!(read_reliable_relay_payload(local, buffer, bytes, maximum))
+            let poll = std::pin::pin!(read_reliable_relay_payload(local, buffer, bytes, maximum))
                 .as_mut()
-                .poll(cx)
+                .poll(cx);
+            let used = match &poll {
+                std::task::Poll::Ready(Ok((n, _))) => *n,
+                _ => 0,
+            };
+            demand.observe_read(maximum, bytes, used);
+            poll
         })
         .await;
     #[cfg(feature = "lab-diagnostics")]

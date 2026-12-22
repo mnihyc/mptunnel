@@ -3193,6 +3193,26 @@ owner is polled or cancelled, within the unchanged byte envelope. There is no
 wall-clock service guarantee without capacity release, runnable owners and actual
 source supply, and no proportional flow cap, new timer or native congestion policy.
 
+Session admission and application demand are different observations.
+Releasing a grant, a positive Data ACK, a waiting reader or an expired
+deadline is not new application demand. A continuously ready source,
+however, can be limited to small grants taken immediately by a writer.
+In that case a single queue snapshot can miss its entire backlog.
+
+For each local send direction retain the consecutive bytes from actual
+reads that consumed their entire session grant while the grant was
+smaller than the requested read. An unconstrained grant, a partial read,
+a local read returning Pending, EOF, an error or the end of the demand
+episode clears this observation. Waiting solely for shared space supplies
+no new evidence. A subsequent positive source advance can satisfy the
+same buffered-demand test as queued unsent bytes using this count instead.
+Keep the existing minimum of a local opening window of such evidence
+(bounded by the source buffer) and the existing cumulative demand required
+to open an additional path. Never add the two overlapping observations.
+They cannot create new credit or promote another direction or a future
+episode. This permits prompt promotion of a continuously reading sender
+even when only small pieces of the shared budget become available.
+
 For an ordinary QUIC stream, the opening class initializes the priority
 of that send direction. A committed Original MUST use the class of its
 accepted work at the native writer. A class change takes effect before

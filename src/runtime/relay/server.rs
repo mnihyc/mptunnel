@@ -4456,7 +4456,7 @@ where
             tokio::task::yield_now().await;
         }
         read = read_admitted_payload(
-            &mut local_read, &mut buf, &mut send_buffer_updates, read_budget,
+            &mut local_read, &mut buf, &mut send_buffer_updates, &mut response_flow_demand, read_budget,
         ), if can_read_local => {
             let (read, permit) = read;
             let (read, payload) = read?;
@@ -4531,7 +4531,7 @@ where
                     let read = tokio::select! {
                         biased;
                         read = read_admitted_payload(
-                            &mut local_read, &mut buf, &mut send_buffer_updates, next_read_budget,
+                            &mut local_read, &mut buf, &mut send_buffer_updates, &mut response_flow_demand, next_read_budget,
                         ) => read,
                         _ = std::future::ready(()) => break,
                     };

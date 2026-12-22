@@ -3673,7 +3673,7 @@ where
                 queued_send_ready,
                 can_read_local,
                 read_admitted_payload(
-                    &mut local_read, &mut buf, &mut send_buffer_updates, prospective_read_budget,
+                    &mut local_read, &mut buf, &mut send_buffer_updates, &mut request_flow_demand, prospective_read_budget,
                 ),
                 service_active,
                 async {
@@ -3924,7 +3924,7 @@ where
                                     break;
                                 }
                                 let read = ready_at_entry(read_admitted_payload(
-                                    &mut local_read, &mut buf, &mut send_buffer_updates, next_read_budget,
+                                    &mut local_read, &mut buf, &mut send_buffer_updates, &mut request_flow_demand, next_read_budget,
                                 )).await;
                                 let Some((read, permit)) = read else {
                                     break;

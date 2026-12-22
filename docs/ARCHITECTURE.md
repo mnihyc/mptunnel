@@ -67,6 +67,14 @@ only for input wakes for stream events while carrier measurements stay
 available to active writers. This keeps an idle connection from competing
 for another connection's buffer space on every delivery update.
 
+When the shared buffer fills, a sustained download can consume each
+small release immediately. Both send directions count consecutive
+full reads limited by session admission as evidence of demand. They use
+the same window and cumulative volume required of buffered data.
+Waiting for the local application or reading fewer bytes breaks the
+sequence. The reader keeps this evidence even if the writer empties
+the queue before the next classification.
+
 An interactive opening can become a long download or upload. On each
 QUIC send stream the writer applies the current class when it accepts
 original data. A later attachment to the same transfer competes with

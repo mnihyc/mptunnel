@@ -2448,7 +2448,14 @@ async fn dormant_source_returns_grant_and_reenters_after_real_readiness() {
     let mut retained = session.stream_reservation();
     let (mut writer, mut source) = tokio::io::duplex(1);
     let mut buf = bytes::BytesMut::new();
-    let mut input = std::pin::pin!(read_admitted_payload(&mut source, &mut buf, &mut idle, 1));
+    let mut flow = crate::runtime::relay::flow::ReliableRelayFlowDemandTracker::new();
+    let mut input = std::pin::pin!(read_admitted_payload(
+        &mut source,
+        &mut buf,
+        &mut idle,
+        &mut flow,
+        1
+    ));
     assert!(futures::poll!(&mut input).is_pending());
     assert_eq!(session.available_bytes(), 1);
     let other = session.reserve(&mut busy, 1).await;
@@ -2485,4 +2492,71 @@ fn dormant_head_refunds_the_next_reader_before_cancellation() {
     assert_eq!(session.used_bytes(), 1);
     drop(permit);
     assert_eq!(session.used_bytes(), 0);
+}
+
+#[tokio::test]
+async fn admission_wait_is_distinct_from_a_pending_local_read() {
+    use crate::runtime::relay::flow::{ReliableRelayFlowDemandTracker, ReliableRelayFlowSignals};
+    use crate::runtime::stream::SessionSendBuffer;
+    use tokio::io::AsyncWriteExt;
+    let limits = MuxLimits::default();
+    let request =
+        crate::runtime::relay::flow::reliable_relay_bulk_path_open_threshold_bytes(None, limits)
+            as usize;
+    let window = PATH_OPEN_SCORE_BYTES;
+    let session = SessionSendBuffer::new(window);
+    for local_ready in [true, false] {
+        let mut flow = ReliableRelayFlowDemandTracker::new();
+        let base = request - window;
+        flow.refresh(ReliableRelayFlowSignals::new(base as u64), None, limits);
+        let mut mine = session.subscribe();
+        let mut other = session.subscribe();
+        let (mut writer, mut source) = tokio::io::duplex(request);
+        let mut buffer = bytes::BytesMut::with_capacity(request);
+        let half = window / 2;
+        writer.write_all(&vec![1; half]).await.unwrap();
+        let held = session.reserve(&mut other, window - half).await;
+        let (read, grant) =
+            read_admitted_payload(&mut source, &mut buffer, &mut mine, &mut flow, request).await;
+        assert_eq!(read.unwrap().0, half);
+        drop(grant);
+        flow.refresh(
+            ReliableRelayFlowSignals::new((base + half) as u64),
+            None,
+            limits,
+        );
+        let rest = session.reserve(&mut other, half).await;
+        if local_ready {
+            writer.write_all(&vec![1; half]).await.unwrap();
+        }
+        {
+            let mut pending = std::pin::pin!(read_admitted_payload(
+                &mut source,
+                &mut buffer,
+                &mut mine,
+                &mut flow,
+                request
+            ));
+            assert!(futures::poll!(&mut pending).is_pending());
+            drop(rest);
+            if !local_ready {
+                assert!(futures::poll!(&mut pending).is_pending());
+                writer.write_all(&vec![1; half]).await.unwrap();
+            }
+            let (read, grant) = pending.await;
+            assert_eq!(read.unwrap().0, half);
+            drop(grant);
+        }
+        drop(held);
+        assert_eq!(session.available_bytes(), window);
+        let decision = flow.refresh(ReliableRelayFlowSignals::new(request as u64), None, limits);
+        assert_eq!(
+            decision.lane,
+            if local_ready {
+                TrafficClass::Throughput
+            } else {
+                TrafficClass::Latency
+            }
+        );
+    }
 }

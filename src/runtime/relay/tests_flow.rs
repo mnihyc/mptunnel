@@ -533,3 +533,82 @@ fn discovery_does_not_promote_a_lane_or_create_work_on_a_poll() {
     assert!(!next.preopen_on_progress);
     assert_eq!(tracker.epoch_bytes, 1);
 }
+
+#[test]
+fn constrained_reads_need_both_fresh_demand_and_a_full_buffered_window() {
+    let limits = MuxLimits::default();
+    let opening = reliable_relay_bulk_path_open_threshold_bytes(None, limits);
+    let window = PATH_OPEN_SCORE_BYTES.min(reliable_relay_buffer_len(limits));
+    let mut tracker = ReliableRelayFlowDemandTracker::new();
+    let signals = |n| ReliableRelayFlowSignals::new(n).with_product_work(0, window);
+    // A series of short grants can add up to a whole window even though
+    // the prepared writer always takes the last bytes before observation.
+    let first = opening - window as u64;
+    assert_eq!(
+        tracker.refresh(signals(first), None, limits).lane,
+        TrafficClass::Latency
+    );
+    tracker.observe_read(window, window - 1, window - 1);
+    assert_eq!(
+        tracker.refresh(signals(opening - 1), None, limits).lane,
+        TrafficClass::Latency
+    );
+    tracker.observe_read(window, 1, 1);
+    let mut interrupted = tracker;
+    assert_eq!(
+        tracker.refresh(signals(opening), None, limits).lane,
+        TrafficClass::Throughput
+    );
+    // Merely polling with no advance must not turn a changed path
+    // estimate or an inherited flight into demand.
+    assert_eq!(
+        interrupted.refresh(signals(opening - 1), None, limits).lane,
+        TrafficClass::Latency
+    );
+    for (granted, read) in [(window, window), (window - 1, 1), (window - 1, 0)] {
+        let mut reset = interrupted;
+        reset.observe_read(window, granted, read);
+        reset.observe_read(window, 1, 1);
+        assert_eq!(
+            reset
+                .refresh(signals(opening + window as u64), None, limits)
+                .lane,
+            TrafficClass::Latency
+        );
+    }
+    tracker.last_progress_at = Instant::now() - reliable_flow_interactive_idle_gap(None);
+    assert_eq!(
+        tracker
+            .refresh(ReliableRelayFlowSignals::new(opening), None, limits)
+            .lane,
+        TrafficClass::Latency
+    );
+    assert_eq!(tracker.filled_grant_bytes, 0);
+}
+
+#[test]
+fn pressure_cannot_promote_a_short_episode_or_its_peer() {
+    let limits = MuxLimits::default();
+    let limit = reliable_relay_bulk_path_open_threshold_bytes(None, limits);
+    let mut source = ReliableRelayFlowDemandTracker::new();
+    let mut peer = ReliableRelayFlowDemandTracker::new();
+    source.observe_read(limit as usize, limit as usize - 1, limit as usize - 1);
+    assert_eq!(
+        source
+            .refresh(ReliableRelayFlowSignals::new(limit - 1), None, limits)
+            .lane,
+        TrafficClass::Latency
+    );
+    assert_eq!(
+        peer.refresh(ReliableRelayFlowSignals::new(limit), None, limits)
+            .lane,
+        TrafficClass::Latency
+    );
+    source.observe_read(limit as usize, 1, 1);
+    assert_eq!(
+        source
+            .refresh(ReliableRelayFlowSignals::new(limit), None, limits)
+            .lane,
+        TrafficClass::Throughput
+    );
+}

@@ -1612,7 +1612,7 @@ async fn one_opening_peer_snapshot_drives_preflight_and_accepted_flow_identity()
         })
         .await
         .expect("open through target preflight"),
-        ServerStreamOpenOutcome::New(_)
+        ServerStreamOpenOutcome::New(_, _)
     ));
     let accepted = accepted_rx.try_recv().expect("accepted reliable stream");
     assert_eq!(
@@ -2555,7 +2555,7 @@ fn parallel_carrier_admission_and_drop_has_no_lock_order_deadlock() {
 
 #[tokio::test]
 async fn new_stream_acceptance_precedes_validation_on_its_opening_carrier() {
-    let registry = Arc::new(ServerReliableStreamRegistry::new(4));
+    let (registry, mut accepted_rx) = ServerReliableStreamRegistry::new_accepting(4);
     let port = registry.path_port();
     let session_id = SessionId(700);
     let stream_id = StreamId(8);
@@ -2568,7 +2568,7 @@ async fn new_stream_acceptance_precedes_validation_on_its_opening_carrier() {
     );
     let mux_limits = MuxLimits::default();
     let (commands, mut receivers) = reliable_path_command_channels(8);
-    let mut accepted = match registry
+    let outcome = port
         .open_or_attach(ServerStreamOpenRequest {
             session_id,
             stream_id,
@@ -2582,43 +2582,29 @@ async fn new_stream_acceptance_precedes_validation_on_its_opening_carrier() {
             },
             mux_limits,
         })
-        .expect("open response stream")
-    {
-        ServerReliableStreamOpen::New(accepted, _) => accepted,
-        _ => panic!("expected new response stream"),
+        .await
+        .expect("open response stream");
+    let ServerStreamOpenOutcome::New(_, admission) = outcome else {
+        panic!("expected new stream");
     };
-
+    let (grant, validation) = admission.into_frames();
+    assert_eq!(
+        grant,
+        Frame::StreamMaxData {
+            stream_id,
+            max_offset: 0
+        }
+    );
+    assert!(
+        matches!(validation, Some(Frame::PathProofData {path_id: id,payload,..}) if id==path_id && !payload.is_empty())
+    );
+    let accepted = accepted_rx.try_recv().unwrap();
     assert_eq!(
         accepted.stream().max_offset,
         0,
-        "OPEN_STREAM alone must not manufacture reverse-direction send credit"
+        "OPEN alone grants no reverse credit"
     );
-    accepted
-        .admit_opening_path()
-        .expect("publish opening admission and validation");
-    assert!(matches!(
-        try_recv_reliable_path_priority_command(&mut receivers),
-        Some(crate::runtime::path::commands::ReliablePathCommand::SendFrame(
-            Frame::StreamMaxData {
-                stream_id: accepted_stream_id,
-                max_offset: 0,
-            }
-        )) if accepted_stream_id == stream_id
-    ));
-    accepted
-        .publish_opening_control()
-        .await
-        .expect("publish opening validation after admission");
-    assert!(matches!(
-        try_recv_reliable_path_priority_command(&mut receivers),
-        Some(crate::runtime::path::commands::ReliablePathCommand::SendFrame(
-            Frame::PathProofData {
-                path_id: proof_path_id,
-                payload,
-                ..
-            }
-        )) if proof_path_id == path_id && !payload.is_empty()
-    ));
+    assert!(try_recv_reliable_path_priority_command(&mut receivers).is_none());
 }
 
 #[tokio::test]
@@ -2645,8 +2631,8 @@ async fn new_stream_publishes_zero_admission_before_target_owner_runs() {
     );
     let (commands, mut receivers) = reliable_path_command_channels(8);
 
-    assert!(matches!(
-        port.open_or_attach(ServerStreamOpenRequest {
+    let outcome = port
+        .open_or_attach(ServerStreamOpenRequest {
             session_id,
             stream_id,
             target: TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], 80))),
@@ -2660,16 +2646,21 @@ async fn new_stream_publishes_zero_admission_before_target_owner_runs() {
             mux_limits,
         })
         .await
-        .expect("admit new logical stream"),
-        ServerStreamOpenOutcome::New(TrafficClass::Latency)
-    ));
-    assert!(matches!(
-        try_recv_reliable_path_priority_command(&mut receivers),
-        Some(ReliablePathCommand::SendFrame(Frame::StreamMaxData {
-            stream_id: accepted_stream_id,
-            max_offset: 0,
-        })) if accepted_stream_id == stream_id
-    ));
+        .expect("admit new logical stream");
+    let ServerStreamOpenOutcome::New(TrafficClass::Latency, reply) = outcome else {
+        panic!("accepted attachment");
+    };
+    assert_eq!(
+        reply.into_frames(),
+        (
+            Frame::StreamMaxData {
+                stream_id,
+                max_offset: 0
+            },
+            None
+        )
+    );
+    assert!(try_recv_reliable_path_priority_command(&mut receivers).is_none());
     let accepted = accepted_rx
         .recv()
         .await
@@ -2714,7 +2705,7 @@ async fn new_stream_publishes_zero_admission_before_target_owner_runs() {
         })
         .await
         .expect("reattach the same logical stream"),
-        ServerStreamOpenOutcome::Existing(TrafficClass::Latency)
+        ServerStreamOpenOutcome::Existing(TrafficClass::Latency, _)
     ));
     assert!(
         accepted_rx.try_recv().is_err(),
@@ -2781,7 +2772,7 @@ async fn new_stream_publishes_zero_admission_before_target_owner_runs() {
         })
         .await
         .expect("attach after target establishment"),
-        ServerStreamOpenOutcome::Existing(TrafficClass::Latency)
+        ServerStreamOpenOutcome::Existing(TrafficClass::Latency, _)
     ));
     assert!(matches!(
         try_recv_reliable_path_priority_command(&mut late_receivers),
@@ -2835,8 +2826,8 @@ async fn capacity_one_path_proof_backpressure_preserves_admitted_target_owner() 
                     )
                     .unwrap();
             }
-            assert!(matches!(
-                port.open_or_attach(ServerStreamOpenRequest {
+            let result = port
+                .open_or_attach(ServerStreamOpenRequest {
                     session_id,
                     stream_id,
                     target: TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], 80))),
@@ -2850,68 +2841,40 @@ async fn capacity_one_path_proof_backpressure_preserves_admitted_target_owner() 
                     mux_limits,
                 })
                 .await
-                .expect("capacity-one carrier admission remains nonterminal"),
-                ServerStreamOpenOutcome::New(TrafficClass::Latency)
-            ));
-            let mut accepted = accepted_rx
-                .recv()
-                .await
-                .expect("exactly one target-establishment owner");
+                .expect("capacity-one carrier admission remains nonterminal");
+            let ServerStreamOpenOutcome::New(TrafficClass::Latency, reply) = result else {
+                panic!("new admission");
+            };
+            let (grant, validation) = reply.into_frames();
+            assert_eq!(
+                grant,
+                Frame::StreamMaxData {
+                    stream_id,
+                    max_offset: 0
+                }
+            );
+            assert!(
+                matches!(validation,Some(Frame::PathProofData{path_id:PathId(0),payload,..})if !payload.is_empty())
+            );
+            let accepted = accepted_rx
+                .try_recv()
+                .expect("one owner before the actor drains anything");
             assert_eq!(accepted.stream().stream_id, stream_id);
             assert!(accepted_rx.try_recv().is_err());
-
-            let mut validation = Box::pin(accepted.publish_opening_control());
-            assert!(matches!(
-                futures::poll!(validation.as_mut()),
-                std::task::Poll::Pending
-            ));
-            assert_eq!(
-                registry.management_snapshot().active_streams,
-                1,
-                "proof backpressure cannot retire the admitted logical owner",
-            );
+            assert_eq!(registry.management_snapshot().active_streams, 1);
             if occupied {
                 let other = try_recv_reliable_path_priority_command(&mut receivers).unwrap();
                 assert!(matches!(
-                    &other,
-                    crate::runtime::path::commands::ReliablePathCommand::SendFrame(
-                        Frame::StreamMaxData {
-                            stream_id: StreamId(730),
-                            max_offset: 8192
-                        }
-                    )
+                    other,
+                    ReliablePathCommand::SendFrame(Frame::StreamMaxData {
+                        stream_id: StreamId(730),
+                        max_offset: 8192
+                    })
                 ));
                 receivers
                     .release_pending_command_bytes(reliable_path_command_pending_bytes(&other));
-                assert!(futures::poll!(validation.as_mut()).is_pending());
             }
-            let admission = try_recv_reliable_path_priority_command(&mut receivers)
-                .expect("zero-credit admission remains queued");
-            let pending_bytes = reliable_path_command_pending_bytes(&admission);
-            assert!(matches!(
-                admission,
-                ReliablePathCommand::SendFrame(Frame::StreamMaxData {
-                    stream_id: admitted_stream_id,
-                    max_offset: 0,
-                }) if admitted_stream_id == stream_id
-            ));
-            receivers.release_pending_command_bytes(pending_bytes);
-
-            validation
-                .await
-                .expect("proof publication resumes after zero admission drains");
-            let proof = try_recv_reliable_path_priority_command(&mut receivers)
-                .expect("opening proof follows zero admission");
-            let pending_bytes = reliable_path_command_pending_bytes(&proof);
-            assert!(matches!(
-                proof,
-                ReliablePathCommand::SendFrame(Frame::PathProofData {
-                    path_id: PathId(0),
-                    payload,
-                    ..
-                }) if !payload.is_empty()
-            ));
-            receivers.release_pending_command_bytes(pending_bytes);
+            assert!(try_recv_reliable_path_priority_command(&mut receivers).is_none());
             accepted.close().await;
         }
     }
@@ -4398,26 +4361,22 @@ async fn two_initial_create_ordinals_share_one_actual_target_owner() {
             })
             .await
             .expect("matching CREATE remains one logical operation");
-        assert!(matches!(
-            (ordinal, outcome),
-            (0, ServerStreamOpenOutcome::New(TrafficClass::Latency))
-                | (1, ServerStreamOpenOutcome::Existing(TrafficClass::Latency))
-        ));
-        if ordinal == 0 {
-            assert!(
-                matches!(try_recv_reliable_path_priority_command(&mut receivers),
-                Some(ReliablePathCommand::SendFrame(Frame::StreamMaxData { stream_id: id, max_offset: 0 })) if id == stream_id),
-                "New queues zero before publishing the target owner",
-            );
-        } else {
-            // Existing returns to the carrier's direct zero-admission producer
-            // (TCP stream.open / QUIC write_udp_stream_accept). That native
-            // response is not a registry command. No shared credit exists yet.
-            assert!(
-                try_recv_reliable_path_priority_command(&mut receivers).is_none(),
-                "Existing must not fabricate a queued grant before the target owner runs"
-            );
-        }
+        let reply = match (ordinal, outcome) {
+            (0, ServerStreamOpenOutcome::New(TrafficClass::Latency, reply))
+            | (1, ServerStreamOpenOutcome::Existing(TrafficClass::Latency, reply)) => reply,
+            _ => panic!("both CREATEs must receive an ordered reply"),
+        };
+        assert_eq!(
+            reply.into_frames(),
+            (
+                Frame::StreamMaxData {
+                    stream_id,
+                    max_offset: 0
+                },
+                None
+            )
+        );
+        assert!(try_recv_reliable_path_priority_command(&mut receivers).is_none());
         outputs.push(receivers);
         // The carrier actor owns this lifetime. A Product attachment records
         // exact identity but intentionally does not retain the registration.
@@ -4576,4 +4535,258 @@ fn client_upload_diagnostics_never_invalidate_response_bindings() {
     assert_eq!(retained.recorded_at, reply.recorded_at);
     assert_eq!(generation(), recorded);
     assert!(!updates.has_changed().unwrap());
+}
+
+#[tokio::test]
+async fn immediate_admissions_do_not_compete_with_an_older_target_grant() {
+    // All opens share one physical feedback slot, initially occupied.
+    // None may wait on the receiver handling that very request. Conversely,
+    // a queue of new targets cannot inherit the next positive credit slot.
+    let limits = MuxLimits::default();
+    let (registry, mut targets) = ServerReliableStreamRegistry::new_accepting(32);
+    let port = registry.path_port();
+    let session_id = SessionId(962);
+    let registration = port.register_test_carrier_path(
+        session_id,
+        UnderlayProtocol::Tcp,
+        PathId(0),
+        Default::default(),
+    );
+    let (commands, mut receiver) = reliable_path_command_channels(1);
+    let filler = Frame::StreamMaxData {
+        stream_id: StreamId(0),
+        max_offset: 8192,
+    };
+    commands
+        .try_enqueue_admitted_frame(filler.clone(), TrafficClass::Control)
+        .unwrap();
+    let mut accepted = Vec::new();
+    for number in 1..=16 {
+        let stream_id = StreamId(number);
+        let mut turn = std::pin::pin!(port.open_or_attach(ServerStreamOpenRequest {
+            session_id,
+            stream_id,
+            target: TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], 80))),
+            initial_demand: StreamDemandHint::Latency,
+            return_plan: Default::default(),
+            attachment: ServerStreamPathAttachment {
+                path_registration: registration.clone(),
+                commands: commands.clone(),
+                max_frame_payload_bytes: limits.max_payload_bytes,
+            },
+            mux_limits: limits,
+        }));
+        let std::task::Poll::Ready(Ok(ServerStreamOpenOutcome::New(_, reply))) =
+            futures::poll!(&mut turn)
+        else {
+            panic!("admission must commit in its owning actor turn")
+        };
+        let (zero, proof) = reply.into_frames();
+        assert_eq!(
+            zero,
+            Frame::StreamMaxData {
+                stream_id,
+                max_offset: 0
+            }
+        );
+        assert!(matches!(
+            proof,
+            Some(Frame::PathProofData {
+                path_id: PathId(0),
+                ..
+            })
+        ));
+        let owner = targets
+            .try_recv()
+            .expect("unique target already handed off");
+        assert_eq!(owner.stream().stream_id, stream_id);
+        if number == 1 {
+            owner.stream().publish_max_data(4096);
+            assert!(owner.stream().has_pending_max_data_publication());
+        }
+        accepted.push(owner);
+    }
+    assert!(targets.try_recv().is_err());
+    let other = try_recv_reliable_path_priority_command(&mut receiver).unwrap();
+    assert!(matches!(&other,ReliablePathCommand::SendFrame(frame)if frame==&filler));
+    receiver.release_pending_command_bytes(reliable_path_command_pending_bytes(&other));
+    accepted[0].stream().retry_pending_max_data();
+    assert!(!accepted[0].stream().has_pending_max_data_publication());
+    let positive = try_recv_reliable_path_priority_command(&mut receiver).unwrap();
+    assert!(matches!(
+        positive,
+        ReliablePathCommand::SendFrame(Frame::StreamMaxData {
+            stream_id: StreamId(1),
+            max_offset: 4096
+        })
+    ));
+    receiver.release_pending_command_bytes(reliable_path_command_pending_bytes(&positive));
+    assert!(try_recv_reliable_path_priority_command(&mut receiver).is_none());
+    for owner in accepted {
+        let id = owner.stream().stream_id;
+        owner.close().await;
+        // The test itself drives this capacity-one lifecycle receiver.
+        let close = try_recv_reliable_path_priority_command(&mut receiver).unwrap();
+        assert!(matches!(close,ReliablePathCommand::CloseStream(closed) if closed==id));
+        receiver.release_pending_command_bytes(reliable_path_command_pending_bytes(&close));
+    }
+    assert_eq!(registry.management_snapshot().active_streams, 0);
+}
+
+#[tokio::test]
+async fn closing_before_admission_cannot_publish_a_target_or_revoke_a_sibling() {
+    let limits = MuxLimits::default();
+    let (registry, mut targets) = ServerReliableStreamRegistry::new_accepting(4);
+    let port = registry.path_port();
+    let session_id = SessionId(963);
+    let stream_id = StreamId(1);
+    let register = |id| {
+        port.register_test_carrier_path(
+            session_id,
+            UnderlayProtocol::Tcp,
+            PathId(id),
+            ServerLocalPathProperties {
+                config_ordinal: id as usize,
+                ..Default::default()
+            },
+        )
+    };
+    let a = register(0);
+    let b = register(1);
+    let request = |registration: &crate::runtime::path::ServerCarrierPathRegistration, commands| {
+        ServerStreamOpenRequest {
+            session_id,
+            stream_id,
+            target: TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], 80))),
+            initial_demand: StreamDemandHint::Latency,
+            return_plan: Default::default(),
+            attachment: ServerStreamPathAttachment {
+                path_registration: registration.clone(),
+                commands,
+                max_frame_payload_bytes: limits.max_payload_bytes,
+            },
+            mux_limits: limits,
+        }
+    };
+    let (draining, _rx) = reliable_path_command_channels(1);
+    draining.begin_path_drain();
+    assert!(!draining.control_frame_admission_is_closed());
+    assert!(matches!(
+        port.open_or_attach(request(&a, draining.clone()))
+            .await
+            .unwrap(),
+        ServerStreamOpenOutcome::Rejected
+    ));
+
+    let (dead, _closed) = reliable_path_command_channels(1);
+    dead.terminate_failed_path();
+    assert!(matches!(
+        port.open_or_attach(request(&a, dead.clone()))
+            .await
+            .unwrap(),
+        ServerStreamOpenOutcome::Rejected
+    ));
+    assert_eq!(registry.management_snapshot().active_streams, 0);
+    assert!(targets.try_recv().is_err());
+
+    let (live, mut rx) = reliable_path_command_channels(1);
+    let ServerStreamOpenOutcome::New(_, reply) =
+        port.open_or_attach(request(&b, live)).await.unwrap()
+    else {
+        panic!("live replacement");
+    };
+    assert_eq!(
+        reply.into_frames().0,
+        Frame::StreamMaxData {
+            stream_id,
+            max_offset: 0
+        }
+    );
+    let target = targets.try_recv().unwrap();
+    assert!(matches!(
+        port.open_or_attach(request(&a, draining)).await.unwrap(),
+        ServerStreamOpenOutcome::Rejected
+    ));
+    assert!(matches!(
+        port.open_or_attach(request(&a, dead)).await.unwrap(),
+        ServerStreamOpenOutcome::Rejected
+    ));
+    assert!(targets.try_recv().is_err());
+    a.set_state(PeerPathState::Draining);
+    let (after, _unused) = reliable_path_command_channels(1);
+    assert!(matches!(
+        port.open_or_attach(request(&a, after)).await.unwrap(),
+        ServerStreamOpenOutcome::Rejected
+    ));
+    assert_eq!(registry.management_snapshot().active_streams, 1);
+    target.stream().publish_max_data(4096);
+    let grant = try_recv_reliable_path_priority_command(&mut rx).expect("live output progresses");
+    assert!(matches!(
+        grant,
+        ReliablePathCommand::SendFrame(Frame::StreamMaxData {
+            max_offset: 4096,
+            ..
+        })
+    ));
+    rx.release_pending_command_bytes(reliable_path_command_pending_bytes(&grant));
+    target.close().await;
+}
+
+#[tokio::test]
+async fn refused_target_handoff_never_waits_on_the_actors_own_close_lane() {
+    for existing_only in [false, true] {
+        let limits = MuxLimits::default();
+        let (registry, targets) = ServerReliableStreamRegistry::new_accepting(4);
+        drop(targets);
+        let port = registry.path_port();
+        let session_id = SessionId(965);
+        let registration = port.register_test_carrier_path(
+            session_id,
+            UnderlayProtocol::Tcp,
+            PathId(0),
+            Default::default(),
+        );
+        let (commands, mut receiver) = reliable_path_command_channels(1);
+        commands
+            .send_control(ReliablePathCommand::SendFrame(Frame::Ping { nonce: 73 }))
+            .await
+            .unwrap();
+        let request = ServerStreamOpenRequest {
+            session_id,
+            stream_id: StreamId(0),
+            target: TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], 80))),
+            initial_demand: StreamDemandHint::Latency,
+            return_plan: Default::default(),
+            attachment: ServerStreamPathAttachment {
+                path_registration: registration.clone(),
+                commands,
+                max_frame_payload_bytes: limits.max_payload_bytes,
+            },
+            mux_limits: limits,
+        };
+        let mut call = std::pin::pin!(async {
+            if existing_only {
+                port.attach_existing(request).await
+            } else {
+                port.open_or_attach(request).await
+            }
+        });
+        assert!(matches!(
+            futures::poll!(&mut call),
+            std::task::Poll::Ready(Err(RuntimeError::Protocol(_)))
+        ));
+        let ping = try_recv_reliable_path_priority_command(&mut receiver).unwrap();
+        assert!(matches!(
+            ping,
+            ReliablePathCommand::SendFrame(Frame::Ping { nonce: 73 })
+        ));
+        receiver.release_pending_command_bytes(reliable_path_command_pending_bytes(&ping));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while registry.management_snapshot().active_streams != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("one registry retirement after the control slot returns");
+    }
 }

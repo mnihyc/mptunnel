@@ -1287,6 +1287,7 @@ impl ServerCarrierPathRegistration {
     }
 
     /// Returns a fresh challenge until this carrier instance is validated.
+    #[cfg(test)]
     pub(in crate::runtime) fn path_validation_challenge(
         &self,
         mux_limits: MuxLimits,
@@ -1373,10 +1374,33 @@ pub(in crate::runtime) struct ServerStreamOpenRequest {
     pub(in crate::runtime) mux_limits: MuxLimits,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One ordered reply owned by the actor currently handling OPEN.
+/// Its zero grant and optional challenge precede its next command,
+/// even on a carrier with no ordinary feedback slots left.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use]
+pub(in crate::runtime) struct ServerStreamAdmission {
+    pub(in crate::runtime) stream_id: StreamId,
+    pub(in crate::runtime) challenge: Option<Frame>,
+}
+
+impl ServerStreamAdmission {
+    pub(in crate::runtime) fn into_frames(self) -> (Frame, Option<Frame>) {
+        (
+            Frame::StreamMaxData {
+                stream_id: self.stream_id,
+                max_offset: crate::model::capacity::RELIABLE_STREAM_ATTACHMENT_ACCEPT_MAX_OFFSET,
+            },
+            self.challenge,
+        )
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[must_use]
 pub(in crate::runtime) enum ServerStreamOpenOutcome {
-    New(TrafficClass),
-    Existing(TrafficClass),
+    New(TrafficClass, ServerStreamAdmission),
+    Existing(TrafficClass, ServerStreamAdmission),
     DuplicateLiveIgnored,
     Terminal(ResetReason),
     Rejected,

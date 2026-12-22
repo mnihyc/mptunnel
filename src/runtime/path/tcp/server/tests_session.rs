@@ -1001,17 +1001,6 @@ async fn restart_stale_ordinary_open_preserves_new_startup_sibling() {
         })
         .await
         .expect("fresh STARTUP is accepted by the restarted server");
-    let admission = tokio::time::timeout(
-        Duration::from_secs(2),
-        recv_reliable_path_command(&mut session.commands_rx),
-    )
-    .await
-    .expect("fresh stream zero-credit admission is queued")
-    .expect("fresh stream admission");
-    session
-        .drain_commands(admission)
-        .await
-        .expect("write admission");
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(2), client.read_frame())
             .await
@@ -1022,6 +1011,13 @@ async fn restart_stale_ordinary_open_preserves_new_startup_sibling() {
             max_offset: 0
         }
     );
+    assert!(matches!(
+        client.read_frame().await.unwrap(),
+        Frame::PathProofData {
+            path_id: PathId(0),
+            ..
+        }
+    ));
     assert_eq!(
         context
             .reliable_streams
@@ -1105,7 +1101,7 @@ async fn restart_retained_stream_accepts_ordinary_on_a_new_carrier() {
         .expect("same recovery is legal while its target state survives");
     assert!(matches!(
         result,
-        crate::runtime::path::ServerStreamOpenOutcome::Existing(_)
+        crate::runtime::path::ServerStreamOpenOutcome::Existing(_, _)
     ));
     assert_eq!(
         session
@@ -1141,7 +1137,7 @@ async fn late_startup_after_final_refuses_only_the_tcp_attachment() {
             phase: StreamAttachmentPhase::Create,
             candidate_ordinal: 0,
         };
-        context
+        let opened = context
             .reliable_streams
             .open_or_attach(crate::runtime::path::ServerStreamOpenRequest {
                 session_id,
@@ -1158,6 +1154,10 @@ async fn late_startup_after_final_refuses_only_the_tcp_attachment() {
             })
             .await
             .expect("CREATE accepted on carrier A");
+        assert!(matches!(
+            opened,
+            crate::runtime::path::ServerStreamOpenOutcome::New(..)
+        ));
         session
             .handle_frame(Frame::OpenStream {
                 stream_id: sibling_id,
@@ -1167,13 +1167,6 @@ async fn late_startup_after_final_refuses_only_the_tcp_attachment() {
             })
             .await
             .expect("unrelated logical stream already owns carrier B");
-        let admission = recv_reliable_path_command(&mut session.commands_rx)
-            .await
-            .expect("sibling admission");
-        session
-            .drain_commands(admission)
-            .await
-            .expect("publish sibling admission");
         assert_eq!(
             client.read_frame().await.expect("sibling accepted"),
             Frame::StreamMaxData {
@@ -1181,6 +1174,14 @@ async fn late_startup_after_final_refuses_only_the_tcp_attachment() {
                 max_offset: 0,
             }
         );
+
+        assert!(matches!(
+            client.read_frame().await.unwrap(),
+            Frame::PathProofData {
+                path_id: PathId(1),
+                ..
+            }
+        ));
 
         // B's STARTUP was written before the local attempt timed out. Keep its
         // delivery pending while the accepted-or-failed requester publishes
@@ -1376,23 +1377,6 @@ async fn server_tcp_route_denials_are_flow_local_and_drop_is_silent() {
         })
         .await
         .expect("open allowed sibling stream");
-    let admission = recv_reliable_path_command(&mut session.commands_rx)
-        .await
-        .expect("dequeue allowed sibling zero-credit admission");
-    assert!(matches!(
-        &admission,
-        ReliablePathCommand::SendFrame(Frame::StreamMaxData {
-            stream_id,
-            max_offset: 0,
-        }) if *stream_id == sibling_stream_id
-    ));
-    assert!(matches!(
-        session
-            .drain_commands(admission)
-            .await
-            .expect("write allowed sibling admission"),
-        ServerTcpSessionDisposition::Continue
-    ));
     assert_eq!(
         client.read_frame().await.expect("sibling zero admission"),
         Frame::StreamMaxData {
@@ -1400,6 +1384,13 @@ async fn server_tcp_route_denials_are_flow_local_and_drop_is_silent() {
             max_offset: 0,
         }
     );
+    assert!(matches!(
+        client.read_frame().await.unwrap(),
+        Frame::PathProofData {
+            path_id: PathId(0),
+            ..
+        }
+    ));
     let rejected_stream_id = StreamId(81);
     session
         .handle_frame(Frame::OpenStream {
@@ -1800,61 +1791,28 @@ async fn server_tcp_terminal_reset_precedes_detach_and_preserves_shared_session(
     let terminal_stream_id = StreamId(301);
     let sibling_stream_id = StreamId(302);
     let target = TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], 80)));
-    let open_context = session.context.clone();
-    let open_registration = session.path_registration.clone();
-    let open_commands = session.commands_tx.clone();
     for stream_id in [terminal_stream_id, sibling_stream_id] {
-        assert!(
-            session
-                .streams
-                .open(
-                    &open_context,
-                    &open_registration,
-                    &open_commands,
-                    session_id,
-                    stream_id,
-                    target.clone(),
-                    StreamDemandHint::throughput(),
-                    Default::default(),
-                )
-                .await
-                .expect("open shared TCP response stream")
-                .is_none()
-        );
-    }
-
-    let mut admissions = Vec::new();
-    for expected_stream_id in [terminal_stream_id, sibling_stream_id] {
-        let admission = recv_reliable_path_command(&mut session.commands_rx)
-            .await
-            .expect("dequeue zero-credit TCP carrier admission");
-        assert!(matches!(
-            &admission,
-            ReliablePathCommand::SendFrame(Frame::StreamMaxData {
+        let reply = session
+            .handle_frame(Frame::OpenStream {
                 stream_id,
-                max_offset: 0,
-            }) if *stream_id == expected_stream_id
-        ));
-        admissions.push((expected_stream_id, admission));
-    }
-    for (expected_stream_id, admission) in admissions {
-        assert!(matches!(
-            session
-                .drain_commands(admission)
-                .await
-                .expect("write zero-credit TCP carrier admission"),
-            ServerTcpSessionDisposition::Continue
-        ));
+                target: target.clone(),
+                demand: StreamDemandHint::throughput(),
+                return_plan: Default::default(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(reply, super::ServerTcpFrameDisposition::Continue));
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(5), client_framed.read_frame())
                 .await
                 .expect("zero-credit TCP carrier admission timeout")
                 .expect("read zero-credit TCP carrier admission"),
             Frame::StreamMaxData {
-                stream_id: expected_stream_id,
-                max_offset: 0,
+                stream_id,
+                max_offset: 0
             }
         );
+        assert!(try_recv_reliable_path_command(&mut session.commands_rx).is_none());
     }
 
     commands_for_streams
@@ -2220,22 +2178,22 @@ async fn server_tcp_attachment_refusal_is_stream_local_during_ordered_detach() {
     let context = session.context.clone();
     let registration = session.path_registration.clone();
     let commands = session.commands_tx.clone();
+    let first = session
+        .streams
+        .open(
+            &context,
+            &registration,
+            &commands,
+            session_id,
+            stream_id,
+            target.clone(),
+            StreamDemandHint::throughput(),
+            Default::default(),
+        )
+        .await
+        .expect("open TCP response stream");
     assert!(
-        session
-            .streams
-            .open(
-                &context,
-                &registration,
-                &commands,
-                session_id,
-                stream_id,
-                target.clone(),
-                StreamDemandHint::throughput(),
-                Default::default(),
-            )
-            .await
-            .expect("open TCP response stream")
-            .is_none()
+        matches!(first,Some((Frame::StreamMaxData{stream_id:id,max_offset:0},_)) if id==stream_id)
     );
 
     session
@@ -2257,7 +2215,7 @@ async fn server_tcp_attachment_refusal_is_stream_local_during_ordered_detach() {
             )
             .await
             .expect("retry TCP attachment while detach is pending"),
-        Some(Frame::StreamDetach { stream_id }),
+        Some((Frame::StreamDetach { stream_id }, None)),
         "an attachment-local refusal must not reset the logical stream",
     );
     assert_eq!(
@@ -4459,4 +4417,55 @@ async fn server_tcp_deferred_input_observes_last_committed_payload_position() {
     assert_eq!(client.read_frame().await.unwrap(), head);
     session.run_active().await.unwrap();
     assert_eq!(commands.carrier_fifo_position(instance), Some(5));
+}
+
+#[tokio::test]
+async fn busy_server_actor_commits_the_open_reply_without_a_free_feedback_slot() {
+    let (mut session, mut client, _initial, _frames, _relay) =
+        server_tcp_test_session(SessionId(966), PathId(0)).await;
+    let (commands, receivers) = reliable_path_command_channels(1);
+    session.commands_tx = commands.clone();
+    session.commands_rx = receivers;
+    let sibling = Frame::StreamMaxData {
+        stream_id: StreamId(1),
+        max_offset: 4096,
+    };
+    commands
+        .try_enqueue_admitted_frame(sibling.clone(), TrafficClass::Control)
+        .unwrap();
+    let before = commands.pending_bytes();
+    let stream_id = StreamId(2);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        session
+            .handle_frame(Frame::OpenStream {
+                stream_id,
+                target: TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], 80))),
+                demand: StreamDemandHint::Latency,
+                return_plan: Default::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            client.read_frame().await.unwrap(),
+            Frame::StreamMaxData {
+                stream_id,
+                max_offset: 0
+            }
+        );
+        assert!(matches!(
+            client.read_frame().await.unwrap(),
+            Frame::PathProofData {
+                path_id: PathId(0),
+                ..
+            }
+        ));
+        assert_eq!(commands.pending_bytes(), before);
+        // The regular post-input turn must still serve the sibling.
+        let next = try_recv_reliable_path_command(&mut session.commands_rx).unwrap();
+        session.drain_commands(next).await.unwrap();
+        assert_eq!(client.read_frame().await.unwrap(), sibling);
+        assert!(try_recv_reliable_path_command(&mut session.commands_rx).is_none());
+    })
+    .await
+    .expect("the actor must never wait for itself");
 }

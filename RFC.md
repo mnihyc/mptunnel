@@ -1654,18 +1654,20 @@ submission. Required records retain their validation and error semantics.
 Each sender begins without implicit MPP credit and waits for
 `STREAM_MAX_DATA` from that direction's receiver. The first logical open has
 two distinct phases: exact-carrier attachment admission and Product-target
-establishment. After accepting a new stream identity, the receiver MUST enqueue
-`STREAM_MAX_DATA(stream_id, 0)` on the opening carrier before submitting DNS,
-routing, or target-connect work. The carrier first tries synchronous
-admission. If its lane is full, the sole establishment owner retains
-the zero grant and waits for that slot before the challenge. The actor
-that must return capacity never waits on itself. Once admission commits, the independent
-target owner queues any required path-validation challenge on the same ordered
-carrier output before beginning that work. Ordinary bounded-queue backpressure
-may delay the challenge, but MUST NOT revoke the admitted attachment, discard
-the target owner, or allocate another `StreamId`. Carrier-local failure while
-queuing the challenge remains attachment-local; path validation retains its
-ordinary carrier lifecycle and retry semantics.
+establishment. Before handing a new stream to the target service for
+DNS, routing or connection work, the receiving actor MUST commit its next
+reply on the exact opening carrier. A closed or draining output cannot
+admit a new attachment even if its control channel is still open. The reply consists of `STREAM_MAX_DATA(stream_id, 0)` followed by
+any required validation challenge. The actor writes both in order before
+taking another command, including a positive grant from a target that
+responds immediately. The same reply order applies on later attachments.
+
+This commitment reserves the current input turn and uses no feedback
+queue slot. There is no intervening wait before successful handoff.
+Actual I/O can finish after target work begins. The actor resumes normal
+command service after its reply. A write failure after commitment
+remains attachment-local. A surviving attachment retains the unique
+target owner.
 
 A server output awaiting publication of its first positive target grant
 cannot carry response data, repair or FIN. Keep servicing mandatory
@@ -2235,14 +2237,14 @@ or an inferred physical-link identity.
 Reinjection preserves `StreamId`, direction, offset, length, and payload. It
 creates another flight record, never new stream offsets.
 
-Before enqueue, the sender MUST revalidate:
+Before committing, the sender MUST revalidate:
 
 - the exact carrier instance;
 - the stream attachment incarnation;
 - the current stream offset frontier and every placement fact on which the
   decision depends;
 - shared receive credit;
-- queue reservation;
+- the command reservation or current direct writer opportunity;
 - proof and evidence authority; and
 - the retained range identity.
 
@@ -2545,13 +2547,16 @@ MUST NOT change L4 proxy admission, retry, scheduling, or transport behavior.
 One scheduling action is scoped to an exact logical output, attachment
 incarnation, physical carrier instance, direction, command kind, and proposed
 encoded MPP work. The scheduler evaluates an immutable observation and proposes
-a finite order of actions. Before enqueue, the implementation revalidates the
-exact identities, stream frontier, output-admission epoch, command priority,
-work, queue reservation, and any activation/rate-authority stamp on which that
-proposal actually depends. A future consumer of Section 10.2 depends on its
-complete rate-authority stamp; the current legacy rank is not retroactively
-declared to consume the typed component. Product range ownership is committed
-only in the same infallible publication transaction as the accepted enqueue.
+a finite order of actions. Before committing, the implementation
+revalidates the exact identities, stream frontier, output-admission epoch,
+command priority, work and any activation or rate-authority stamp on
+which the proposal depends. A queued command requires its reservation.
+A ready writer may claim prepared work directly in its current turn
+without reserving a payload command slot. It charges the resulting frame
+to the writer transaction. The accepted enqueue or direct claim and the
+corresponding Product range ownership form one infallible publication.
+A future consumer of Section 10.2 depends on its complete rate-authority
+stamp. The current legacy rank retains its existing inputs.
 
 An observation may contain:
 
@@ -3864,8 +3869,8 @@ complete negative output authority.
 
 Traffic class controls arbitration priority, path activation, and maximum
 atomic service quantum. It MUST NOT select a smaller W, P_i, initial reliable
-receive grant, or Data-ACK release rule. The initial STREAM_MAX_DATA authority
-is W; later grants are monotonic under Section 8. Advertising that authority
+receive grant, or Data-ACK release rule. The first positive STREAM_MAX_DATA
+grant is W. Later grants are monotonic under Section 8. Advertising that authority
 does not allocate W bytes and bypasses no stream, repair, reorder, sparse-node,
 queue, or native-writer bound.
 
@@ -5398,11 +5403,12 @@ exclude an unrelated queue head as though that head were its own reservation.
 
 Recovery suppression is exact-range state, not one clock for the complete
 owner. Pre-commit overlap in the sender-service queue suppresses duplicate
-intent only until carrier commitment. After the selected exact recovery
-carrier successfully reserves its command-queue slot, final writer Apply
-samples that carrier's immutable observation, computes one MPP recovery
-interval, and stores the absolute deadline `D = accepted_at + interval` with
-the accepted ReinjectedData flight before committing the reservation. `D` is
+intent only until carrier commitment. With a reserved command slot or
+direct writer opportunity on the selected exact recovery carrier, final
+writer Apply samples that carrier's immutable observation, computes one
+MPP recovery interval, and stores the absolute deadline
+`D = accepted_at + interval` with the accepted ReinjectedData flight
+before committing the work. `D` is
 distinct from the provisional successor observation `G_s`. It covers only that
 copy's Data Sequence range and MUST NOT delay a disjoint range with no current
 overlapping recovery copy. Later RTT, jitter, rate-model, lane, policy, usage,

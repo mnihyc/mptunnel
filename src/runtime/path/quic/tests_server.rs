@@ -572,7 +572,7 @@ async fn server_quic_session_close_retires_sibling_carrier_and_retained_datagram
             })
             .await
             .expect("open reliable target flow"),
-        ServerStreamOpenOutcome::New(_)
+        ServerStreamOpenOutcome::New(_, _)
     ));
     let (mut reliable_target_stream, _) =
         tokio::time::timeout(Duration::from_secs(5), reliable_target.accept())

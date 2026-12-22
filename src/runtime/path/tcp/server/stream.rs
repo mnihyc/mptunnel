@@ -5,9 +5,7 @@
 
 #[cfg(feature = "lab-diagnostics")]
 use crate::lab_diagnostics::lab_diagnostic;
-use crate::model::capacity::{
-    RELIABLE_STREAM_ATTACHMENT_ACCEPT_MAX_OFFSET, reliable_relay_buffer_len,
-};
+use crate::model::capacity::reliable_relay_buffer_len;
 #[cfg(feature = "lab-diagnostics")]
 use crate::protocol::frame::stream_ack_contiguous_frontier;
 use crate::protocol::{
@@ -48,7 +46,7 @@ impl ServerTcpStreamState {
         target: TargetAddr,
         demand: StreamDemandHint,
         return_plan: StreamReturnPlan,
-    ) -> Result<Option<Frame>, RuntimeError> {
+    ) -> Result<Option<(Frame, Option<Frame>)>, RuntimeError> {
         let response = match context
             .reliable_streams
             .open_or_attach(ServerStreamOpenRequest {
@@ -66,27 +64,19 @@ impl ServerTcpStreamState {
             })
             .await?
         {
-            ServerStreamOpenOutcome::New(_) => {
+            ServerStreamOpenOutcome::New(_, reply)
+            | ServerStreamOpenOutcome::Existing(_, reply) => {
                 self.attached.insert(stream_id);
-                None
-            }
-            ServerStreamOpenOutcome::Existing(_) => {
-                self.attached.insert(stream_id);
-                Some(Frame::StreamMaxData {
-                    stream_id,
-                    // This frame accepts an attachment; it does not create a
-                    // second receive window for the logical stream.
-                    max_offset: RELIABLE_STREAM_ATTACHMENT_ACCEPT_MAX_OFFSET,
-                })
+                Some(reply.into_frames())
             }
             ServerStreamOpenOutcome::Terminal(reason) => {
-                Some(Frame::StreamReset { stream_id, reason })
+                Some((Frame::StreamReset { stream_id, reason }, None))
             }
             // OPEN_STREAM rejection is attachment-local. STREAM_RESET is
             // reserved for terminating the logical MPP stream, while
             // STREAM_DETACH retires only this carrier's attachment.
             ServerStreamOpenOutcome::DuplicateLiveIgnored | ServerStreamOpenOutcome::Rejected => {
-                Some(Frame::StreamDetach { stream_id })
+                Some((Frame::StreamDetach { stream_id }, None))
             }
             // Silent policy drop creates no registry entry and emits no MPP
             // frame. The surrounding TCP carrier remains usable by siblings.

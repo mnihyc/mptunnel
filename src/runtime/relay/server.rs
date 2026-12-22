@@ -243,10 +243,8 @@ async fn relay_accepted_stream(
     let session_id = accepted.session_id();
     let stream_id = accepted.stream().stream_id;
     let target = accepted.target().clone();
-    // A full lane can leave the zero grant with this owner. Finish
-    // opening control before any target work. A lost opening attachment
-    // does not cancel the unique owner of a surviving logical stream.
-    let _ = accepted.publish_opening_control().await;
+    // Publication to the target service follows commitment of the
+    // opening carrier's direct reply. The relay owns no writer wait.
     let ingress = accepted.ingress().ok_or(RuntimeError::Protocol(
         "accepted MPP stream is missing its authenticated opening carrier peer",
     ))?;

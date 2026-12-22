@@ -2674,6 +2674,7 @@ impl ReliablePathCommandSender {
     /// Waits for ordinary capacity on the frame's effective bounded lane.
     /// The prearmed notification closes the release-before-wait race; carrier
     /// retirement still terminates admission through the normal lifecycle.
+    #[cfg(test)]
     pub(in crate::runtime) async fn enqueue_admitted_frame(
         &self,
         frame: Frame,

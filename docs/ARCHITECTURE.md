@@ -104,17 +104,18 @@ or attaching a stream does not assign a persistent primary, validation, or
 recovery role to the path. Every accepted attachment is neutral membership in
 the connection's path set.
 
-Initial open is a two-phase transaction. The server first publishes
-`STREAM_MAX_DATA(0)` on the exact carrier, before DNS, routing, or target
-connect begins. The client treats that zero as carrier admission but keeps the
-logical open pending; carrier PTO no longer owns remote target latency. A
-concrete attachment failure may retry another carrier with the same
-`StreamId`, so the server retains one immutable opening identity and one target
-task. That task queues the optional path proof after zero on the same bounded
-carrier lane; proof backpressure or carrier-local failure cannot undo the
-admission or duplicate the target. Target success publishes one retained
-nonzero grant to every live attachment. Later attachments use zero as their
-complete carrier acceptance and then inherit that retained grant.
+Opening a stream has two phases. Before submitting DNS, routing or
+connection work, the server actor reserves its next reply on that carrier.
+It writes `STREAM_MAX_DATA(0)` and then any validation challenge before
+reading the next command. No feedback slot is required. Target work can
+begin before those writes complete.
+
+The client treats zero as attachment admission. The logical open stays
+pending without charging the target delay to the carrier PTO. A failed
+attachment can retry on another carrier with the same `StreamId`. The
+server retains one opening identity and one target task. Target success
+publishes one retained nonzero grant to every live attachment. A later
+attachment receives zero first and then inherits the retained grant.
 
 `PATH_STATUS` carries a sequenced, directional `PathUsage` value:
 
@@ -146,13 +147,16 @@ sequence, Data ACK, and receive-window state, but the same connection contract.
 For each direction:
 
 1. The source allocates monotonically increasing data sequence offsets.
-2. Request flight ownership retains the exact attachment identity. Response
-   dispatch revalidates the path instance before enqueue, then records the
-   stream-unique output incarnation only after queue reservation succeeds.
-3. The receiver reassembles by data sequence offset and advances delivery once holes
-   close.
-4. `STREAM_ACK` acknowledges MPP ranges independently of the transport path that
-   delivered the ACK.
+2. Request flight ownership retains the exact attachment identity.
+   Response dispatch revalidates the path instance and records the output
+   incarnation on a successful assignment. A queued command requires its
+   slot. A ready writer can claim prepared original data directly and
+   charges that work to its current transaction.
+3. The receiver records received ranges. `STREAM_ACK` may report sparse
+   receipt before a hole closes or the application consumes those bytes.
+   Any permitted return path can carry the acknowledgment.
+4. The receiver delivers only the contiguous prefix in order. This can
+   proceed independently of acknowledgment transmission.
 5. The sender releases the Product records for every acknowledged copy and updates
    local ACK-clock/admission evidence without changing advertised flow-control
    credit. A copy already committed to a native carrier may still be in transit;
@@ -290,7 +294,8 @@ The scheduling transaction has three steps.
    cost class before comparing delivery estimates. It returns identities
    and bounds.
 3. **Apply** revalidates the exact path instance, data frontier, evidence,
-   generations, window, and queue credit before committing and enqueueing.
+   generations and window. It also checks the relevant capacity before
+   committing to a queue slot or the current ready writer.
 
 Request eligibility validation retains the decision's explicit absence of a
 QUIC Native observation. Replacing that absence with cached healthy telemetry
@@ -464,7 +469,8 @@ ends before another member in that group may rotate.
 Stream membership adds a separate incarnation. Request-side scheduling and
 flight ownership carry `(path_instance_id, attachment_id)`. Response new-data
 dispatch carries `(path_instance_id, output_incarnation)` plus the observed
-response-model generation and revalidates all three before queue reservation.
+response-model generation and revalidates all three before reserving
+a command slot or assigning a prepared frame to a ready writer.
 The committed response flight retains the logical path key plus the
 stream-unique output incarnation; the physical instance was the apply-time
 fence, not a duplicated ledger field. Replacing a carrier invalidates physical

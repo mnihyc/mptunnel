@@ -9,7 +9,6 @@ use super::server_output_retirement::ServerUdpOutputRetirement;
 use super::server_writer::{
     drain_one_server_udp_command_while_input_deferred, drain_server_udp_reliable_commands,
 };
-use crate::model::capacity::RELIABLE_STREAM_ATTACHMENT_ACCEPT_MAX_OFFSET;
 use crate::protocol::{
     Frame, PathId, SessionId, StreamDemandHint, StreamId, StreamReturnPlan, TargetAddr,
 };
@@ -22,8 +21,8 @@ use crate::runtime::path::commands::{
 use crate::runtime::path::proof::{PathProofTracker, path_proof_ack_frame};
 use crate::runtime::path::server_context::ServerPathContext;
 use crate::runtime::path::{
-    ServerCarrierPathRegistration, ServerStreamOpenOutcome, ServerStreamOpenRequest,
-    ServerStreamPathAttachment,
+    ServerCarrierPathRegistration, ServerStreamAdmission, ServerStreamOpenOutcome,
+    ServerStreamOpenRequest, ServerStreamPathAttachment,
 };
 
 #[cfg(test)]
@@ -180,23 +179,12 @@ impl Drop for ServerUdpReliableOutputDetachGuard {
 async fn write_udp_stream_accept(
     send: &mut UdpPathSendStream,
     context: &ServerPathContext,
-    path_registration: &ServerCarrierPathRegistration,
-    stream_id: StreamId,
+    admission: ServerStreamAdmission,
     path_proofs: &mut PathProofTracker,
 ) -> Result<(), RuntimeError> {
-    udp_path_write_frame(
-        send,
-        &Frame::StreamMaxData {
-            stream_id,
-            // The logical receive owner already published this direction's
-            // shared credit. Attachment acceptance must not widen it.
-            max_offset: RELIABLE_STREAM_ATTACHMENT_ACCEPT_MAX_OFFSET,
-        },
-        context.codec_limits,
-    )
-    .await?;
-
-    let Some(challenge) = path_registration.path_validation_challenge(context.mux_limits) else {
+    let (grant, challenge) = admission.into_frames();
+    udp_path_write_frame(send, &grant, context.codec_limits).await?;
+    let Some(challenge) = challenge else {
         return Ok(());
     };
     udp_path_write_frame(send, &challenge, context.codec_limits).await?;
@@ -231,7 +219,7 @@ pub(super) async fn handle_server_udp_reliable_stream(
         None => commands_tx,
     };
     let path_proofs = PathProofTracker::from_limits(context.mux_limits);
-    let accept_existing = match context
+    let (response_lane, admission) = match context
         .reliable_streams
         .open_or_attach(ServerStreamOpenRequest {
             session_id,
@@ -251,13 +239,9 @@ pub(super) async fn handle_server_udp_reliable_stream(
         })
         .await?
     {
-        ServerStreamOpenOutcome::New(response_lane) => {
-            send.set_traffic_class(response_lane)?;
-            false
-        }
-        ServerStreamOpenOutcome::Existing(response_lane) => {
-            send.set_traffic_class(response_lane)?;
-            true
+        ServerStreamOpenOutcome::New(response_lane, admission)
+        | ServerStreamOpenOutcome::Existing(response_lane, admission) => {
+            (response_lane, Some(admission))
         }
         ServerStreamOpenOutcome::Terminal(reason) => {
             udp_path_write_frame(
@@ -308,6 +292,7 @@ pub(super) async fn handle_server_udp_reliable_stream(
     let _output_detach_guard = ServerUdpReliableOutputDetachGuard {
         retirement: retirement.clone(),
     };
+    send.set_traffic_class(response_lane)?;
     let (_repair_parent, repair_streams) =
         repair_bindings.register(send.request_stream_id(), stream_id)?;
     let repair_commands = commands_rx.take_repair_receiver(stream_id);
@@ -346,7 +331,7 @@ pub(super) async fn handle_server_udp_reliable_stream(
                 stream_id,
                 target: duplicate_open_target,
                 retirement,
-                accept_existing,
+                admission,
                 send_stopped: Some(send_stopped),
                 commands_tx,
                 commands_rx,
@@ -378,7 +363,7 @@ struct ServerUdpReliableStreamLoop {
     stream_id: StreamId,
     target: TargetAddr,
     retirement: std::sync::Arc<ServerUdpOutputRetirement>,
-    accept_existing: bool,
+    admission: Option<ServerStreamAdmission>,
     send_stopped: Option<tokio::sync::oneshot::Sender<()>>,
     commands_tx: ReliablePathCommandSender,
     commands_rx: ReliablePathCommandReceivers,
@@ -398,7 +383,7 @@ async fn run_server_udp_reliable_stream_loop(
         stream_id,
         target,
         retirement,
-        accept_existing,
+        admission,
         mut send_stopped,
         commands_tx,
         mut commands_rx,
@@ -423,9 +408,9 @@ async fn run_server_udp_reliable_stream_loop(
     let result = suspension.guard(std::pin::pin!(async {
         let commitment = send.bind_native_commitment()?;
         commands_rx.bind_native_commitment(commitment)?;
-        if accept_existing {
+        if let Some(admission)=admission {
             write_udp_stream_accept(
-                &mut send, &context, &path_registration, stream_id, &mut path_proofs,
+                &mut send, &context, admission, &mut path_proofs,
             ).await?;
         }
         // The injection pauses an accepted request. Waiting before this accept
@@ -584,19 +569,18 @@ async fn run_server_udp_reliable_stream_loop(
                             })
                             .await?
                         {
-                            ServerStreamOpenOutcome::Existing(_) => {
+                            ServerStreamOpenOutcome::Existing(_,admission) => {
                                 // Replaying OPEN on this same stream acknowledges the
                                 // attachment. Only new originals may change its class.
                                 write_udp_stream_accept(
                                     &mut send,
                                     &context,
-                                    &path_registration,
-                                    stream_id,
+                                    admission,
                                     &mut path_proofs,
                                 )
                                 .await?;
                             }
-                            ServerStreamOpenOutcome::New(_) => {
+                            ServerStreamOpenOutcome::New(..) => {
                                 return Err(RuntimeError::Protocol(
                                     "QUIC UDP path reannouncement opened duplicate stream",
                                 ));

@@ -30,17 +30,16 @@ use crate::runtime::path::ServerCarrierPathRegistration;
 use crate::runtime::path::authority::NativeCarrierSchedulingShapeSnapshot;
 #[cfg(test)]
 use crate::runtime::path::commands::ReliablePathCommand;
-use crate::runtime::path::commands::{
-    ReliablePathCommandSender, reliable_stream_frame_queue_for_payload,
-};
+use crate::runtime::path::commands::reliable_stream_frame_queue_for_payload;
 use crate::runtime::path::input::PendingMailboxFrame;
 use crate::runtime::path::proof::PathProofObservation;
 use crate::runtime::path::{
     CarrierDeliveryRateSample, CarrierNativeWindowSample, ServerCarrierPathApplyAuthority,
     ServerCarrierPathIdentity, ServerCarrierPathRetirement, ServerCarrierPathStatusSnapshot,
-    ServerMppIngress, ServerNewStreamPolicy, ServerPathValidation, ServerRealtimeFlowLease,
-    ServerSessionManagementSnapshot, ServerStreamFrameRoute, ServerStreamManagementSnapshot,
-    ServerStreamOpenOutcome, ServerStreamOpenRequest, ServerStreamPort, ServerStreamPortBackend,
+    ServerMppIngress, ServerNewStreamPolicy, ServerRealtimeFlowLease,
+    ServerSessionManagementSnapshot, ServerStreamAdmission, ServerStreamFrameRoute,
+    ServerStreamManagementSnapshot, ServerStreamOpenOutcome, ServerStreamOpenRequest,
+    ServerStreamPort, ServerStreamPortBackend,
 };
 use crate::runtime::recent_ids::{RecentIdCache, reliable_closed_stream_cache_capacity};
 use crate::runtime::webhook::EventPublisher;
@@ -445,7 +444,6 @@ pub(in crate::runtime) struct AcceptedServerReliableStream {
     target: TargetAddr,
     ingress: Option<crate::runtime::path::ServerMppIngress>,
     stream: Option<ReliablePathStream>,
-    opening: AcceptedServerReliableStreamOpening,
     session_send_buffer: SessionSendBuffer,
     retirement: Arc<AcceptedServerReliableStreamRetirementInner>,
     supervised: bool,
@@ -456,13 +454,6 @@ struct AcceptedServerReliableStreamIdentity {
     principal_permit: PrincipalPermit,
     target: TargetAddr,
     ingress: Option<ServerMppIngress>,
-}
-
-struct AcceptedServerReliableStreamOpening {
-    admission_pending: bool,
-    path_validation: ServerPathValidation,
-    commands: ReliablePathCommandSender,
-    mux_limits: MuxLimits,
 }
 
 struct AcceptedServerReliableStreamRetirementInner {
@@ -610,52 +601,6 @@ impl AcceptedServerReliableStream {
 
     pub(in crate::runtime) fn session_send_buffer(&self) -> SessionSendBuffer {
         self.session_send_buffer.clone()
-    }
-
-    fn admission_frame(&self) -> Frame {
-        Frame::StreamMaxData {
-            stream_id: self.stream().stream_id,
-            max_offset: 0,
-        }
-    }
-
-    /// The carrier may own its own command receiver. If there is no
-    /// free slot, move the obligation with the sole target owner.
-    pub(in crate::runtime) fn admit_opening_path(&mut self) -> Result<(), RuntimeError> {
-        match self
-            .opening
-            .commands
-            .try_enqueue_admitted_frame(self.admission_frame(), TrafficClass::Control)
-        {
-            Err(RuntimeError::SenderServiceBlocked) => {
-                self.opening.admission_pending = true;
-                Ok(())
-            }
-            result => result,
-        }
-    }
-
-    /// This owner can await channel capacity. Preserve the order of the
-    /// grant, challenge and target work even on a capacity-one carrier.
-    pub(in crate::runtime) async fn publish_opening_control(&mut self) -> Result<(), RuntimeError> {
-        if self.opening.admission_pending {
-            self.opening
-                .commands
-                .enqueue_admitted_frame(self.admission_frame(), TrafficClass::Control)
-                .await?;
-            self.opening.admission_pending = false;
-        }
-        let Some(challenge) = self
-            .opening
-            .path_validation
-            .challenge(self.opening.mux_limits)
-        else {
-            return Ok(());
-        };
-        self.opening
-            .commands
-            .enqueue_admitted_frame(challenge, TrafficClass::Control)
-            .await
     }
 
     pub(in crate::runtime) fn supervise(&mut self) -> AcceptedServerReliableStreamRetirement {
@@ -1147,7 +1092,6 @@ impl ServerReliableStreamRegistry {
         self: &Arc<Self>,
         identity: AcceptedServerReliableStreamIdentity,
         stream: ReliablePathStream,
-        opening: AcceptedServerReliableStreamOpening,
         session_send_buffer: SessionSendBuffer,
     ) -> AcceptedServerReliableStream {
         let session_id = identity.session_id;
@@ -1159,7 +1103,6 @@ impl ServerReliableStreamRegistry {
             target: identity.target,
             ingress: identity.ingress,
             stream: Some(stream),
-            opening,
             session_send_buffer,
             retirement: Arc::new(AcceptedServerReliableStreamRetirementInner {
                 registry: self.clone(),
@@ -1486,7 +1429,10 @@ impl ServerReliableStreamRegistry {
             paths
                 .instances
                 .get(&server_physical_path_key(identity))
-                .filter(|path| !path.retirement_started)
+                .filter(|path| {
+                    !path.retirement_started
+                        && matches!(path.state, PeerPathState::Active | PeerPathState::Suspect)
+                })
                 .map(|path| path.configured_slot)
         })
         .flatten()
@@ -1702,6 +1648,14 @@ impl ServerReliableStreamRegistry {
             // predecessor after scheduler withdrawal.
             return Ok(ServerReliableStreamOpen::Rejected);
         };
+        // A carrier owns the direct reply until this turn completes.
+        // Check the physical output before any new membership is visible.
+        // A subsequent failure is local to that attachment.
+        // The reader can have decoded DRAIN while this OPEN waited
+        // in the bounded inbox. Feedback remains legal during drain.
+        if !commands.product_admission_active() || commands.control_frame_admission_is_closed() {
+            return Ok(ServerReliableStreamOpen::Rejected);
+        }
         // Resolve stored evidence after taking the stream membership lock. An
         // update published while this opener waited must either be inherited
         // here or observe the newly published binding afterward.
@@ -1871,8 +1825,6 @@ impl ServerReliableStreamRegistry {
             mux_limits,
             max_frame_payload_bytes,
         ));
-        let opening_path_validation = path_registration.path_validation();
-        let opening_commands = commands.clone();
         let binding = ResponseStreamBinding::new_with_limits_tracker_path_instance_and_return_plan(
             session_id,
             underlay,
@@ -1956,12 +1908,6 @@ impl ServerReliableStreamRegistry {
                     ingress: opening_ingress,
                 },
                 stream,
-                AcceptedServerReliableStreamOpening {
-                    admission_pending: false,
-                    path_validation: opening_path_validation,
-                    commands: opening_commands,
-                    mux_limits,
-                },
                 session_send_buffer,
             )),
             initial_lane,
@@ -2896,32 +2842,40 @@ impl ServerStreamPortBackend for ServerReliableStreamPortBackend {
     {
         let registry = self.registry.clone();
         Box::pin(async move {
+            let validation = request.attachment.path_registration.path_validation();
+            let limits = request.mux_limits;
+            let stream_id = request.stream_id;
+            let reply = || ServerStreamAdmission {
+                stream_id,
+                challenge: validation.challenge(limits),
+            };
             match registry.open_or_attach_with_ingress(request, opening_ingress)? {
                 ServerReliableStreamOpen::New(accepted, response_lane) => {
-                    let mut accepted = *accepted;
-                    match new_stream_policy {
-                        ServerNewStreamPolicy::Submit => {
-                            if let Err(error) = accepted.admit_opening_path() {
-                                // This backend may execute inside the carrier
-                                // actor that owns the command receiver. Drop
-                                // schedules cleanup without awaiting its own
-                                // full queue.
-                                drop(accepted);
-                                return Err(error);
-                            }
-                            if let Err(accepted) = registry.submit_accepted(accepted) {
-                                accepted.close().await;
-                                return Err(RuntimeError::Protocol(
-                                    "server reliable stream service closed",
-                                ));
-                            }
-                        }
-                        ServerNewStreamPolicy::Reject => accepted.close().await,
+                    let accepted = *accepted;
+                    if matches!(new_stream_policy, ServerNewStreamPolicy::Reject) {
+                        // Retirement can need this actor's lifecycle lane.
+                        // Leave it with the unsupervised retirement owner.
+                        drop(accepted);
+                        return Err(RuntimeError::Protocol(
+                            "QUIC UDP path reannouncement opened duplicate stream",
+                        ));
                     }
-                    Ok(ServerStreamOpenOutcome::New(response_lane))
+                    // The immediate reply is now irrevocably first on this
+                    // actor. No target can publish before that placement.
+                    // The successful handoff has no intervening await.
+                    let admitted = ServerStreamOpenOutcome::New(response_lane, reply());
+                    if let Err(accepted) = registry.submit_accepted(accepted) {
+                        // Retirement can need this actor's lifecycle lane.
+                        // Leave it with the unsupervised retirement owner.
+                        drop(accepted);
+                        return Err(RuntimeError::Protocol(
+                            "server reliable stream service closed",
+                        ));
+                    }
+                    Ok(admitted)
                 }
                 ServerReliableStreamOpen::Existing(response_lane) => {
-                    Ok(ServerStreamOpenOutcome::Existing(response_lane))
+                    Ok(ServerStreamOpenOutcome::Existing(response_lane, reply()))
                 }
                 ServerReliableStreamOpen::DuplicateLiveIgnored => {
                     Ok(ServerStreamOpenOutcome::DuplicateLiveIgnored)

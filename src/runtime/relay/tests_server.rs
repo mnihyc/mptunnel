@@ -2152,8 +2152,8 @@ async fn assert_post_resolution_denial_is_logical_stream_local(
             TargetAddr::Ip("1.1.1.1:443".parse().expect("sibling target")),
         ),
     ] {
-        assert!(matches!(
-            port.open_or_attach(ServerStreamOpenRequest {
+        let result = port
+            .open_or_attach(ServerStreamOpenRequest {
                 session_id,
                 stream_id,
                 target,
@@ -2167,23 +2167,21 @@ async fn assert_post_resolution_denial_is_logical_stream_local(
                 mux_limits: limits,
             })
             .await
-            .expect("open logical stream"),
-            ServerStreamOpenOutcome::New(_)
-        ));
-    }
-    for expected_stream_id in [denied_stream_id, sibling_stream_id] {
-        let admission = recv_reliable_path_command(&mut command_rx)
-            .await
-            .expect("zero-credit carrier admission");
-        let pending_bytes = reliable_path_command_pending_bytes(&admission);
-        assert!(matches!(
-            admission,
-            ReliablePathCommand::SendFrame(Frame::StreamMaxData {
+            .expect("open logical stream");
+        let ServerStreamOpenOutcome::New(_, reply) = result else {
+            panic!("new open");
+        };
+        let (grant, proof) = reply.into_frames();
+        assert_eq!(
+            grant,
+            Frame::StreamMaxData {
                 stream_id,
-                max_offset: 0,
-            }) if stream_id == expected_stream_id
-        ));
-        command_rx.release_pending_command_bytes(pending_bytes);
+                max_offset: 0
+            }
+        );
+        assert!(
+            matches!(proof,Some(Frame::PathProofData{path_id:PathId(0),payload,..}) if !payload.is_empty())
+        );
     }
     let denied = accepted_rx.recv().await.expect("denied accepted stream");
     let sibling = accepted_rx.recv().await.expect("sibling accepted stream");
@@ -2199,23 +2197,7 @@ async fn assert_post_resolution_denial_is_logical_stream_local(
     .await
     .expect("logical denial command timeout")
     .expect("logical denial command");
-    let terminal = if silently_dropped {
-        first
-    } else {
-        let pending_bytes = reliable_path_command_pending_bytes(&first);
-        assert!(matches!(
-            first,
-            ReliablePathCommand::SendFrame(Frame::PathProofData {
-                path_id: proof_path_id,
-                payload,
-                ..
-            }) if proof_path_id == PathId(0) && !payload.is_empty()
-        ));
-        command_rx.release_pending_command_bytes(pending_bytes);
-        recv_reliable_path_command(&mut command_rx)
-            .await
-            .expect("logical rejection terminal command")
-    };
+    let terminal = first;
     if silently_dropped {
         assert!(
             matches!(
@@ -2393,9 +2375,9 @@ async fn server_relay_applies_path_detach_after_request_half_close_without_respo
         ServerLocalPathProperties::default(),
     );
     let path_instance_id = registration.path_instance_id();
-    let (commands, mut command_rx) = reliable_path_command_channels(8);
-    assert!(matches!(
-        port.open_or_attach(ServerStreamOpenRequest {
+    let (commands, _command_rx) = reliable_path_command_channels(8);
+    let result = port
+        .open_or_attach(ServerStreamOpenRequest {
             session_id,
             stream_id,
             target: TargetAddr::Ip("127.0.0.1:443".parse().expect("target")),
@@ -2409,22 +2391,17 @@ async fn server_relay_applies_path_detach_after_request_half_close_without_respo
             mux_limits: limits,
         })
         .await
-        .expect("open logical stream"),
-        ServerStreamOpenOutcome::New(_)
-    ));
-    let admission = recv_reliable_path_command(&mut command_rx)
-        .await
-        .expect("zero-credit carrier admission");
-    let admission_bytes = reliable_path_command_pending_bytes(&admission);
-    assert!(matches!(
-        admission,
-        ReliablePathCommand::SendFrame(Frame::StreamMaxData {
-            stream_id: admitted_stream,
-            max_offset: 0,
-        }) if admitted_stream == stream_id
-    ));
-    command_rx.release_pending_command_bytes(admission_bytes);
-
+        .expect("open logical stream");
+    let ServerStreamOpenOutcome::New(_, reply) = result else {
+        panic!("new open");
+    };
+    assert_eq!(
+        reply.into_frames().0,
+        Frame::StreamMaxData {
+            stream_id,
+            max_offset: 0
+        }
+    );
     let mut accepted = accepted_rx.recv().await.expect("accepted stream");
     let stream_retirement = accepted.supervise();
     let session_send_buffer = accepted.session_send_buffer();
@@ -8758,15 +8735,9 @@ async fn server_target_backpressure_services_ack_and_detach_before_target_delive
             mux_limits: limits,
         };
         let (commands, mut receiver) = reliable_path_command_channels(8);
-        assert!(matches!(
-            port.open_or_attach(open(commands, StreamAttachmentPhase::Create)).await.unwrap(),
-            ServerStreamOpenOutcome::New(_),
-        ));
-        let zero = recv_reliable_path_command(&mut receiver).await.expect("initial acceptance");
-        receiver.release_pending_command_bytes(reliable_path_command_pending_bytes(&zero));
-        assert!(matches!(zero, ReliablePathCommand::SendFrame(Frame::StreamMaxData {
-            stream_id: id, max_offset: 0,
-        }) if id == stream_id));
+        let outcome=port.open_or_attach(open(commands,StreamAttachmentPhase::Create)).await.unwrap();
+        let ServerStreamOpenOutcome::New(_,reply)=outcome else{panic!("new open");};
+        assert_eq!(reply.into_frames().0,Frame::StreamMaxData{stream_id,max_offset:0});
         let mut accepted = accepted_rx.recv().await.expect("accepted Product");
         let retirement = accepted.supervise();
         let send_buffer = accepted.session_send_buffer();
@@ -8964,7 +8935,7 @@ async fn server_target_backpressure_services_ack_and_detach_before_target_delive
         let (replacement, mut replacement_receiver) = reliable_path_command_channels(8);
         assert!(matches!(
             port.open_or_attach(open(replacement, StreamAttachmentPhase::Ordinary)).await.unwrap(),
-            ServerStreamOpenOutcome::Existing(_),
+            ServerStreamOpenOutcome::Existing(_,_),
         ), "the same physical registration admits a fresh owner while target write remains Pending");
         let fresh = binding.sender_path_targets(lane, 1)[0].observation;
         assert_eq!(fresh.path_instance_id, path_instance);

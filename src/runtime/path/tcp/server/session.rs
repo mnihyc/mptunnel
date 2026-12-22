@@ -735,12 +735,20 @@ impl ServerTcpPathSession {
                         return_plan,
                     )
                     .await?;
-                let accepted = matches!(&reply, Some(Frame::StreamMaxData { .. }));
-                let disposition = self.write_optional_reply(reply).await?;
-                if !accepted || matches!(disposition, ServerTcpFrameDisposition::Stop) {
+                let Some((frame, challenge)) = reply else {
+                    return Ok(ServerTcpFrameDisposition::Continue);
+                };
+                let disposition = self.write_reply(frame).await?;
+                if matches!(disposition, ServerTcpFrameDisposition::Stop) {
                     return Ok(disposition);
                 }
-                self.write_path_validation().await
+                if let Some(challenge) = challenge {
+                    if !self.writer.write_frame(&challenge).await? {
+                        return Ok(ServerTcpFrameDisposition::Stop);
+                    }
+                    self.evidence.record_sent_frame(&challenge);
+                }
+                Ok(disposition)
             }
             Frame::OpenStream { stream_id, .. } => {
                 self.write_reply(Frame::StreamDetach { stream_id }).await
@@ -1602,30 +1610,6 @@ impl ServerTcpPathSession {
             ServerTcpDatagramEffect::None => Ok(ServerTcpFrameDisposition::Continue),
             ServerTcpDatagramEffect::Reply(frame) => self.write_reply(frame).await,
         }
-    }
-
-    async fn write_optional_reply(
-        &mut self,
-        frame: Option<Frame>,
-    ) -> Result<ServerTcpFrameDisposition, RuntimeError> {
-        match frame {
-            Some(frame) => self.write_reply(frame).await,
-            None => Ok(ServerTcpFrameDisposition::Continue),
-        }
-    }
-
-    async fn write_path_validation(&mut self) -> Result<ServerTcpFrameDisposition, RuntimeError> {
-        let Some(challenge) = self
-            .path_registration
-            .path_validation_challenge(self.context.mux_limits)
-        else {
-            return Ok(ServerTcpFrameDisposition::Continue);
-        };
-        if !self.writer.write_frame(&challenge).await? {
-            return Ok(ServerTcpFrameDisposition::Stop);
-        }
-        self.evidence.record_sent_frame(&challenge);
-        Ok(ServerTcpFrameDisposition::Continue)
     }
 
     async fn write_reply(

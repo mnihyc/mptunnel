@@ -297,6 +297,7 @@ struct ServerUdpTerminalWriterFixture {
     commands_tx: ReliablePathCommandSender,
     commands_rx: Option<ReliablePathCommandReceivers>,
     accepted: AcceptedServerReliableStream,
+    admission: Option<crate::runtime::path::ServerStreamAdmission>,
     server_send: Option<UdpPathSendStream>,
     client_recv: Option<UdpPathRecvStream>,
     client_send: Option<UdpPathSendStream>,
@@ -526,10 +527,10 @@ impl ServerUdpTerminalWriterFixture {
             })
             .await
             .expect("open server QUIC response stream");
-        assert_eq!(
-            outcome,
-            ServerStreamOpenOutcome::New(TrafficClass::Throughput)
-        );
+        let ServerStreamOpenOutcome::New(TrafficClass::Throughput, admission) = outcome else {
+            panic!("expected new QUIC stream");
+        };
+        assert!(admission.challenge.is_none(), "validated test fixture");
         let accepted = accepted_rx
             .recv()
             .await
@@ -551,6 +552,7 @@ impl ServerUdpTerminalWriterFixture {
                 retirement,
                 commands_tx,
                 commands_rx: Some(commands_rx),
+                admission: Some(admission),
                 accepted,
                 server_send: Some(server_send),
                 client_recv: Some(client_recv),
@@ -575,37 +577,14 @@ impl ServerUdpTerminalWriterFixture {
     }
 
     async fn drain_zero_credit_admission(&mut self) {
-        let admission = recv_reliable_path_command(
-            self.commands_rx
-                .as_mut()
-                .expect("server QUIC command receivers"),
+        super::write_udp_stream_accept(
+            self.server_send.as_mut().expect("server QUIC sender"),
+            &self.context,
+            self.admission.take().expect("one direct admission"),
+            &mut PathProofTracker::default(),
         )
         .await
-        .expect("dequeue zero-credit QUIC carrier admission");
-        assert!(matches!(
-            &admission,
-            ReliablePathCommand::SendFrame(Frame::StreamMaxData {
-                stream_id,
-                max_offset: 0,
-            }) if *stream_id == self.stream_id
-        ));
-        let mut path_proofs = PathProofTracker::default();
-        assert!(
-            !drain_one_server_udp_command_while_input_deferred(
-                admission,
-                self.commands_rx
-                    .as_mut()
-                    .expect("server QUIC command receivers"),
-                self.server_send.as_mut().expect("server QUIC sender"),
-                &self.context,
-                self.stream_id,
-                &self._path_registration,
-                &self.retirement,
-                &mut path_proofs,
-            )
-            .await
-            .expect("write zero-credit QUIC carrier admission")
-        );
+        .expect("write admission");
         assert_eq!(
             udp_path_read_frame(
                 self.client_recv.as_mut().expect("client QUIC receiver"),
@@ -662,7 +641,7 @@ impl ServerUdpTerminalWriterFixture {
         let registration = send.native_source_registration();
         let retirement = self.retirement.clone();
         let stream_context = ServerUdpReliableStreamLoop {
-            accept_existing: false,
+            admission: None,
             send_stopped: None,
             context: self.context.clone(),
             session_id: self.session_id,
@@ -1074,6 +1053,10 @@ async fn server_quic_prepared_latency_busy_preserves_idle_writer_epoch() {
 async fn server_quic_drains_exact_ack_without_consuming_deferred_probe_slot() {
     let stream_id = StreamId(405);
     let mut fixture = ServerUdpTerminalWriterFixture::open(stream_id).await;
+    // A server-first target may already have queued its positive grant
+    // and an exact ACK. Both must still follow the actor's direct zero.
+    let grant = 16 * 1024;
+    fixture.accepted.stream().publish_max_data(grant);
     let ack = Frame::StreamRequalifyAck {
         stream_id,
         probe_id: 23,
@@ -1084,6 +1067,7 @@ async fn server_quic_drains_exact_ack_without_consuming_deferred_probe_slot() {
         .commands_tx
         .try_enqueue_admitted_frame(ack.clone(), TrafficClass::Control)
         .expect("queue exact requalification ACK");
+    fixture.drain_zero_credit_admission().await;
     let initial_grant = recv_reliable_path_command(
         fixture
             .commands_rx
@@ -1091,7 +1075,7 @@ async fn server_quic_drains_exact_ack_without_consuming_deferred_probe_slot() {
             .expect("server QUIC command receivers"),
     )
     .await
-    .expect("dequeue pre-admission receive grant");
+    .expect("dequeue positive receive grant");
     let deferred_input: Option<Result<Frame, RuntimeError>> =
         Some(Ok(Frame::StreamRequalifyData {
             stream_id,
@@ -1124,10 +1108,10 @@ async fn server_quic_drains_exact_ack_without_consuming_deferred_probe_slot() {
             fixture.context.codec_limits,
         )
         .await
-        .expect("read pre-admission receive grant"),
+        .expect("read positive receive grant"),
         Frame::StreamMaxData {
             stream_id,
-            max_offset: 0,
+            max_offset: grant,
         }
     );
     let ack_command = recv_reliable_path_command(
@@ -1236,7 +1220,7 @@ async fn server_quic_live_attachment_requalifies_without_replacement() {
             fixture.server_send.take().expect("server QUIC sender"),
             fixture.server_recv.take().expect("server QUIC receiver"),
             ServerUdpReliableStreamLoop {
-                accept_existing: false,
+                admission: None,
                 send_stopped: None,
                 context: fixture.context.clone(),
                 session_id: fixture.session_id,
@@ -1413,10 +1397,10 @@ async fn reliable_output_guard_detaches_on_abnormal_stream_exit() {
         })
         .await
         .expect("open UDP response stream");
-    assert_eq!(
+    assert!(matches!(
         outcome,
-        ServerStreamOpenOutcome::New(TrafficClass::Throughput)
-    );
+        ServerStreamOpenOutcome::New(TrafficClass::Throughput, _)
+    ));
     let mut accepted = accepted_rx
         .recv()
         .await
@@ -2638,7 +2622,7 @@ async fn late_startup_after_final_refuses_only_the_quic_attachment() {
             phase: StreamAttachmentPhase::Create,
             candidate_ordinal: 0,
         };
-        fixture
+        let opening_outcome = fixture
             .context
             .reliable_streams
             .open_or_attach(ServerStreamOpenRequest {
@@ -2656,12 +2640,22 @@ async fn late_startup_after_final_refuses_only_the_quic_attachment() {
             })
             .await
             .expect("CREATE accepted on carrier A");
+        let ServerStreamOpenOutcome::New(_, reply) = opening_outcome else {
+            panic!("new CREATE");
+        };
+        assert_eq!(
+            reply.into_frames().0,
+            Frame::StreamMaxData {
+                stream_id,
+                max_offset: 0
+            }
+        );
         let _opening_owner = accepted_rx.recv().await.expect("one new logical owner");
         let sibling_actor = tokio::spawn(run_server_udp_reliable_stream_loop(
             fixture.server_send.take().expect("sibling sender"),
             fixture.server_recv.take().expect("sibling receiver"),
             ServerUdpReliableStreamLoop {
-                accept_existing: false,
+                admission: None,
                 send_stopped: None,
                 context: fixture.context.clone(),
                 session_id: fixture.session_id,
@@ -2838,7 +2832,7 @@ async fn server_quic_restart_reset_preserves_fresh_sibling_on_same_carrier() {
             fixture.server_send.take().expect("fresh sibling sender"),
             fixture.server_recv.take().expect("fresh sibling receiver"),
             ServerUdpReliableStreamLoop {
-                accept_existing: false,
+                admission: None,
                 send_stopped: None,
                 context: fixture.context.clone(),
                 session_id: fixture.session_id,
@@ -3924,7 +3918,7 @@ async fn server_quic_ordered_close_drains_peer_until_stream_detach() {
         server_send,
         server_recv,
         ServerUdpReliableStreamLoop {
-            accept_existing: false,
+            admission: None,
             send_stopped: None,
             context,
             session_id: fixture.session_id,
@@ -4090,7 +4084,7 @@ async fn quic_priority_actor_yields_before_dequeue(server: bool) {
             stream_id,
             target: fixture.target.clone(),
             retirement: fixture.retirement.clone(),
-            accept_existing: false,
+            admission: None,
             send_stopped: None,
             commands_tx: commands.clone(),
             commands_rx: receivers,

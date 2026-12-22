@@ -163,6 +163,9 @@ impl ResponseOwner {
                 row.cursor.preferred = true;
                 row.cursor.after = None;
                 row.membership.schedule();
+                if self.preferred.is_none() {
+                    row.membership.continue_head();
+                }
             } else {
                 let again = row.cursor.started_epoch != self.epoch;
                 row.cursor = CandidateCursor::default();
@@ -216,6 +219,13 @@ impl ResponseOwner {
         }
         let snapshot = match authority.observe() {
             Ok(snapshot) if snapshot.tier == tier => snapshot,
+            Ok(_) if self.preferred.is_none() && slot.is_none() => {
+                // Skipping an ordinal in a different tier is navigation,
+                // not an attempt. Keep the first discovery's position
+                // until a real attempt or the end of its finite pass.
+                row.membership.continue_head();
+                return Ok(());
+            }
             Ok(_) | Err(ServerDatagramRouteRefusal::Ineligible) => return Ok(()),
             Err(ServerDatagramRouteRefusal::Retired) => {
                 self.remove_route(route_id)?;

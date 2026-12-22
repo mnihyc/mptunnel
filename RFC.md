@@ -5993,6 +5993,11 @@ eligible; neither TCP nor QUIC has a fixed preferred role.
 
 An absent preference consumes no route visit. With no preference the
 same service turn considers the first stable route in the current tier.
+While discovering the first preference, crossing a policy tier or
+skipping an ordinal belonging to another tier retains the response
+position at the head of its own ready queue. This ownership ends on a
+real attempt or pass exhaustion. Every step still yields to ordinary
+deadline, source, feedback and retirement arbitration.
 This avoids rotating an older ready response behind a newer response
 merely because a preference appeared between turns. Each turn still
 visits at most one source. Datagrams remain unordered. A real queue or

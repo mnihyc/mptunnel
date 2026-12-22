@@ -218,6 +218,32 @@ impl<K: Copy> ReadyMembership<K> {
                 .upgrade()
                 .is_none_or(|queue| queue.closed.load(Ordering::Acquire))
     }
+    /// Keep a partially visited, finite search at the head of its own
+    /// queue. This never schedules new work, revives a cancelled owner
+    /// or changes the slot identity used by concurrent wakeups.
+    pub(super) fn continue_head(&self) {
+        let Some(queue) = self.0.queue.upgrade() else {
+            return;
+        };
+        let mut state = queue.state.lock().expect("child ready queue");
+        let Some(index) = state.index_of(&self.0) else {
+            return;
+        };
+        let slot = &mut state.slots[index.get() - 1];
+        let Some(previous) = slot.previous.take() else {
+            return;
+        };
+        let next = slot.next;
+        state.slots[previous.get() - 1].next = next;
+        if let Some(next) = next {
+            state.slots[next.get() - 1].previous = Some(previous);
+        } else {
+            state.tail = Some(previous);
+        }
+        let head = state.head.replace(index).expect("live queued head");
+        state.slots[head.get() - 1].previous = Some(index);
+        state.slots[index.get() - 1].next = Some(head);
+    }
     pub(super) fn schedule(&self) {
         self.0.schedule();
     }
@@ -293,6 +319,31 @@ mod tests {
             );
             self.wakes.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn continuing_a_policy_walk_preserves_exact_membership_and_other_fifo_order() {
+        let q = Arc::new(ReadyQueue::default());
+        let a = q.insert(1u64);
+        let b = q.insert(2);
+        let c = q.insert(3);
+        let d = q.insert(4);
+        c.continue_head();
+        c.continue_head();
+        assert_eq!(q.len(), 4);
+        assert!(c.matches(&q.pop().unwrap()));
+        c.continue_head();
+        assert!(!q.contains(&c), "an unlinked member has no continuation");
+        d.continue_head();
+        let stale = Waker::from(d.handle().clone());
+        drop(d);
+        let replacement = q.insert(4);
+        stale.wake_by_ref();
+        assert_eq!(q.len(), 3);
+        for expected in [a, b, replacement] {
+            assert!(expected.matches(&q.pop().unwrap()));
+        }
+        assert!(q.pop().is_none());
     }
 
     #[test]

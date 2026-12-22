@@ -1468,11 +1468,15 @@ impl ClientPathContext {
             .udp
             .get(index)?
             .observation_for_instance_at(instance, Instant::now())?;
-        Some(path_metrics_from_snapshot(
+        let metrics = path_metrics_from_snapshot(
             path_snapshot(path, index, observation),
             observation,
             PathMetricDirection::ClientToServer,
-        ))
+        );
+        self.udp_sessions
+            .get(index)?
+            .path_metrics_fit(metrics)
+            .then_some(metrics)
     }
 
     pub(in crate::runtime) fn ordered_udp_path_candidates_for_ttl(

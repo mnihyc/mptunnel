@@ -893,7 +893,7 @@ impl ResourceFileConfig {
         let max_payload_bytes = self.max_payload_bytes.unwrap_or_else(|| {
             defaults
                 .max_payload_bytes
-                .min(max_frame_bytes.saturating_sub(16))
+                .min(ResourceLimits::frame_payload_limit(max_frame_bytes))
                 .max(1)
         });
         let max_repair_bytes = self

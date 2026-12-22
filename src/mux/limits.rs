@@ -84,7 +84,7 @@ impl From<ResourceLimits> for MuxLimits {
     fn from(value: ResourceLimits) -> Self {
         Self {
             max_payload_bytes: value.max_payload_bytes,
-            max_ack_ranges: value.max_ack_ranges,
+            max_ack_ranges: value.stream_ack_range_limit(),
             max_streams: value.max_streams,
             max_quic_concurrent_bidi_streams: value.max_quic_concurrent_bidi_streams,
             max_quic_loss_journal_bytes: value.max_quic_loss_journal_bytes,

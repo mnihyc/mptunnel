@@ -388,11 +388,13 @@ pub(in crate::runtime::path::tcp) async fn open_client_tcp_stream_on_connection(
         // Capture at submission. Reporting it again after peer admission
         // would require priority credit unrelated to the accepted stream.
         let metrics = runtime.attachment_evidence(connection).metrics;
-        connection
-            .carrier
-            .writer
-            .write_frame(&Frame::PathMetrics { metrics })
-            .await?;
+        if crate::runtime::path::model::path_metrics_fit(metrics, runtime.codec_limits) {
+            connection
+                .carrier
+                .writer
+                .write_frame(&Frame::PathMetrics { metrics })
+                .await?;
+        }
         connection
             .carrier
             .writer

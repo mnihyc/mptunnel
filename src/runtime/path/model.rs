@@ -846,6 +846,24 @@ pub(in crate::runtime) fn path_startup_snapshot(path: &PathSpec, path_id: PathId
     )
 }
 
+/// PATH_METRICS is fixed width and the capacity hint is only an
+/// allocation hint. Ask the codec once, independently of local limits.
+pub(in crate::runtime) fn path_metrics_fit(
+    metrics: PathMetrics,
+    limits: crate::protocol::codec::CodecLimits,
+) -> bool {
+    static WIDTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let width = WIDTH.get_or_init(|| {
+        crate::protocol::codec::encode_frame(
+            &crate::protocol::Frame::PathMetrics { metrics },
+            Default::default(),
+        )
+        .expect("fixed path metrics record")
+        .len()
+    });
+    *width <= limits.max_frame_bytes
+}
+
 pub(in crate::runtime) fn path_startup_metrics(
     path: &PathSpec,
     path_id: PathId,

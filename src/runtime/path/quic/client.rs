@@ -458,6 +458,13 @@ impl std::fmt::Debug for ClientUdpPathSessionHandle {
 }
 
 impl ClientUdpPathSessionHandle {
+    pub(in crate::runtime) fn path_metrics_fit(
+        &self,
+        metrics: crate::protocol::PathMetrics,
+    ) -> bool {
+        crate::runtime::path::model::path_metrics_fit(metrics, self.runtime.codec_limits)
+    }
+
     pub(in crate::runtime) fn new(runtime: ClientUdpPathSessionRuntime) -> Self {
         // No wire carrier exists yet. The timeout consumes only this member's
         // configured timing prior; this placeholder is never authenticated.

@@ -1236,7 +1236,7 @@ transmission modes and not desired memory occupancy.
 | --- | ---: |
 | `max_frame_bytes` | 1 MiB |
 | `max_payload_bytes` | 1,048,512 B |
-| `max_ack_ranges` | 256 |
+| `max_ack_ranges` | 256 (also bounded by frame size for stream ACKs) |
 | `max_paths` | 64 |
 | `max_streams` | 65,536 |
 | `max_quic_concurrent_bidi_streams` | 131,073 |
@@ -1257,6 +1257,13 @@ transmission modes and not desired memory occupancy.
 | `tcp_path_heartbeat_timeout_s` | 30 s |
 | `quic_path_keep_alive_interval_s` | 10 s |
 | `quic_path_idle_timeout_s` | 30 s |
+
+The payload limit must leave 38 bytes for framing, including the probe ID
+in a requalification record. Stream ACKs split at the smaller of the
+configured count, 65,535 and the number of uncompressed ranges that fit
+after a full-width scope. A carrier with a frame limit below 127 bytes
+omits the optional path metrics record. The selected authentication,
+target address and other required messages still need to fit.
 
 Application UDP request queues derive their item bound from
 `max_datagram_queue_bytes / min(max_payload_bytes, 65535)`. With the defaults,

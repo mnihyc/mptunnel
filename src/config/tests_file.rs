@@ -1761,8 +1761,9 @@ fn resource_file_config_derives_payload_and_chunk_from_frame_envelope() {
     }
     .into_limits();
 
-    assert_eq!(limits.max_payload_bytes, 4080);
-    assert_eq!(limits.max_reliable_relay_chunk_bytes, 4080);
+    // The full-size repeated record includes the eight-byte probe ID.
+    assert_eq!(limits.max_payload_bytes, 4096 - 38);
+    assert_eq!(limits.max_reliable_relay_chunk_bytes, 4096 - 38);
 }
 
 #[test]

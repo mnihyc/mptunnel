@@ -1583,3 +1583,31 @@ async fn quic_open_metrics_yield_to_real_control_pressure_but_preserve_closure()
         Err(RuntimeError::ReliablePathSessionClosed)
     ));
 }
+
+#[test]
+fn opening_diagnostics_use_the_codec_width_at_the_exact_boundary() {
+    use crate::protocol::codec::{CodecLimits, encode_frame};
+    for path in [
+        "tcp://127.0.0.1:4122?max-tcp-carriers=1",
+        "quic://127.0.0.1:4123",
+    ] {
+        let metrics = crate::runtime::path::model::path_startup_metrics(
+            &path.parse().unwrap(),
+            PathId(0),
+            crate::protocol::PathMetricDirection::ClientToServer,
+        );
+        for size in [120, 126, 127, 128] {
+            let limits = CodecLimits {
+                max_frame_bytes: size,
+                max_payload_bytes: 64,
+                ..CodecLimits::default()
+            };
+            let fits = crate::runtime::path::model::path_metrics_fit(metrics, limits);
+            assert_eq!(fits, size >= 127);
+            assert_eq!(
+                fits,
+                encode_frame(&Frame::PathMetrics { metrics }, limits).is_ok()
+            );
+        }
+    }
+}

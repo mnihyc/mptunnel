@@ -127,11 +127,33 @@ impl Default for ResourceLimits {
 }
 
 impl ResourceLimits {
+    /// A requalification frame also carries an eight-byte probe ID.
+    /// Its record length, including the fixed fields, is a u32.
+    pub(crate) fn frame_payload_limit(max_frame_bytes: usize) -> usize {
+        use crate::protocol::codec::{FRAME_HEADER_LEN, STREAM_DATA_PREFIX_LEN};
+        max_frame_bytes
+            .saturating_sub(FRAME_HEADER_LEN)
+            .min(u32::MAX as usize)
+            .saturating_sub(STREAM_DATA_PREFIX_LEN - FRAME_HEADER_LEN + size_of::<u64>())
+    }
+
+    /// The sender must be able to encode even a scoped ACK. A u64
+    /// base-128 scope takes up to ten bytes. The codec chooses packed
+    /// ranges only if they cost less than two u64s per interval.
+    pub(crate) fn stream_ack_range_limit(self) -> usize {
+        let header =
+            crate::protocol::codec::FRAME_HEADER_LEN + size_of::<u64>() + 1 + size_of::<u16>();
+        let scope = u64::BITS.div_ceil(7) as usize;
+        self.max_ack_ranges
+            .min(u16::MAX as usize)
+            .min(self.max_frame_bytes.saturating_sub(header + scope) / (2 * size_of::<u64>()))
+    }
+
     pub fn validate(self) -> Result<(), ResourceLimitError> {
         if self.max_frame_bytes < 64 {
             return Err(ResourceLimitError::FrameLimitTooSmall);
         }
-        if self.max_payload_bytes > self.max_frame_bytes.saturating_sub(16) {
+        if self.max_payload_bytes > Self::frame_payload_limit(self.max_frame_bytes) {
             return Err(ResourceLimitError::PayloadLimitExceedsFrameLimit);
         }
         if self.max_ack_ranges == 0 {

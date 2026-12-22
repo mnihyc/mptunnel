@@ -1623,6 +1623,14 @@ fails. Such a tentative transaction does not require preallocating or recycling
 a local incarnation. A receiver allocates its local output incarnation before
 publishing the accepted output or mutating a closed predecessor.
 
+Bound the payload by the largest applicable fixed overhead, including
+the additional probe ID in a repeated requalification record. Split
+reliable ACKs at their range limit, the 16-bit count or available frame
+space, whichever comes first. Allow for the optional full-width scope
+and both 64-bit boundaries of each interval. An optional PATH_METRICS
+that cannot fit the carrier's codec envelope must be omitted before
+submission. Required records retain their validation and error semantics.
+
 Each sender begins without implicit MPP credit and waits for
 `STREAM_MAX_DATA` from that direction's receiver. The first logical open has
 two distinct phases: exact-carrier attachment admission and Product-target

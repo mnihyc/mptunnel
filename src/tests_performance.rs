@@ -80,3 +80,52 @@ fn configured_response_prefetch_limit_must_be_positive() {
         Err(ResourceLimitError::MaxResponsePrefetchBytesZero)
     );
 }
+
+#[test]
+fn reliable_limits_bound_repeated_records_and_sparse_scoped_acknowledgments() {
+    use crate::protocol::{Frame, OffsetRange, StreamId, codec::encode_frame};
+    for frame in [64, 120, 126, 127, 128, 4096] {
+        let payload = ResourceLimits::frame_payload_limit(frame);
+        let mut limits = ResourceLimits {
+            max_frame_bytes: frame,
+            max_payload_bytes: payload,
+            max_reliable_relay_chunk_bytes: payload,
+            ..ResourceLimits::default()
+        };
+        limits.validate().unwrap();
+        let data = Frame::StreamRequalifyData {
+            stream_id: StreamId(0),
+            probe_id: 1,
+            offset: 0,
+            payload: bytes::Bytes::from(vec![1; payload]),
+        };
+        let codec = limits.into();
+        assert_eq!(encode_frame(&data, codec).unwrap().len(), frame);
+        let mux: crate::mux::MuxLimits = limits.into();
+        assert!(mux.max_ack_ranges > 0);
+        let start = 1u64 << 63;
+        let ranges = (0..mux.max_ack_ranges as u64)
+            .map(|k| OffsetRange {
+                start: start + 2 * k,
+                end: start + 2 * k + 1,
+            })
+            .collect();
+        let ack = Frame::StreamAck {
+            stream_id: StreamId(1),
+            scope_start: Some(start),
+            ranges,
+        };
+        assert!(encode_frame(&ack, codec).unwrap().len() <= frame);
+        limits.max_payload_bytes += 1;
+        assert_eq!(
+            limits.validate(),
+            Err(ResourceLimitError::PayloadLimitExceedsFrameLimit)
+        );
+    }
+    let many = ResourceLimits {
+        max_frame_bytes: usize::MAX,
+        max_ack_ranges: usize::MAX,
+        ..ResourceLimits::default()
+    };
+    assert_eq!(many.stream_ack_range_limit(), u16::MAX as usize);
+}

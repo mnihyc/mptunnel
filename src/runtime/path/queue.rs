@@ -539,7 +539,6 @@ pub(in crate::runtime) struct ReliablePathFrameReservation<'a> {
     attachment: Option<Arc<ReliablePathAttachmentFence>>,
     #[cfg(feature = "lab-diagnostics")]
     lane: TrafficClass,
-    #[cfg(feature = "lab-diagnostics")]
     effective_lane: TrafficClass,
     #[cfg(feature = "lab-diagnostics")]
     queue_name: &'static str,
@@ -600,7 +599,7 @@ impl ReliablePathFrameReservation<'_> {
                     self.metrics.clone(),
                     self.attachment.take(),
                 )
-                .with_datagram_retirement(self.datagram_retirement.take()),
+                .with_frame_context(self.effective_lane, self.datagram_retirement.take()),
             );
         #[cfg(feature = "lab-diagnostics")]
         lab_diagnostic(
@@ -1118,6 +1117,9 @@ impl Drop for TcpCapacityProbeLease {
 
 struct QueuedReliablePathCommand {
     command: Option<ReliablePathCommand>,
+    // The channel selects the MPP writer. Native stream priority needs
+    // the class of the admitted payload even on the separate repair FIFO.
+    frame_class: Option<TrafficClass>,
     accounted_bytes: usize,
     metrics: Arc<ReliablePathCommandQueueMetrics>,
     datagram_retirement: Option<Arc<ReliablePathDatagramRetirementFence>>,
@@ -1136,6 +1138,7 @@ impl QueuedReliablePathCommand {
         });
         Self {
             command: Some(command),
+            frame_class: None,
             accounted_bytes,
             metrics,
             datagram_retirement: None,
@@ -1143,10 +1146,12 @@ impl QueuedReliablePathCommand {
         }
     }
 
-    fn with_datagram_retirement(
+    fn with_frame_context(
         mut self,
+        class: TrafficClass,
         retirement: Option<Arc<ReliablePathDatagramRetirementFence>>,
     ) -> Self {
+        self.frame_class = Some(class);
         self.datagram_retirement = retirement;
         self
     }
@@ -2035,6 +2040,7 @@ pub(in crate::runtime) struct ReliablePathRepairReceiver {
 }
 
 pub(in crate::runtime) struct ReliablePathRepairWork {
+    pub(in crate::runtime) class: TrafficClass,
     frame: Frame,
     bytes: usize,
     metrics: Arc<ReliablePathCommandQueueMetrics>,
@@ -2077,13 +2083,16 @@ impl ReliablePathRepairReceiver {
             if queued.retired_attachment_work() {
                 continue;
             }
-            match queued.command() {
-                ReliablePathCommand::SendFrame(
-                    Frame::StreamData { stream_id, .. }
-                    | Frame::StreamRequalifyData { stream_id, .. },
-                ) if *stream_id == self.stream_id => {}
+            let class = match (queued.command(), queued.frame_class) {
+                (
+                    ReliablePathCommand::SendFrame(
+                        Frame::StreamData { stream_id, .. }
+                        | Frame::StreamRequalifyData { stream_id, .. },
+                    ),
+                    Some(class),
+                ) if *stream_id == self.stream_id => class,
                 _ => return Err(RuntimeError::Protocol("repair queue attachment mismatch")),
-            }
+            };
             let metrics = queued.metrics.clone();
             let (command, bytes) = queued.into_parts();
             let ReliablePathCommand::SendFrame(frame) = command else {
@@ -2091,6 +2100,7 @@ impl ReliablePathRepairReceiver {
             };
             metrics.add_writer_pending_bytes(bytes as u64);
             return Ok(Some(ReliablePathRepairWork {
+                class,
                 frame,
                 bytes,
                 metrics,
@@ -3162,7 +3172,7 @@ impl ReliablePathCommandSender {
         permit: FrameQueuePermit<'a>,
     ) -> Result<ReliablePathFrameReservation<'a>, RuntimeError> {
         #[cfg(not(feature = "lab-diagnostics"))]
-        let _ = (lane, effective_lane, queue_name);
+        let _ = (lane, queue_name);
         let requires_product_admission = reliable_path_frame_requires_product_admission(&frame);
         let bytes = reliable_path_frame_pacing_bytes(&frame);
         if !self
@@ -3193,7 +3203,6 @@ impl ReliablePathCommandSender {
             attachment,
             #[cfg(feature = "lab-diagnostics")]
             lane,
-            #[cfg(feature = "lab-diagnostics")]
             effective_lane,
             #[cfg(feature = "lab-diagnostics")]
             queue_name,

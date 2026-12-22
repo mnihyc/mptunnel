@@ -259,6 +259,30 @@ fn stream_data_frame(stream_id: u64, bytes: usize) -> Frame {
 }
 
 #[tokio::test]
+async fn repair_split_follows_each_admission_class_across_an_open_stream() {
+    let classes = [
+        TrafficClass::Latency,
+        TrafficClass::Throughput,
+        TrafficClass::Latency,
+    ];
+    let (commands, mut ordinary) = reliable_path_command_channels(classes.len());
+    let mut repair = ordinary.take_repair_receiver(StreamId(1));
+    // Both changes are pending before the reader takes its first turn.
+    // Looking up the current connection class at dequeue would be wrong.
+    for class in classes {
+        commands
+            .try_enqueue_reinjection_frame(stream_data_frame(1, 64), class)
+            .unwrap();
+    }
+    for class in classes {
+        let work = repair.recv().await.unwrap().unwrap();
+        assert_eq!(work.class, class);
+    }
+    assert_eq!(commands.metrics.pending_bytes(), 0);
+    assert_eq!(commands.metrics.writer_pending_bytes(), 0);
+}
+
+#[tokio::test]
 async fn repair_split_keeps_existing_capacity_and_cancellation_charges() {
     let (commands, mut ordinary) = reliable_path_command_channels(1);
     let mut repair = ordinary.take_repair_receiver(StreamId(1));

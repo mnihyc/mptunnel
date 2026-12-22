@@ -2197,7 +2197,7 @@ async fn open_client_udp_stream_on_connection(
         drop(retirement_commands);
         let repair_commands = receivers.take_repair_receiver(stream_id);
         let repair = async {
-            repair_send.set_repair_priority()?;
+            repair_send.set_traffic_class(TrafficClass::Control)?;
             udp_path_write_frame(
                 &mut repair_send,
                 &Frame::OpenStreamRepair {

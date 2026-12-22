@@ -167,10 +167,6 @@ impl UdpPathSendStream {
         self.stream.request_stream_id()
     }
 
-    pub(super) fn set_repair_priority(&mut self) -> Result<(), RuntimeError> {
-        self.set_traffic_class(TrafficClass::Latency)
-    }
-
     /// QUIC stream priority orders locally buffered streams only. Quinn still
     /// owns connection flow control, congestion control, pacing, and recovery.
     pub(super) fn set_traffic_class(&mut self, lane: TrafficClass) -> Result<(), RuntimeError> {

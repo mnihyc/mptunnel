@@ -26,7 +26,6 @@ where
     F: FnMut(Frame) -> R,
     R: Future<Output = Result<(), RuntimeError>>,
 {
-    send.set_repair_priority()?;
     let write = async {
         loop {
             let Some(work) = commands.recv().await? else {
@@ -35,6 +34,9 @@ where
                 // The parent owns and cancels this future when that completes.
                 return std::future::pending::<Result<(), RuntimeError>>().await;
             };
+            // An independent ordering domain avoids blocking on this
+            // stream's original. Copying bulk does not make it interactive.
+            send.set_traffic_class(work.class)?;
             udp_path_write_frame(&mut send, work.frame(), limits).await?;
             // `work` releases its exact queue/writer byte charge here, or on
             // cancellation/error. Native receipt does not settle Product debt.

@@ -898,8 +898,10 @@ companion after its opening frame. Both directions retain ordinary Product
 validation, credit and exact-copy rules. Data ACK, FIN, RESET, return-plan and
 flow-credit owners are unchanged. Existing bounded repair work is transferred
 to this writer without another Product queue capacity or copy slot. Ordinary
-data never enters its native FIFO. Its native stream priority is above bulk;
-it does not reserve or create connection flow/send credit or congestion credit.
+data never enters its native FIFO. The repair opener uses Control. Each
+following payload uses its admitted traffic class as specified in
+Section 10.4. The companion reserves no additional connection flow,
+send or congestion credit.
 The parent MUST poll companion service independently of a pending ordinary
 write. Parent termination cancels both stream tasks and reconciles charges;
 premature companion failure retires only this attachment, not the connection,
@@ -3197,9 +3199,17 @@ accepted work at the native writer. A class change takes effect before
 submitting that data to QUIC. The next native scheduling decision can
 therefore serve competing bulk streams at equal priority regardless of
 their opening order. A refused offer, repeated OPEN or feedback on the
-same FIFO MUST NOT give ordinary bulk a new priority. An independent
-repair stream retains its higher priority. This changes neither ordered
-bytes on the same stream nor packets already constructed by the transport.
+same FIFO MUST NOT give ordinary bulk a new priority.
+
+An independent repair stream provides a different byte order. Its opening
+preface is Control. Each admitted repeat MUST carry its effective payload
+class through the repair queue. Apply that class to the native stream before
+submitting the repeat. This preserves prompt interactive repair. A bulk
+repeat can still bypass an earlier gap on its own Original stream, but
+cannot use strict priority to starve unrelated bulk Originals or prevent
+the packetization needed for their next turn (Section 15.1.1). The
+transport schedules streams, so a change can affect bytes still pending
+on that stream. Byte order and constructed packets are unchanged.
 
 The final carrier writer preserves dependency and class boundaries while work
 remains MPP-owned. At every command-selection boundary it serves

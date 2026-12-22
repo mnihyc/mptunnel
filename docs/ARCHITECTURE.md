@@ -71,7 +71,9 @@ An interactive opening can become a long download or upload. On each
 QUIC send stream the writer applies the current class when it accepts
 original data. A later attachment to the same transfer competes with
 other bulk traffic at the same priority. Feedback cannot promote a bulk
-queue. The separate repair stream keeps its higher priority.
+queue. The separate repair stream carries the class of each admitted
+repeat. A bulk copy can bypass the original's ordered queue while other
+bulk streams continue to receive packetization turns.
 
 Each configured QUIC path owns its authenticated native connection. Each TCP
 endpoint owns a bounded carrier group reconciled toward its configured maximum

@@ -1780,3 +1780,181 @@ fn tcp_peer_service_silent_fifo_advance_preserves_feedback_and_owner() {
     assert_eq!(commands.carrier_custody(id), None);
     assert_eq!(commands.carrier_fifo_position(id), None);
 }
+
+mod refused_sources {
+    use super::*;
+    use crate::model::path::{CarrierPathInstanceId, CarrierPathKey};
+    use crate::protocol::UnderlayProtocol;
+    use crate::runtime::path::commands::{ReliablePathCommandReceivers, ReliablePathCommandSender};
+    use crate::runtime::path::prepared::{
+        PreparedOriginalPeers, PreparedOriginalRegistration, PreparedOriginalWork,
+    };
+    use crate::runtime::sender::WeakSharedResponseProduct;
+    use crate::runtime::stream::response::ResponseAcquisitionOutputId;
+    use std::sync::Arc;
+
+    fn register(
+        commands: &ReliablePathCommandSender,
+        instance: CarrierPathInstanceId,
+        id: u64,
+        lane: TrafficClass,
+    ) -> Arc<PreparedOriginalRegistration> {
+        PreparedOriginalRegistration::new_response(
+            WeakSharedResponseProduct::empty(),
+            StreamId(id),
+            ResponseAcquisitionOutputId {
+                key: CarrierPathKey {
+                    underlay: UnderlayProtocol::Tcp,
+                    path_id: PathId(1),
+                },
+                incarnation: 1,
+                path_instance_id: instance,
+            },
+            commands.clone(),
+            lane,
+            &Arc::new(PreparedOriginalPeers::default()),
+        )
+    }
+
+    fn next(rx: &mut ReliablePathCommandReceivers) -> PreparedOriginalWork {
+        let Some(ReliablePathCommand::PreparedOriginal(work)) = try_recv_reliable_path_command(rx)
+        else {
+            panic!("expected a prepared source");
+        };
+        work
+    }
+
+    fn refuse(rx: &mut ReliablePathCommandReceivers) {
+        let work = next(rx);
+        assert!(
+            rx.park_refused_prepared_work(work, || Ok::<_, ()>(true))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_sources_resume_in_order_before_a_winners_second_turn() {
+        let (commands, mut rx) = reliable_path_command_channels(8);
+        let id = CarrierPathInstanceId::from_raw(1);
+        let a = register(&commands, id, 11, TrafficClass::Throughput);
+        let b = register(&commands, id, 12, TrafficClass::Throughput);
+        let c = register(&commands, id, 13, TrafficClass::Throughput);
+        rx.writer_ready_boundary(id).unwrap();
+        a.notify();
+        b.notify();
+        c.notify();
+        refuse(&mut rx);
+        assert!(try_recv_reliable_path_command(&mut rx).is_none());
+        for expected in [11, 12, 13, 11, 12, 13] {
+            rx.resume_after_input(id, || Ok(true)).unwrap();
+            let work = next(&mut rx);
+            assert_eq!(work.stream_id(), StreamId(expected));
+            rx.withdraw_writer_ready();
+            work.requeue();
+            assert!(try_recv_reliable_path_command(&mut rx).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_sources_preserve_control_priority_repair_and_data_order() {
+        let (commands, mut rx) = reliable_path_command_channels(8);
+        let id = CarrierPathInstanceId::from_raw(3);
+        let bulk = register(&commands, id, 14, TrafficClass::Throughput);
+        let prompt = register(&commands, id, 15, TrafficClass::Latency);
+        bulk.notify();
+        refuse(&mut rx);
+        prompt.notify();
+        refuse(&mut rx);
+        commands
+            .send_control(ReliablePathCommand::SendFrame(Frame::Ping { nonce: 7 }))
+            .await
+            .unwrap();
+        commands
+            .try_enqueue_reinjection_frame(stream_data_frame(16, 32), TrafficClass::Throughput)
+            .unwrap();
+        rx.writer_ready_boundary(id).unwrap();
+        assert!(matches!(
+            recv_reliable_path_command(&mut rx).await,
+            Some(ReliablePathCommand::SendFrame(Frame::Ping { nonce: 7 }))
+        ));
+        let Some(ReliablePathCommand::PreparedOriginal(first)) =
+            recv_reliable_path_command(&mut rx).await
+        else {
+            panic!()
+        };
+        assert_eq!(first.stream_id(), StreamId(15));
+        assert!(matches!(
+            try_recv_reliable_path_command(&mut rx),
+            Some(ReliablePathCommand::SendFrame(Frame::StreamData {
+                stream_id: StreamId(16),
+                ..
+            }))
+        ));
+        assert_eq!(next(&mut rx).stream_id(), StreamId(14));
+    }
+
+    #[tokio::test]
+    async fn refused_sources_discard_retired_attachment_but_not_its_successor() {
+        let (commands, mut rx) = reliable_path_command_channels(8);
+        let id = CarrierPathInstanceId::from_raw(4);
+        let old = commands.for_new_attachment(StreamId(18));
+        let current = commands.for_new_attachment(StreamId(18));
+        let a = register(&old, id, 18, TrafficClass::Throughput);
+        let b = register(&current, id, 18, TrafficClass::Throughput);
+        a.notify();
+        refuse(&mut rx);
+        old.retire_accepted_stream(StreamId(18)).unwrap();
+        b.notify();
+        assert!(matches!(
+            try_recv_reliable_path_command(&mut rx),
+            Some(ReliablePathCommand::SendFrame(Frame::StreamDetach {
+                stream_id: StreamId(18)
+            }))
+        ));
+        assert!(matches!(
+            try_recv_reliable_path_command(&mut rx),
+            Some(ReliablePathCommand::CloseStream(StreamId(18)))
+        ));
+        assert!(try_recv_reliable_path_command(&mut rx).is_none());
+        rx.writer_ready_boundary(id).unwrap();
+        let recovered = next(&mut rx);
+        assert_eq!(recovered.stream_id(), StreamId(18));
+        assert!(try_recv_reliable_path_command(&mut rx).is_none());
+    }
+
+    #[tokio::test]
+    async fn refused_sources_expire_on_cancellation_replacement_and_drain() {
+        let (commands, mut rx) = reliable_path_command_channels(8);
+        let id = CarrierPathInstanceId::from_raw(7);
+        let successor = CarrierPathInstanceId::from_raw(8);
+        let live = register(&commands, id, 23, TrafficClass::Throughput);
+        live.notify();
+        refuse(&mut rx);
+        let initial_capacity = rx.refused.as_ref().unwrap().data.capacity();
+        for n in 0..256 {
+            let item = register(&commands, id, n + 24, TrafficClass::Throughput);
+            item.notify();
+            assert!(try_recv_reliable_path_command(&mut rx).is_none());
+            drop(item);
+        }
+        let parked = rx.refused.as_ref().unwrap();
+        assert_eq!(parked.data.capacity(), initial_capacity);
+        assert_eq!(
+            parked.data.iter().filter(|w| w.registration_live()).count(),
+            1
+        );
+        rx.writer_ready_boundary(successor).unwrap();
+        assert!(try_recv_reliable_path_command(&mut rx).is_none());
+        let waiting = register(&commands, successor, 300, TrafficClass::Throughput);
+        waiting.notify();
+        refuse(&mut rx);
+        rx.close_for_path_drain();
+        assert!(rx.refused.is_none());
+        assert!(
+            recv_reliable_path_command_during_drain(&mut rx)
+                .await
+                .is_none()
+        );
+    }
+}

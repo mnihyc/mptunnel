@@ -751,6 +751,14 @@ async fn run_client_tcp_path_session_active(
                             )
                             .await,
                         };
+                        let result = result.and_then(|()| {
+                            if !draining && command_may_recv {
+                                commands.resume_after_input(connection.path_instance_id, || {
+                                    Ok(connection.peer_service.allows_handoff() && connection.carrier.allows_original_handoff()?)
+                                })?;
+                            }
+                            Ok(())
+                        });
                         if let Err(err) = result {
                             fail_client_tcp_products(
                                 &mut state.streams,

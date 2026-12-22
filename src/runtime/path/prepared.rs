@@ -223,7 +223,7 @@ const FORWARDED: u8 = 16;
 /// queued for the lost turn, the watch is a timer, and inbound traffic on the
 /// watcher's own path would hand it off on every frame. It is released, each
 /// time with one re-offer, by P (the watcher's writer suspends in other
-/// work), by a refusal (`writer_change_wait`), by boundary invalidation, and
+/// work), by a refusal (`release_for_refusal`), by boundary invalidation, and
 /// when its notice is dropped (`Drop for PreparedOriginalWork`: cancelled,
 /// replaced, queue closed). It is discharged silently under the Product lock
 /// when another registration takes the watch or when nothing is retained.
@@ -1290,6 +1290,18 @@ impl PreparedOriginalWork {
         if let Some(registration) = self.registration.upgrade() {
             registration.commands.enqueue_prepared_work(self);
         }
+    }
+
+    pub(in crate::runtime::path) fn registration_live(&self) -> bool {
+        self.registration.strong_count() != 0
+    }
+
+    pub(in crate::runtime::path) fn eligible_on(&self, instance: CarrierPathInstanceId) -> bool {
+        self.path_instance_id() == instance
+            && self
+                .registration
+                .upgrade()
+                .is_some_and(|reg| reg.commands.source_attached())
     }
 
     /// The writer refuses this notice before any claim. Whatever it answered

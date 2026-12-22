@@ -389,6 +389,13 @@ impl ServerTcpPathSession {
                         }
                         ServerTcpFrameDisposition::Stop => return Ok(()),
                     }
+                    self.commands_rx.resume_after_input(
+                        self.path_registration.path_instance_id(),
+                        || {
+                            Ok(self.evidence.peer_service.allows_handoff()
+                                && self.writer.allows_original_handoff()?)
+                        },
+                    )?;
                     if let Some(command) = try_recv_reliable_path_command(&mut self.commands_rx)
                         && matches!(
                             self.drain_commands(command).await?,
@@ -1129,8 +1136,8 @@ impl ServerTcpPathSession {
                         && (!self.evidence.peer_service.allows_handoff()
                             || !self.writer.allows_original_handoff()?)
                     {
-                        // Parking returns a sole notice's source to the sibling
-                        // writers; the fresh check runs after the wait is armed.
+                        // Preserve the notice's position, releasing any exclusive
+                        // responsibility before the fresh handoff check.
                         let peer_service = &self.evidence.peer_service;
                         let writer = &self.writer;
                         let Some(work) =

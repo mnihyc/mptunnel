@@ -124,8 +124,8 @@ pub(in crate::runtime::path::tcp) async fn handle_connected_client_tcp_command_r
                     && (!connection.peer_service.allows_handoff()
                         || !connection.carrier.allows_original_handoff()?)
                 {
-                    // Parking returns a sole notice's source to the sibling
-                    // writers; the fresh check runs after the wait is armed.
+                    // Preserve the notice's position, releasing any exclusive
+                    // responsibility before the fresh handoff check.
                     let Some(work) = commands.park_refused_prepared_work(work, || {
                         Ok::<_, RuntimeError>(
                             !connection.peer_service.allows_handoff()

@@ -2962,6 +2962,20 @@ existing ownership and recovery obligations. Product actor service is distinct
 from the final carrier writer's dependency and class priority below: control
 priority there is not a blanket veto on the other Product direction here.
 
+When TCP cannot accept a prepared source because its physical writer
+or shared peer service is full, the writer retains the relative order of
+waiting notices within each class. At the next handoff it MUST consider
+the oldest live refusal of the selected class before newer prepared work
+in that class. A notice retains only weak identity. It grants no payload,
+credit or reservation, and releases any exclusive nomination or recovery
+watch to its siblings at refusal. A later selection revalidates the
+attachment, lifetime, native authority and Product state. A source
+blocked on its own policy or credit waits independently. Control,
+retirement and repair keep their normal precedence. This order applies
+at the writer, including command service following input. It guarantees
+opportunities on a progressing writer, without promising equal rates
+across applications or overriding a failed carrier.
+
 A path measurement MUST remain available to the next service decision.
 Concurrent publications advance the observed revision atomically, even
 while a writer is between observing the revision and subscribing.

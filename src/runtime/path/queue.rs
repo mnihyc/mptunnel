@@ -20,7 +20,7 @@ use crate::runtime::path::tcp::capacity::RequestTcpCapacityProbeLease;
 use crate::runtime::recent_ids::RecentIdCache;
 use crate::scheduler::TrafficClass;
 use futures::{StreamExt, stream::FuturesUnordered};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{
     Arc, Mutex, RwLock, Weak,
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
@@ -61,7 +61,39 @@ pub(in crate::runtime) struct ReliablePathCommandSender {
     peer_timing: Option<super::peer_round_trip::PeerRoundTripReader>,
 }
 
+/// A physical handoff refusal applies to every source on this TCP writer.
+/// Reopening one slot must serve the oldest waiting notice in its class.
+/// A notice owns no payload, queue credit, Product lock or strong registration.
+#[derive(Default)]
+struct RefusedSources {
+    priority: VecDeque<PreparedOriginalWork>,
+    data: VecDeque<PreparedOriginalWork>,
+}
+
+impl RefusedSources {
+    fn precedes(&self, lane: TrafficClass) -> bool {
+        !self.priority.is_empty()
+            || (!reliable_path_frame_uses_priority_queue(lane) && !self.data.is_empty())
+    }
+
+    fn park(&mut self, work: PreparedOriginalWork) {
+        let lane = if reliable_path_frame_uses_priority_queue(work.lane()) {
+            &mut self.priority
+        } else {
+            &mut self.data
+        };
+        // One notice per live registration. Reclaim cancelled registrations
+        // before growing, even if a carrier remains blocked across many opens.
+        if lane.len() == lane.capacity() {
+            lane.retain(PreparedOriginalWork::registration_live);
+        }
+        lane.push_back(work);
+    }
+}
+
 pub(in crate::runtime) struct ReliablePathCommandReceivers {
+    // Allocated only after actual TCP backpressure.
+    refused: Option<Box<RefusedSources>>,
     // These Send-only waits belong to the exclusive physical writer. Async
     // writer helpers retain &mut Self, not a shared receiver across await.
     prepared_waits: mpsc::UnboundedReceiver<PreparedOriginalWait>,
@@ -1462,6 +1494,7 @@ impl ReliablePathCommandReceivers {
         self.metrics.prepared_marks.release_for_absent_writer();
         self.prepared_waits.close();
         self.deferred_prepared.clear();
+        self.refused = None;
         while self.prepared_waits.try_recv().is_ok() {}
         self.retirement.close();
         self.control.close();
@@ -1608,6 +1641,19 @@ impl ReliablePathCommandReceivers {
             return None;
         }
         let command = self.take_queued_command(queued);
+        // An input or a later command within a write batch may reach this
+        // queue without a published handoff. New work cannot take the place
+        // of a previously refused notice. Control and repair still pass.
+        if let ReliablePathCommand::PreparedOriginal(work) = command {
+            if let Some(waiting) = &mut self.refused
+                && waiting.precedes(work.lane())
+            {
+                work.release_for_refusal();
+                waiting.park(work);
+                return None;
+            }
+            return Some(ReliablePathCommand::PreparedOriginal(work));
+        }
         self.record_terminal_command(&command);
         Some(command)
     }
@@ -1658,31 +1704,62 @@ impl ReliablePathCommandReceivers {
             .release_accounted_bytes(previous_pending.min(requested_pending));
     }
 
-    /// The physical writer refused this notice before any claim: its peer
-    /// service or native admission does not allow a hand-off now. Both TCP
-    /// writers park the notice through this one transition, which hands a
-    /// sole responsibility back to the notice's siblings (`writer_change_wait`).
-    /// Returns the notice when the fresh check passes after arming.
+    /// Input has its own synchronous command opportunity. The normal
+    /// receive loop also publishes readiness, but continuous inbound traffic
+    /// can select input first on every turn. Recheck only for waiting work.
+    pub(in crate::runtime::path) fn resume_after_input(
+        &mut self,
+        instance: CarrierPathInstanceId,
+        can_handoff: impl FnOnce() -> Result<bool, RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        if self
+            .refused
+            .as_ref()
+            .is_some_and(|q| q.precedes(TrafficClass::Throughput))
+            && can_handoff()?
+        {
+            self.writer_ready_boundary(instance);
+        }
+        Ok(())
+    }
+
+    fn refused_source(&mut self, priority: bool) -> Option<ReliablePathCommand> {
+        let pending = self.refused.as_mut()?;
+        let lane = if priority {
+            &mut pending.priority
+        } else {
+            &mut pending.data
+        };
+        if lane.is_empty() {
+            return None;
+        }
+        let receipt = self.writer_ready.as_ref()?.receipt();
+        if !receipt.is_current() || !self.metrics.lifecycle.is_active() {
+            return None;
+        }
+        while let Some(work) = lane.pop_front() {
+            if !self.closed_streams.contains(&work.stream_id())
+                && work.eligible_on(receipt.instance())
+            {
+                return Some(ReliablePathCommand::PreparedOriginal(work));
+            }
+        }
+        None
+    }
+
+    /// The writer, not each blocked stream, owns the next physical wake.
+    /// A Product-specific refusal still uses its own independently armed wait.
     pub(in crate::runtime) fn park_refused_prepared_work<E>(
         &mut self,
         work: PreparedOriginalWork,
         still_refused: impl FnOnce() -> Result<bool, E>,
     ) -> Result<Option<PreparedOriginalWork>, E> {
-        // The refused notice hands back what it answered for alone before
-        // the writer's own turn-loss release, so one refusal re-offers once.
         work.release_for_refusal();
-        // Withdraw before arming: our own boundary change must not
-        // immediately wake this unchanged weak source notice.
         self.withdraw_writer_ready();
-        let wait = work.writer_change_wait();
-        // Arm before the fresh check so a recovered writer cannot be stranded
-        // waiting for an already-passed wake.
         if !still_refused()? {
             return Ok(Some(work));
         }
-        if let Some(wait) = wait {
-            self.defer_prepared_work(work, wait);
-        }
+        self.refused.get_or_insert_with(Default::default).park(work);
         Ok(None)
     }
 
@@ -1953,6 +2030,13 @@ impl ReliablePathCommandSender {
             .lock()
             .expect("native commitment binding")
             .clone()
+    }
+
+    pub(in crate::runtime::path) fn source_attached(&self) -> bool {
+        !self
+            .attachment
+            .as_ref()
+            .is_some_and(|f| f.retired.load(Ordering::Acquire))
     }
 
     /// Preserves the existing Original lane and queue capacity. A full queue
@@ -3055,6 +3139,7 @@ pub(in crate::runtime) fn reliable_path_command_channels(
         ReliablePathCommandReceivers {
             prepared_waits: prepared_waits_rx,
             deferred_prepared: FuturesUnordered::new(),
+            refused: None,
             writer_ready: None,
             retirement: retirement_rx,
             pending_retirement_close: None,
@@ -3248,6 +3333,9 @@ pub(in crate::runtime) async fn recv_reliable_path_command(
         // Metadata can spend the remaining cooperative budget. Still admit
         // one already queued data command before the next turn; otherwise a
         // continuing metadata backlog can starve data.recv() at budget zero.
+        if let Some(command) = receivers.refused_source(false) {
+            return Some(command);
+        }
         if let Ok(queued) = receivers.data.try_recv() {
             if let Some(command) = receivers.take_live_queued_command(queued) {
                 return Some(command);
@@ -3391,6 +3479,9 @@ pub(in crate::runtime) fn try_recv_reliable_path_command(
     poll_ready_prepared_waits(receivers);
     loop {
         if let Some(command) = recv_ready_priority_command(receivers) {
+            return Some(command);
+        }
+        if let Some(command) = receivers.refused_source(false) {
             return Some(command);
         }
         let queued = receivers.data.try_recv().ok()?;
@@ -3595,12 +3686,17 @@ fn recv_ready_priority_command(
             }
             continue;
         }
-        let queued = receivers
-            .control
-            .try_recv()
-            .ok()
-            .or_else(|| receivers.priority.try_recv().ok())
-            .or_else(|| receivers.reinjection.as_mut()?.try_recv().ok())?;
+        let queued = if let Ok(control) = receivers.control.try_recv() {
+            control
+        } else if let Some(priority) = receivers.refused_source(true) {
+            return Some(priority);
+        } else {
+            receivers
+                .priority
+                .try_recv()
+                .ok()
+                .or_else(|| receivers.reinjection.as_mut()?.try_recv().ok())?
+        };
         if let Some(command) = receivers.take_live_queued_command(queued) {
             return Some(command);
         }

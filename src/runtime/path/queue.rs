@@ -382,6 +382,105 @@ impl ServerDatagramPriorityQueue {
     }
 }
 
+/// One application cursor on one physical feedback queue. Ordinary
+/// publication borrows an immediately available slot. Only pressure
+/// creates a waiter, and only its owner needs a wake on assignment.
+#[derive(Default)]
+pub(in crate::runtime) struct FeedbackTurn {
+    ready: std::sync::OnceLock<Arc<FeedbackReady>>,
+    pending: Option<PendingFeedbackTurn>,
+}
+
+#[derive(Default)]
+struct FeedbackReady(VersionedNotify);
+
+impl futures::task::ArcWake for FeedbackReady {
+    fn wake_by_ref(ready: &Arc<Self>) {
+        ready.0.notify_waiters();
+    }
+}
+
+type FeedbackSlot = mpsc::OwnedPermit<QueuedReliablePathCommand>;
+
+struct PendingFeedbackTurn {
+    // Drop the permit or its open reservation before waking raw slot waiters.
+    claim: std::pin::Pin<Box<dyn Future<Output = Option<FeedbackSlot>> + Send + Sync>>,
+    returned: CapacityReturn,
+}
+
+impl FeedbackTurn {
+    pub(in crate::runtime) fn ready(&self) -> VersionedNotify {
+        self.ready.get_or_init(Arc::default).0.clone()
+    }
+
+    pub(in crate::runtime) fn cancel(&mut self) {
+        self.pending = None;
+    }
+
+    /// The cursor supplies the next frame when the permit is collected.
+    /// No copy of an earlier ACK or superseded receive grant is retained.
+    pub(in crate::runtime) fn publish(
+        &mut self,
+        commands: &ReliablePathCommandSender,
+        frame: Frame,
+    ) -> bool {
+        debug_assert!(matches!(
+            frame,
+            Frame::StreamAck { .. }
+                | Frame::StreamMaxData { .. }
+                | Frame::StreamFeedbackReceipt { .. }
+        ));
+        let bind = |slot| {
+            commands
+                .bind_frame_permit(
+                    frame,
+                    TrafficClass::Control,
+                    TrafficClass::Control,
+                    "feedback",
+                    slot,
+                )
+                .map(|p| p.commit())
+                .is_ok()
+        };
+        if self.pending.is_none() {
+            match commands.feedback.try_reserve() {
+                Ok(permit) => return bind(FrameQueuePermit::Borrowed(permit)),
+                Err(mpsc::error::TrySendError::Closed(_)) => return false,
+                Err(mpsc::error::TrySendError::Full(_)) => {}
+            }
+            let sender = commands.feedback.clone();
+            self.pending = Some(PendingFeedbackTurn {
+                // Register one FIFO wait even if this caller has used up
+                // its task budget. No loop, data work or await under a lock.
+                claim: Box::pin(tokio::task::coop::unconstrained(async move {
+                    sender.reserve_owned().await.ok()
+                })),
+                returned: CapacityReturn(Some(Arc::downgrade(&commands.metrics))),
+            });
+        }
+        let wait = self.pending.as_mut().expect("registered feedback turn");
+        let wake = futures::task::waker_ref(self.ready.get_or_init(Arc::default));
+        let Poll::Ready(slot) = wait.claim.as_mut().poll(&mut Context::from_waker(&wake)) else {
+            return false;
+        };
+        let Some(slot) = slot else {
+            self.pending = None;
+            return false;
+        };
+        if !slot.same_channel_as_sender(&commands.feedback) {
+            drop(slot);
+            self.pending = None;
+            return false;
+        }
+        let accepted = bind(FrameQueuePermit::Owned(slot));
+        if accepted {
+            wait.returned.0 = None;
+        }
+        self.pending = None;
+        accepted
+    }
+}
+
 enum FrameQueuePermit<'a> {
     Borrowed(mpsc::Permit<'a, QueuedReliablePathCommand>),
     Owned(mpsc::OwnedPermit<QueuedReliablePathCommand>),

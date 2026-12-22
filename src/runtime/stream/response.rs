@@ -380,10 +380,12 @@ impl ResponseStreamBinding {
             self.response_stream_open.store(false, Ordering::Release);
             outputs.prepared_membership = None;
             for entry in &mut outputs.entries {
+                entry.ack_publication.turn.cancel();
                 entry.load_registration.deactivate();
                 entry.product_qualification.revoke();
             }
             for entry in &mut outputs.detaching {
+                entry.ack_publication.turn.cancel();
                 entry.load_registration.deactivate();
                 entry.product_qualification.revoke();
             }
@@ -409,10 +411,12 @@ impl ResponseStreamBinding {
             return Vec::new();
         }
         for entry in &mut outputs.entries {
+            entry.ack_publication.turn.cancel();
             entry.load_registration.deactivate();
             entry.product_qualification.revoke();
         }
         for entry in &mut outputs.detaching {
+            entry.ack_publication.turn.cancel();
             entry.load_registration.deactivate();
             entry.product_qualification.revoke();
         }

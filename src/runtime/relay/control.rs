@@ -2502,7 +2502,7 @@ where
                 )
             };
             if let Some(capacity_wait) = pending_local_shutdown {
-                let product = request_product.lock();
+                let mut product = request_product.lock();
                 if product.remotes.has_pending_feedback_publication() {
                     stream_ack_capacity_wait = capacity_wait;
                 }

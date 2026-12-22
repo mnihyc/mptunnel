@@ -264,6 +264,11 @@ fn service_feedback(
         ack_generation: outputs.feedback.ack_generation,
         ..Default::default()
     };
+    // A racing retry cannot reacquire a slot after begin_close has
+    // cancelled the retained work under this same output lock.
+    if !binding.is_response_stream_open() {
+        return publication;
+    }
     for entry in &mut outputs.entries {
         if entry.commands.control_frame_admission_is_closed() {
             // Closed control admission never reopens on this exact command
@@ -286,11 +291,7 @@ fn service_feedback(
             stream_id,
             &mut entry.published_max_data_offset,
             StreamFeedbackService { receipt },
-            |frame| {
-                commands
-                    .try_enqueue_admitted_frame(frame, TrafficClass::Control)
-                    .is_ok()
-            },
+            |turn, frame| turn.publish(commands, frame),
         );
         if attachment.receipt_admitted.is_some() {
             #[cfg(feature = "lab-diagnostics")]
@@ -484,6 +485,7 @@ impl ResponseStreamBinding {
             .expect("server reliable stream binding lock");
         #[cfg(feature = "lab-diagnostics")]
         let diagnostic_scope = Some((self.session_id, _stream_id));
+        let outputs = &mut *outputs;
         if let Some(entry) = outputs.entries.iter_mut().find(|entry| {
             feedback_output_identity(entry) == output
                 && !entry.commands.control_frame_admission_is_closed()
@@ -501,6 +503,11 @@ impl ResponseStreamBinding {
                 ),
             );
             entry.pending_feedback_receipt = Some((token, required_max_offset));
+            if required_max_offset > outputs.applied_peer_max_offset {
+                entry
+                    .ack_publication
+                    .cancel_unneeded_turn(&outputs.feedback, entry.published_max_data_offset);
+            }
         }
     }
 
@@ -534,7 +541,7 @@ impl ResponseStreamBinding {
                         .pending_feedback_receipt
                         .is_some_and(|(_, required)| required <= outputs.applied_peer_max_offset)
             })
-            .map(|entry| entry.commands.capacity_notify())
+            .map(|entry| entry.ack_publication.turn.ready().notify_arc())
             .collect()
     }
 
@@ -556,7 +563,7 @@ impl ResponseStreamBinding {
                 !entry.commands.control_frame_admission_is_closed()
                     && entry.ack_publication.is_pending(generation)
             })
-            .map(|entry| entry.commands.capacity_notify())
+            .map(|entry| entry.ack_publication.turn.ready().notify_arc())
             .collect()
     }
 
@@ -609,7 +616,7 @@ impl ResponseStreamBinding {
             if !entry.commands.control_frame_admission_is_closed()
                 && entry.published_max_data_offset < outputs.feedback.max_data_offset
             {
-                wait.push_unique(entry.commands.capacity_versioned_notify());
+                wait.push_unique(entry.ack_publication.turn.ready());
             }
         }
     }

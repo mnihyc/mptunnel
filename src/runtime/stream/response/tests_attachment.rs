@@ -1505,3 +1505,249 @@ fn unchanged_projection_rejects_order_exact_identity_and_single_target() {
         "single-target projections retain the reference path",
     );
 }
+
+#[tokio::test]
+async fn first_credit_does_not_race_every_later_target_for_the_same_slot() {
+    use crate::protocol::SessionId;
+    use crate::runtime::path::commands::reliable_path_command_pending_bytes;
+    let (writer, mut rx) = reliable_path_command_channels(1);
+    let bind = |id| {
+        super::super::ResponseStreamBinding::new(
+            SessionId(72),
+            UnderlayProtocol::Tcp,
+            PathId(0),
+            writer.for_new_attachment(StreamId(id)),
+            TrafficClass::Throughput,
+        )
+    };
+    let original = bind(1);
+    writer
+        .try_enqueue_admitted_frame(
+            Frame::StreamMaxData {
+                stream_id: StreamId(0),
+                max_offset: 1,
+            },
+            TrafficClass::Control,
+        )
+        .unwrap();
+    original.publish_max_data(StreamId(1), 4096);
+    assert!(original.has_pending_max_data_publication());
+    let first = try_recv_reliable_path_priority_command(&mut rx).unwrap();
+    let later = bind(2);
+    // A younger publisher runs before the first transaction is flushed.
+    later.publish_max_data(StreamId(2), 4096);
+    rx.release_pending_command_bytes(reliable_path_command_pending_bytes(&first));
+    original.publish_max_data(StreamId(1), 8192);
+    assert!(
+        !original.has_pending_max_data_publication(),
+        "already waiting before capacity was returned"
+    );
+    assert!(later.has_pending_max_data_publication());
+    let first = try_recv_reliable_path_priority_command(&mut rx).unwrap();
+    assert!(matches!(
+        first,
+        ReliablePathCommand::SendFrame(Frame::StreamMaxData {
+            stream_id: StreamId(1),
+            max_offset: 8192
+        })
+    ));
+    rx.release_pending_command_bytes(reliable_path_command_pending_bytes(&first));
+    later.retry_pending_max_data(StreamId(2));
+    assert!(!later.has_pending_max_data_publication());
+    let second = try_recv_reliable_path_priority_command(&mut rx).unwrap();
+    assert!(matches!(
+        second,
+        ReliablePathCommand::SendFrame(Frame::StreamMaxData {
+            stream_id: StreamId(2),
+            max_offset: 4096
+        })
+    ));
+    rx.release_pending_command_bytes(reliable_path_command_pending_bytes(&second));
+    assert_eq!(writer.pending_bytes(), 0);
+}
+
+#[tokio::test]
+async fn retained_feedback_hands_off_a_single_ready_slot_and_preserves_a_waiting_ack() {
+    use crate::protocol::SessionId;
+    use crate::runtime::path::commands::reliable_path_command_pending_bytes;
+    use crate::runtime::stream::LazyCarrierCapacityWait;
+    let (writer, mut rx) = reliable_path_command_channels(1);
+    let bind = |id| {
+        super::super::ResponseStreamBinding::new(
+            SessionId(73),
+            UnderlayProtocol::Tcp,
+            PathId(0),
+            writer.for_new_attachment(StreamId(id)),
+            TrafficClass::Throughput,
+        )
+    };
+    writer
+        .try_enqueue_admitted_frame(
+            Frame::StreamMaxData {
+                stream_id: StreamId(0),
+                max_offset: 1,
+            },
+            TrafficClass::Control,
+        )
+        .unwrap();
+    let a = bind(1);
+    let b = bind(2);
+    let c = bind(3);
+    a.publish_max_data(StreamId(1), 1024);
+    let ack = Frame::StreamAck {
+        stream_id: StreamId(2),
+        scope_start: None,
+        ranges: vec![OffsetRange { start: 0, end: 1 }],
+    };
+    b.publish_ack(1, std::slice::from_ref(&ack), vec![ack.clone()]);
+    c.publish_max_data(StreamId(3), 1024);
+    let mut before = LazyCarrierCapacityWait::new();
+    a.push_pending_max_data_capacity_versioned_notifies(&mut before);
+    let mut last = LazyCarrierCapacityWait::new();
+    c.push_pending_max_data_capacity_versioned_notifies(&mut last);
+    let mut later = last.arm().unwrap();
+    assert!(futures::poll!(&mut later).is_pending());
+    let ready = b
+        .pending_ack_capacity_notifies(1)
+        .pop()
+        .unwrap()
+        .notified_owned();
+    let mut pending = std::pin::pin!(ready);
+    assert!(futures::poll!(&mut pending).is_pending());
+    let fill = try_recv_reliable_path_priority_command(&mut rx).unwrap();
+    assert!(
+        futures::poll!(before.arm().unwrap()).is_ready(),
+        "dequeue before wait enrollment must still notify the first owner"
+    );
+    assert!(futures::poll!(&mut pending).is_pending());
+    assert!(futures::poll!(&mut later).is_pending());
+    // Withdraw after assignment but before the first owner collects.
+    a.detach(
+        CarrierPathKey {
+            underlay: UnderlayProtocol::Tcp,
+            path_id: PathId(0),
+        },
+        &writer,
+    );
+    assert!(futures::poll!(&mut pending).is_ready());
+    assert!(futures::poll!(&mut later).is_pending());
+    rx.release_pending_command_bytes(reliable_path_command_pending_bytes(&fill));
+    c.retry_pending_max_data(StreamId(3));
+    assert!(c.has_pending_max_data_publication());
+    b.retry_pending_ack(StreamId(2));
+    let event = try_recv_reliable_path_priority_command(&mut rx).unwrap();
+    assert!(matches!(&event,ReliablePathCommand::SendFrame(frame)if frame==&ack));
+    assert!(futures::poll!(&mut later).is_ready());
+    rx.release_pending_command_bytes(reliable_path_command_pending_bytes(&event));
+    c.retry_pending_max_data(StreamId(3));
+    let event = try_recv_reliable_path_priority_command(&mut rx).unwrap();
+    assert!(matches!(
+        event,
+        ReliablePathCommand::SendFrame(Frame::StreamMaxData {
+            stream_id: StreamId(3),
+            ..
+        })
+    ));
+    rx.release_pending_command_bytes(reliable_path_command_pending_bytes(&event));
+    assert_eq!(writer.pending_bytes(), 0);
+}
+
+#[tokio::test]
+async fn retained_feedback_cancellation_before_and_after_dequeue_returns_capacity() {
+    use crate::protocol::SessionId;
+    use crate::runtime::path::commands::reliable_path_command_pending_bytes;
+    for close_first in [true, false] {
+        let (writer, mut rx) = reliable_path_command_channels(1);
+        let a = super::super::ResponseStreamBinding::new(
+            SessionId(74),
+            UnderlayProtocol::Tcp,
+            PathId(0),
+            writer.for_new_attachment(StreamId(1)),
+            TrafficClass::Throughput,
+        );
+        let put = || {
+            writer
+                .try_enqueue_admitted_frame(
+                    Frame::StreamMaxData {
+                        stream_id: StreamId(2),
+                        max_offset: 1024,
+                    },
+                    TrafficClass::Control,
+                )
+                .unwrap()
+        };
+        put();
+        a.publish_max_data(StreamId(1), 2048);
+        if close_first {
+            a.close_stream(StreamId(1)).await;
+        }
+        if !close_first {
+            let held = try_recv_reliable_path_priority_command(&mut rx).unwrap();
+            rx.release_pending_command_bytes(reliable_path_command_pending_bytes(&held));
+            a.close_stream(StreamId(1)).await;
+        }
+        let close = try_recv_reliable_path_priority_command(&mut rx).unwrap();
+        assert!(matches!(
+            close,
+            ReliablePathCommand::CloseStream(StreamId(1))
+        ));
+        rx.release_pending_command_bytes(reliable_path_command_pending_bytes(&close));
+        if close_first {
+            let held = try_recv_reliable_path_priority_command(&mut rx).unwrap();
+            rx.release_pending_command_bytes(reliable_path_command_pending_bytes(&held));
+        }
+        put();
+        let held = try_recv_reliable_path_priority_command(&mut rx).unwrap();
+        rx.release_pending_command_bytes(reliable_path_command_pending_bytes(&held));
+        assert_eq!(writer.pending_bytes(), 0);
+    }
+}
+
+#[tokio::test]
+async fn retained_feedback_supersession_returns_a_slot_when_credit_is_missing() {
+    use crate::runtime::path::commands::reliable_path_command_pending_bytes;
+    let (commands, mut rx) = reliable_path_command_channels(1);
+    let key = CarrierPathKey {
+        underlay: UnderlayProtocol::Tcp,
+        path_id: PathId(0),
+    };
+    let id = StreamId(1);
+    let binding = super::super::ResponseStreamBinding::new(
+        crate::protocol::SessionId(73),
+        key.underlay,
+        key.path_id,
+        commands.for_new_attachment(id),
+        TrafficClass::Throughput,
+    );
+    let instance = with_output_entry_for_key(&binding, key, |e| e.path_instance_id);
+    let output = binding.feedback_reply_output(key, instance).unwrap();
+    let put = || {
+        commands
+            .try_enqueue_admitted_frame(
+                Frame::StreamMaxData {
+                    stream_id: StreamId(2),
+                    max_offset: 1,
+                },
+                TrafficClass::Control,
+            )
+            .unwrap()
+    };
+    put();
+    binding.record_feedback_probe(id, output, 1, 10);
+    binding.service_feedback_replies(id, 10);
+    assert!(!binding.feedback_reply_capacity_notifies().is_empty());
+    binding.record_feedback_probe(id, output, 2, 20);
+    assert!(binding.feedback_reply_capacity_notifies().is_empty());
+    let first = try_recv_reliable_path_priority_command(&mut rx).unwrap();
+    rx.release_pending_command_bytes(reliable_path_command_pending_bytes(&first));
+    put();
+    let second = try_recv_reliable_path_priority_command(&mut rx).unwrap();
+    rx.release_pending_command_bytes(reliable_path_command_pending_bytes(&second));
+    binding.service_feedback_replies(id, 20);
+    let receipt = try_recv_reliable_path_priority_command(&mut rx).unwrap();
+    assert!(matches!(
+        receipt,
+        ReliablePathCommand::SendFrame(Frame::StreamFeedbackReceipt { token: 2, .. })
+    ));
+    rx.release_pending_command_bytes(reliable_path_command_pending_bytes(&receipt));
+}

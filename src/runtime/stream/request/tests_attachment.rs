@@ -1783,3 +1783,73 @@ async fn delayed_probe_ack_cannot_replace_a_newer_pending_exact_ack() {
     }
     assert!(try_recv_reliable_path_command(&mut first_receivers).is_none());
 }
+
+#[tokio::test]
+async fn retained_feedback_supersession_returns_a_slot_while_waiting_for_local_delivery() {
+    let stream_id = StreamId(825);
+    let (opened, _input, mut rx) = opened_stream_at_with_command_capacity(stream_id, 0, 1);
+    let (mut remotes, _inbox) = ReliableRelayRemoteSet::new(opened, 4);
+    let path = remotes.paths[0].instance();
+    remotes.observe_applied_peer_max_offset(10);
+    remotes.observe_delivered_offset(10);
+    remotes.receive_feedback_probe(path, 1, 10, 10).unwrap();
+    remotes.retry_pending_stream_ack();
+    assert!(remotes.has_pending_feedback_publication());
+    remotes.receive_feedback_probe(path, 2, 10, 20).unwrap();
+    assert!(!remotes.has_pending_feedback_publication());
+    let proof = try_recv_reliable_path_command(&mut rx).unwrap();
+    rx.release_pending_command_bytes(reliable_path_command_pending_bytes(&proof));
+    remotes.paths[0]
+        .stream
+        .try_enqueue_request_control_frame(Frame::Ping { nonce: 10 })
+        .expect("unmet receipt must not retain the slot");
+    let other = try_recv_reliable_path_command(&mut rx).unwrap();
+    rx.release_pending_command_bytes(reliable_path_command_pending_bytes(&other));
+    remotes.observe_delivered_offset(20);
+    remotes.retry_pending_stream_ack();
+    let next = try_recv_reliable_path_command(&mut rx).unwrap();
+    assert!(matches!(
+        next,
+        ReliablePathCommand::SendFrame(Frame::StreamFeedbackReceipt { token: 2, .. })
+    ));
+    rx.release_pending_command_bytes(reliable_path_command_pending_bytes(&next));
+}
+
+#[tokio::test]
+async fn retained_feedback_client_drain_releases_an_unpolled_grant() {
+    use crate::runtime::path::commands::recv_reliable_path_command_during_drain;
+    for armed in [false, true] {
+        let id = StreamId(826);
+        let (opened, _input, mut rx) = opened_stream_at_with_command_capacity(id, 0, 1);
+        let (mut remotes, _inbox) = ReliableRelayRemoteSet::new(opened, 4);
+        let frame = Frame::StreamAck {
+            stream_id: id,
+            scope_start: None,
+            ranges: vec![OffsetRange { start: 0, end: 1 }],
+        };
+        remotes.publish_stream_ack(1, vec![frame.clone()], vec![frame]);
+        assert!(remotes.has_pending_feedback_publication());
+        let mut wake = Box::pin(
+            remotes
+                .pending_feedback_capacity_notifies()
+                .pop()
+                .unwrap()
+                .notified_owned(),
+        );
+        if armed {
+            assert!(futures::poll!(&mut wake).is_pending());
+        }
+        let proof = try_recv_reliable_path_command(&mut rx).unwrap();
+        rx.release_pending_command_bytes(reliable_path_command_pending_bytes(&proof));
+        rx.close_for_path_drain();
+        if armed {
+            assert!(futures::poll!(&mut wake).is_ready());
+        }
+        assert!(!remotes.has_pending_feedback_publication());
+        let mut drain = std::pin::pin!(recv_reliable_path_command_during_drain(&mut rx));
+        assert!(
+            matches!(futures::poll!(&mut drain), std::task::Poll::Ready(None)),
+            "an uncollected permit must not pin graceful closure"
+        );
+    }
+}

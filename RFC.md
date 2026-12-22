@@ -1669,6 +1669,16 @@ command service after its reply. A write failure after commitment
 remains attachment-local. A surviving attachment retains the unique
 target owner.
 
+For retained ACK, grant and feedback-receipt work, a failed immediate
+queue reservation leaves one FIFO capacity claim with the exact
+output cursor in either direction. A later producer cannot take its
+assigned slot. On service the cursor revalidates the live output and
+uses its current ordered feedback. The claim contains no payload,
+grants no peer credit and covers only one frame. A still-blocked
+successor takes a new place at the tail. Release the claim on
+cancellation, detach, replacement or closure. No pending slot on one
+output may prevent service on another.
+
 A server output awaiting publication of its first positive target grant
 cannot carry response data, repair or FIN. Keep servicing mandatory
 feedback on that output. Once the grant enters its control queue the

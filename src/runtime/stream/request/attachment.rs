@@ -1492,6 +1492,7 @@ impl ReliableRelayRemoteSet {
             return Ok(());
         };
         if path.stream.request_control_frame_admission_is_closed() {
+            path.stream_ack_publication.turn.cancel();
             return Ok(());
         }
         #[cfg(feature = "lab-diagnostics")]
@@ -1499,6 +1500,17 @@ impl ReliableRelayRemoteSet {
         let result =
             path.feedback_receipt
                 .observe(token, required_max_offset, required_delivery_offset);
+        if path
+            .feedback_receipt
+            .ready(
+                self.applied_peer_max_offset,
+                self.applied_local_delivery_offset,
+            )
+            .is_none()
+        {
+            path.stream_ack_publication
+                .cancel_unneeded_turn(&self.desired_feedback, path.published_max_data_offset);
+        }
         #[cfg(feature = "lab-diagnostics")]
         if result.is_ok() && path.feedback_receipt.latest != previous {
             super::super::feedback::lab_feedback_return(
@@ -1518,19 +1530,16 @@ impl ReliableRelayRemoteSet {
         result
     }
 
-    fn path_has_pending_feedback(&self, path: &ReliableRelayRemotePath) -> bool {
-        !path.stream.request_control_frame_admission_is_closed()
-            && ((path
-                .stream_ack_publication
-                .is_pending(self.desired_feedback.ack_generation)
-                || path.published_max_data_offset < self.desired_feedback.max_data_offset)
-                || path
-                    .feedback_receipt
-                    .ready(
-                        self.applied_peer_max_offset,
-                        self.applied_local_delivery_offset,
-                    )
-                    .is_some())
+    fn path_has_pending_feedback(
+        path: &ReliableRelayRemotePath,
+        desired: &StreamFeedbackState,
+        peer_max: u64,
+        delivered: u64,
+    ) -> bool {
+        path.stream_ack_publication
+            .is_pending(desired.ack_generation)
+            || path.published_max_data_offset < desired.max_data_offset
+            || path.feedback_receipt.ready(peer_max, delivered).is_some()
     }
 
     fn service_pending_feedback(
@@ -1565,7 +1574,7 @@ impl ReliableRelayRemoteSet {
                         self.applied_local_delivery_offset,
                     ),
                 },
-                |frame| path.stream.try_enqueue_request_control_frame(frame).is_ok(),
+                |turn, frame| path.stream.publish_request_feedback(turn, frame),
             );
             if let Some(token) = attachment.receipt_admitted {
                 #[cfg(feature = "lab-diagnostics")]
@@ -1602,10 +1611,24 @@ impl ReliableRelayRemoteSet {
             })
     }
 
-    pub(in crate::runtime) fn has_pending_feedback_publication(&self) -> bool {
-        self.paths
-            .iter()
-            .any(|path| self.path_has_pending_feedback(path))
+    /// A closed channel must reclaim even an assigned, unpolled grant.
+    /// Walk every attachment, since an earlier ready path cannot exempt
+    /// a later one from its independent receiver drain.
+    pub(in crate::runtime) fn has_pending_feedback_publication(&mut self) -> bool {
+        let mut pending = false;
+        for path in &mut self.paths {
+            if path.stream.request_control_frame_admission_is_closed() {
+                path.stream_ack_publication.turn.cancel();
+            } else {
+                pending |= Self::path_has_pending_feedback(
+                    path,
+                    &self.desired_feedback,
+                    self.applied_peer_max_offset,
+                    self.applied_local_delivery_offset,
+                );
+            }
+        }
+        pending
     }
 
     pub(in crate::runtime) fn pending_feedback_capacity_notifies(
@@ -1613,8 +1636,16 @@ impl ReliableRelayRemoteSet {
     ) -> Vec<std::sync::Arc<tokio::sync::Notify>> {
         self.paths
             .iter()
-            .filter(|path| self.path_has_pending_feedback(path))
-            .filter_map(|path| path.stream.request_control_capacity_notify())
+            .filter(|path| {
+                !path.stream.request_control_frame_admission_is_closed()
+                    && Self::path_has_pending_feedback(
+                        path,
+                        &self.desired_feedback,
+                        self.applied_peer_max_offset,
+                        self.applied_local_delivery_offset,
+                    )
+            })
+            .map(|path| path.stream_ack_publication.turn.ready().notify_arc())
             .collect()
     }
 

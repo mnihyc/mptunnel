@@ -907,6 +907,17 @@ pub(in crate::runtime) struct ReliablePathStreamHandle {
 }
 
 impl ReliablePathStreamHandle {
+    pub(in crate::runtime) fn publish_request_feedback(
+        &self,
+        turn: &mut crate::runtime::path::commands::FeedbackTurn,
+        frame: Frame,
+    ) -> bool {
+        match &self.output {
+            ReliablePathStreamOutput::Fixed(fixed) => turn.publish(fixed.commands(), frame),
+            ReliablePathStreamOutput::Switchable(_) => false,
+        }
+    }
+
     pub(in crate::runtime) fn try_enqueue_request_control_frame(
         &self,
         frame: Frame,

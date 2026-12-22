@@ -10,6 +10,7 @@ use crate::model::timing::peer_pto_from_snapshot;
 use crate::mux::MuxLimits;
 use crate::mux::stream::ReliableRecvStream;
 use crate::protocol::{Frame, StreamId, UnderlayProtocol};
+use crate::runtime::path::commands::FeedbackTurn;
 use crate::scheduler::{PathSnapshot, TrafficClass};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -99,8 +100,9 @@ pub(in crate::runtime) struct StreamFeedbackOutputPublication {
 /// retained; admitted prefix frames release their range allocations at once.
 /// New generations cannot restart this finite job. MAX remains one latest
 /// scalar and receives alternating successful service beside ACK chunks.
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 pub(in crate::runtime) struct StreamFeedbackPublicationCursor {
+    pub(super) turn: FeedbackTurn,
     published_generation: u64,
     pending_generation: u64,
     pending_frames: VecDeque<Frame>,
@@ -108,6 +110,19 @@ pub(in crate::runtime) struct StreamFeedbackPublicationCursor {
 }
 
 impl StreamFeedbackPublicationCursor {
+    /// Replacing an answerable probe can move its credit or delivery
+    /// fence forward. Only an ACK or grant still due on this output
+    /// justifies keeping the assigned capacity in that case.
+    pub(super) fn cancel_unneeded_turn(
+        &mut self,
+        state: &StreamFeedbackState,
+        published_max_offset: u64,
+    ) {
+        if !self.is_pending(state.ack_generation) && published_max_offset >= state.max_data_offset {
+            self.turn.cancel();
+        }
+    }
+
     pub(in crate::runtime) fn service<E>(
         &mut self,
         state: &StreamFeedbackState,
@@ -118,7 +133,7 @@ impl StreamFeedbackPublicationCursor {
         mut enqueue: E,
     ) -> StreamFeedbackOutputPublication
     where
-        E: FnMut(Frame) -> bool,
+        E: FnMut(&mut FeedbackTurn, Frame) -> bool,
     {
         let generation = state.ack_generation;
         debug_assert!(generation == 0 || !state.cumulative_ack_frames.is_empty());
@@ -142,7 +157,10 @@ impl StreamFeedbackPublicationCursor {
             if let Some(token) = policy.receipt
                 && output.receipt_admitted.is_none()
             {
-                if !enqueue(Frame::StreamFeedbackReceipt { stream_id, token }) {
+                if !enqueue(
+                    &mut self.turn,
+                    Frame::StreamFeedbackReceipt { stream_id, token },
+                ) {
                     if let Some(frames) = current_frames {
                         self.retain_tail(generation, &frames[current_index..]);
                     }
@@ -154,13 +172,17 @@ impl StreamFeedbackPublicationCursor {
             let ack_pending = self.is_pending(generation);
             let max_pending = *published_max_offset < state.max_data_offset;
             if !ack_pending && !max_pending {
+                self.turn.cancel();
                 break;
             }
             if max_pending && (self.prefer_max_data || !ack_pending) {
-                if !enqueue(Frame::StreamMaxData {
-                    stream_id,
-                    max_offset: state.max_data_offset,
-                }) {
+                if !enqueue(
+                    &mut self.turn,
+                    Frame::StreamMaxData {
+                        stream_id,
+                        max_offset: state.max_data_offset,
+                    },
+                ) {
                     // ACK may already have an admitted prefix in this call.
                     // Preserve its remaining borrowed tail before returning.
                     if let Some(frames) = current_frames {
@@ -175,7 +197,7 @@ impl StreamFeedbackPublicationCursor {
             }
 
             if let Some(frame) = self.pending_frames.front() {
-                if !enqueue(frame.clone()) {
+                if !enqueue(&mut self.turn, frame.clone()) {
                     break;
                 }
                 self.pending_frames.pop_front();
@@ -198,7 +220,7 @@ impl StreamFeedbackPublicationCursor {
                 }
             });
             debug_assert!(!frames.is_empty());
-            if !enqueue(frames[current_index].clone()) {
+            if !enqueue(&mut self.turn, frames[current_index].clone()) {
                 self.retain_tail(generation, &frames[current_index..]);
                 break;
             }
@@ -397,7 +419,7 @@ mod publication_tests {
             StreamId(1),
             max_offset,
             StreamFeedbackService::default(),
-            |frame| {
+            |_, frame| {
                 if frames.len() == slots {
                     return false;
                 }
@@ -529,7 +551,7 @@ mod publication_tests {
             StreamId(1),
             &mut max_offset,
             StreamFeedbackService { receipt: Some(9) },
-            |frame| {
+            |_, frame| {
                 if !frames.is_empty() {
                     return false;
                 }

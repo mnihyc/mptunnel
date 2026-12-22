@@ -4790,3 +4790,66 @@ async fn refused_target_handoff_never_waits_on_the_actors_own_close_lane() {
         .expect("one registry retirement after the control slot returns");
     }
 }
+
+#[tokio::test]
+async fn lifetime_belongs_to_admitted_frames_through_aggregate_drain() {
+    use crate::runtime::path::commands::recv_reliable_path_command_during_drain;
+    let (registry, mut targets) = ServerReliableStreamRegistry::new_accepting(4);
+    let port = registry.path_port();
+    let session_id = SessionId(977);
+    let stream_id = StreamId(2);
+    let registration = port.register_test_carrier_path(
+        session_id,
+        UnderlayProtocol::Tcp,
+        PathId(0),
+        Default::default(),
+    );
+    let (commands, mut receiver) = reliable_path_command_channels(1);
+    let limits = MuxLimits::default();
+    let result = port
+        .open_or_attach(ServerStreamOpenRequest {
+            session_id,
+            stream_id,
+            target: TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], 80))),
+            initial_demand: StreamDemandHint::Latency,
+            return_plan: Default::default(),
+            attachment: ServerStreamPathAttachment {
+                path_registration: registration.clone(),
+                commands: commands.clone(),
+                max_frame_payload_bytes: limits.max_payload_bytes,
+            },
+            mux_limits: limits,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(result, ServerStreamOpenOutcome::New(..)));
+    let owner = targets.try_recv().unwrap();
+    let ack = Frame::StreamAck {
+        stream_id,
+        scope_start: None,
+        ranges: vec![OffsetRange { start: 0, end: 1 }],
+    };
+    let sent = owner
+        .stream()
+        .publish_ack(1, std::slice::from_ref(&ack), vec![ack.clone()]);
+    assert!(sent.ack.published);
+    assert!(owner.stream().publish_max_data(4096).max_data.pending);
+    commands.begin_path_drain();
+    let _retirement = registration.begin_retirement();
+    receiver.close_for_path_drain();
+    let committed = recv_reliable_path_command_during_drain(&mut receiver)
+        .await
+        .expect("admitted ACK before PATH_CLOSE");
+    assert!(matches!(&committed,ReliablePathCommand::SendFrame(actual)if actual==&ack));
+    receiver.release_pending_command_bytes(reliable_path_command_pending_bytes(&committed));
+    assert!(
+        matches!(
+            futures::poll!(Box::pin(recv_reliable_path_command_during_drain(
+                &mut receiver
+            ))),
+            std::task::Poll::Ready(None)
+        ),
+        "uncommitted MAX cannot pin the drain"
+    );
+    assert_eq!(commands.pending_bytes(), 0);
+}

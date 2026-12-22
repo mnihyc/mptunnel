@@ -27,6 +27,82 @@ fn alternate_key(underlay: UnderlayProtocol) -> CarrierPathKey {
     }
 }
 
+#[tokio::test]
+async fn lifetime_belongs_to_the_withdrawn_output_through_pending_detach() {
+    let (binding, _other, _other_rx) = binding_for_underlay(UnderlayProtocol::Tcp);
+    let key = alternate_key(UnderlayProtocol::Tcp);
+    let id = StreamId(413);
+    let (carrier, mut rx) = reliable_path_command_channels(4);
+    let old = carrier.for_new_attachment(id);
+    assert_eq!(
+        binding.attach(
+            key.underlay,
+            key.path_id,
+            old.clone(),
+            TrafficClass::Throughput
+        ),
+        ResponseStreamAttachOutcome::Attached
+    );
+    let instance = with_output_entry_for_key(&binding, key, |e| e.path_instance_id);
+    old.try_enqueue_admitted_frame(
+        Frame::StreamMaxData {
+            stream_id: id,
+            max_offset: 4096,
+        },
+        TrafficClass::Control,
+    )
+    .unwrap();
+    let held = old
+        .try_reserve_reinjection_frame(
+            Frame::StreamData {
+                stream_id: id,
+                offset: 0,
+                payload: bytes::Bytes::from_static(b"ab"),
+            },
+            TrafficClass::Throughput,
+        )
+        .unwrap();
+    let Some(ResponsePathDetachOutcome::Begun(incarnation)) =
+        binding.begin_path_detach(key, instance)
+    else {
+        panic!("begin exact detach")
+    };
+    held.commit();
+    assert!(crate::runtime::path::commands::try_recv_reliable_path_command(&mut rx).is_none());
+    assert_eq!(carrier.pending_bytes(), 0);
+    binding.complete_path_detach(key, instance, incarnation);
+    let fresh = carrier.for_new_attachment(id);
+    assert_eq!(
+        binding.attach(
+            key.underlay,
+            key.path_id,
+            fresh.clone(),
+            TrafficClass::Throughput
+        ),
+        ResponseStreamAttachOutcome::Attached
+    );
+    fresh
+        .try_enqueue_admitted_frame(
+            Frame::StreamMaxData {
+                stream_id: id,
+                max_offset: 8192,
+            },
+            TrafficClass::Control,
+        )
+        .unwrap();
+    let grant = try_recv_reliable_path_priority_command(&mut rx).unwrap();
+    assert!(matches!(
+        grant,
+        ReliablePathCommand::SendFrame(Frame::StreamMaxData {
+            max_offset: 8192,
+            ..
+        })
+    ));
+    rx.release_pending_command_bytes(
+        crate::runtime::path::commands::reliable_path_command_pending_bytes(&grant),
+    );
+}
+
 #[test]
 fn output_incarnation_exhaustion_fails_before_new_membership_publication() {
     let (binding, initial, _initial_receivers) = binding_for_underlay(UnderlayProtocol::Tcp);

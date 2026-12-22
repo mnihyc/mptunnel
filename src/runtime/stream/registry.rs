@@ -1485,7 +1485,7 @@ impl ServerReliableStreamRegistry {
         let mut pending = Vec::new();
         let mut existing = Vec::new();
         for (events, binding) in stream_inputs {
-            let Some(outcome) = binding.begin_path_detach(key, path_instance_id) else {
+            let Some(outcome) = binding.begin_carrier_retirement(key, path_instance_id) else {
                 continue;
             };
             match outcome {
@@ -1656,6 +1656,9 @@ impl ServerReliableStreamRegistry {
         if !commands.product_admission_active() || commands.control_frame_admission_is_closed() {
             return Ok(ServerReliableStreamOpen::Rejected);
         }
+        // A logical terminal can overtake the state still held by this
+        // attachment. Bind its exact queue identity before publication.
+        let commands = commands.for_new_attachment(stream_id);
         // Resolve stored evidence after taking the stream membership lock. An
         // update published while this opener waited must either be inherited
         // here or observe the newly published binding afterward.

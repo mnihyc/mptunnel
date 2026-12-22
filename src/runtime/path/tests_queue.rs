@@ -2183,3 +2183,68 @@ mod refused_sources {
         );
     }
 }
+
+#[tokio::test]
+async fn unrelated_terminal_traffic_cannot_unfence_queued_or_reserved_stream_work() {
+    for exact in [false, true] {
+        for cross in [false, true] {
+            for reset in [false, true] {
+                let (carrier, mut rx) = reliable_path_command_channels(1);
+                let key = StreamId(1);
+                let path = if exact {
+                    carrier.for_new_attachment(key)
+                } else {
+                    carrier.clone()
+                };
+                let mut held = Some(
+                    path.try_reserve_admitted_frame(
+                        Frame::StreamMaxData {
+                            stream_id: key,
+                            max_offset: 4096,
+                        },
+                        TrafficClass::Control,
+                    )
+                    .unwrap(),
+                );
+                if !cross {
+                    held.take().unwrap().commit();
+                }
+                if reset {
+                    path.reset_accepted_stream(key, ResetReason::Refused)
+                        .unwrap();
+                } else {
+                    path.send_control(ReliablePathCommand::CloseStream(key))
+                        .await
+                        .unwrap();
+                }
+                let close = try_recv_reliable_path_command(&mut rx).unwrap();
+                assert!(matches!(
+                    close,
+                    ReliablePathCommand::ResetAndCloseStream {
+                        stream_id: StreamId(1),
+                        ..
+                    } | ReliablePathCommand::CloseStream(StreamId(1))
+                ));
+                rx.release_pending_command_bytes(reliable_path_command_pending_bytes(&close));
+                for number in 2..=16 {
+                    carrier
+                        .reset_accepted_stream(StreamId(number), ResetReason::Refused)
+                        .unwrap();
+                    let other = try_recv_reliable_path_command(&mut rx).unwrap();
+                    assert!(
+                        matches!(other,ReliablePathCommand::ResetAndCloseStream{stream_id,..}if stream_id==StreamId(number))
+                    );
+                    rx.release_pending_command_bytes(reliable_path_command_pending_bytes(&other));
+                }
+                if let Some(late) = held.take() {
+                    late.commit();
+                }
+                assert!(
+                    try_recv_reliable_path_command(&mut rx).is_none(),
+                    "stale MAX after close, bound={exact} reserved={cross} reset={reset}"
+                );
+                assert_eq!(carrier.pending_bytes(), 0);
+            }
+        }
+    }
+}

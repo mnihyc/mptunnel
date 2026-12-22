@@ -1852,6 +1852,14 @@ without marking the logical stream terminal. The fence MUST remain effective
 while that old work exists, including reservations committed after retirement.
 A repeated retirement of the old attachment MUST NOT detach its replacement.
 Logical reset and final stream closure retain their separate terminal authority.
+That authority MUST survive as long as any earlier command, prepared
+claim or frame reservation can return on the carrier. A bounded history
+of recent closed IDs cannot establish this property. A later unrelated
+terminal event never grants permission to an earlier stream. Releasing
+the last reference also releases the associated lifetime record.
+An explicit stream detach withdraws the exact attachment's unissued
+commands. Carrier retirement alone releases uncommitted capacity claims
+but preserves admitted work for the ordered drain in Section 6.1.
 
 ### 8.2 Offset mapping and delivery
 

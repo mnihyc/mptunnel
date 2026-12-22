@@ -114,8 +114,8 @@ pub(in crate::runtime) struct ReliablePathCommandReceivers {
     reinjection: Option<mpsc::Receiver<QueuedReliablePathCommand>>,
     repair_owner: Option<(StreamId, tokio::sync::watch::Sender<bool>)>,
     data: mpsc::Receiver<QueuedReliablePathCommand>,
-    // A control close may overtake bounded data queues. Retain enough terminal
-    // IDs to discard every older queued frame instead of writing stale bytes.
+    // Suppress late submissions for recent logical IDs. Queued and
+    // reserved work has its own lifetime independent of this cache.
     closed_streams: RecentIdCache<StreamId>,
     metrics: Arc<ReliablePathCommandQueueMetrics>,
     dequeued_unreleased_bytes: AtomicU64,
@@ -273,13 +273,45 @@ enum ReliablePathRetirementCommand {
     },
 }
 
-/// One client attachment's lifetime, retained by every reservation and queued
+/// One attachment's lifetime, retained by every reservation and queued
 /// command from that attempt. Unlike a bounded ID cache, the fence cannot expire
 /// while an older reservation still owns work. Logical terminal state is separate.
 #[derive(Debug)]
 struct ReliablePathAttachmentFence {
     stream_id: StreamId,
     retired: AtomicBool,
+    logical: Arc<StreamLifetime>,
+}
+
+impl ReliablePathAttachmentFence {
+    fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire) || self.logical.closed.load(Ordering::Acquire)
+    }
+}
+
+/// A terminal action can overtake any number of bounded commands on
+/// this carrier. The last sender, reservation or queued frame releases
+/// the identity. Attachment-local detach never sets this bit.
+#[derive(Debug)]
+struct StreamLifetime {
+    stream_id: StreamId,
+    closed: AtomicBool,
+    owner: Weak<ReliablePathCommandQueueMetrics>,
+}
+
+impl Drop for StreamLifetime {
+    fn drop(&mut self) {
+        let Some(owner) = self.owner.upgrade() else {
+            return;
+        };
+        let mut live = owner.streams.lock().expect("carrier stream lifetime lock");
+        if live
+            .get(&self.stream_id)
+            .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self))
+        {
+            live.remove(&self.stream_id);
+        }
+    }
 }
 
 /// Per-flow admission fence shared by queue reservations and the authoritative
@@ -619,6 +651,7 @@ struct ReliablePathCommandQueueMetrics {
     tcp_capacity_probe: TcpCapacityProbeLeaseState,
     lifecycle: ReliablePathCarrierLifecycle,
     datagram_retirements: Mutex<HashMap<DatagramFlowId, Weak<ReliablePathDatagramRetirementFence>>>,
+    streams: Mutex<HashMap<StreamId, Weak<StreamLifetime>>>,
     #[cfg(test)]
     last_accepted_open_stream: AtomicU64,
 }
@@ -1098,6 +1131,9 @@ impl QueuedReliablePathCommand {
         metrics: Arc<ReliablePathCommandQueueMetrics>,
         attachment: Option<Arc<ReliablePathAttachmentFence>>,
     ) -> Self {
+        let attachment = attachment.or_else(|| {
+            reliable_path_command_stream_id(&command).map(|id| metrics.stream_attachment(id))
+        });
         Self {
             command: Some(command),
             accounted_bytes,
@@ -1133,7 +1169,7 @@ impl QueuedReliablePathCommand {
         }
         self.attachment
             .as_ref()
-            .is_some_and(|attachment| attachment.retired.load(Ordering::Acquire))
+            .is_some_and(|attachment| attachment.is_retired())
     }
 
     fn into_parts(mut self) -> (ReliablePathCommand, usize) {
@@ -1173,6 +1209,45 @@ impl Drop for QueuedReliablePathCommand {
 }
 
 impl ReliablePathCommandQueueMetrics {
+    // Bind once on each real attachment. Unbound control users take
+    // the same lifetime when they reserve work for a stream.
+    fn stream_attachment(
+        self: &Arc<Self>,
+        stream_id: StreamId,
+    ) -> Arc<ReliablePathAttachmentFence> {
+        let mut live = self.streams.lock().expect("carrier stream lifetime lock");
+        let logical = live
+            .get(&stream_id)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                let logical = Arc::new(StreamLifetime {
+                    stream_id,
+                    closed: AtomicBool::new(false),
+                    owner: Arc::downgrade(self),
+                });
+                live.insert(stream_id, Arc::downgrade(&logical));
+                logical
+            });
+        drop(live);
+        Arc::new(ReliablePathAttachmentFence {
+            stream_id,
+            retired: AtomicBool::new(false),
+            logical,
+        })
+    }
+
+    fn close_logical_stream(&self, stream_id: StreamId) {
+        let lifetime = self
+            .streams
+            .lock()
+            .expect("carrier stream lifetime lock")
+            .get(&stream_id)
+            .and_then(Weak::upgrade);
+        if let Some(lifetime) = lifetime {
+            lifetime.closed.store(true, Ordering::Release);
+        }
+    }
+
     fn datagram_retirement_fence(
         self: &Arc<Self>,
         flow_id: DatagramFlowId,
@@ -1832,6 +1907,7 @@ impl ReliablePathCommandReceivers {
         match command {
             ReliablePathCommand::ResetAndCloseStream { stream_id, .. }
             | ReliablePathCommand::CloseStream(stream_id) => {
+                self.metrics.close_logical_stream(*stream_id);
                 self.closed_streams.insert(*stream_id);
                 self.notify_stream_closed(*stream_id);
             }
@@ -2180,10 +2256,7 @@ impl ReliablePathCommandSender {
     /// retain the same attachment lifetime. Carrier-level senders stay unbound.
     pub(in crate::runtime) fn for_new_attachment(&self, stream_id: StreamId) -> Self {
         let mut sender = self.clone();
-        sender.attachment = Some(Arc::new(ReliablePathAttachmentFence {
-            stream_id,
-            retired: AtomicBool::new(false),
-        }));
+        sender.attachment = Some(self.metrics.stream_attachment(stream_id));
         sender
     }
 
@@ -2202,11 +2275,16 @@ impl ReliablePathCommandSender {
             .clone()
     }
 
+    /// The peer already retired this exact attachment. Do not send a
+    /// second DETACH or revoke a sibling's logical stream.
+    pub(in crate::runtime) fn withdraw_attachment(&self) {
+        if let Some(attachment) = &self.attachment {
+            attachment.retired.store(true, Ordering::Release);
+        }
+    }
+
     pub(in crate::runtime::path) fn source_attached(&self) -> bool {
-        !self
-            .attachment
-            .as_ref()
-            .is_some_and(|f| f.retired.load(Ordering::Acquire))
+        !self.attachment.as_ref().is_some_and(|f| f.is_retired())
     }
 
     /// Preserves the existing Original lane and queue capacity. A full queue
@@ -3102,6 +3180,9 @@ impl ReliablePathCommandSender {
                 return Err(error);
             }
         };
+        let attachment = self.attachment.clone().or_else(|| {
+            reliable_path_frame_stream_id(&frame).map(|id| self.metrics.stream_attachment(id))
+        });
         self.metrics.add_pending_bytes(bytes);
         Ok(ReliablePathFrameReservation {
             permit: Some(permit),
@@ -3109,7 +3190,7 @@ impl ReliablePathCommandSender {
             datagram_retirement,
             accounted_bytes: Some(bytes),
             metrics: self.metrics.clone(),
-            attachment: self.attachment.clone(),
+            attachment,
             #[cfg(feature = "lab-diagnostics")]
             lane,
             #[cfg(feature = "lab-diagnostics")]

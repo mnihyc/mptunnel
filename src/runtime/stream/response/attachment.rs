@@ -952,12 +952,31 @@ impl ResponseStreamBinding {
         self.detach_matching_output(key, |entry| entry.commands.same_channel(commands));
     }
 
-    /// Withdraws a carrier from placement without yet declaring its flights
-    /// failed. The stream actor completes the detach after earlier input.
+    /// The peer ended this particular attachment, so its outstanding
+    /// queue envelopes and uncommitted claims lose their recipient.
     pub(in crate::runtime) fn begin_path_detach(
         &self,
         key: CarrierPathKey,
         path_instance_id: CarrierPathInstanceId,
+    ) -> Option<ResponsePathDetachOutcome> {
+        self.withdraw_output(key, path_instance_id, true)
+    }
+
+    /// A carrier drain stops new claims. Already accepted control and
+    /// repair still have to drain in order before PATH_CLOSE.
+    pub(in crate::runtime) fn begin_carrier_retirement(
+        &self,
+        key: CarrierPathKey,
+        path_instance_id: CarrierPathInstanceId,
+    ) -> Option<ResponsePathDetachOutcome> {
+        self.withdraw_output(key, path_instance_id, false)
+    }
+
+    fn withdraw_output(
+        &self,
+        key: CarrierPathKey,
+        path_instance_id: CarrierPathInstanceId,
+        peer_detached: bool,
     ) -> Option<ResponsePathDetachOutcome> {
         let mut outputs = self
             .outputs
@@ -968,6 +987,9 @@ impl ResponseStreamBinding {
             .iter()
             .find(|entry| entry.key == key && entry.path_instance_id == path_instance_id)
         {
+            if peer_detached {
+                entry.commands.withdraw_attachment();
+            }
             return Some(ResponsePathDetachOutcome::Pending(entry.incarnation));
         }
         let position = outputs
@@ -978,6 +1000,9 @@ impl ResponseStreamBinding {
         entry.load_registration.deactivate();
         let mut entry = entry;
         entry.product_qualification.revoke();
+        if peer_detached {
+            entry.commands.withdraw_attachment();
+        }
         // Ordered flight cleanup retains this entry, but a withdrawn output
         // cannot service its unsent feedback job. The shared latest state
         // remains available to every live successor.

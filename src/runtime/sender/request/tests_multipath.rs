@@ -7905,6 +7905,7 @@ async fn tcp_prefix_alone_cannot_hold_an_unpriced_request() {
             &f.context,
             &f.remotes,
             range,
+            None,
             crate::runtime::path::custody::QueuedRepair::new(lane, waiting, now),
         )
     };
@@ -9190,7 +9191,7 @@ async fn queued_tcp_request_price_tracks_the_exact_owner_and_its_lifetime() {
     let (_, _, claimed) = f
         .sender
         .multipath
-        .original_custody_for_range(range)
+        .original_custody_for_range(range, None)
         .unwrap();
 
     let now = claimed + Duration::from_millis(70);
@@ -9220,7 +9221,7 @@ async fn queued_tcp_request_price_tracks_the_exact_owner_and_its_lifetime() {
 
     let price = |f: &PreparedCompletionFixture, range| {
         f.sender
-            .queued_repair_hold_until(&f.context, &f.remotes, range, review)
+            .queued_repair_hold_until(&f.context, &f.remotes, range, None, review)
     };
     f.owner_receivers
         .publish_tcp_peer_service(f.owner.path_instance_id, None, fifo);

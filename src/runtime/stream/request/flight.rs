@@ -561,13 +561,14 @@ impl RequestFlightLedger {
     pub(in crate::runtime) fn original_custody_for_range(
         &self,
         range: OffsetRange,
+        view: Option<&RequestRecoveryOwnershipView>,
     ) -> Option<(RelayPathInstance, OrderedCarrierCustodyMark, Instant)> {
         if range.is_empty() {
             return None;
         }
         let mut custody = None::<(RelayPathInstance, OrderedCarrierCustodyMark, Instant)>;
         let mut covered = range.start;
-        for (&start, flights) in self.flights.range(..range.end) {
+        for (start, flights) in self.recovery_buckets(range, view) {
             for flight in flights
                 .iter()
                 .filter(|flight| flight.kind.is_original_transmission() && flight.end > range.start)

@@ -5850,6 +5850,13 @@ bulk download. Only exact custody prices an alternate by its FIFO or
 can extend the queued fallback below. A TCP owner retains the scheduler's
 alternate price and its original fallback.
 
+A single request gap walk can defer every candidate in order. Use its
+same-pass range index for the custody checks as well as for timing.
+A different ledger, changed range geometry or a query outside that
+view requires the original ordered traversal. The index supplies only
+overlapping buckets. Each lookup still validates coverage, owner,
+physical identity, mark and claim time against the live ledger.
+
 For a due, priced ACK gap on TCP, the queue compares the alternate with
 the position of the original in its own FIFO. Work accepted after this
 position cannot delay it. This comparison applies only to a fully marked

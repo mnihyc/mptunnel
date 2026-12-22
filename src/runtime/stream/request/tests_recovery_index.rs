@@ -860,6 +860,64 @@ fn recovery_index_preserves_degenerate_saturated_frame_facts() {
 }
 
 #[test]
+fn held_gap_custody_uses_the_same_range_view() {
+    // All originals can be held through one recovery walk. Re-read every
+    // individual position, retaining the canonical ledger as the oracle.
+    const N: usize = 1024;
+    let owner = path(UnderlayProtocol::Tcp, 0, 6002);
+    let mut ledger = RequestFlightLedger::default();
+    for i in 0..N as u64 {
+        ledger.record_original_frame_instance_with_custody(
+            owner,
+            &data_frame(4 * i, 4),
+            true,
+            None,
+            Some(crate::model::timing::OrderedCarrierCustodyMark {
+                instance: owner.path_instance_id,
+                fifo_end: 4 * (i + 1),
+            }),
+        );
+    }
+    let extent = 4 * N as u64;
+    let ranges = (0..N as u64)
+        .map(|i| OffsetRange {
+            start: 4 * i,
+            end: 4 * i + 4,
+        })
+        .collect::<Vec<_>>();
+    RequestFlightLedger::take_recovery_lookup_work_for_test();
+    let expected = ranges
+        .iter()
+        .map(|&range| ledger.original_custody_for_range(range, None).unwrap())
+        .collect::<Vec<_>>();
+    let scan = RequestFlightLedger::take_recovery_lookup_work_for_test();
+    assert_eq!(scan, N * (N + 1) / 2);
+    let view = ledger.recovery_ownership_view(extent);
+    for (&range, expected) in ranges.iter().zip(expected) {
+        assert_eq!(
+            ledger.original_custody_for_range(range, Some(&view)),
+            Some(expected)
+        );
+    }
+    let indexed = RequestFlightLedger::take_recovery_lookup_work_for_test();
+    eprintln!("held custody {N} adjacent queries, {scan} canonical and {indexed} indexed visits");
+    // A branch pair per tree level plus the exact bucket and index construction.
+    assert!(indexed <= N * (2 * N.ilog2() as usize + 4));
+    let gone = ranges[N / 2];
+    ledger.release_normalized_acked_ranges(&[gone]);
+    assert!(
+        ledger
+            .original_custody_for_range(gone, Some(&view))
+            .is_none()
+    );
+    let suffix = ranges[N - 1];
+    assert_eq!(
+        ledger.original_custody_for_range(suffix, Some(&view)),
+        ledger.original_custody_for_range(suffix, None)
+    );
+}
+
+#[test]
 fn recovery_index_does_not_rescan_unrelated_prefix_per_boundary() {
     const N: usize = 2048;
     let owner = path(UnderlayProtocol::Udp, 0, 6001);

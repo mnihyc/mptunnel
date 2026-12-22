@@ -475,9 +475,10 @@ impl RequestSenderService {
         context: &ClientPathContext,
         remotes: &ReliableRelayRemoteSet,
         range: OffsetRange,
+        view: Option<&RequestRecoveryOwnershipView>,
         review: QueuedRepair,
     ) -> Option<Instant> {
-        let (owner, mark, claimed_at) = self.multipath.original_custody_for_range(range)?;
+        let (owner, mark, claimed_at) = self.multipath.original_custody_for_range(range, view)?;
         let interval = review.interval(owner.key.underlay, |_| {
             context.reliable_path_snapshot_for_instance(owner)
         })?;
@@ -2180,8 +2181,14 @@ impl RequestSenderService {
                                 send_stream.send_credit_bytes(),
                             );
                         }
-                        self.queued_repair_hold_until(context, remotes, scored, review)
-                            .unwrap_or(deadline)
+                        self.queued_repair_hold_until(
+                            context,
+                            remotes,
+                            scored,
+                            Some(&ownership),
+                            review,
+                        )
+                        .unwrap_or(deadline)
                     } else {
                         deadline
                     };
@@ -3346,6 +3353,7 @@ impl RequestSenderService {
                         context,
                         remotes,
                         OffsetRange { start, end },
+                        None,
                         QueuedRepair::new(lane, sender_queue.data_bytes(), observed_at),
                     )
                     .is_some()
@@ -3488,6 +3496,7 @@ impl RequestSenderService {
             context,
             remotes,
             scoring_range,
+            None,
             QueuedRepair::new(lane, sender_queue.data_bytes(), observed_at),
         ) {
             self.completion_tail_owner_fallback.hold_until(until);

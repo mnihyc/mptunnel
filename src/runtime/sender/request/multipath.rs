@@ -2603,8 +2603,9 @@ impl RequestMultipathController {
     pub(super) fn original_custody_for_range(
         &self,
         range: OffsetRange,
+        view: Option<&RequestRecoveryOwnershipView>,
     ) -> Option<(RelayPathInstance, OrderedCarrierCustodyMark, Instant)> {
-        self.request.flights.original_custody_for_range(range)
+        self.request.flights.original_custody_for_range(range, view)
     }
 
     pub(super) fn recovery_clock_index(

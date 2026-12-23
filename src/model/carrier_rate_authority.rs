@@ -81,6 +81,12 @@ impl CarrierRateAuthorityStamp {
         self.scope
     }
 
+    /// Timing survives rate revisions on one activation. A different
+    /// active path, including a rollback, needs its own observation.
+    pub(crate) fn observes_activation(self, current: NativeCarrierTransportCurrent) -> bool {
+        self.scope == current.scope && self.native_activation == Some(current.transport_activation)
+    }
+
     pub(crate) fn native_activation(self) -> Option<NativeTransportActivation> {
         self.native_activation
     }

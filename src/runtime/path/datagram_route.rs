@@ -10,6 +10,7 @@ use super::super::commands::{
 use super::*;
 use crate::model::timing::{PathTiming, PeerTiming, TransportTiming};
 use crate::protocol::{DatagramFlowId, DatagramId, PathMetricDirection};
+use crate::runtime::path::authority::NativeCarrierRateAuthorityHandle;
 use crate::runtime::ready_queue::ReadyMembership;
 use std::task::Waker;
 use tokio::time::Instant;
@@ -133,6 +134,7 @@ pub(in crate::runtime) struct ServerDatagramCarrierAuthority {
     registration: Weak<ServerCarrierPathRegistrationInner>,
     identity: ServerCarrierPathIdentity,
     member: ServerDatagramMember,
+    native_clock: Weak<NativeCarrierRateAuthorityHandle>,
     policy: PathPolicy,
     prior: PeerTiming,
     session_retirement: ServerSessionRetirement,
@@ -189,6 +191,7 @@ impl ServerStreamPort {
                 underlay: registration.underlay(),
                 slot: registration.configured_slot(),
             },
+            native_clock: Weak::new(),
             policy: registration.local_policy(),
             prior: PeerTiming::prior(
                 prior.map_or_else(crate::runtime::path::model::default_path_srtt_ms, |m| {
@@ -203,6 +206,28 @@ impl ServerStreamPort {
 }
 
 impl ServerDatagramCarrierAuthority {
+    /// Bind identity once. The role is a reader of the registered
+    /// metrics, never another publisher or an owner of the connection.
+    pub(in crate::runtime::path) fn with_native_clock(
+        mut self,
+        clock: &Arc<NativeCarrierRateAuthorityHandle>,
+    ) -> Result<Self, RuntimeError> {
+        let scope = clock
+            .stamp()
+            .map_err(|_| RuntimeError::Protocol("unavailable datagram timing authority"))?
+            .scope();
+        if self.identity.underlay != UnderlayProtocol::Udp
+            || scope.carrier_instance_id() != self.identity.path_instance_id
+            || scope.direction() != PathMetricDirection::ServerToClient
+        {
+            return Err(RuntimeError::Protocol(
+                "mismatched datagram timing authority",
+            ));
+        }
+        self.native_clock = Arc::downgrade(clock);
+        Ok(self)
+    }
+
     /// Only the physical TCP actor binds a producer without native DATAGRAM
     /// geometry. Test-only modeled routes retain their explicit helper below.
     pub(in crate::runtime::path) fn bind_tcp_commands(
@@ -447,7 +472,18 @@ fn response_timing(
                 }
                 let prior =
                     TransportTiming::prior(authority.prior.srtt_ms(), authority.prior.rttvar_ms());
-                let native = shape.transport_timing_or(prior);
+                // The path can migrate before the metrics owner stages
+                // the new shape. A cached sample on the same connection
+                // then has no timing authority for this new response.
+                let current = authority
+                    .native_clock
+                    .upgrade()
+                    .is_some_and(|clock| clock.observes_timing_activation(shape.stamp()));
+                let native = if current {
+                    shape.transport_timing_or(prior)
+                } else {
+                    prior
+                };
                 (
                     PathTiming::quic(native).peer(),
                     if native.is_observed() {
@@ -455,7 +491,7 @@ fn response_timing(
                     } else {
                         ServerDatagramTimingSource::StartupPrior
                     },
-                    Some(shape.stamp()),
+                    current.then_some(shape.stamp()),
                 )
             }
             None => (

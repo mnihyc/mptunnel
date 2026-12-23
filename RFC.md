@@ -6300,6 +6300,12 @@ the preferred ID. The quote is advisory. It reserves no bytes, attempt
 or queue capacity. Only observed peer timing on both routes in the same
 policy tier can change the first visit order. A TCP proxy's native
 estimate, a startup prior or a registration alone cannot do so.
+At observation, the cached QUIC timing must belong to the transport's
+current activation. A migration or rollback can precede the next
+publication of the scheduling shape. Use an unobserved prior during
+that gap. A change of rate alone does not invalidate observed timing.
+This check concerns the new reply's price. Existing paid attempts keep
+their own clocks.
 
 Let R be the preferred route's observed SRTT and P its feedback
 opportunity. Let r and p be the corresponding observations on the other

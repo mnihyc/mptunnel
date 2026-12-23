@@ -353,21 +353,29 @@ async fn datagram_route_final_fence_rejects_retirement_with_strong_attachment_an
     assert!(try_recv_reliable_path_command(&mut queue).is_none());
 }
 
-fn native_shape(
+fn native_clock(
     instance: CarrierPathInstanceId,
     direction: PathMetricDirection,
-) -> NativeCarrierSchedulingShapeSnapshot {
-    use crate::model::carrier_rate_authority::CarrierRateAuthorityScope;
-    use crate::runtime::path::authority::NativeCarrierRateAuthorityHandle;
-    let scope = CarrierRateAuthorityScope::new(instance, direction);
-    let authority = NativeCarrierRateAuthorityHandle::from_observation_for_test(
+) -> Arc<NativeCarrierRateAuthorityHandle> {
+    let scope =
+        crate::model::carrier_rate_authority::CarrierRateAuthorityScope::new(instance, direction);
+    NativeCarrierRateAuthorityHandle::from_observation_for_test(
         scope,
         8_000_000,
         1,
         1,
         Some(8_000_000),
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn native_shape(
+    instance: CarrierPathInstanceId,
+    direction: PathMetricDirection,
+) -> NativeCarrierSchedulingShapeSnapshot {
+    let scope =
+        crate::model::carrier_rate_authority::CarrierRateAuthorityScope::new(instance, direction);
+    let authority = native_clock(instance, direction);
     authority
         .refresh_scheduling_shape_for_test(
             scope,
@@ -389,7 +397,12 @@ fn native_shape(
 async fn datagram_route_timing_is_exact_sender_direction_and_tcp_never_borrows_native_rtt() {
     let owner = owner();
     let udp = registration(&owner, UnderlayProtocol::Udp, 1);
-    let authority = owner.datagram_carrier_authority(&udp).unwrap();
+    let clock = native_clock(udp.path_instance_id(), PathMetricDirection::ServerToClient);
+    let authority = owner
+        .datagram_carrier_authority(&udp)
+        .unwrap()
+        .with_native_clock(&clock)
+        .unwrap();
     let mut status = owner.carrier_path_statuses(&[authority.identity])[0].unwrap();
     status.native_scheduling_shape = Some(native_shape(
         udp.path_instance_id(),
@@ -1119,4 +1132,73 @@ fn production_tcp_binding_rejects_udp_authority_without_a_native_source() {
         .unwrap();
     assert!(route.native_encoding_geometry().is_none());
     assert_eq!(route.source_end(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn datagram_timing_rejects_a_previous_activation_before_registry_refresh() {
+    use crate::model::carrier_rate_authority::CarrierRateAuthorityScope;
+    let owner = owner();
+    let udp = registration(&owner, UnderlayProtocol::Udp, 1);
+    let direction = PathMetricDirection::ServerToClient;
+    let scope = CarrierRateAuthorityScope::new(udp.path_instance_id(), direction);
+    let clock = native_clock(udp.path_instance_id(), direction);
+    let authority = owner.datagram_carrier_authority(&udp).unwrap();
+    let wrong = native_clock(udp.path_instance_id(), PathMetricDirection::ClientToServer);
+    assert!(authority.clone().with_native_clock(&wrong).is_err());
+    let (commands, _incoming) = reliable_path_command_channels(1);
+    let carrier = authority
+        .with_native_clock(&clock)
+        .unwrap()
+        .bind_commands(commands);
+    let active = ServerDatagramAttachmentLifetime::new();
+    let route = carrier.bind_flow(&flow(&owner, &udp), &active).unwrap();
+
+    let publish = |activation, controller, ms| {
+        let shape = clock
+            .refresh_scheduling_shape_for_test(
+                scope,
+                activation,
+                controller,
+                Some(8_000_000),
+                Duration::from_millis(ms),
+                Duration::from_millis(4),
+                256_000,
+                32_000,
+                1400,
+                Some(8_000_000),
+                false,
+            )
+            .unwrap();
+        assert!(owner.stage_native_scheduling_shape(&udp, shape));
+    };
+    publish(1, 1, 40);
+    let initial = route.observe().unwrap().timing;
+    assert_eq!(initial.peer, PeerTiming::new(40.0, 4.0));
+    // The carrier remains live and the earlier snapshot is unchanged.
+    // The transport can move before either central or registry publication.
+    clock.advance_transport_activation_for_test(2).unwrap();
+    let stale = route.observe().unwrap().timing;
+    assert!(!stale.peer.is_observed());
+    assert_eq!(stale.source, ServerDatagramTimingSource::StartupPrior);
+    assert!(stale.native_stamp.is_none());
+    assert!(initial.peer.is_observed());
+    clock
+        .publish_observation_for_test(2, 2, Some(8_000_000))
+        .unwrap();
+    assert!(!route.observe().unwrap().timing.peer.is_observed());
+    publish(2, 2, 160);
+    assert_eq!(
+        route.observe().unwrap().timing.peer,
+        PeerTiming::new(160.0, 4.0)
+    );
+    // Reusing a prior controller on rollback still changes the activation.
+    clock
+        .publish_observation_for_test(3, 1, Some(8_000_000))
+        .unwrap();
+    assert!(!route.observe().unwrap().timing.peer.is_observed());
+    publish(3, 1, 40);
+    assert_eq!(
+        route.observe().unwrap().timing.peer,
+        PeerTiming::new(40.0, 4.0)
+    );
 }

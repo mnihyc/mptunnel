@@ -750,6 +750,10 @@ async fn handle_server_udp_bidi_stream_inner(
             let carrier_authority = context
                 .reliable_streams
                 .datagram_carrier_authority(&path_registration)?;
+            let carrier_authority = match native_rate_authority.as_ref() {
+                Some(clock) => carrier_authority.with_native_clock(clock)?,
+                None => carrier_authority,
+            };
             handle_server_udp_datagram_stream(
                 send,
                 recv,

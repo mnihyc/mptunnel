@@ -888,6 +888,21 @@ impl NativeCarrierRateAuthorityHandle {
         })?
     }
 
+    /// Validate a previously bound timing observation, without reading
+    /// connection state or requiring an unchanged bandwidth estimate.
+    /// The caller released the registry before taking this fence.
+    pub(super) fn observes_timing_activation(&self, stamp: CarrierRateAuthorityStamp) -> bool {
+        self.transport
+            .with_current(|state| {
+                let NativeCarrierTransportFenceState::Live(id) = state else {
+                    return false;
+                };
+                NativeCarrierTransportCurrent::checked_from_raw(stamp.scope(), id)
+                    .is_ok_and(|current| stamp.observes_activation(current))
+            })
+            .unwrap_or(false)
+    }
+
     /// Scheduler-reader operation. It never clones the Quinn controller.
     /// Return the latest cadence shape only while its complete central stamp
     /// and the live transport activation still match.

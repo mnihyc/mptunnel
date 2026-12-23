@@ -1269,9 +1269,7 @@ fn request_silence_survives_new_writes_response_turns_and_rtt_growth() {
     delayed.set_rtt_for_test(4000.0);
     let mut pass = RecoveryPass::default();
     let waiting = Some((0, 1));
-    let start = pass
-        .request_opportunity(waiting, now, None, Some(path))
-        .unwrap();
+    let start = pass.request_opportunity(waiting, now, Some(path)).unwrap();
     assert_eq!(start, (now, (now + initial).into()));
 
     // The local source keeps writing and the other direction advances.
@@ -1281,15 +1279,20 @@ fn request_silence_survives_new_writes_response_turns_and_rtt_growth() {
         let next = now + initial * (i as u32) / 4;
         let ordinary = reliable_relay_product_stall_deadline(next, None, Some(delayed));
         let persistent = pass
-            .request_opportunity(waiting, next, None, Some(delayed))
+            .request_opportunity(waiting, next, Some(delayed))
             .unwrap();
         assert_eq!(persistent, start);
         assert!(persistent.1 < ordinary);
     }
 
     let attempt = now + initial;
+    assert!(
+        pass.begin_stall(attempt, attempt.into(), None)
+            .superseded_before
+            .is_none()
+    );
     let retry = pass
-        .request_opportunity(waiting, attempt, Some(attempt), Some(delayed))
+        .request_opportunity(waiting, attempt, Some(delayed))
         .unwrap();
     assert_eq!(
         retry.1,
@@ -1306,16 +1309,13 @@ fn request_silence_requires_one_continuous_unconfirmed_frontier() {
     let now = Instant::now();
     let interval = peer_pto_from_snapshot(Some(path));
     let mut pass = RecoveryPass::default();
-    assert!(
-        pass.request_opportunity(None, now, None, Some(path))
-            .is_none()
-    );
+    assert!(pass.request_opportunity(None, now, Some(path)).is_none());
     let first = pass
-        .request_opportunity(Some((20, 1)), now, None, Some(path))
+        .request_opportunity(Some((20, 1)), now, Some(path))
         .unwrap();
     let ack_at = now + interval;
     let advanced = pass
-        .request_opportunity(Some((21, 1)), ack_at, Some(now), Some(path))
+        .request_opportunity(Some((21, 1)), ack_at, Some(path))
         .unwrap();
     assert_eq!(advanced, (ack_at, (ack_at + interval).into()));
     assert!(advanced.1 > first.1);
@@ -1323,7 +1323,7 @@ fn request_silence_requires_one_continuous_unconfirmed_frontier() {
     // application offset is unchanged.
     let replacement = ack_at + interval;
     let replaced = pass
-        .request_opportunity(Some((21, 2)), replacement, Some(ack_at), None)
+        .request_opportunity(Some((21, 2)), replacement, None)
         .unwrap();
     assert_eq!(replaced.0, replacement);
     assert_eq!(
@@ -1332,13 +1332,10 @@ fn request_silence_requires_one_continuous_unconfirmed_frontier() {
     );
     // Release of the last retained byte or a new alternative disarms
     // the watch. It cannot supply an old deadline on later re-entry.
-    assert!(
-        pass.request_opportunity(None, replacement, None, None)
-            .is_none()
-    );
+    assert!(pass.request_opportunity(None, replacement, None).is_none());
     let resumed = replacement + interval;
     let fresh = pass
-        .request_opportunity(Some((21, 2)), resumed, None, Some(path))
+        .request_opportunity(Some((21, 2)), resumed, Some(path))
         .unwrap();
     assert_eq!(fresh, (resumed, (resumed + interval).into()));
 }
@@ -1555,6 +1552,92 @@ async fn recovery_open_adds_one_unattached_path_to_an_existing_set() {
 }
 
 #[tokio::test]
+async fn unanswered_request_can_seek_a_third_carrier_past_two_attached_writers() {
+    // Two members at the same endpoint can both lack service without
+    // either writer closing. Quoting only attached alternates cannot
+    // discover the third carrier.
+    let context = ClientPathContext::new(
+        [
+            "tcp://127.0.0.1:11174?max-tcp-carriers=2",
+            "quic://127.0.0.1:11175?initial-srtt-s=0.02",
+        ]
+        .into_iter()
+        .map(|p| p.parse::<PathSpec>().unwrap())
+        .collect(),
+        ClientSecurityConfig::for_test(
+            SharedSecret::new(b"0123456789abcdef0123456789abcdef".to_vec()).unwrap(),
+        ),
+        ResourceLimits::default(),
+    )
+    .unwrap();
+    let stream_id = StreamId(3);
+    let mut receivers = Vec::new();
+    let mut member = |underlay, index| {
+        let (commands, rx) = reliable_path_command_channels(1);
+        receivers.push(rx);
+        OpenedRemoteStream::pending(
+            test_stream(stream_id, underlay, index, commands, TrafficClass::Latency),
+            index,
+        )
+    };
+    let (mut remotes, _input) = ReliableRelayRemoteSet::new(member(UnderlayProtocol::Tcp, 0), 4);
+    assert_eq!(
+        remotes.attach_candidate(member(UnderlayProtocol::Tcp, 1)),
+        ReliableRelayAttachOutcome::Attached
+    );
+    let mut request = ReliableSendStream::new(stream_id, context.mux_limits);
+    assert!(unconfirmed_request(&context, &remotes, &request).is_none());
+    let mut pass = RecoveryPass::default();
+    let now = Instant::now();
+    let period = peer_pto_from_snapshot(None);
+    let mut startup = singleton_return_plan(&remotes);
+    for step in 0..=4 {
+        request
+            .send_data(bytes::Bytes::from_static(&[1; 64]))
+            .unwrap();
+        let activity = now + (period * step) / 4;
+        let watch = unconfirmed_request(&context, &remotes, &request);
+        let (started, deadline) = pass.request_opportunity(watch, activity, None).unwrap();
+        assert_eq!(started, now);
+        assert_eq!(deadline, tokio::time::Instant::from_std(now + period));
+    }
+    let spec = ReliableRelayOpenSpec::new(
+        TargetAddr::Ip("127.0.0.1:9".parse().unwrap()),
+        TrafficClass::Latency,
+    );
+    let (tx, _rx) = mpsc::channel(1);
+    let mut pending = HashMap::new();
+    let before = request.reinjection_bytes();
+    assert!(spawn_reliable_relay_recovery_path_open(
+        &context,
+        &spec,
+        &mut startup,
+        ReliableRelayPathLanes::same(TrafficClass::Latency),
+        &remotes,
+        &request,
+        &ClientRelayPathOpenSuppressions::default(),
+        pass.begin_stall(now + period, (now + period).into(), None)
+            .superseded_before,
+        pass.at(RecoveryFrontier::Request(request.data_ack_frontier())),
+        &mut pending,
+        &tx,
+    ));
+    assert_eq!(pending.len(), 1);
+    assert!(pending.contains_key(&RelayPathKey {
+        underlay: UnderlayProtocol::Udp,
+        index: 0
+    }));
+    assert_eq!(request.reinjection_bytes(), before);
+    assert_eq!(remotes.accepted_path_count(), 2);
+    cancel_pending_additional_path_opens(stream_id, &mut pending);
+    assert_eq!(
+        remotes.attach_candidate(member(UnderlayProtocol::Udp, 0)),
+        ReliableRelayAttachOutcome::Attached
+    );
+    assert!(unconfirmed_request(&context, &remotes, &request).is_none());
+}
+
+#[tokio::test]
 async fn persistent_stall_staggers_past_a_stale_pending_recovery_open() {
     let context = ClientPathContext::new(
         [
@@ -1612,10 +1695,43 @@ async fn persistent_stall_staggers_past_a_stale_pending_recovery_open() {
         )
     };
 
-    let before_first_open = Instant::now() - Duration::from_millis(1);
+    let interval = peer_pto_from_snapshot(None);
+    let mut pass = RecoveryPass::default();
+    let first_turn = Instant::now();
+    let key = Some((0, remotes.membership_generation()));
+    let _ = pass.request_opportunity(key, first_turn - interval, None);
+    assert_eq!(
+        pass.begin_stall(first_turn, first_turn.into(), None)
+            .superseded_before,
+        None
+    );
+    let before_first_open = first_turn - Duration::from_millis(1);
     assert!(spawn(None, &mut pending), "the first stall opens one path");
     assert_eq!(pending.len(), 1);
     let first = *pending.keys().next().expect("first recovery open");
+    let issued = Instant::now();
+    pass.opened(issued);
+    // A write halfway through the next interval rearms activity. The
+    // subsequent ordinary check cannot postpone the actual pending turn.
+    let ordinary =
+        reliable_relay_product_stall_deadline(issued + interval / 2, Some(issued), None).into_std();
+    assert_eq!(ordinary, issued + interval + interval / 2);
+    assert_eq!(
+        pass.begin_stall(ordinary, ordinary.into(), None)
+            .superseded_before,
+        None
+    );
+    assert!(!spawn(None, &mut pending));
+    let (_, retry) = pass.request_opportunity(key, ordinary, None).unwrap();
+    assert_eq!(
+        retry.into_std(),
+        issued + interval * QUIC_PERSISTENT_CONGESTION_THRESHOLD
+    );
+    assert_eq!(
+        pass.begin_stall(retry.into_std() - Duration::from_nanos(1), retry, None)
+            .superseded_before,
+        None
+    );
     assert!(
         !spawn(None, &mut pending),
         "a first stall keeps waiting for the open it already started",
@@ -1627,7 +1743,11 @@ async fn persistent_stall_staggers_past_a_stale_pending_recovery_open() {
     assert_eq!(pending.len(), 1);
 
     assert!(
-        spawn(Some(Instant::now()), &mut pending),
+        spawn(
+            pass.begin_stall(retry.into_std(), retry + interval, Some(ordinary))
+                .superseded_before,
+            &mut pending
+        ),
         "an open that outlived one persistent interval releases the next path",
     );
     assert_eq!(pending.len(), 2);
@@ -2497,4 +2617,48 @@ async fn datagram_lease_cannot_hide_a_reliable_invitation_or_grant_payload_credi
         ReliableRelayAttachOutcome::Attached
     );
     assert!(discover(&remotes).is_empty());
+}
+
+#[test]
+fn unanswered_request_does_not_defer_an_independent_response_retry() {
+    let now = Instant::now();
+    let period = peer_pto_from_snapshot(None);
+    let response_retry = reliable_relay_product_stall_deadline(now, Some(now), None);
+    let mut pass = RecoveryPass::default();
+    // An ACK on the request advances the frontier while a response is still
+    // pending. The first turn for the new head precedes the response retry.
+    let new_head = now + period + period / 2;
+    let (_, due) = pass
+        .request_opportunity(Some((1024, 1)), new_head, None)
+        .unwrap();
+    assert!(due < response_retry);
+    let early = pass.begin_stall(due.into_std(), response_retry, Some(now));
+    assert!(early.request_due && !early.ordinary_due);
+    assert_eq!(early.superseded_before, None);
+    assert!(!early.charge_ordinary(false));
+    assert!(early.charge_ordinary(true));
+    let retry = pass.begin_stall(response_retry.into_std(), response_retry, Some(now));
+    assert!(retry.ordinary_due && !retry.request_due);
+    assert_eq!(retry.superseded_before, Some(now));
+}
+
+#[test]
+fn a_shared_stall_wake_keeps_the_latest_mature_cutoff() {
+    let now = Instant::now();
+    let period = peer_pto_from_snapshot(None);
+    let ordinary = reliable_relay_product_stall_deadline(now, Some(now), None);
+    let mut pass = RecoveryPass::default();
+    let (_, due) = pass
+        .request_opportunity(Some((1024, 1)), ordinary.into_std() - period, None)
+        .unwrap();
+    assert_eq!(ordinary, due);
+    let both = pass.begin_stall(due.into_std(), ordinary, Some(now));
+    assert!(both.request_due && both.ordinary_due);
+    assert_eq!(both.superseded_before, Some(now));
+    // A delayed wake may find two different, fully earned cutoffs.
+    let later = due.into_std() + period;
+    let next = reliable_relay_product_stall_deadline(later, Some(later), None);
+    let both = pass.begin_stall(next.into_std(), next, Some(later));
+    assert!(both.request_due && both.ordinary_due);
+    assert_eq!(both.superseded_before, Some(later));
 }

@@ -175,13 +175,16 @@ For each direction:
    reinject only the missing range under the configured flight and reorder
    envelopes.
 
-The client that has only one attached writer watches the first
-unconfirmed request byte when another carrier is configured. Each new
+When another carrier slot remains outside the attached set, the client
+watches the first unconfirmed request byte. Multiple live writers can
+share one congested link. Each new
 local write can show that the application is active even while the
 original byte makes no progress. The client preserves that byte's first
 service interval until its cumulative acknowledgment advances or the
-attachment set changes. The existing timer can then seek a second
-writer. The ordinary repair rules still decide whether to use it.
+attachment set changes. The existing timer can then seek another
+writer. An earlier check that encounters a pending opening leaves the
+request's own retry time intact. The ordinary repair rules still decide
+whether to use a new attachment.
 An acknowledgment delayed by a busy return path can cause an extra
 attachment even if the request has already reached its destination.
 

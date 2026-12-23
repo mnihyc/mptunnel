@@ -919,13 +919,14 @@ pub(super) struct RecoveryPass {
     waiting_request: Option<RequestSilence>,
 }
 
-/// An ACK frontier that cannot yet use an attached alternate. This
-/// measures an interruption in service, never age of queued source data.
+/// A request that can still acquire another member. Progress is
+/// measured at the stream frontier, even with multiple attached writers.
 struct RequestSilence {
     frontier: u64,
     membership: u64,
     since: Instant,
     opportunity: std::time::Duration,
+    last_turn: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -940,6 +941,40 @@ pub(super) enum RecoveryFrontier {
     Response(u64),
 }
 
+/// More than one accepted carrier can be blocked on the same link.
+/// Compare against the actual configured slots. Eligibility, pending
+/// attempts and reservations are checked at the opening opportunity.
+pub(super) fn unconfirmed_request(
+    context: &ClientPathContext,
+    remotes: &ReliableRelayRemoteSet,
+    stream: &ReliableSendStream,
+) -> Option<(u64, u64)> {
+    let count = remotes.accepted_path_count();
+    (count != 0
+        && count < context.tcp_paths.len() + context.udp_paths.len()
+        && stream.reinjection_bytes() > 0)
+        .then(|| (stream.data_ack_frontier(), remotes.membership_generation()))
+}
+
+impl RequestSilence {
+    fn deadline(&self) -> tokio::time::Instant {
+        product_opportunity(self.since, self.last_turn, self.opportunity)
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct StallTurn {
+    pub(super) ordinary_due: bool,
+    pub(super) request_due: bool,
+    pub(super) superseded_before: Option<Instant>,
+}
+
+impl StallTurn {
+    pub(super) fn charge_ordinary(&self, opened: bool) -> bool {
+        self.ordinary_due || opened
+    }
+}
+
 impl RecoveryPass {
     /// An admitted suffix, a fresh path estimate, or receiving the other
     /// direction cannot acknowledge the first unconfirmed request byte.
@@ -948,7 +983,6 @@ impl RecoveryPass {
         &mut self,
         waiting: Option<(u64, u64)>,
         now: Instant,
-        last_attempt: Option<Instant>,
         path: Option<PathSnapshot>,
     ) -> Option<(Instant, tokio::time::Instant)> {
         let Some((frontier, membership)) = waiting else {
@@ -965,28 +999,68 @@ impl RecoveryPass {
                 membership,
                 since: now,
                 opportunity: peer_pto_from_snapshot(path),
+                last_turn: None,
             });
         }
         let wait = self.waiting_request.as_ref()?;
-        Some((
-            wait.since,
-            product_opportunity(wait.since, last_attempt, wait.opportunity),
-        ))
+        Some((wait.since, wait.deadline()))
+    }
+
+    /// Each watch retains its own attempt history. On a shared wake,
+    /// either elapsed interval can release an older pending opening.
+    /// Always consume a due turn, even when there is no eligible route,
+    /// so the same deadline cannot immediately wake the relay again.
+    pub(super) fn begin_stall(
+        &mut self,
+        now: Instant,
+        ordinary_deadline: tokio::time::Instant,
+        ordinary_previous: Option<Instant>,
+    ) -> StallTurn {
+        let at = tokio::time::Instant::from_std(now);
+        let ordinary_due = at >= ordinary_deadline;
+        let request = self
+            .waiting_request
+            .as_mut()
+            .filter(|wait| at >= wait.deadline());
+        let request_due = request.is_some();
+        let request_previous = request.and_then(|wait| wait.last_turn.replace(now));
+        StallTurn {
+            ordinary_due,
+            request_due,
+            superseded_before: request_previous.max(ordinary_previous.filter(|_| ordinary_due)),
+        }
+    }
+
+    /// A successful opening spends a real opportunity even when the
+    /// ordinary timer ran first. Record it *after* publishing the claim,
+    /// so it can be passed over at the next persistent request turn.
+    pub(super) fn opened(&mut self, now: Instant) {
+        if let Some(wait) = &mut self.waiting_request {
+            wait.last_turn = Some(now);
+        }
     }
 
     #[cfg(feature = "lab-diagnostics")]
-    pub(super) fn log_request_opportunity(&self, stream_id: StreamId, anchor: Instant) {
+    pub(super) fn log_request_opportunity(
+        &self,
+        stream_id: StreamId,
+        turn: &StallTurn,
+        now: Instant,
+    ) {
         if let Some(wait) = &self.waiting_request {
             lab_diagnostic(
                 "client_request_opportunity",
                 format_args!(
-                    "stream_id={} frontier={} membership={} age_us={} interval_us={} retained_anchor={}",
+                    "stream_id={} frontier={} membership={} age_us={} interval_us={} ordinary_due={} request_due={} cutoff_age_us={:?}",
                     stream_id.0,
                     wait.frontier,
                     wait.membership,
-                    wait.since.elapsed().as_micros(),
+                    now.saturating_duration_since(wait.since).as_micros(),
                     wait.opportunity.as_micros(),
-                    wait.since == anchor,
+                    turn.ordinary_due,
+                    turn.request_due,
+                    turn.superseded_before
+                        .map(|t| now.saturating_duration_since(t).as_micros()),
                 ),
             );
         }

@@ -1526,24 +1526,29 @@ That status does not make the instance reservable. A prospective slot
 may still initiate setup. This check is independent of the frozen
 CREATE inventory.
 
-When a request has outstanding data and only one attachment, a copy on
-another writer is not yet possible. If the client has other configured
-carriers, observe the first unconfirmed request offset and the attached
-membership generation together. Start one service interval on the first
-observation of this pair. Use the existing peer PTO of the sole member,
-including its feedback allowance. Preserve the interval for the same
-pair. New local writes, later estimates, acknowledgments of a disjoint
+When a stream has unconfirmed request data, at least one attachment and
+a configured slot outside the attached set, watch its first unconfirmed
+offset and the attached membership generation together. Several live
+members may share one service interruption. The first observation of
+this pair fixes the current request peer PTO for its service interval.
+Continued local writes, later estimates, acknowledgments of a disjoint
 suffix and response traffic cannot renew it.
 
-A cumulative ACK advance gives the next unconfirmed offset its own full
+A cumulative ACK advance gives the next unconfirmed offset a full
 interval. A membership change ends the old observation. Clear the watch
-when no request data remains or the stream no longer has a sole member.
-Use the earlier of this opportunity and the ordinary stall opportunity.
-After a stall attempt in the same interval of silence, apply the existing
-persistent retry spacing of three service intervals from that attempt.
-The existing stall timer owns both opportunities. An expired observation
-justifies looking for another attachment. It supplies no reservation,
-congestion evidence, loss verdict or permission to send another copy.
+when no request data remains, no member is attached or all configured
+slots are attached. Use the earlier of this opportunity and the ordinary
+stall opportunity on one timer. A due request opportunity is consumed
+even if no route is currently eligible. A published stall opening also
+consumes the opportunity, with its time recorded after publication.
+An earlier check that starts no opening MUST NOT move the other
+watch's unexpired deadline. If both watches mature together, a pending
+attempt old enough under either watch may be passed over. No earlier
+wake can borrow a cutoff from a future deadline. Space persistent request turns
+three retained intervals apart. Treat a pending attempt no newer than
+the previous consumed request turn as stale for that turn. This only
+permits looking for another member. Existing claims, retransmission
+authority and data credits are unchanged.
 
 During an interruption, a stream can seek one additional recovery
 attachment at each existing stall opportunity. Prefer the first
@@ -2274,9 +2279,13 @@ missing set; independently authorized retained-owner fallback remains governed
 by Section 8.7. If no Product progress follows that bounded cycle, recovery MAY
 extend through the current retained send extent under those same recovery rules.
 A new attachment MAY immediately carry otherwise eligible recovery data, with
-unchanged owner-age, copy-coverage, Ready, credit and resource checks. At most one
-such recovery attachment may be pending at a time; configured attachment and
-carrier bounds, candidate policy, suppression and retry intervals still apply.
+unchanged owner-age, copy-coverage, Ready, credit and resource checks.
+Start at most one new recovery attachment per eligible stall opportunity.
+A pending attempt ordinarily holds the next opening. Once it is stale at
+a persistent opportunity, it retains its own claim while another slot
+may be tried. Never issue concurrent attempts on the same slot. The
+configured attachment and carrier bounds, candidate policy, suppression
+and retry intervals still apply.
 Product progress ends the expansion. This decision uses Product progress and
 exact attachment membership, not source address, interface, hardcoded protocol preference,
 or an inferred physical-link identity.

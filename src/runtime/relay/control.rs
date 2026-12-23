@@ -1935,7 +1935,7 @@ where
             sender_queue_limit,
             source_read_ceiling,
             stall_watch_active,
-            stall_progress_anchor,
+            ordinary_watch,
             receive_hole_reinjection_active,
             receive_hole_reinjection_deadline,
             retained_frontier_capacity_wait,
@@ -1969,7 +1969,7 @@ where
                 sender_queue_limit,
                 source_read_ceiling,
                 stall_watch_active,
-                stall_progress_anchor,
+                ordinary_watch,
                 receive_hole_reinjection_active,
                 receive_hole_reinjection_deadline,
                 retained_frontier_capacity_wait,
@@ -2162,32 +2162,21 @@ where
                 } else {
                     path_snapshot
                 };
-                let stall_deadline = reliable_relay_product_stall_deadline(
+                let ordinary_deadline = reliable_relay_product_stall_deadline(
                     stall_progress_anchor,
                     state.progress.last_product_stall_attempt_at,
                     stall_path_snapshot,
                 );
-                // The retained-head repair owners need an alternate already
-                // attached. With a sole writer the missing service is an
-                // opening opportunity. Reuse this actor's existing timer.
-                let waiting = (remotes.accepted_path_count() == 1
-                    && context.tcp_paths.len() + context.udp_paths.len() > 1
-                    && send_stream.reinjection_bytes() > 0)
-                    .then(|| {
-                        (
-                            send_stream.data_ack_frontier(),
-                            remotes.membership_generation(),
-                        )
-                    });
+                // An outstanding request can still need another route
+                // when several attached members share a blocked link.
                 let request = recovery_pass.request_opportunity(
-                    waiting,
+                    super::lifecycle::unconfirmed_request(context, remotes, send_stream),
                     admission_now,
-                    state.progress.last_product_stall_attempt_at,
                     path_snapshot,
                 );
-                let (stall_progress_anchor, stall_deadline) = request
-                    .filter(|(_, deadline)| *deadline < stall_deadline)
-                    .unwrap_or((stall_progress_anchor, stall_deadline));
+                let ordinary_watch = (stall_progress_anchor, ordinary_deadline);
+                let stall_deadline =
+                    request.map_or(ordinary_deadline, |(_, at)| at.min(ordinary_deadline));
                 let retained_request_live_tail =
                     request_retained_frontier_candidate(send_stream, remotes);
                 let persistent_product_stall = state
@@ -2497,7 +2486,7 @@ where
                     sender_queue_limit,
                     source_read_ceiling,
                     stall_watch_active,
-                    stall_progress_anchor,
+                    ordinary_watch,
                     receive_hole_reinjection_active,
                     receive_hole_reinjection_deadline,
                     retained_frontier_capacity_wait,
@@ -2539,7 +2528,7 @@ where
                 sender_queue_limit,
                 source_read_ceiling,
                 stall_watch_active,
-                stall_progress_anchor,
+                ordinary_watch,
                 receive_hole_reinjection_active,
                 receive_hole_reinjection_deadline,
                 retained_frontier_capacity_wait,
@@ -3109,21 +3098,24 @@ where
                     // branch advances unrelated stall/topology clocks.
                     continue;
                 }
+                let (ordinary_anchor, ordinary_deadline) = ordinary_watch;
+                let ordinary_previous = state.progress.last_product_stall_attempt_at
+                    .filter(|attempt| *attempt >= ordinary_anchor);
+                let now = tokio::time::Instant::now().into_std();
+                let turn = recovery_pass.begin_stall(now, ordinary_deadline, ordinary_previous);
+                if !turn.ordinary_due && !turn.request_due {
+                    continue;
+                }
                 #[cfg(feature = "lab-diagnostics")]
-                recovery_pass.log_request_opportunity(stream_id, stall_progress_anchor);
-                // A persistent stall has already spent one complete interval
-                // since the last attempt; opens pending since then are stale.
-                let persistent_product_stall_since = state
-                    .progress
-                    .last_product_stall_attempt_at
-                    .filter(|attempted_at| *attempted_at >= stall_progress_anchor);
+                recovery_pass.log_request_opportunity(stream_id, &turn, now);
+                let persistent_product_stall_since = turn.superseded_before;
                 let persistent_product_stall = persistent_product_stall_since.is_some();
                 let frontier=if send_stream.reinjection_bytes()>0 {
                     RecoveryFrontier::Request(send_stream.data_ack_frontier())
                 } else {
                     RecoveryFrontier::Response(recv_stream.next_offset())
                 };
-                let queued_existing_tail_reinjection = sender.enqueue_tail_reinjection(
+                let queued_existing_tail_reinjection = turn.ordinary_due && sender.enqueue_tail_reinjection(
                     sender_queue,
                     context,
                     remotes,
@@ -3147,8 +3139,10 @@ where
                     && discovery.as_ref().is_some_and(|owner| owner.check_silence(
                         context,remotes,state.progress.last_delivery_at,persistent_product_stall_since
                     ));
-                let recovery_open_spawned = !defer_speculative_open && (persistent_product_stall
-                    || preserve_attached_path_set)
+                let seek_sole = !queued_existing_tail_reinjection
+                    && reliable_relay_product_stall_should_try_alternate_attach(remotes);
+                let recovery_open_spawned = !defer_speculative_open
+                    && (persistent_product_stall || preserve_attached_path_set || seek_sole)
                     && spawn_reliable_relay_recovery_path_open(
                         context,
                         &spec,
@@ -3162,8 +3156,16 @@ where
                         &mut state.recovery.pending_additional_path_opens,
                         &additional_path_open_tx,
                     );
+                if recovery_open_spawned {
+                    recovery_pass.opened(Instant::now());
+                }
+                // A request-only check that found no new route spent
+                // no response turn. Preserve the existing feedback wake.
+                if !turn.charge_ordinary(recovery_open_spawned) {
+                    continue;
+                }
                 if queued_existing_tail_reinjection
-                    || recovery_open_spawned
+                    || (persistent_product_stall && recovery_open_spawned)
                     || preserve_attached_path_set
                 {
                     if queued_existing_tail_reinjection {
@@ -3225,22 +3227,9 @@ where
                     }
                     continue;
                 }
-                if reliable_relay_product_stall_should_try_alternate_attach(remotes) {
-                    // Path establishment must not stop the live relay from
-                    // consuming data or ACKs on its existing carrier.
-                    let recovery_open_spawned = spawn_reliable_relay_recovery_path_open(
-                        context,
-                        &spec,
-                        &mut return_plan,
-                        ReliableRelayPathLanes::new(topology_lane, request_lane),
-                        remotes,
-                        send_stream,
-                        &state.recovery.path_open_suppressions,
-                        persistent_product_stall_since,
-                        recovery_pass.at(frontier),
-                        &mut state.recovery.pending_additional_path_opens,
-                        &additional_path_open_tx,
-                    );
+                if seek_sole {
+                    // The shared acquisition above keeps this live relay
+                    // free to consume data and ACKs on the existing path.
                     let attempted_at = Instant::now();
                     #[cfg(feature = "lab-diagnostics")]
                     lab_diagnostic(

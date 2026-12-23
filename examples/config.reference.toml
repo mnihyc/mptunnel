@@ -650,8 +650,9 @@
 #   omission on a ranged path defaults to 300 s.
 #
 # Scheduling constraints are explicit `true` or `false`:
-# - backup: try after the regular tier is empty or its exact commits fail
-#   (default false);
+# - backup: prefer regular paths within a freshness class (default false).
+#   For reliable source data a fresh backup precedes a stale regular path.
+#   Within a class, try backup if regular paths are absent or cannot commit.
 # - expensive: prefer this path only after non-expensive paths in the same
 #   freshness and regular/backup class fail exact commit (default false);
 # - allow-bulk: permit throughput scheduling (default true);

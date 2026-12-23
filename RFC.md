@@ -5135,7 +5135,14 @@ When an ordinary prepared bulk response repair has a live owner
 whose custody has not stalled, the selected Ready alternate can be
 materially slower than a non-ready regular peer. The latter must be
 active, non-stale, eligible for the repair, non-expensive, outside the
-avoid set and have positive repair headroom. It must also have outstanding
+avoid set and have positive repair headroom. Apply the same frame
+admission and cause-specific evidence checks as for a ready repair
+target. In particular a persistent reported gap requires durable
+Product progress or bulk rate evidence. TCP rate evidence here is
+stream-local. QUIC can use a current operational rate for the exact
+native direction, independently of the stream's own custody.
+A live tail without such a report keeps its ordinary admission rule.
+The peer must also have outstanding
 work with a known progress instant less than one peer PTO ago. Use a
 grace interval of one minimum RTT (or peer SRTT when unknown), with
 a one millisecond minimum. Silence is the time beyond that grace.
@@ -5924,9 +5931,12 @@ was lost. The offer expires no later than one owner recovery interval
 from the observation. This leaves an unimpaired trial its chance to earn
 exclusive acknowledgment and increase its allowance.
 
-**Common scope.** Use the qualified regular, non-expensive alternate already
-selected for ordinary request service at its full projected cost. Limit this opportunity
-to the first retained frame, one Original assignment and the ordinary
+**Common scope.** Only a qualified regular, non-expensive alternate
+may supply an early reported-head race in either direction, including
+a trial owner at full price. This does not preclude ordinary recovery
+on a policy fallback when due. For requests use the already selected
+alternate at its full projected cost. Limit this opportunity to the
+first retained frame, one Original assignment and the ordinary
 service quantum. Price the exact uncovered and reported extent.
 A qualifying response may instead widen the race to a uniform bulk
 quantum as described in Section 15.2. The early race in either direction

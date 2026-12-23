@@ -790,6 +790,21 @@ pub(super) fn select_response_frame_path(
     .cloned()
 }
 
+/// A temporarily busy writer can defer a repair only if it could
+/// accept that same repair on becoming Ready. Apply the same delivery
+/// evidence requirement independently from its current custody.
+pub(super) fn can_take_response_repair(
+    target: &ResponseSenderPathTarget,
+    frame: &Frame,
+    require_delivery_progress: bool,
+) -> bool {
+    !target.observation.stale_for_original_data
+        && (!require_delivery_progress
+            || target.observation.snapshot.has_durable_product_progress
+            || target.observation.has_bulk_rate_evidence)
+        && target.can_enqueue_reinjection_frame(frame)
+}
+
 pub(super) fn select_response_frame_path_for_extent<'a>(
     targets: impl Iterator<Item = &'a ResponseSenderPathTarget> + Clone,
     lane: TrafficClass,
@@ -821,9 +836,11 @@ pub(super) fn select_response_frame_path_for_extent<'a>(
     let alternate_fin = reinjection_cause.is_none()
         && matches!(frame, Frame::StreamFin { .. })
         && !avoid_outputs.is_empty();
-    let can_enqueue = |target: &&ResponseSenderPathTarget, require_product_drain: bool| {
+    let can_enqueue = |target: &&ResponseSenderPathTarget,
+                       require_product_drain: bool,
+                       require_delivery_progress: bool| {
         if reinjection_cause.is_some() {
-            return target.can_enqueue_reinjection_frame(frame)
+            return can_take_response_repair(target, frame, require_delivery_progress)
                 && (!require_product_drain
                     || target.observation.original_data_in_flight_bytes == 0);
         }
@@ -838,21 +855,13 @@ pub(super) fn select_response_frame_path_for_extent<'a>(
                   require_product_drain: bool| {
         let candidates = targets
             .clone()
-            .filter(|target| {
-                reinjection_cause.is_none() || !target.observation.stale_for_original_data
-            })
-            .filter(|target| can_enqueue(target, require_product_drain))
+            .filter(|target| can_enqueue(target, require_product_drain, require_delivery_progress))
             .filter(|target| scheduler::path_tier(target.observation.snapshot) == tier)
             .filter(|target| {
                 exact_reinjection_target.is_none_or(|exact| {
                     target.observation.key == exact.key
                         && target.observation.incarnation == exact.incarnation
                 })
-            })
-            .filter(|target| {
-                !require_delivery_progress
-                    || target.observation.snapshot.has_durable_product_progress
-                    || target.observation.has_bulk_rate_evidence
             })
             .filter(|target| {
                 !avoid_existing

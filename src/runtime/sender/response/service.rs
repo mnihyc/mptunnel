@@ -984,11 +984,13 @@ impl ServerResponseSenderService {
                     bytes,
                     use_cached_custody,
                 )?;
+                // An early race is optional. Reserve policy fallbacks for
+                // ordinary recovery even when the owner is still a trial.
+                let path = response_completion_snapshot(alternate);
+                if path.policy.expensive || scheduler::path_is_backup(path) {
+                    return None;
+                }
                 if qualified_owner {
-                    let path = response_completion_snapshot(alternate);
-                    if path.policy.expensive || scheduler::path_is_backup(path) {
-                        return None;
-                    }
                     let (fifo, end) = owner_fifo?;
                     return fifo.delayed_native_head(
                         end,
@@ -1161,7 +1163,7 @@ impl ServerResponseSenderService {
                         || ready.contains(&ResponseAcquisitionOutputId::from(peer))
                         || avoid.contains(&(peer.observation.key, peer.observation.incarnation))
                         || !peer.product_admission_active
-                        || peer.observation.stale_for_original_data
+                        || !super::scheduling::can_take_response_repair(peer, preview, proven)
                     {
                         continue;
                     }

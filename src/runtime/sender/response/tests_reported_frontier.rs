@@ -2347,3 +2347,160 @@ fn response_established_native_head_revalidates_its_earlier_window() {
         ResponseCopyAuthority::Due
     ));
 }
+
+#[test]
+fn response_trial_cannot_spend_an_early_copy_on_a_policy_fallback() {
+    for (backup, expensive) in [(false, false), (true, false), (false, true)] {
+        let mut fixture = credit_frontier_fixture(8193, Duration::ZERO);
+        qualify_reported_target(&mut fixture);
+        let mut ack = AuthoritativeStreamAckSnapshot::default();
+        report_response_ack(
+            &mut fixture,
+            &mut ack,
+            None,
+            OffsetRange {
+                start: 0,
+                end: 4096,
+            },
+        );
+        let end = fixture.stream.next_offset();
+        report_response_ack(
+            &mut fixture,
+            &mut ack,
+            Some(4096),
+            OffsetRange { start: 8192, end },
+        );
+        age_reported_head_to_alternate_service(&fixture);
+        let ready = credit_frontier_target(&fixture.binding, 2);
+        let lane = TrafficClass::Throughput;
+        let now = Instant::now();
+        let mut targets = fixture.binding.sender_path_targets(lane, 4096);
+        let target = targets
+            .iter_mut()
+            .find(|t| t.observation.key == ready.key)
+            .unwrap();
+        target.observation.snapshot.policy.backup = backup;
+        target.observation.snapshot.policy.expensive = expensive;
+        let quote = fixture.sender.next_prepared_recovery(
+            &fixture.binding,
+            &fixture.stream,
+            &ack,
+            lane,
+            &targets,
+            &[ready],
+            now,
+        );
+        assert_eq!(quote.candidate.is_some(), !backup && !expensive);
+        // A later ordinary repair can still use the only eligible fallback.
+        assert!(
+            fixture
+                .sender
+                .next_prepared_recovery(
+                    &fixture.binding,
+                    &fixture.stream,
+                    &ack,
+                    lane,
+                    &targets,
+                    &[ready],
+                    now + Duration::from_secs(5)
+                )
+                .candidate
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn a_busy_peer_without_gap_evidence_cannot_veto_measured_response_service() {
+    for qualified in [false, true] {
+        let mut fixture = credit_frontier_fixture(8193, Duration::ZERO);
+        qualify_reported_target(&mut fixture);
+        if qualified {
+            qualify_reported_output(&mut fixture, 1);
+        }
+        let mut ack = AuthoritativeStreamAckSnapshot::default();
+        let end = fixture.stream.next_offset();
+        report_response_ack(
+            &mut fixture,
+            &mut ack,
+            Some(4096),
+            OffsetRange { start: 8192, end },
+        );
+        let lane = TrafficClass::Throughput;
+        let mut targets = fixture.binding.sender_path_targets(lane, 4096);
+        let fast = credit_frontier_target(&fixture.binding, 1);
+        let measured = credit_frontier_target(&fixture.binding, 2);
+        let owner = credit_frontier_target(&fixture.binding, 0);
+        let (timing, _) = fixture
+            .binding
+            .observe_prepared_recovery_timing(
+                OffsetRange {
+                    start: 4096,
+                    end: 8192,
+                },
+                |id| {
+                    targets
+                        .iter()
+                        .find(|t| {
+                            t.observation.key == id.key
+                                && t.observation.incarnation == id.incarnation
+                        })
+                        .map(response_completion_snapshot)
+                },
+            )
+            .unwrap();
+        let now = timing.fallback_at;
+        for t in &mut targets {
+            let obs = &mut t.observation;
+            if obs.key == fast.key {
+                obs.snapshot.set_rtt_for_test(10.0);
+                obs.snapshot.set_rttvar_for_test(1.0);
+                obs.snapshot.delivery_rate_bps = 100_000_000.0;
+                obs.snapshot.pacing_rate_bps = 100_000_000.0;
+                obs.custody.outstanding_bytes = 65_536;
+                obs.custody.progress_at = Some(now);
+                obs.custody.min_rtt = Some(Duration::from_millis(10));
+                assert_eq!(obs.snapshot.has_durable_product_progress, qualified);
+                if !qualified {
+                    assert!(!obs.has_bulk_rate_evidence);
+                }
+            } else if obs.key == measured.key {
+                obs.snapshot.set_rtt_for_test(150.0);
+            } else if obs.key == owner.key {
+                obs.custody.outstanding_bytes = 4096;
+                obs.custody.progress_at = Some(now);
+                obs.custody.min_rtt = Some(Duration::from_millis(200));
+            }
+        }
+        if qualified {
+            // This time an actual stream-local receipt allows deferral.
+            let wait = fixture.sender.next_prepared_recovery(
+                &fixture.binding,
+                &fixture.stream,
+                &ack,
+                lane,
+                &targets,
+                &[measured],
+                now,
+            );
+            assert!(wait.candidate.is_none() && wait.next_deadline.is_some());
+            continue;
+        }
+        for ready in [&[fast, measured][..], &[measured][..]] {
+            let decision = fixture.sender.next_prepared_recovery(
+                &fixture.binding,
+                &fixture.stream,
+                &ack,
+                lane,
+                &targets,
+                ready,
+                now,
+            );
+            assert_eq!(
+                decision.candidate.map(|c| c.target.key),
+                Some(measured.key),
+                "removing Ready from a peer with no evidence must not block an eligible repair"
+            );
+        }
+    }
+}

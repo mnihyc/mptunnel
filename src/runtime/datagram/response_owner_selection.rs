@@ -1,7 +1,39 @@
 use super::*;
 use crate::transport::quic::NativeDatagramPlanRefusal;
 
+impl ResponseRow {
+    fn visit_first(&mut self, route: Id) {
+        self.cursor.preferred_id = Some(route);
+        self.cursor.preferred = true;
+        self.membership.continue_head();
+    }
+}
+
 impl ResponseOwner {
+    /// Rotate through the admitted inventory without a per-packet scan.
+    /// The current preference can occur only once in the ordered walk.
+    pub(super) fn compare_next_response_route(&mut self) -> Option<ResponseComparison> {
+        let incumbent = self.preferred?;
+        if self.routes.len() < 2 {
+            return None;
+        }
+        let after = self.compared_through.map_or(Unbounded, Excluded);
+        let (&other, route) = self
+            .routes
+            .range((after, Unbounded))
+            .chain(self.routes.iter())
+            .find(|(id, _)| **id != incumbent)?;
+        self.compared_through = Some(other);
+        let current = route.route.observe().ok()?;
+        let timing = current.timing.peer;
+        timing.is_observed().then(|| ResponseComparison {
+            incumbent,
+            other,
+            tier: current.tier,
+            price: ResponsePrice::AlternativeTurn(datagram_response_opportunity(timing)),
+        })
+    }
+
     pub(super) fn sync_response(&mut self, id: Id) -> Result<(), RuntimeError> {
         let Some(row) = self.responses.get_mut(&id) else {
             return Ok(());
@@ -208,7 +240,7 @@ impl ResponseOwner {
         }
         let authority = route.route.clone();
         let queue = route.queue;
-        let Some(row) = self.responses.get(&id) else {
+        let Some(row) = self.responses.get_mut(&id) else {
             return Ok(());
         };
         if row.retiring
@@ -238,6 +270,45 @@ impl ResponseOwner {
                 ));
             }
         };
+        // Only a new response's first preference visit can change the
+        // order. A held slot, a replay and the ordinal fallback never do.
+        let first = row.ledger.possible_emissions() == 0;
+        let peer = snapshot.timing.peer;
+        let mut promote = false;
+        if first
+            && slot.is_none()
+            && row.cursor.after.is_none()
+            && row.cursor.preferred_id == Some(route_id)
+            && let Some(mut bid) = row.comparison.take()
+            && Some(bid.incumbent) == self.preferred
+            && tier == bid.tier
+        {
+            match bid.price {
+                ResponsePrice::AlternativeTurn(turn)
+                    if route_id == bid.incumbent && peer.is_observed() =>
+                {
+                    if let Ok(round) =
+                        std::time::Duration::try_from_secs_f64(peer.srtt_ms() / 1000.)
+                        && turn < round
+                    {
+                        bid.price = ResponsePrice::IncumbentRound(round);
+                        row.comparison = Some(bid);
+                        row.visit_first(bid.other);
+                        return Ok(());
+                    }
+                }
+                ResponsePrice::IncumbentRound(round) if route_id == bid.other => {
+                    // A change since target admission can revoke the
+                    // advantage. Recheck before any reservation or token.
+                    if !peer.is_observed() || datagram_response_opportunity(peer) >= round {
+                        row.visit_first(bid.incumbent);
+                        return Ok(());
+                    }
+                    promote = true;
+                }
+                _ => {}
+            }
+        }
         if self.native_gate(id, route_id)? {
             return Ok(());
         }
@@ -259,9 +330,29 @@ impl ResponseOwner {
         };
         match result {
             Ok(()) => {
-                if self.preferred.is_none() {
+                if self.preferred.is_none() || promote {
                     self.preferred = Some(route_id);
                 }
+                self.responses
+                    .get_mut(&id)
+                    .expect("published response")
+                    .comparison = None;
+                #[cfg(feature = "lab-diagnostics")]
+                crate::lab_diagnostics::lab_diagnostic(
+                    "server_datagram_response_published",
+                    format_args!(
+                        "flow_id={} datagram_id={} routes={} underlay={:?} first={} elected={} observed={} srtt_ms={} opportunity_us={}",
+                        self.flow.flow_id().0,
+                        id,
+                        self.routes.len(),
+                        authority.identity().underlay,
+                        first,
+                        promote,
+                        peer.is_observed(),
+                        peer.srtt_ms(),
+                        opportunity.as_micros()
+                    ),
+                );
                 self.invalidate_response_witnesses(id)?;
                 self.sync_response(id)?;
             }

@@ -6205,9 +6205,30 @@ ones. The two-emission limit is not a two-candidate inventory limit.
 A finite response pass observes regular sources before backups. Within each
 tier, it first considers the flow's established source preference, then stable
 first-authenticated attachment order. The first successful publication sets
-that preference until its exact source is retired. A later OPEN-only standby
-MUST NOT displace it merely by arriving. A source still has to be currently
-eligible; neither TCP nor QUIC has a fixed preferred role.
+the preference. Retirement of its exact source clears it. A later OPEN-only
+standby MUST NOT displace it merely by arriving. Each source must still be
+eligible. Neither TCP nor QUIC has a fixed preferred role.
+
+For a new response on an established flow, target admission can quote
+one other authenticated route. Rotate by attachment ordinal, skipping
+the preferred ID. The quote is advisory. It reserves no bytes, attempt
+or queue capacity. Only observed peer timing on both routes in the same
+policy tier can change the first visit order. A TCP proxy's native
+estimate, a startup prior or a registration alone cannot do so.
+
+If the other route's complete opportunity above is strictly shorter than
+the preferred route's observed SRTT, consider the other route first.
+Retain the response position for this extra visit. Recheck that route's
+timing against the quoted round before publication. A lost comparison
+does not remove either member from ordinary service. Only a successful
+first publication on the measured alternative can replace that exact
+live preference. A retry or a held capacity slot cannot replace a live
+preference. If retirement cleared it, the next successful publication
+establishes a preference even on a retry or a held slot.
+Every published response keeps its original deadline, attempt history
+and existing feedback interval. No additional emission is authorized.
+One quote per target response bounds the extra work even with many
+members. A shorter route can remain undiscovered until its turn.
 
 An absent preference consumes no route visit. With no preference the
 same service turn considers the first stable route in the current tier.

@@ -1041,3 +1041,115 @@ async fn first_ready_datagrams_cannot_overtake_during_preference_discovery() {
         }
     }
 }
+
+fn observe_route(r: &OwnerRoute, milliseconds: f64) {
+    r._registration.bind_peer_timing(
+        crate::runtime::path::peer_round_trip::PeerRoundTrip::for_test(milliseconds, 0.0),
+    );
+}
+
+async fn admit_initial_response(r: &mut OwnerRoute, owner: &mut ResponseOwner, deadline: Instant) {
+    owner.attach(r.route.clone()).unwrap();
+    owner_insert(owner, 0, deadline);
+    owner_drain(owner).await;
+    let mut started = owner_take(r, 0, deadline);
+    assert!(started.try_start(deadline));
+    started.admitted();
+    owner_drain(owner).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn measured_response_reversal_changes_new_datagrams_only() {
+    let scope = owner_scope();
+    let mut a = owner_route(&scope, 1, PathUsage::Available, 4);
+    let mut b = owner_route(&scope, 2, PathUsage::Available, 4);
+    let mut owner = ResponseOwner::new(scope.flow.clone(), MuxLimits::default());
+    let deadline = Instant::now() + OWNER_LIFETIME;
+    observe_route(&a, 4000.0);
+    observe_route(&b, 40.0);
+    admit_initial_response(&mut a, &mut owner, deadline).await;
+    let first = owner.preferred.unwrap();
+    let wake = owner.responses[&0].ledger.next_wake();
+    owner.attach(b.route.clone()).unwrap();
+    assert_eq!(owner.preferred, Some(first), "OPEN alone is not delivery");
+    owner_insert(&mut owner, 1, deadline);
+    owner_drain(&mut owner).await;
+    assert_ne!(owner.preferred, Some(first));
+    owner_empty(&mut a);
+    let mut replacement = owner_take(&mut b, 1, deadline);
+    assert!(replacement.try_start(deadline));
+    replacement.admitted();
+    owner_drain(&mut owner).await;
+    assert_eq!(owner.responses[&0].ledger.next_wake(), wake);
+    assert_eq!(owner.responses[&1].ledger.possible_emissions(), 1);
+    observe_route(&a, 20.0);
+    observe_route(&b, 4000.0);
+    owner_insert(&mut owner, 2, deadline);
+    owner_drain(&mut owner).await;
+    let mut returned = owner_take(&mut a, 2, deadline);
+    assert!(returned.try_start(deadline));
+    returned.admitted();
+    assert_eq!(owner.preferred, Some(first));
+    owner_empty(&mut b);
+    assert!(
+        owner
+            .responses
+            .values()
+            .all(|row| row.ledger.possible_emissions() == 1)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn measured_response_requires_same_tier_and_two_current_observations() {
+    for case in ["prior", "backup", "tie", "changed", "retired", "full"] {
+        let scope = owner_scope();
+        let mut a = owner_route(&scope, 1, PathUsage::Available, 4);
+        let mut b = owner_route(
+            &scope,
+            2,
+            if case == "backup" {
+                PathUsage::Backup
+            } else {
+                PathUsage::Available
+            },
+            1,
+        );
+        let mut owner = ResponseOwner::new(scope.flow.clone(), MuxLimits::default());
+        let deadline = Instant::now() + OWNER_LIFETIME;
+        // The existing peer opportunity at 40 ms with the variation floor is 85 ms.
+        observe_route(&a, if case == "tie" { 85.0 } else { 4000.0 });
+        if case != "prior" {
+            observe_route(&b, 40.0);
+        }
+        admit_initial_response(&mut a, &mut owner, deadline).await;
+        let first = owner.preferred;
+        owner.attach(b.route.clone()).unwrap();
+        let slot = if case == "full" {
+            Some(
+                b.route
+                    .observe()
+                    .unwrap()
+                    .try_reserve_response(DatagramId(500), Bytes::new(), deadline)
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        owner_insert(&mut owner, 1, deadline);
+        if case == "changed" {
+            observe_route(&b, 6000.0);
+        }
+        if case == "retired" {
+            drop(b.attachment.take());
+        }
+        owner_drain(&mut owner).await;
+        assert_eq!(owner.preferred, first, "{case}");
+        let mut work = owner_take(&mut a, 1, deadline);
+        assert!(work.try_start(deadline));
+        work.admitted();
+        drop(slot);
+        owner_drain(&mut owner).await;
+        owner_empty(&mut b);
+        assert_eq!(owner.responses[&1].ledger.possible_emissions(), 1, "{case}");
+    }
+}

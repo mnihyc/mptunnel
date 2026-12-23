@@ -1581,12 +1581,17 @@ request. Copy limits do not imply independent physical links or guaranteed
 UDP delivery. Cache pressure, expiry and flow retirement can discard retained
 responses, and native acceptance cannot prove application delivery.
 
-Within each policy tier, the response owner preserves the preference established
-by its first successful publication until that exact source retires. A later
-standby does not displace it merely by arriving. This preference can change how
-return traffic divides between TCP and QUIC; it does not continuously choose
-the fastest path. Extra OPENs, retained attachments and any second response
-copy consume CPU, memory and wire traffic. A change in underlay distribution
+A flow starts with its first successful reply route. A standby can take over
+new replies if both routes have observed peer timing, the same policy
+tier applies, and the standby's full feedback interval fits inside one
+smoothed round trip on the current route. For this timing comparison the
+server checks at most one other attachment per new response. Normal
+fallback can still visit the remaining eligible routes. Only a successful
+first publication can replace a live preference. After retirement, the
+next successful publication establishes the preference. A new attachment
+alone cannot change it.
+Older replies keep their existing deadlines. Extra OPENs, retained
+attachments, timing comparisons and second copies consume resources. A change in underlay distribution
 also changes relay work, so lower relay CPU alone does not show greater tunnel
 efficiency at equivalent path usage.
 

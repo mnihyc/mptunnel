@@ -90,7 +90,24 @@ struct Witness {
     version: Id,
     release_matters: bool,
 }
+/// One admission can observe one other authenticated route. The quote
+/// has no reservation, queue slot, or publication authority.
+#[derive(Clone, Copy)]
+struct ResponseComparison {
+    incumbent: Id,
+    other: Id,
+    tier: crate::scheduler::PathTier,
+    price: ResponsePrice,
+}
+
+#[derive(Clone, Copy)]
+enum ResponsePrice {
+    AlternativeTurn(std::time::Duration),
+    IncumbentRound(std::time::Duration),
+}
+
 struct ResponseRow {
+    comparison: Option<ResponseComparison>,
     membership: ReadyMembership<Work>,
     ledger: ResponseLedger,
     accounted: usize,
@@ -183,6 +200,7 @@ pub(super) struct ResponseOwner {
     next_source: Id,
     epoch: Id,
     preferred: Option<Id>,
+    compared_through: Option<Id>,
     response_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
@@ -224,6 +242,7 @@ impl ResponseOwner {
             next_source: 0,
             epoch: 0,
             preferred: None,
+            compared_through: None,
             response_bytes: 0,
             max_entries: limits.max_datagram_response_cache_entries.max(1),
             max_bytes: limits.max_datagram_queue_bytes,
@@ -459,10 +478,12 @@ impl ResponseOwner {
             .checked_add(accounted)
             .ok_or(RuntimeError::Protocol("response cache accounting overflow"))?;
         self.response_horizon = Some(id.0);
+        let comparison = self.compare_next_response_route();
         let membership = self.response_ready.insert(Work::Response(id.0));
         self.responses.insert(
             id.0,
             ResponseRow {
+                comparison,
                 membership,
                 ledger: ResponseLedger::owned(self.flow.clone(), id, payload, deadline),
                 accounted,

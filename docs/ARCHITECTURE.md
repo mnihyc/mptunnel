@@ -529,9 +529,13 @@ has its own reverse identity and creation deadline; it does not inherit a
 request TTL or assume a request-response pairing.
 
 The server response owner retains authenticated attachment inventory separately
-from current eligibility. It considers regular sources before backups, keeps
-the established usable source preference, and offers a distinct member after a
-peer-timing opportunity while the original response deadline remains. At most
+from current eligibility. It considers regular sources before backups. For
+each new response it can price one other authenticated route. Only a
+strict timing advantage within the same policy tier and a successful
+first publication can replace a live preference. Already published
+responses keep their own attempt clocks. A distinct member can serve an
+additional attempt after a peer-timing opportunity while the original
+response deadline remains. At most
 two possible emissions are reserved before writer publication; exact no-emission
 settlement refunds a reservation. A still-Queued original survives alternative
 publication. A client flow can prepare one OPEN-only standby after its first

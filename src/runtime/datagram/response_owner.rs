@@ -7,7 +7,7 @@
 use super::response_ledger::{
     ResponseLedger, ResponsePublicationRefusal, ResponseRetirement, ResponseSettlement,
 };
-use crate::model::timing::datagram_response_opportunity;
+use crate::model::timing::{DatagramResponsePrice, datagram_response_opportunity};
 use crate::mux::MuxLimits;
 use crate::protocol::{DatagramId, OffsetRange};
 use crate::runtime::error::RuntimeError;
@@ -102,8 +102,8 @@ struct ResponseComparison {
 
 #[derive(Clone, Copy)]
 enum ResponsePrice {
-    AlternativeTurn(std::time::Duration),
-    IncumbentRound(std::time::Duration),
+    Alternative(DatagramResponsePrice),
+    Incumbent(DatagramResponsePrice),
 }
 
 struct ResponseRow {

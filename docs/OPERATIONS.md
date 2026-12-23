@@ -1583,8 +1583,11 @@ responses, and native acceptance cannot prove application delivery.
 
 A flow starts with its first successful reply route. A standby can take over
 new replies if both routes have observed peer timing, the same policy
-tier applies, and the standby's full feedback interval fits inside one
-smoothed round trip on the current route. For this timing comparison the
+tier applies, and the standby's measured round trip plus the allowed
+feedback delay is shorter than the current round trip. The standby's full
+feedback interval must either fit inside the current round trip
+or leave enough time to try the current route before its usual retry
+deadline. For this timing comparison the
 server checks at most one other attachment per new response. Normal
 fallback can still visit the remaining eligible routes. Only a successful
 first publication can replace a live preference. After retirement, the

@@ -6279,10 +6279,19 @@ or queue capacity. Only observed peer timing on both routes in the same
 policy tier can change the first visit order. A TCP proxy's native
 estimate, a startup prior or a registration alone cannot do so.
 
-If the other route's complete opportunity above is strictly shorter than
-the preferred route's observed SRTT, consider the other route first.
+Let R be the preferred route's observed SRTT and P its feedback
+opportunity. Let r and p be the corresponding observations on the other
+route. With the Product feedback allowance D from above, require
+r + D < R. This orders the nominal observations even when only the
+other route's feedback is held for the full allowance. Also require
+either p < R or p + R < P. The former gives the alternative a complete opportunity
+inside the current round. The latter leaves time, on the same estimates,
+to try the preferred route again before it would otherwise have offered
+even the first retry. A tie retains the current preference. This prices
+two possible orders. It does not assert either path will deliver on time.
+
 Retain the response position for this extra visit. Recheck that route's
-timing against the quoted round before publication. A lost comparison
+timing against the quoted pair before publication. A lost comparison
 does not remove either member from ordinary service. Only a successful
 first publication on the measured alternative can replace that exact
 live preference. A retry or a held capacity slot cannot replace a live

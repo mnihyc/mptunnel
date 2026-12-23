@@ -348,6 +348,39 @@ pub(crate) struct OrderedCarrierCustodyMark {
     pub(crate) fifo_end: u64,
 }
 
+/// The same peer observation owns the price of first service and the
+/// earliest opportunity to use a second member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DatagramResponsePrice {
+    round: Duration,
+    pub(crate) opportunity: Duration,
+}
+
+impl DatagramResponsePrice {
+    pub(crate) fn measured(peer: PeerTiming) -> Option<Self> {
+        if !peer.is_observed() {
+            return None;
+        }
+        let round = Duration::try_from_secs_f64(peer.srtt_ms() / 1000.0).ok()?;
+        Some(Self {
+            round,
+            opportunity: datagram_response_opportunity(peer),
+        })
+    }
+
+    /// A peer may hold feedback for the full Product allowance on
+    /// either route. Overlapping nominal feedback times cannot establish
+    /// which one is earlier. Also require a complete service margin.
+    /// Either the challenger gets its entire turn inside the incumbent
+    /// round, or even returning to the incumbent afterwards could finish
+    /// before the incumbent would have offered the first retry.
+    pub(crate) fn precedes(self, incumbent: Self) -> bool {
+        self.round.saturating_add(DATAGRAM_FEEDBACK_DELAY_BUDGET) < incumbent.round
+            && (self.opportunity < incumbent.round
+                || self.opportunity.saturating_add(incumbent.round) < incumbent.opportunity)
+    }
+}
+
 /// One peer-round-trip opportunity for an already-created datagram response.
 /// The route owner selects this paired MPP peer timing; a split TCP near-leg
 /// estimate cannot be substituted. This opens an alternate-member opportunity,

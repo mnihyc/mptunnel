@@ -325,6 +325,40 @@ fn datagram_response_opportunity_uses_mpp_peer_not_split_tcp_near_leg() {
 }
 
 #[test]
+fn response_order_requires_a_faster_peer_and_a_strict_service_margin() {
+    let measured = |rtt, var| DatagramResponsePrice::measured(PeerTiming::new(rtt, var)).unwrap();
+    assert!(DatagramResponsePrice::measured(PeerTiming::prior(30.0, 0.0)).is_none());
+    let alternate = measured(60.0, 0.0);
+    // 60 + 4*(60/8) + 25 = 115 ms. At 90 ms with variation
+    // of 22.5 ms, 115 + 90 exactly fills the incumbent's 205 ms.
+    assert_eq!(alternate.opportunity, Duration::from_millis(115));
+    assert!(!alternate.precedes(measured(90.0, 22.5)));
+    assert!(alternate.precedes(measured(90.0, 23.0)));
+    assert!(!alternate.precedes(measured(59.0, 300.0)));
+    assert!(!alternate.precedes(measured(60.0, 300.0)));
+    // Even very different retry costs cannot order overlapping
+    // ordinary feedback windows. Equality preserves the live route.
+    assert!(!alternate.precedes(measured(85.0, 300.0)));
+    assert!(alternate.precedes(measured(86.0, 300.0)));
+    assert!(alternate.precedes(measured(120.0, 0.0)));
+
+    // For fixed observations, the two routes cannot both win. An
+    // earlier strict full-turn win is still a win.
+    for a in [measured(15.0, 0.0), alternate, measured(400.0, 390.0)] {
+        for b in [
+            measured(15.0, 9.0),
+            measured(90.0, 23.0),
+            measured(1800.0, 100.0),
+        ] {
+            if a.opportunity < b.round {
+                assert!(a.precedes(b));
+            }
+            assert!(!(a.precedes(b) && b.precedes(a)));
+        }
+    }
+}
+
+#[test]
 fn datagram_response_opportunity_preserves_startup_pair_and_existing_floors() {
     let prior = TransportTiming::prior(80.0, 40.0);
     let native =

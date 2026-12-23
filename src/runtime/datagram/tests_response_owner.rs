@@ -1100,6 +1100,44 @@ async fn measured_response_reversal_changes_new_datagrams_only() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn measured_response_prices_the_fallback_before_its_first_publication() {
+    for changed in [false, true] {
+        let scope = owner_scope();
+        let mut a = owner_route(&scope, 1, PathUsage::Available, 4);
+        let mut b = owner_route(&scope, 2, PathUsage::Available, 4);
+        let mut owner = ResponseOwner::new(scope.flow.clone(), MuxLimits::default());
+        let deadline = Instant::now() + OWNER_LIFETIME;
+        a._registration.bind_peer_timing(
+            crate::runtime::path::peer_round_trip::PeerRoundTrip::for_test(90.0, 23.0),
+        );
+        observe_route(&b, 60.0);
+        admit_initial_response(&mut a, &mut owner, deadline).await;
+        let original = owner.preferred;
+        let original_wake = owner.responses[&0].ledger.next_wake();
+        owner.attach(b.route.clone()).unwrap();
+        owner_insert(&mut owner, 1, deadline);
+        if changed {
+            // A central estimate that is still faster can lose its margin.
+            observe_route(&b, 70.0);
+        }
+        owner_drain(&mut owner).await;
+        assert_eq!(owner.preferred == original, changed);
+        let mut work = if changed {
+            owner_empty(&mut b);
+            owner_take(&mut a, 1, deadline)
+        } else {
+            owner_empty(&mut a);
+            owner_take(&mut b, 1, deadline)
+        };
+        assert!(work.try_start(deadline));
+        work.admitted();
+        owner_drain(&mut owner).await;
+        assert_eq!(owner.responses[&0].ledger.next_wake(), original_wake);
+        assert_eq!(owner.responses[&1].ledger.possible_emissions(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn measured_response_requires_same_tier_and_two_current_observations() {
     for case in ["prior", "backup", "tie", "changed", "retired", "full"] {
         let scope = owner_scope();

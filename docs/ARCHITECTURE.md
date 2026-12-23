@@ -554,9 +554,13 @@ request TTL or assume a request-response pairing.
 
 The server response owner retains authenticated attachment inventory separately
 from current eligibility. It considers regular sources before backups. For
-each new response it can price one other authenticated route. Only a
-strict timing advantage within the same policy tier and a successful
-first publication can replace a live preference. Already published
+each new response it can price one other authenticated route. The
+alternative needs an earlier estimated round trip even after the
+feedback delay allowance, plus a full service margin.
+That margin can come from an earlier expected reply or from enough
+time to return to the incumbent before it would have offered a retry.
+Only a successful first publication within the same policy tier can
+replace a live preference. Already published
 responses keep their own attempt clocks. A distinct member can serve an
 additional attempt after a peer-timing opportunity while the original
 response deadline remains. At most

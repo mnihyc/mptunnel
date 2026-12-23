@@ -26,11 +26,11 @@ impl ResponseOwner {
         self.compared_through = Some(other);
         let current = route.route.observe().ok()?;
         let timing = current.timing.peer;
-        timing.is_observed().then(|| ResponseComparison {
+        Some(ResponseComparison {
             incumbent,
             other,
             tier: current.tier,
-            price: ResponsePrice::AlternativeTurn(datagram_response_opportunity(timing)),
+            price: ResponsePrice::Alternative(DatagramResponsePrice::measured(timing)?),
         })
     }
 
@@ -275,6 +275,7 @@ impl ResponseOwner {
         let first = row.ledger.possible_emissions() == 0;
         let peer = snapshot.timing.peer;
         let mut promote = false;
+        let mut observed_price = None;
         if first
             && slot.is_none()
             && row.cursor.after.is_none()
@@ -283,24 +284,21 @@ impl ResponseOwner {
             && Some(bid.incumbent) == self.preferred
             && tier == bid.tier
         {
+            observed_price = DatagramResponsePrice::measured(peer);
             match bid.price {
-                ResponsePrice::AlternativeTurn(turn)
-                    if route_id == bid.incumbent && peer.is_observed() =>
-                {
-                    if let Ok(round) =
-                        std::time::Duration::try_from_secs_f64(peer.srtt_ms() / 1000.)
-                        && turn < round
+                ResponsePrice::Alternative(other) if route_id == bid.incumbent => {
+                    if let Some(current) = observed_price
+                        && other.precedes(current)
                     {
-                        bid.price = ResponsePrice::IncumbentRound(round);
+                        bid.price = ResponsePrice::Incumbent(current);
                         row.comparison = Some(bid);
                         row.visit_first(bid.other);
                         return Ok(());
                     }
                 }
-                ResponsePrice::IncumbentRound(round) if route_id == bid.other => {
-                    // A change since target admission can revoke the
-                    // advantage. Recheck before any reservation or token.
-                    if !peer.is_observed() || datagram_response_opportunity(peer) >= round {
+                ResponsePrice::Incumbent(current) if route_id == bid.other => {
+                    // Recheck the same comparison before spending a reservation.
+                    if observed_price.is_none_or(|other| !other.precedes(current)) {
                         row.visit_first(bid.incumbent);
                         return Ok(());
                     }
@@ -320,7 +318,10 @@ impl ResponseOwner {
         {
             return Ok(()); // one actual mpsc reservation, no R-fold waiters
         }
-        let opportunity = datagram_response_opportunity(snapshot.timing.peer);
+        let opportunity = observed_price.map_or_else(
+            || datagram_response_opportunity(peer),
+            |price| price.opportunity,
+        );
         let result = {
             let response = self.responses.get_mut(&id).expect("eligible response");
             response.ledger.current_routes_changed();

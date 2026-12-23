@@ -617,3 +617,23 @@ fn a_silent_owner_can_fall_behind_before_ordinary_repair() {
         })
     );
 }
+
+#[test]
+fn a_present_startup_pair_is_distinct_from_a_missing_owner_snapshot() {
+    for (underlay, missing, present_us) in [
+        (UnderlayProtocol::Tcp, Duration::from_secs(1), 499_500),
+        (UnderlayProtocol::Udp, Duration::from_millis(1024), 524_500),
+    ] {
+        let mut path = PathSnapshot::new(PathId(0), underlay, 333.0, 1_000_000.0);
+        path.set_timing(PathTiming::startup(333.0, 0.0));
+        assert!(!path.peer_timing().is_observed());
+        assert_eq!(
+            reliable_data_retransmission_interval(Some(underlay), None),
+            missing
+        );
+        assert_eq!(
+            reliable_data_retransmission_interval(Some(underlay), Some(path)),
+            Duration::from_micros(present_us)
+        );
+    }
+}

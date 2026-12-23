@@ -4983,18 +4983,19 @@ sufficient when no measured survivor remains.
 A scoped Data ACK may establish omitted ranges only inside its own scope.
 Later positive-only ranges extend known progress but establish no omissions.
 
-The MPP recovery interval uses the original carrier's underlay and latest
-snapshot. TCP uses the peer-scoped estimator or declared startup prior above;
-native first-leg RTT must not set a clock for remote MPP progress. Let `srtt` and
-`jitter` be the coherent smoothed RTT and RTT variation for that scope:
+The MPP recovery interval uses the original carrier's underlay and
+latest path snapshot. A present snapshot supplies its coherent measured
+pair or startup prior. TCP uses the peer-scoped estimate. Native
+first-leg RTT cannot set a clock for remote MPP progress.
 
-- TCP: with an observation, let `SRTT = max(srtt, 1 ms)` and
-  `RTTVAR = max(jitter, SRTT / 8)`. The interval is
-  `max(SRTT + max(4 * RTTVAR, 1 ms), 200 ms)`. Without an observation it is
-  `1 s`.
-- QUIC: with an observation, use the same `SRTT` and `RTTVAR`; the interval is
-  `SRTT + max(4 * RTTVAR, 1 ms) + 25 ms`. Without an observation it uses
-  `SRTT = 333 ms` and `RTTVAR = 166.5 ms`, yielding `1024 ms`.
+With either pair use `SRTT = max(srtt, 1 ms)` and
+`RTTVAR = max(jitter, SRTT / 8)`.
+
+- TCP uses `max(SRTT + max(4 * RTTVAR, 1 ms), 200 ms)`. Only if the
+  path snapshot is absent does it use `1 s` instead.
+- QUIC uses `SRTT + max(4 * RTTVAR, 1 ms) + 25 ms`. With no path
+  snapshot it uses `SRTT = 333 ms` and `RTTVAR = 166.5 ms`, yielding
+  `1024 ms`.
 
 These are MPP estimates. They do not read, reset, or replace a native TCP RTO
 or QUIC PTO.
@@ -6056,8 +6057,10 @@ The FIFO and its delivery account depend on the owner's carrier:
   the connection's. A stream that pauses restarts no native window: the
   congestion window and pacing belong to the connection, which the stream's
   siblings keep busy. Its busy periods are therefore always sustained and its
-  pace carries across a pause; only its next pace sample restarts, so the
-  pause is not read as slow service. Confirmation is native receipt by the
+  last complete pace carries across a pause. Discard unfinished sample
+  bytes and time at the next busy origin. A series of short separated
+  bursts cannot create a single sustained pace sample. Confirmation is
+  native receipt by the
   peer's QUIC stack, not proof that the peer endpoint read the bytes; the
   Delivered backstop below bounds a lagging reader.
 

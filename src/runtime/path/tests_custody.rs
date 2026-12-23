@@ -158,8 +158,11 @@ fn a_paused_stream_keeps_its_pace_and_restarts_its_sample() {
         fifo.record_written(&[data(10_000)], index * 10_000, start);
     }
     fifo.observe(native(10_000, Some(start)));
+    // Leave the last 10 kB and 5 ms below the minimum sample window.
+    let complete = fifo.observe(native(90_000, Some(start + ms(195))));
     let drained = fifo.observe(native(100_000, Some(start + ms(200))));
     assert!(drained.pace_bps > 0.0);
+    assert_eq!(drained.pace_bps, complete.pace_bps);
     let restart = start + ms(5_000);
     fifo.stage(&data(1000), restart);
     let custody = fifo.observe(native(100_000, Some(start + ms(200))));
@@ -710,4 +713,20 @@ fn an_established_native_head_needs_real_queue_delay_and_time_to_win() {
     );
     path.underlay = UnderlayProtocol::Tcp;
     assert!(offer(path, 4096, 30, 50).is_none());
+}
+
+#[test]
+fn separated_sub_round_bursts_do_not_combine_into_a_native_rate() {
+    let start = Instant::now();
+    let mut fifo = NativeFifoCustody::default();
+    for i in 1..=4 {
+        let issued = start + ms(i * 100);
+        fifo.record_written(&[data(1000)], i * 1010, issued);
+        let snapshot = fifo.observe(native(i * 1010, Some(issued + ms(20))));
+        assert_eq!(snapshot.delivered_bytes, i * 1000);
+        assert_eq!(snapshot.pace_bps, 0.0);
+    }
+    fifo.record_written(&[data(3000)], 7500, start + ms(600));
+    let sampled = fifo.observe(native(7500, Some(start + ms(660))));
+    assert!((sampled.pace_bps - 3000.0 * 8.0 / 0.06).abs() < 1.0);
 }

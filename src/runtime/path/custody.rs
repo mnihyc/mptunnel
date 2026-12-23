@@ -453,7 +453,7 @@ pub(in crate::runtime) struct NativeFifoCustody {
     busy_since: Option<Instant>,
     /// Latest confirmed progress.
     progress_at: Option<Instant>,
-    /// Confirmed payload and busy time since the last pace sample.
+    /// Confirmed payload and elapsed time within this busy period.
     sample_bytes: u64,
     sample_busy: Duration,
     pace_bps: f64,
@@ -511,6 +511,10 @@ impl NativeFifoCustody {
 
     fn begin_payload(&mut self, now: Instant) {
         if self.fifo_position() == self.delivered {
+            // A completed rate survives an idle gap. Fragments of a
+            // shorter sample cannot price a later burst on their own.
+            self.sample_bytes = 0;
+            self.sample_busy = Duration::ZERO;
             self.busy_since = Some(now);
         }
     }

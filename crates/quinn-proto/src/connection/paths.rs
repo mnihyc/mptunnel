@@ -528,6 +528,11 @@ impl RttEstimator {
         }
     }
 
+    /// True only after a real timing sample on this estimator.
+    pub(super) fn sampled(&self) -> bool {
+        self.smoothed.is_some()
+    }
+
     /// The current best RTT estimation.
     pub fn get(&self) -> Duration {
         self.smoothed.unwrap_or(self.latest)

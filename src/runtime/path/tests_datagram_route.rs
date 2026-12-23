@@ -411,6 +411,14 @@ async fn datagram_route_timing_is_exact_sender_direction_and_tcp_never_borrows_n
         udp.path_instance_id(),
         PathMetricDirection::ServerToClient,
     ));
+    let measured = status.native_scheduling_shape.unwrap();
+    status.native_scheduling_shape = Some(measured.as_startup_for_test());
+    let prior = response_timing(&authority, &status).unwrap();
+    assert_eq!(prior.source, ServerDatagramTimingSource::StartupPrior);
+    assert_eq!(prior.peer, PeerTiming::prior(40.0, 4.0));
+    assert!(!prior.peer.is_observed());
+
+    status.native_scheduling_shape = Some(measured);
     let timing = response_timing(&authority, &status).unwrap();
     assert_eq!(timing.source, ServerDatagramTimingSource::QuicNative);
     assert_eq!(timing.peer, PeerTiming::new(40.0, 4.0));

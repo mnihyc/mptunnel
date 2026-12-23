@@ -447,8 +447,7 @@ fn response_timing(
                 }
                 let prior =
                     TransportTiming::prior(authority.prior.srtt_ms(), authority.prior.rttvar_ms());
-                let native =
-                    TransportTiming::from_native_or_prior(shape.srtt(), shape.rttvar(), prior);
+                let native = shape.transport_timing_or(prior);
                 (
                     PathTiming::quic(native).peer(),
                     if native.is_observed() {

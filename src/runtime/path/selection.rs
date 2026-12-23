@@ -1291,14 +1291,9 @@ impl ClientPathContext {
                 if scope == RequestPathEvidenceScope::PreparedRecovery
                     && let ReliableRequestNativeShape::Current(shape) = exact_native_shape
                 {
-                    if !shape.srtt().is_zero() {
-                        snapshot.set_timing(crate::model::timing::PathTiming::quic(
-                            crate::model::timing::TransportTiming::new(
-                                shape.srtt().as_secs_f64() * 1000.0,
-                                shape.rttvar().as_secs_f64() * 1000.0,
-                            ),
-                        ));
-                    }
+                    snapshot.set_timing(crate::model::timing::PathTiming::quic(
+                        shape.transport_timing_or(snapshot.transport_timing()),
+                    ));
                     snapshot.bytes_in_flight = shape.bytes_in_flight();
                     snapshot.carrier_inflight_limit_bytes = shape
                         .congestion_window()

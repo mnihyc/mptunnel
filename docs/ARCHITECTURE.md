@@ -387,6 +387,11 @@ can remain the reference without being able to accept the next write.
 This forecast cannot increase a writer's grant or turn a repair into an
 original transmission.
 
+On a fresh QUIC path the recovery estimator already has startup values.
+The active path reports whether it has acquired an RTT sample alongside
+those numbers. Timing comparisons requiring measured service must wait
+for that sample. This matters when an established connection migrates.
+
 The same comparison can keep an idle QUIC writer waiting after
 its queue drains. If measured delay could change that decision, the
 withheld writer can request native timing after dropping the scheduling

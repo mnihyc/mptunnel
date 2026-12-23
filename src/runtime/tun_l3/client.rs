@@ -665,14 +665,10 @@ fn client_native_packet_flowlet_timeout(
         .snapshot
         .with_scheduling_service_rate(current_shape.service_rate());
     snapshot.set_timing(crate::model::timing::PathTiming::quic(
-        crate::model::timing::TransportTiming::from_native_or_prior(
-            current_shape.srtt(),
-            current_shape.rttvar(),
-            crate::model::timing::TransportTiming::prior(
-                crate::runtime::path::model::default_path_srtt_ms(),
-                0.0,
-            ),
-        ),
+        current_shape.transport_timing_or(crate::model::timing::TransportTiming::prior(
+            crate::runtime::path::model::default_path_srtt_ms(),
+            0.0,
+        )),
     ));
     Some(peer_pto_from_snapshot(Some(snapshot)))
 }

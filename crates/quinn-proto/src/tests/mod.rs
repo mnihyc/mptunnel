@@ -1784,6 +1784,11 @@ fn failed_migration_reactivates_the_previous_controller_epoch() {
         pair.server_conn_mut(server_ch).validated_remote_address(),
         validated_before
     );
+    let current = pair.server_conn_mut(server_ch);
+    let path = current.active_path_snapshot();
+    assert!(!path.smoothed_rtt.is_zero());
+    assert!(!path.rtt_sampled);
+    assert!(!current.with_active_path_snapshot(|p| p.rtt_sampled));
     let tentative = pair.server_conn_mut(server_ch).active_controller_epoch();
     assert_ne!(
         tentative, initial,
@@ -1807,6 +1812,9 @@ fn failed_migration_reactivates_the_previous_controller_epoch() {
         initial,
         "failed path validation restores the parked controller identity"
     );
+    let restored = pair.server_conn_mut(server_ch);
+    assert!(restored.active_path_snapshot().rtt_sampled);
+    assert!(restored.with_active_path_snapshot(|p| p.rtt_sampled));
     assert_eq!(
         pair.server_conn_mut(server_ch).validated_remote_address(),
         validated_before

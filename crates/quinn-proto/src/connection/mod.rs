@@ -299,6 +299,8 @@ pub struct Connection {
 pub struct ActivePathSnapshot {
     /// Smoothed RTT used by the active path's recovery model.
     pub smoothed_rtt: Duration,
+    /// Whether this estimator has a native sample beyond its startup prior.
+    pub rtt_sampled: bool,
     /// RTT variation used by the active path's recovery model.
     pub rtt_variance: Duration,
     /// Exact ack-eliciting bytes currently in flight on the active path.
@@ -321,6 +323,8 @@ pub struct ActivePathSnapshot {
 pub struct ActivePathSnapshotRef<'a> {
     /// Smoothed RTT used by the active path's recovery model.
     pub smoothed_rtt: Duration,
+    /// Whether this estimator has a native sample beyond its startup prior.
+    pub rtt_sampled: bool,
     /// RTT variation used by the active path's recovery model.
     pub rtt_variance: Duration,
     /// Exact ack-eliciting bytes currently in flight on the active path.
@@ -1645,6 +1649,7 @@ impl Connection {
     pub fn active_path_snapshot(&self) -> ActivePathSnapshot {
         ActivePathSnapshot {
             smoothed_rtt: self.path.rtt.get(),
+            rtt_sampled: self.path.rtt.sampled(),
             rtt_variance: self.path.rtt.variance(),
             bytes_in_flight: self.path.in_flight.bytes,
             current_mtu: self.path.mtud.current_mtu(),
@@ -1666,6 +1671,7 @@ impl Connection {
         let path = &self.path;
         observe(ActivePathSnapshotRef {
             smoothed_rtt: path.rtt.get(),
+            rtt_sampled: path.rtt.sampled(),
             rtt_variance: path.rtt.variance(),
             bytes_in_flight: path.in_flight.bytes,
             current_mtu: path.mtud.current_mtu(),

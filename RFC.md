@@ -2702,6 +2702,13 @@ elapsed time can include destination work; a Data ACK can return over another
 carrier. Neither is a same-carrier RTT sample. Native timing remains authoritative
 for native transport shape and diagnostics. Native QUIC timing reaches its
 cryptographically authenticated QUIC endpoint and retains its transport scope.
+A fresh QUIC estimator can already have a nonzero startup RTT. Record
+whether the estimator has obtained a real sample in the same active-path
+observation as its RTT and variation. A startup value may price an offer.
+It cannot establish observed timing, even if a previous path on the
+connection had samples. The first actual sample establishes timing even
+when both numbers equal the startup pair. A restored estimator retains
+its own observation history.
 
 TCP peer SRTT and RTT variation form one estimator: the first sample initializes
 SRTT to the sample and variation to half that sample; subsequent samples use the

@@ -178,6 +178,27 @@ impl NativeCarrierSchedulingShapeSnapshot {
         self.directional_timing
     }
 
+    /// Keep a usable startup price separate from observation authority.
+    /// Even a positive native prior cannot prove remote service.
+    pub(in crate::runtime) fn transport_timing_or(
+        self,
+        fallback: crate::model::timing::TransportTiming,
+    ) -> crate::model::timing::TransportTiming {
+        use crate::model::timing::TransportTiming;
+        let timing = TransportTiming::from_native_or_prior(self.srtt, self.rttvar, fallback);
+        if self.directional_timing.is_some() {
+            timing
+        } else {
+            TransportTiming::prior(timing.srtt_ms(), timing.rttvar_ms())
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn as_startup_for_test(mut self) -> Self {
+        self.directional_timing = None;
+        self
+    }
+
     pub(in crate::runtime) fn srtt(self) -> Duration {
         self.srtt
     }
@@ -261,6 +282,7 @@ struct CoherentNativeCarrierSource {
 #[derive(Debug, Clone, Copy)]
 struct CoherentNativeCarrierShape {
     source: CoherentNativeCarrierSource,
+    rtt_sampled: bool,
     srtt: Duration,
     rttvar: Duration,
     congestion_window: u64,
@@ -319,8 +341,13 @@ impl NativeCarrierSchedulingShapeCache {
                 && current.stamp.native_activation() == stamp.native_activation()
         });
         let prior_timing = prior.and_then(|current| current.directional_timing);
-        let directional_timing = if shape.srtt.is_zero()
-            || prior
+        // The native estimator has a positive initial RTT even before
+        // its first sample. A numerically identical first observation
+        // still needs its own timing epoch.
+        let directional_timing = if !shape.rtt_sampled || shape.srtt.is_zero() {
+            None
+        } else if prior_timing.is_some()
+            && prior
                 .is_some_and(|current| current.srtt == shape.srtt && current.rttvar == shape.rttvar)
         {
             prior_timing
@@ -633,6 +660,7 @@ impl CoherentNativeCarrierShape {
                     .operational_rate_bps()
                     .map(|rate| u128::from(rate.get())),
             },
+            rtt_sampled: shape.rtt_sampled(),
             srtt: shape.smoothed_rtt(),
             rttvar: shape.rtt_variance(),
             congestion_window: shape.congestion_window(),
@@ -670,6 +698,7 @@ impl CoherentNativeCarrierShape {
                 controller,
                 operational_rate_bps,
             )?,
+            rtt_sampled: !srtt.is_zero(),
             srtt,
             rttvar,
             congestion_window,
@@ -1184,6 +1213,7 @@ impl NativeCarrierRateAuthorityHandle {
             CoherentNativeCarrierShape {
                 source: initial,
                 srtt: Duration::ZERO,
+                rtt_sampled: false,
                 rttvar: Duration::ZERO,
                 congestion_window: 0,
                 bytes_in_flight: 0,

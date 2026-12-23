@@ -1526,11 +1526,7 @@ impl FixedReliablePathOutput {
         let transport = match rate_decision {
             FixedRateDecision::Legacy => self.startup.transport_timing(),
             FixedRateDecision::Native(shape) => {
-                crate::model::timing::TransportTiming::from_native_or_prior(
-                    shape.srtt(),
-                    shape.rttvar(),
-                    self.portable_startup.transport_timing(),
-                )
+                shape.transport_timing_or(self.portable_startup.transport_timing())
             }
         };
         snapshot.set_timing(

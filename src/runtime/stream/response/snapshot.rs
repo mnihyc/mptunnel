@@ -825,11 +825,7 @@ pub(super) fn server_native_bulk_output_snapshot_at(
             .flatten()
             .map(|rate| rate as f64);
         snapshot.set_timing(crate::model::timing::PathTiming::quic(
-            crate::model::timing::TransportTiming::from_native_or_prior(
-                shape.srtt(),
-                shape.rttvar(),
-                snapshot.transport_timing(),
-            ),
+            shape.transport_timing_or(snapshot.transport_timing()),
         ));
         snapshot.pacing_rate_bps = shape
             .pacing_rate_bps()

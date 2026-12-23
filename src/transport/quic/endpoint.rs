@@ -260,6 +260,7 @@ impl Connection {
                 .native_shape_snapshot(
                     path.smoothed_rtt,
                     path.rtt_variance,
+                    path.rtt_sampled,
                     path.bytes_in_flight,
                     path.current_mtu,
                     path.app_limited,

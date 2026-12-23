@@ -224,6 +224,40 @@ fn t03_unchanged_native_timing_retains_epoch_and_shape_equality() {
 }
 
 #[test]
+fn positive_native_prior_remains_unobserved_until_the_first_sample() {
+    use crate::model::timing::TransportTiming;
+    let s = scope(172, PathMetricDirection::ServerToClient);
+    let handle = authority(s, source(1, 9, Some(80)));
+    let first = handle
+        .scheduling_shape_for_test(s, shape(1, 9, Some(80), 40, 64_000, 0))
+        .unwrap();
+    let fallback = first.transport_timing_or(TransportTiming::prior(80.0, 0.0));
+    assert!(fallback.is_observed());
+
+    handle
+        .publish_observation_for_test(2, 10, Some(160))
+        .unwrap();
+    let mut next = shape(2, 10, Some(160), 333, 96_000, 0);
+    next.rtt_sampled = false;
+    next.rttvar = next.srtt / 2;
+    let estimate = handle.scheduling_shape_for_test(s, next).unwrap();
+    assert!(estimate.directional_timing().is_none());
+    assert_eq!(
+        estimate.transport_timing_or(fallback),
+        TransportTiming::prior(333.0, 166.5)
+    );
+
+    // The sample and the initial value can have exactly the same price.
+    next.rtt_sampled = true;
+    let sampled = handle.scheduling_shape_for_test(s, next).unwrap();
+    assert!(sampled.directional_timing().is_some());
+    assert_eq!(
+        sampled.transport_timing_or(fallback),
+        TransportTiming::new(333.0, 166.5)
+    );
+}
+
+#[test]
 fn t03_native_shape_timing_does_not_cross_transport_activation() {
     let authority_scope = scope(172, PathMetricDirection::ClientToServer);
     let handle = authority(authority_scope, source(1, 9, Some(80)));

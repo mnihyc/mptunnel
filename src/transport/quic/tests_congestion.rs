@@ -469,6 +469,7 @@ async fn borrowed_authority_and_shape_leave_ack_cursor_for_metrics_once() {
         .native_shape_snapshot(
             Duration::from_millis(80),
             Duration::from_millis(5),
+            true,
             4_321,
             1_200,
             false,
@@ -594,6 +595,7 @@ async fn finite_startup_authority_requires_two_post_ready_data_rounds() {
         .native_shape_snapshot(
             Duration::from_millis(80),
             Duration::from_millis(5),
+            true,
             4_321,
             1_200,
             false,
@@ -679,6 +681,7 @@ async fn finite_startup_authority_requires_two_post_ready_data_rounds() {
             .native_shape_snapshot(
                 Duration::from_millis(80),
                 Duration::from_millis(5),
+                true,
                 4_321,
                 1_200,
                 false,
@@ -951,6 +954,7 @@ async fn startup_authority_bypass_and_retained_clone_readiness_are_exact() {
             .native_shape_snapshot(
                 Duration::from_millis(100),
                 Duration::from_millis(10),
+                true,
                 1_234,
                 1_200,
                 false,
@@ -1873,6 +1877,7 @@ async fn bulk_loss_clock_belongs_to_the_activated_controller() {
         c.native_shape_snapshot(
             Duration::from_millis(80),
             Duration::from_millis(5),
+            true,
             0,
             1200,
             true,

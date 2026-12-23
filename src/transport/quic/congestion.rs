@@ -159,6 +159,7 @@ pub(crate) struct NativeControllerShapeSnapshot {
     activation: quinn::congestion::ControllerActivation,
     controller: NativeControllerIdentity,
     smoothed_rtt: Duration,
+    rtt_sampled: bool,
     rtt_variance: Duration,
     congestion_window: u64,
     bytes_in_flight: u64,
@@ -181,6 +182,10 @@ impl NativeControllerShapeSnapshot {
 
     pub(crate) fn smoothed_rtt(self) -> Duration {
         self.smoothed_rtt
+    }
+
+    pub(crate) fn rtt_sampled(self) -> bool {
+        self.rtt_sampled
     }
 
     pub(crate) fn rtt_variance(self) -> Duration {
@@ -756,6 +761,7 @@ impl InstrumentedController {
         &self,
         smoothed_rtt: Duration,
         rtt_variance: Duration,
+        rtt_sampled: bool,
         bytes_in_flight: u64,
         current_mtu: u16,
         app_limited: bool,
@@ -767,6 +773,7 @@ impl InstrumentedController {
             controller: self.native_controller_identity(),
             smoothed_rtt,
             rtt_variance,
+            rtt_sampled,
             congestion_window: metrics.congestion_window,
             bytes_in_flight,
             current_mtu,

@@ -205,6 +205,7 @@ fn coherent_native_observations(
             .native_shape_snapshot(
                 path.smoothed_rtt,
                 path.rtt_variance,
+                path.rtt_sampled,
                 path.bytes_in_flight,
                 path.current_mtu,
                 path.app_limited,
@@ -306,6 +307,7 @@ async fn active_controller_snapshot_fence_and_wake_are_coherent_and_non_consumin
                 .native_shape_snapshot(
                     path.smoothed_rtt,
                     path.rtt_variance,
+                    path.rtt_sampled,
                     path.bytes_in_flight,
                     path.current_mtu,
                     path.app_limited,
@@ -318,6 +320,7 @@ async fn active_controller_snapshot_fence_and_wake_are_coherent_and_non_consumin
                 .native_shape_snapshot(
                     path.smoothed_rtt,
                     path.rtt_variance,
+                    path.rtt_sampled,
                     path.bytes_in_flight,
                     path.current_mtu,
                     path.app_limited,

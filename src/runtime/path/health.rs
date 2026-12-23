@@ -2044,13 +2044,13 @@ impl ClientPathHealthRecord {
         self.native_capacity_epoch = metrics.controller_path_epoch;
         self.mark_liveness_success();
 
-        if !shape.srtt().is_zero() {
-            self.carrier_srtt_ms = Some(shape.srtt().as_secs_f64() * 1000.0);
-            self.carrier_rttvar_ms = Some(shape.rttvar().as_secs_f64() * 1000.0);
-        }
-        if let Some(timing) = shape.directional_timing() {
-            self.carrier_timing = Some(timing);
-        }
+        self.carrier_timing = shape.directional_timing();
+        self.carrier_srtt_ms = self
+            .carrier_timing
+            .map(|_| shape.srtt().as_secs_f64() * 1000.0);
+        self.carrier_rttvar_ms = self
+            .carrier_timing
+            .map(|_| shape.rttvar().as_secs_f64() * 1000.0);
         if let Some(loss_ppm) = metrics.loss_ppm {
             self.record_quic_loss(loss_ppm, metrics.feedback_totals, observed_at);
         }

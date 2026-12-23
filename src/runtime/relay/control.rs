@@ -3723,7 +3723,7 @@ where
                         };
                         let mut dispatched_items = 0usize;
                         #[cfg(feature = "lab-diagnostics")]
-                        let dispatched_payload_bytes = 0usize;
+                        let mut dispatched_payload_bytes = 0usize;
                         let mut blocked_by_carrier = false;
                         let mut dispatch_error = None;
                         let mut queued_recovery_changed = false;
@@ -3774,6 +3774,11 @@ where
                                     payload_bytes,
                                     accepted_copy_deadline,
                                 }) => {
+                                    #[cfg(feature = "lab-diagnostics")]
+                                    {
+                                        dispatched_payload_bytes = dispatched_payload_bytes.saturating_add(payload_bytes);
+                                    }
+                                    #[cfg(not(feature = "lab-diagnostics"))]
                                     let _ = payload_bytes;
                                     retain_accepted_copy_wake(
                                         &mut accepted_copy_wake_at,
@@ -3844,6 +3849,9 @@ where
                             }
                         }
                         }
+                        #[cfg(feature = "lab-diagnostics")]
+                        let direct_range_blocked = recovery_batch.as_ref()
+                            .is_some_and(|batch| batch.blocked_for_carrier_capacity);
                         if let Some(batch) = recovery_batch {
                             request_range_recovery_deadline = batch.retry_deadline;
                             request_recovery_capacity_blocked = batch.blocked_for_carrier_capacity;
@@ -3861,11 +3869,11 @@ where
                         #[cfg(feature = "lab-diagnostics")]
                         let sender_queue = &product_guard.sender_queue;
                         #[cfg(feature = "lab-diagnostics")]
-                        if dispatched_items > 0 {
+                        if dispatched_items > 0 || direct_range_blocked || blocked_by_carrier {
                             lab_diagnostic(
                                 "client_sender_drain",
                                 format_args!(
-                                    "stream_id={} lane={:?} dispatches={} payload_bytes={} byte_budget={} item_budget={} queue_bytes_after={} blocked_by_carrier={}",
+                                    "stream_id={} lane={:?} dispatches={} payload_bytes={} byte_budget={} item_budget={} queue_bytes_after={} blocked_by_carrier={} direct_range_blocked={}",
                                     stream_id.0,
                                     request_lane,
                                     dispatched_items,
@@ -3874,6 +3882,7 @@ where
                                     sender_dispatch_item_budget,
                                     sender_queue.bytes(),
                                     blocked_by_carrier,
+                                    direct_range_blocked,
                                 ),
                             );
                         }

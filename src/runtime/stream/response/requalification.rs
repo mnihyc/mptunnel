@@ -399,17 +399,11 @@ impl ResponseStreamBinding {
                 key: outputs.entries[candidate_index].key,
                 incarnation: outputs.entries[candidate_index].incarnation,
             };
-            let preview = Frame::StreamRequalifyData {
-                stream_id,
-                probe_id: 1,
-                offset,
-                payload: payload.clone(),
-            };
             // Arm the exact writer edge before observing queue capacity. A
             // release racing this check is then retained by the actor-owned
             // target-local wait instead of being lost.
             let capacity_wait = TargetCarrierCapacityWait::arm(target, commands.capacity_notify());
-            if !commands.can_enqueue_reinjection_frame_now(&preview) {
+            if !commands.has_reinjection_slot() {
                 capacity_blocked.push(capacity_wait);
                 continue;
             }

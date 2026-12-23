@@ -2597,12 +2597,7 @@ impl RequestSenderService {
         let mut rejected_bulk_original_targets =
             smallvec::SmallVec::<[RelayPathInstance; 8]>::new();
         while !remotes.paths.is_empty() {
-            let stream_lane = remotes
-                .paths
-                .last()
-                .map(|path| path.stream.lane)
-                .unwrap_or(TrafficClass::Latency);
-            let selection_lane = request_lane.unwrap_or(stream_lane);
+            let selection_lane = request_lane.unwrap_or_else(|| remotes.request_lane());
             let mut decision_avoid_instances =
                 smallvec::SmallVec::<[RelayPathInstance; 8]>::from_slice(avoid_instances);
             for rejected in &rejected_bulk_original_targets {

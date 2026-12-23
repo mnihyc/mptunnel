@@ -591,7 +591,7 @@ fn relay_path_can_enqueue_frame_for_cause_now(
             .output
             .can_enqueue_stream_ordered_now(path.stream.lane)
     } else if cause.is_reinjection() {
-        path.stream.can_enqueue_reinjection_frame_now(frame)
+        path.stream.has_reinjection_slot()
     } else {
         path.stream.can_enqueue_frame_now(frame, path.stream.lane)
     }
@@ -3033,18 +3033,12 @@ impl RequestMultipathController {
             else {
                 continue;
             };
-            let preview = Frame::StreamRequalifyData {
-                stream_id,
-                probe_id: 1,
-                offset,
-                payload: payload.clone(),
-            };
             let Some(capacity_wait) =
                 TargetCarrierCapacityWait::arm_all(candidate, path.stream.capacity_notifies())
             else {
                 continue;
             };
-            if !path.stream.can_enqueue_reinjection_frame_now(&preview) {
+            if !path.stream.has_reinjection_slot() {
                 capacity_blocked.push(capacity_wait);
                 continue;
             }
@@ -3328,6 +3322,7 @@ impl RequestMultipathController {
         // One advisory Observe view per decision, including the Backup pass.
         // Keep it lazy: no eligible target must still mean no native/health
         // observation. Exact target authority is revalidated by the later Apply.
+        let lane = remotes.request_lane();
         let observation = LazyCell::new(|| {
             observe_request_relay_scheduling(
                 context,
@@ -3353,8 +3348,16 @@ impl RequestMultipathController {
                         .requalification
                         .stale_for_original_data(path.instance())
                 })
+                // The actor arms its capacity wait before this range scan.
+                // A full lane cannot publish. Do not price it or carry that
+                // refusal into the next range. Apply still reserves the slot.
                 .filter(|path| path.stream.product_admission_active())
+                .filter(|path| path.stream.has_reinjection_slot())
                 .filter_map(|path| {
+                    // Price a repair for prompt delivery only after checking
+                    // that the stream's current class may use this member.
+                    let observed = observation.path_by_instance(path.instance())?;
+                    request_path_eligibility(observed.shared_snapshot, lane)?;
                     self.request_reinjection_target_snapshot_from_observation(
                         &observation,
                         path.instance(),

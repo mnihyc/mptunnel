@@ -1642,6 +1642,13 @@ impl ReliableRelayRemoteSet {
             .collect()
     }
 
+    /// The request class used by both direct recovery selection and Apply.
+    pub(in crate::runtime) fn request_lane(&self) -> TrafficClass {
+        self.paths
+            .last()
+            .map_or(TrafficClass::Latency, |path| path.stream.lane)
+    }
+
     pub(in crate::runtime) fn set_lane(&mut self, lane: TrafficClass) {
         for path in &mut self.paths {
             path.stream.lane = lane;

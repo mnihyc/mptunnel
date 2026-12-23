@@ -4239,7 +4239,7 @@ async fn repair_uses_reserved_lane_while_writer_has_unrelated_dequeued_bytes() {
     let controller = RequestMultipathController::new(stream_id);
     let repair = data_frame(stream_id, 0, 4096);
 
-    assert!(quic_commands_for_writer.can_enqueue_reinjection_frame_now(&repair));
+    assert!(quic_commands_for_writer.has_reinjection_slot());
     let selected = controller
         .choose_lowest_eta_relay_path(
             &context,
@@ -6448,6 +6448,64 @@ async fn accepted_request_copy_owns_exact_reserve_until_data_ack() {
 }
 
 #[tokio::test]
+async fn direct_request_recovery_admission_follows_the_current_lane() {
+    let context = client_test_context_with_paths(&[
+        "tcp://127.0.0.1:10341?initial-srtt-s=0.08&initial-rate-mbps=100",
+        "tcp://127.0.0.1:10342?initial-srtt-s=0.005&initial-rate-mbps=1000&allow-bulk=false",
+        "tcp://127.0.0.1:10343?initial-srtt-s=0.04&initial-rate-mbps=200",
+    ]);
+    let stream_id = StreamId(233);
+    let (owner_commands, mut owner_receivers) = reliable_path_command_channels(8);
+    let (mut remotes, _remote_input) =
+        ReliableRelayRemoteSet::new(opened_test_relay_stream(stream_id, 0, owner_commands), 8);
+    let owner = remotes.paths[0].instance();
+    let (regular_commands, mut regular_receivers) = reliable_path_command_channels(8);
+    remotes.attach_candidate(opened_test_relay_stream(stream_id, 1, regular_commands));
+    let regular = remotes.paths[1].instance();
+    let (backup_commands, mut backup_receivers) = reliable_path_command_channels(8);
+    remotes.attach_candidate(opened_test_relay_stream(stream_id, 2, backup_commands));
+    let backup = remotes.paths[2].instance();
+    for receivers in [
+        &mut owner_receivers,
+        &mut regular_receivers,
+        &mut backup_receivers,
+    ] {
+        consume_client_path_proof_for_test(receivers);
+    }
+    for instance in [owner, regular, backup] {
+        context.install_relay_path_instance_for_test(instance);
+    }
+    for instance in [regular, backup] {
+        seed_client_bulk_evidence_for_test(&context, instance);
+    }
+    assert!(context.update_relay_path_usage_for_test(backup, 1, PathUsage::Backup));
+
+    let limits = context.mux_limits;
+    let controller = RequestMultipathController::new(stream_id);
+    let sender_queue = ReliableRelaySenderQueue::default();
+    for (lane, expected) in [
+        (TrafficClass::Latency, regular),
+        (TrafficClass::Throughput, backup),
+        (TrafficClass::Latency, regular),
+    ] {
+        remotes.set_lane(lane);
+        let (target, _) = controller.reinjection_path_snapshot(
+            &context,
+            &remotes,
+            &[owner],
+            &sender_queue,
+            4096,
+            limits,
+        );
+        assert_eq!(
+            target.map(|(instance, _, _)| instance),
+            Some(expected),
+            "{lane:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn request_recovery_target_selection_captures_one_coherent_observation() {
     let context = client_test_context_with_paths(&[
         "tcp://127.0.0.1:10341?initial-srtt-s=0.08&initial-rate-mbps=100",
@@ -6503,10 +6561,7 @@ async fn request_recovery_target_selection_captures_one_coherent_observation() {
             .find(|path| path.instance() == instance)
             .expect("exact attached target");
         assert!(path.stream.product_admission_active());
-        assert!(
-            path.stream
-                .can_enqueue_reinjection_frame_now(&data_frame(stream_id, 0, 4096))
-        );
+        assert!(path.stream.has_reinjection_slot());
         let snapshot = controller
             .request_reinjection_target_snapshot(&context, &remotes, path)
             .expect("real installed path exposes Product repair authority");
@@ -6878,7 +6933,7 @@ async fn direct_request_recovery_full_target_preserves_independent_range_service
     let (c_commands, mut c_receivers) = reliable_path_command_channels(1);
     remotes.attach_candidate(opened_test_relay_stream(stream_id, 1, c_commands.clone()));
     let c = remotes.paths[1].instance();
-    let (d_commands, mut d_receivers) = reliable_path_command_channels(8);
+    let (d_commands, mut d_receivers) = reliable_path_command_channels(1);
     remotes.attach_candidate(opened_test_relay_stream(stream_id, 2, d_commands.clone()));
     let d = remotes.paths[2].instance();
     for receivers in [&mut owner_receivers, &mut c_receivers, &mut d_receivers] {
@@ -6937,12 +6992,44 @@ async fn direct_request_recovery_full_target_preserves_independent_range_service
     c_commands
         .try_enqueue_reinjection_frame(data_frame(StreamId(998), 0, q), TrafficClass::Throughput)
         .expect("fill the actual one-slot C repair command lane");
-    assert!(!c_commands.can_enqueue_reinjection_frame_now(&first));
-    assert!(d_commands.can_enqueue_reinjection_frame_now(&second));
+    assert!(!c_commands.has_reinjection_slot());
+    assert!(d_commands.has_reinjection_slot());
     assert!(matches!(
         c_commands.try_enqueue_reinjection_frame(first.clone(), TrafficClass::Throughput),
         Err(RuntimeError::SenderServiceBlocked)
     ));
+
+    // Before testing the disjoint D opportunity, occupy BOTH physical
+    // repair lanes. Neither a different offset nor Product credit can
+    // make a full command queue a candidate for an immediate publication.
+    d_commands
+        .try_enqueue_reinjection_frame(data_frame(StreamId(999), 0, q), TrafficClass::Throughput)
+        .expect("fill the other repair lane");
+    let mut blocked = sender.collect_request_path_recovery(&remotes, &queue);
+    assert!(
+        blocked.ranges.len() > 1,
+        "the D copy splits the owner's range"
+    );
+    let (result, captures) = count_request_relay_scheduling_captures(|| {
+        sender.dispatch_next_request_path_recovery(
+            &mut blocked,
+            &context,
+            &mut remotes,
+            &send_stream,
+            &queue,
+        )
+    });
+    assert!(result.unwrap().is_none());
+    assert!(blocked.blocked_for_carrier_capacity);
+    assert!(!blocked.has_pending());
+    assert_eq!(sender.multipath.accepted_reinjected_data_bytes(c), 0);
+    assert_eq!(sender.multipath.accepted_reinjected_data_bytes(d), q);
+    assert_eq!(
+        captures, 0,
+        "a full repair lane cannot use a scheduling observation"
+    );
+    let held = try_recv_reliable_path_command(&mut d_receivers).expect("D still owns the filler");
+    d_receivers.release_pending_command_bytes(reliable_path_command_pending_bytes(&held));
 
     let mut batch = sender.collect_request_path_recovery(&remotes, &queue);
     let dispatch = sender
@@ -6982,7 +7069,7 @@ async fn direct_request_recovery_full_target_preserves_independent_range_service
         })
     ));
     c_receivers.release_pending_command_bytes(reliable_path_command_pending_bytes(&filler));
-    assert!(c_commands.can_enqueue_reinjection_frame_now(&first));
+    assert!(c_commands.has_reinjection_slot());
     // A new capacity observation restores the lower range; the exhausted
     // transient cursor must not permanently lose it or await the suffix ACK.
     let mut batch = sender.collect_request_path_recovery(&remotes, &queue);
@@ -7100,7 +7187,7 @@ async fn direct_request_recovery_apply_charges_unrelated_queued_front() {
         ),
         q
     );
-    assert!(target_commands.can_enqueue_reinjection_frame_now(&direct));
+    assert!(target_commands.has_reinjection_slot());
 
     let mut batch = sender.collect_request_path_recovery(&remotes, &queue);
     assert!(
@@ -7149,7 +7236,7 @@ async fn direct_request_recovery_apply_charges_unrelated_queued_front() {
         queue.request_target_queued_reinjection_bytes(target, false),
         reserve
     );
-    assert!(target_commands.can_enqueue_reinjection_frame_now(&direct));
+    assert!(target_commands.has_reinjection_slot());
 
     queue
         .commit_front()

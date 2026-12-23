@@ -5536,8 +5536,21 @@ eligible lower range from using the same target. Successive ranges can consume
 the existing full structural service allowance within the same batch, without
 an ACK-per-frame wait or the live-owner hedge quantum being imposed on failed-
 owner recovery. Exact target selection and native Apply remain authoritative.
-Direct recovery includes other queued repair debt in admission; it does not
-exclude an unrelated queue head as though that head were its own reservation.
+Direct recovery includes other queued repair debt in admission. An unrelated
+queue head is not a reservation for the current range.
+
+For direct request recovery, arm the carrier capacity wait before observing
+service. Exclude a full repair command lane from the current range's
+comparison before projecting delivery prices. Require current peer usage
+and permission for the request's traffic class even when comparing the
+cost of a prompt repair. This observation reserves no capacity, changes
+no path state and cannot withdraw an accepted copy. Recheck availability
+for the next range and reserve the exact command at publication.
+
+A repair dequeue that makes room in a full lane wakes capacity waiters
+without waiting for a native write. The writer retains its byte charge
+until settlement. A wake is an opportunity to reconsider the lowest
+pending offset and does not guarantee a free slot at the next attempt.
 
 Recovery suppression is exact-range state, not one clock for the complete
 owner. Pre-commit overlap in the sender-service queue suppresses duplicate

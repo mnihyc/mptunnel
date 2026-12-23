@@ -795,14 +795,13 @@ pub(super) fn select_response_frame_path(
 /// evidence requirement independently from its current custody.
 pub(super) fn can_take_response_repair(
     target: &ResponseSenderPathTarget,
-    frame: &Frame,
     require_delivery_progress: bool,
 ) -> bool {
     !target.observation.stale_for_original_data
         && (!require_delivery_progress
             || target.observation.snapshot.has_durable_product_progress
             || target.observation.has_bulk_rate_evidence)
-        && target.can_enqueue_reinjection_frame(frame)
+        && target.has_reinjection_slot()
 }
 
 pub(super) fn select_response_frame_path_for_extent<'a>(
@@ -840,7 +839,7 @@ pub(super) fn select_response_frame_path_for_extent<'a>(
                        require_product_drain: bool,
                        require_delivery_progress: bool| {
         if reinjection_cause.is_some() {
-            return can_take_response_repair(target, frame, require_delivery_progress)
+            return can_take_response_repair(target, require_delivery_progress)
                 && (!require_product_drain
                     || target.observation.original_data_in_flight_bytes == 0);
         }

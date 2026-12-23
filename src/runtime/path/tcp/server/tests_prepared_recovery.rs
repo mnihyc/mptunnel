@@ -428,7 +428,7 @@ async fn prepared_tcp_mature_recovery_serves_two_due_ranges_before_fresh_origina
                 format!("id={id:?} ready={} active={} stale={} measured={} qualified={} enqueue={} state={:?} usage={:?} srtt_ms={} rate_bps={} P={} O={} queue={} native_flight={}",
                     ready_outputs.contains(&id), target.product_admission_active,
                     path.stale_for_original_data, path.has_bulk_rate_evidence,
-                    path.product_assignment_qualified, target.can_enqueue_reinjection_frame(expected),
+                    path.product_assignment_qualified, target.has_reinjection_slot(),
                     path.snapshot.state, path.snapshot.peer_usage, path.snapshot.transport_timing().srtt_ms(),
                     path.snapshot.delivery_rate_bps, path.snapshot.data_level_limit_bytes,
                     path.original_data_in_flight_bytes, path.snapshot.queue_bytes,

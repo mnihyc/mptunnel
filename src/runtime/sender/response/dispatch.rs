@@ -285,7 +285,7 @@ pub(super) fn response_frame_has_carrier_credit(
     match &stream.output {
         ReliablePathStreamOutput::Fixed(fixed) => {
             if reinjection {
-                fixed.commands().can_enqueue_reinjection_frame_now(frame)
+                fixed.commands().has_reinjection_slot()
             } else {
                 match emit_mode {
                     CarrierEmitMode::Classified => {

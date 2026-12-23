@@ -945,12 +945,12 @@ async fn direct_recovery_service_wait_retains_capacity_release_before_next_selec
     assert!(recovery.blocked_for_carrier_capacity);
     let filler = try_recv_reliable_path_command(&mut target_receivers)
         .expect("native repair capacity becomes available after the attempt");
-    target_receivers.release_pending_command_bytes(
-        crate::runtime::path::commands::reliable_path_command_pending_bytes(&filler),
-    );
     assert!(
         service_wait.now_or_never().is_some(),
-        "the same carried waiter must observe release before the next actor select poll"
+        "a repair slot has reopened before the writer releases the command bytes"
+    );
+    target_receivers.release_pending_command_bytes(
+        crate::runtime::path::commands::reliable_path_command_pending_bytes(&filler),
     );
     assert!(queue.is_empty());
     assert_eq!(send_stream.reinjection_bytes(), 4096);

@@ -295,7 +295,13 @@ async fn repair_split_keeps_existing_capacity_and_cancellation_charges() {
             .is_err()
     );
     assert!(try_recv_reliable_path_command(&mut ordinary).is_none());
+    let mut slot = Box::pin(commands.capacity_notify().notified_owned());
+    slot.as_mut().enable();
     let work = repair.recv().await.unwrap().unwrap();
+    assert!(
+        futures::poll!(slot.as_mut()).is_ready(),
+        "the separate QUIC writer is still holding the work when the slot becomes available"
+    );
     assert_eq!(work.frame(), &stream_data_frame(1, 64));
     assert_eq!(commands.metrics.pending_bytes(), 64);
     assert_eq!(commands.metrics.writer_pending_bytes(), 64);
@@ -1246,7 +1252,7 @@ fn reinjection_headroom_precedes_fresh_bulk_data() {
         .try_enqueue_stream_ordered_frame(fresh, TrafficClass::Throughput)
         .expect("fill fresh-data queue");
     assert!(!commands.can_enqueue_stream_ordered_frame_now(TrafficClass::Throughput));
-    assert!(commands.can_enqueue_reinjection_frame_now(&repair));
+    assert!(commands.has_reinjection_slot());
     commands
         .try_enqueue_reinjection_frame(repair, TrafficClass::Throughput)
         .expect("reinjection keeps independent bounded headroom");
@@ -1275,7 +1281,7 @@ fn reinjection_headroom_is_bounded() {
         .expect("first reinjection uses bounded headroom");
     let second = stream_data_frame(43, 4096);
 
-    assert!(!commands.can_enqueue_reinjection_frame_now(&second));
+    assert!(!commands.has_reinjection_slot());
     assert!(matches!(
         commands.try_enqueue_reinjection_frame(second, TrafficClass::Throughput),
         Err(crate::runtime::RuntimeError::SenderServiceBlocked)

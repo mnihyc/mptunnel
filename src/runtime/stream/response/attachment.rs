@@ -1412,11 +1412,8 @@ impl ResponseSenderPathTarget {
         self.command_queue.can_enqueue_lane(lane)
     }
 
-    pub(in crate::runtime) fn can_enqueue_reinjection_frame(
-        &self,
-        frame: &crate::protocol::Frame,
-    ) -> bool {
-        self.command_queue.can_enqueue_reinjection_frame(frame)
+    pub(in crate::runtime) fn has_reinjection_slot(&self) -> bool {
+        self.command_queue.has_reinjection_slot()
     }
 }
 

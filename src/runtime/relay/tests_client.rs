@@ -384,7 +384,7 @@ async fn authoritative_request_gap_clipped_successor_keeps_original_owner_exclud
             .is_none()
     );
     assert_eq!(sender.accepted_reinjected_data_bytes_for_test(target), q);
-    assert!(target_commands.can_enqueue_reinjection_frame_now(&successor));
+    assert!(target_commands.has_reinjection_slot());
     let target_snapshot = sender
         .request_reinjection_target_snapshot_for_test(&context, remotes, target)
         .unwrap();
@@ -640,7 +640,7 @@ async fn authoritative_request_gap_serves_distinct_successor_before_head_copy_ac
             .reinjection_suppression_deadline_for_frame(&originals[1], &remotes)
             .is_some()
     );
-    assert!(target_commands.can_enqueue_reinjection_frame_now(&originals[2]));
+    assert!(target_commands.has_reinjection_slot());
     let second = sender.data_ack_gap_reinjection_model(
         &context,
         &remotes,
@@ -925,7 +925,7 @@ async fn authoritative_request_gap_evaluation_does_not_repeat_full_horizon_sweep
     target_commands
         .try_enqueue_reinjection_frame(filler.clone(), lane)
         .unwrap();
-    assert!(!target_commands.can_enqueue_reinjection_frame_now(&originals[1]));
+    assert!(!target_commands.has_reinjection_slot());
     let mut state = ClientRelayState::new();
     let ((blocked, visits), blocked_captures) =
         RequestSenderService::count_scheduling_captures_for_test(|| {
@@ -959,7 +959,7 @@ async fn authoritative_request_gap_evaluation_does_not_repeat_full_horizon_sweep
     let command = try_recv_reliable_path_command(&mut target_receivers).unwrap();
     target_receivers.release_pending_command_bytes(reliable_path_command_pending_bytes(&command));
     assert!(matches!(command, ReliablePathCommand::SendFrame(ref frame) if frame == &filler));
-    assert!(target_commands.can_enqueue_reinjection_frame_now(&originals[1]));
+    assert!(target_commands.has_reinjection_slot());
     let (ready, ready_captures) = RequestSenderService::count_scheduling_captures_for_test(|| {
         evaluate_client_data_ack_reinjection(
             &mut state,

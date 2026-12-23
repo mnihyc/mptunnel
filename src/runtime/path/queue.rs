@@ -246,8 +246,9 @@ impl ReliablePathCommandQueueSnapshot {
         self.can_enqueue_lane(reliable_path_stream_ordered_queue_lane())
     }
 
-    pub(in crate::runtime) fn can_enqueue_reinjection_frame(self, frame: &Frame) -> bool {
-        let _ = frame;
+    /// One slot admits one repair command. Product byte limits and the
+    /// final native reservation are checked independently.
+    pub(in crate::runtime) fn has_reinjection_slot(self) -> bool {
         self.reinjection_ready
     }
 }
@@ -2080,6 +2081,7 @@ impl ReliablePathRepairReceiver {
                     None => return Ok(None),
                 },
             };
+            let queued = repair_dequeued(&self.receiver, queued);
             if queued.retired_attachment_work() {
                 continue;
             }
@@ -3225,8 +3227,8 @@ impl ReliablePathCommandSender {
         self.can_enqueue_lane_now(reliable_path_stream_ordered_queue_lane())
     }
 
-    pub(in crate::runtime) fn can_enqueue_reinjection_frame_now(&self, frame: &Frame) -> bool {
-        self.queue_snapshot().can_enqueue_reinjection_frame(frame)
+    pub(in crate::runtime) fn has_reinjection_slot(&self) -> bool {
+        self.queue_snapshot().has_reinjection_slot()
     }
 
     pub(in crate::runtime) fn can_enqueue_lane_now(&self, lane: TrafficClass) -> bool {
@@ -3550,13 +3552,26 @@ fn repair_receiver_may_recv(receivers: &ReliablePathCommandReceivers) -> bool {
         .is_some_and(path_command_receiver_may_recv)
 }
 
+/// Receiving a command gives its slot back before a possibly blocked
+/// write. Advertise the first free slot to pre-armed recovery waiters.
+/// A concurrent reservation may take it first. Its own dequeue or
+/// cancellation will publish capacity again. Bytes stay charged.
+fn repair_dequeued(
+    receiver: &mpsc::Receiver<QueuedReliablePathCommand>,
+    queued: QueuedReliablePathCommand,
+) -> QueuedReliablePathCommand {
+    if receiver.capacity() == 1 {
+        queued.metrics.capacity_released.notify_waiters();
+    }
+    queued
+}
+
 async fn recv_ordinary_repair_queue(
     receiver: &mut Option<mpsc::Receiver<QueuedReliablePathCommand>>,
 ) -> Option<QueuedReliablePathCommand> {
-    match receiver {
-        Some(receiver) => receiver.recv().await,
-        None => None,
-    }
+    let receiver = receiver.as_mut()?;
+    let queued = receiver.recv().await?;
+    Some(repair_dequeued(receiver, queued))
 }
 
 fn retirement_receiver_may_recv<T>(receiver: &mpsc::UnboundedReceiver<T>) -> bool {
@@ -4003,11 +4018,11 @@ fn recv_ready_priority_command(
         if let Some(priority) = receivers.refused_source(true) {
             return Some(priority);
         }
-        let queued = receivers
-            .priority
-            .try_recv()
-            .ok()
-            .or_else(|| receivers.reinjection.as_mut()?.try_recv().ok())?;
+        let queued = receivers.priority.try_recv().ok().or_else(|| {
+            let receiver = receivers.reinjection.as_mut()?;
+            let queued = receiver.try_recv().ok()?;
+            Some(repair_dequeued(receiver, queued))
+        })?;
         if let Some(command) = receivers.take_live_queued_command(queued) {
             return Some(command);
         }

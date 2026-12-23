@@ -1055,8 +1055,8 @@ impl ReliablePathStreamHandle {
         self.output.can_enqueue_frame_now(frame, lane)
     }
 
-    pub(in crate::runtime) fn can_enqueue_reinjection_frame_now(&self, frame: &Frame) -> bool {
-        self.output.can_enqueue_reinjection_frame_now(frame)
+    pub(in crate::runtime) fn has_reinjection_slot(&self) -> bool {
+        self.output.has_reinjection_slot()
     }
 
     /// Exact carrier payload service and unconfirmed physical work, including copies.
@@ -2083,9 +2083,9 @@ impl ReliablePathStreamOutput {
         }
     }
 
-    pub(in crate::runtime) fn can_enqueue_reinjection_frame_now(&self, frame: &Frame) -> bool {
+    pub(in crate::runtime) fn has_reinjection_slot(&self) -> bool {
         match self {
-            Self::Fixed(fixed) => fixed.commands().can_enqueue_reinjection_frame_now(frame),
+            Self::Fixed(fixed) => fixed.commands().has_reinjection_slot(),
             Self::Switchable(_) => true,
         }
     }

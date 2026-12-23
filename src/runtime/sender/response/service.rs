@@ -1163,7 +1163,7 @@ impl ServerResponseSenderService {
                         || ready.contains(&ResponseAcquisitionOutputId::from(peer))
                         || avoid.contains(&(peer.observation.key, peer.observation.incarnation))
                         || !peer.product_admission_active
-                        || !super::scheduling::can_take_response_repair(peer, preview, proven)
+                        || !super::scheduling::can_take_response_repair(peer, proven)
                     {
                         continue;
                     }

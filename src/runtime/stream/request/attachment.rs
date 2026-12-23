@@ -1242,13 +1242,6 @@ impl ReliableRelayRemoteSet {
             .find_map(|path| (path.key() == key).then(|| path.instance()))
     }
 
-    pub(in crate::runtime) fn path_keys(&self) -> Vec<RelayPathKey> {
-        self.paths
-            .iter()
-            .map(ReliableRelayRemotePath::key)
-            .collect()
-    }
-
     pub(in crate::runtime) fn path_instances(&self) -> Vec<RelayPathInstance> {
         self.paths
             .iter()

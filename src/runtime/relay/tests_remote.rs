@@ -155,7 +155,7 @@ async fn duplicate_attachment_releases_pending_stream_and_load() {
         remotes.attach_candidate(duplicate.with_load_lease(lease)),
         ReliableRelayAttachOutcome::RejectedDuplicate
     );
-    assert_eq!(remotes.path_keys().len(), 1);
+    assert_eq!(remotes.accepted_path_count(), 1);
     assert_eq!(
         context.health().lock().expect("path health").udp[0].active_flows,
         0
@@ -339,7 +339,11 @@ async fn attachments_are_append_only_and_counted_without_roles() {
     );
 
     assert_eq!(
-        remotes.path_keys(),
+        remotes
+            .paths
+            .iter()
+            .map(|path| path.key())
+            .collect::<Vec<_>>(),
         vec![
             RelayPathKey {
                 underlay: UnderlayProtocol::Tcp,

@@ -1261,6 +1261,89 @@ fn response_stall_anchor_ignores_unrelated_request_progress() {
 }
 
 #[test]
+fn request_silence_survives_new_writes_response_turns_and_rtt_growth() {
+    let now = Instant::now();
+    let path = PathSnapshot::new(PathId(1), UnderlayProtocol::Udp, 40.0, 1_000_000.0);
+    let initial = peer_pto_from_snapshot(Some(path));
+    let mut delayed = path;
+    delayed.set_rtt_for_test(4000.0);
+    let mut pass = RecoveryPass::default();
+    let waiting = Some((0, 1));
+    let start = pass
+        .request_opportunity(waiting, now, None, Some(path))
+        .unwrap();
+    assert_eq!(start, (now, (now + initial).into()));
+
+    // The local source keeps writing and the other direction advances.
+    // The earliest unconfirmed request byte still has no new receipt.
+    for i in 1..=4 {
+        pass.at(RecoveryFrontier::Response(i));
+        let next = now + initial * (i as u32) / 4;
+        let ordinary = reliable_relay_product_stall_deadline(next, None, Some(delayed));
+        let persistent = pass
+            .request_opportunity(waiting, next, None, Some(delayed))
+            .unwrap();
+        assert_eq!(persistent, start);
+        assert!(persistent.1 < ordinary);
+    }
+
+    let attempt = now + initial;
+    let retry = pass
+        .request_opportunity(waiting, attempt, Some(attempt), Some(delayed))
+        .unwrap();
+    assert_eq!(
+        retry.1,
+        tokio::time::Instant::from_std(
+            attempt + initial.saturating_mul(QUIC_PERSISTENT_CONGESTION_THRESHOLD),
+        ),
+    );
+    assert!(retry.1 > start.1);
+}
+
+#[test]
+fn request_silence_requires_one_continuous_unconfirmed_frontier() {
+    let path = PathSnapshot::new(PathId(1), UnderlayProtocol::Tcp, 20.0, 1_000_000.0);
+    let now = Instant::now();
+    let interval = peer_pto_from_snapshot(Some(path));
+    let mut pass = RecoveryPass::default();
+    assert!(
+        pass.request_opportunity(None, now, None, Some(path))
+            .is_none()
+    );
+    let first = pass
+        .request_opportunity(Some((20, 1)), now, None, Some(path))
+        .unwrap();
+    let ack_at = now + interval;
+    let advanced = pass
+        .request_opportunity(Some((21, 1)), ack_at, Some(now), Some(path))
+        .unwrap();
+    assert_eq!(advanced, (ack_at, (ack_at + interval).into()));
+    assert!(advanced.1 > first.1);
+    // Replacing the sole attachment changes its clock even if the
+    // application offset is unchanged.
+    let replacement = ack_at + interval;
+    let replaced = pass
+        .request_opportunity(Some((21, 2)), replacement, Some(ack_at), None)
+        .unwrap();
+    assert_eq!(replaced.0, replacement);
+    assert_eq!(
+        replaced.1,
+        tokio::time::Instant::from_std(replacement + peer_pto_from_snapshot(None))
+    );
+    // Release of the last retained byte or a new alternative disarms
+    // the watch. It cannot supply an old deadline on later re-entry.
+    assert!(
+        pass.request_opportunity(None, replacement, None, None)
+            .is_none()
+    );
+    let resumed = replacement + interval;
+    let fresh = pass
+        .request_opportunity(Some((21, 2)), resumed, None, Some(path))
+        .unwrap();
+    assert_eq!(fresh, (resumed, (resumed + interval).into()));
+}
+
+#[test]
 fn repeated_stall_attempts_use_a_future_bounded_deadline() {
     let started = Instant::now();
     let pto = peer_pto_from_snapshot(None);

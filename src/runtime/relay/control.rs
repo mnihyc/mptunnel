@@ -421,7 +421,7 @@ pub(in crate::runtime) fn request_retained_frontier_candidate(
 ) -> bool {
     send_stream.data_ack_frontier() < send_stream.next_offset()
         && send_stream.reinjection_bytes() > 0
-        && remotes.path_keys().len() > 1
+        && remotes.accepted_path_count() > 1
 }
 
 /// Capture admission, peer timing and native loss in the same pass. If any
@@ -1864,7 +1864,7 @@ where
                             .max(response_demand_update.rebalance_interval)
                             .as_secs_f64()
                             * 1000.0,
-                        remotes.path_keys().len(),
+                        remotes.accepted_path_count(),
                     ),
                 );
                 if request_rebalance_due {
@@ -2162,6 +2162,32 @@ where
                 } else {
                     path_snapshot
                 };
+                let stall_deadline = reliable_relay_product_stall_deadline(
+                    stall_progress_anchor,
+                    state.progress.last_product_stall_attempt_at,
+                    stall_path_snapshot,
+                );
+                // The retained-head repair owners need an alternate already
+                // attached. With a sole writer the missing service is an
+                // opening opportunity. Reuse this actor's existing timer.
+                let waiting = (remotes.accepted_path_count() == 1
+                    && context.tcp_paths.len() + context.udp_paths.len() > 1
+                    && send_stream.reinjection_bytes() > 0)
+                    .then(|| {
+                        (
+                            send_stream.data_ack_frontier(),
+                            remotes.membership_generation(),
+                        )
+                    });
+                let request = recovery_pass.request_opportunity(
+                    waiting,
+                    admission_now,
+                    state.progress.last_product_stall_attempt_at,
+                    path_snapshot,
+                );
+                let (stall_progress_anchor, stall_deadline) = request
+                    .filter(|(_, deadline)| *deadline < stall_deadline)
+                    .unwrap_or((stall_progress_anchor, stall_deadline));
                 let retained_request_live_tail =
                     request_retained_frontier_candidate(send_stream, remotes);
                 let persistent_product_stall = state
@@ -2285,11 +2311,12 @@ where
                             state.progress.last_send_ack_frontier,
                             send_stream.next_offset(),
                             send_stream.reinjection_bytes(),
-                            remotes.path_keys().len(),
+                            remotes.accepted_path_count(),
                         ),
                     );
                 }
                 if persistent_product_stall
+                    && retained_request_live_tail
                     && sender.enqueue_tail_reinjection(
                         sender_queue,
                         context,
@@ -2309,11 +2336,6 @@ where
                 let live_owner_tail_reinjection_at = live_owner_tail_wake
                     .deadline
                     .map(tokio::time::Instant::from_std);
-                let stall_deadline = reliable_relay_product_stall_deadline(
-                    stall_progress_anchor,
-                    state.progress.last_product_stall_attempt_at,
-                    stall_path_snapshot,
-                );
                 let stall_deadline = accepted_copy_wake_at
                     .map(tokio::time::Instant::from_std)
                     .map_or(stall_deadline, |deadline| deadline.min(stall_deadline));
@@ -2321,7 +2343,7 @@ where
                     state.progress.last_recv_progress_sent_at
                         + reliable_stream_recv_progress_interval(response_path_snapshot),
                 );
-                let recv_progress_resend_active = remotes.path_keys().len() > 1
+                let recv_progress_resend_active = remotes.accepted_path_count() > 1
                     && reliable_relay_recv_progress_resend_active(
                         &recv_stream,
                         state.endpoint.remote_open,
@@ -3087,6 +3109,8 @@ where
                     // branch advances unrelated stall/topology clocks.
                     continue;
                 }
+                #[cfg(feature = "lab-diagnostics")]
+                recovery_pass.log_request_opportunity(stream_id, stall_progress_anchor);
                 // A persistent stall has already spent one complete interval
                 // since the last attempt; opens pending since then are stale.
                 let persistent_product_stall_since = state
@@ -3174,7 +3198,7 @@ where
                             "stream_id={} active_underlay={:?} attached_paths={} pending_opens={} recovery_open_spawned={} reinjection_bytes={} recv_reorder_bytes={} sent_offset={} cause=product_stall_only",
                             stream_id.0,
                             response_path_snapshot.map(|snapshot| snapshot.underlay),
-                            remotes.path_keys().len(),
+                            remotes.accepted_path_count(),
                             state.recovery.pending_additional_path_opens.len(),
                             recovery_open_spawned,
                             send_stream.reinjection_bytes(),
@@ -3229,7 +3253,7 @@ where
                             "stream_id={} active_underlay={:?} attached_paths={} pending_opens={} reinjection_bytes={} sent_offset={} cause=product_stall_only",
                             stream_id.0,
                             response_path_snapshot.map(|snapshot| snapshot.underlay),
-                            remotes.path_keys().len(),
+                            remotes.accepted_path_count(),
                             state.recovery.pending_additional_path_opens.len(),
                             send_stream.reinjection_bytes(),
                             send_stream.next_offset(),
@@ -3335,7 +3359,7 @@ where
                         "stream_id={} active_underlay={:?} attached_paths={} reinjection_bytes={} recv_reorder_bytes={} sent_offset={} cause=product_stall_only",
                         stream_id.0,
                         response_path_snapshot.map(|snapshot| snapshot.underlay),
-                        remotes.path_keys().len(),
+                        remotes.accepted_path_count(),
                         send_stream.reinjection_bytes(),
                         recv_stream.reorder_bytes(),
                         send_stream.next_offset(),

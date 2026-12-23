@@ -175,6 +175,16 @@ For each direction:
    reinject only the missing range under the configured flight and reorder
    envelopes.
 
+The client that has only one attached writer watches the first
+unconfirmed request byte when another carrier is configured. Each new
+local write can show that the application is active even while the
+original byte makes no progress. The client preserves that byte's first
+service interval until its cumulative acknowledgment advances or the
+attachment set changes. The existing timer can then seek a second
+writer. The ordinary repair rules still decide whether to use it.
+An acknowledgment delayed by a busy return path can cause an extra
+attachment even if the request has already reached its destination.
+
 Reinjection is not TCP retransmission or QUIC packet recovery. Native recovery
 continues below it. The range ledger avoids treating a second copy as new
 MPP data and prevents unbounded duplication.

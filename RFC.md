@@ -1526,6 +1526,25 @@ That status does not make the instance reservable. A prospective slot
 may still initiate setup. This check is independent of the frozen
 CREATE inventory.
 
+When a request has outstanding data and only one attachment, a copy on
+another writer is not yet possible. If the client has other configured
+carriers, observe the first unconfirmed request offset and the attached
+membership generation together. Start one service interval on the first
+observation of this pair. Use the existing peer PTO of the sole member,
+including its feedback allowance. Preserve the interval for the same
+pair. New local writes, later estimates, acknowledgments of a disjoint
+suffix and response traffic cannot renew it.
+
+A cumulative ACK advance gives the next unconfirmed offset its own full
+interval. A membership change ends the old observation. Clear the watch
+when no request data remains or the stream no longer has a sole member.
+Use the earlier of this opportunity and the ordinary stall opportunity.
+After a stall attempt in the same interval of silence, apply the existing
+persistent retry spacing of three service intervals from that attempt.
+The existing stall timer owns both opportunities. An expired observation
+justifies looking for another attachment. It supplies no reservation,
+congestion evidence, loss verdict or permission to send another copy.
+
 During an interruption, a stream can seek one additional recovery
 attachment at each existing stall opportunity. Prefer the first
 currently eligible slot that has not had a turn for this stalled

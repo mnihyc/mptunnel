@@ -916,6 +916,16 @@ pub(super) fn spawn_reliable_relay_additional_path_opens(
 pub(super) struct RecoveryPass {
     request: DirectionPass,
     response: DirectionPass,
+    waiting_request: Option<RequestSilence>,
+}
+
+/// An ACK frontier that cannot yet use an attached alternate. This
+/// measures an interruption in service, never age of queued source data.
+struct RequestSilence {
+    frontier: u64,
+    membership: u64,
+    since: Instant,
+    opportunity: std::time::Duration,
 }
 
 #[derive(Default)]
@@ -931,6 +941,57 @@ pub(super) enum RecoveryFrontier {
 }
 
 impl RecoveryPass {
+    /// An admitted suffix, a fresh path estimate, or receiving the other
+    /// direction cannot acknowledge the first unconfirmed request byte.
+    /// Once the frontier advances give the new head a full service turn.
+    pub(super) fn request_opportunity(
+        &mut self,
+        waiting: Option<(u64, u64)>,
+        now: Instant,
+        last_attempt: Option<Instant>,
+        path: Option<PathSnapshot>,
+    ) -> Option<(Instant, tokio::time::Instant)> {
+        let Some((frontier, membership)) = waiting else {
+            self.waiting_request = None;
+            return None;
+        };
+        if self
+            .waiting_request
+            .as_ref()
+            .is_none_or(|current| current.frontier != frontier || current.membership != membership)
+        {
+            self.waiting_request = Some(RequestSilence {
+                frontier,
+                membership,
+                since: now,
+                opportunity: peer_pto_from_snapshot(path),
+            });
+        }
+        let wait = self.waiting_request.as_ref()?;
+        Some((
+            wait.since,
+            product_opportunity(wait.since, last_attempt, wait.opportunity),
+        ))
+    }
+
+    #[cfg(feature = "lab-diagnostics")]
+    pub(super) fn log_request_opportunity(&self, stream_id: StreamId, anchor: Instant) {
+        if let Some(wait) = &self.waiting_request {
+            lab_diagnostic(
+                "client_request_opportunity",
+                format_args!(
+                    "stream_id={} frontier={} membership={} age_us={} interval_us={} retained_anchor={}",
+                    stream_id.0,
+                    wait.frontier,
+                    wait.membership,
+                    wait.since.elapsed().as_micros(),
+                    wait.opportunity.as_micros(),
+                    wait.since == anchor,
+                ),
+            );
+        }
+    }
+
     pub(super) fn at(&mut self, frontier: RecoveryFrontier) -> &mut HashSet<RelayPathKey> {
         let (pass, offset) = match frontier {
             RecoveryFrontier::Request(offset) => (&mut self.request, offset),
@@ -1420,25 +1481,28 @@ pub(in crate::runtime) fn reliable_relay_response_stall_watch_bytes(mux_limits: 
     (reliable_relay_buffer_len(mux_limits) as u64).min(mux_limits.max_stream_window_bytes)
 }
 
-pub(in crate::runtime) fn reliable_relay_stall_deadline(
-    last_progress_at: Instant,
-    path: Option<PathSnapshot>,
-) -> tokio::time::Instant {
-    tokio::time::Instant::from_std(last_progress_at + peer_pto_from_snapshot(path))
-}
-
 pub(in crate::runtime) fn reliable_relay_product_stall_deadline(
     last_progress_at: Instant,
     last_attempt_at: Option<Instant>,
     path: Option<PathSnapshot>,
 ) -> tokio::time::Instant {
-    let stall_timeout = peer_pto_from_snapshot(path);
-    match last_attempt_at.filter(|attempt| *attempt >= last_progress_at) {
-        Some(last_attempt_at) => tokio::time::Instant::from_std(
-            last_attempt_at + stall_timeout.saturating_mul(QUIC_PERSISTENT_CONGESTION_THRESHOLD),
-        ),
-        None => reliable_relay_stall_deadline(last_progress_at, path),
-    }
+    product_opportunity(
+        last_progress_at,
+        last_attempt_at,
+        peer_pto_from_snapshot(path),
+    )
+}
+
+fn product_opportunity(
+    last_progress_at: Instant,
+    last_attempt_at: Option<Instant>,
+    interval: std::time::Duration,
+) -> tokio::time::Instant {
+    let at = match last_attempt_at.filter(|at| *at >= last_progress_at) {
+        Some(at) => at + interval.saturating_mul(QUIC_PERSISTENT_CONGESTION_THRESHOLD),
+        None => last_progress_at + interval,
+    };
+    tokio::time::Instant::from_std(at)
 }
 
 #[cfg(test)]

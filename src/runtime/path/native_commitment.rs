@@ -288,6 +288,16 @@ impl NativeOperationCommitment {
 }
 
 impl NativeCommitmentView {
+    pub(super) fn request_idle_rtt(&self) {
+        match self.observer.as_ref() {
+            NativeObserver::Quic(observer) => {
+                observer.request_idle_rtt();
+            }
+            #[cfg(test)]
+            NativeObserver::Controlled(_) => {}
+        }
+    }
+
     /// Retain a terminal wake even when no packetization target is outstanding.
     /// Creating it performs no Native read; polling belongs outside Product.
     pub(in crate::runtime) fn wait_until_terminated(

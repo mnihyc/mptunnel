@@ -276,6 +276,13 @@ impl<K: Copy + Eq> PreparedNativeCommitmentInputs<K> {
         captured.as_ref().map(|_| ()).map_err(Clone::clone)
     }
 
+    /// Called only by the withheld writer after releasing scheduling locks.
+    pub(in crate::runtime) fn request_idle_rtt(&self, identity: K) {
+        if let Some((_, Ok(view))) = self.entries.iter().find(|(key, _)| *key == identity) {
+            view.request_idle_rtt();
+        }
+    }
+
     /// Subscribe to the invoking send half even when no operation is blocked.
     /// Future construction performs no Native read; the writer polls it after
     /// releasing Product ownership. Unsupported FIFOs supply no fabricated wake.

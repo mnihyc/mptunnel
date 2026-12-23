@@ -5113,3 +5113,102 @@ mod tests_datagram_capacity;
 mod tests_datagram_charge;
 
 mod tests_datagram_geometry_cost;
+
+#[test]
+fn idle_rtt_request_coalesces_and_needs_activity_or_improvement() {
+    let mut config = client_config_with_deterministic_pns();
+    Arc::get_mut(&mut config.transport)
+        .unwrap()
+        .mtu_discovery_config(None);
+    let mut pair = Pair::default_with_deterministic_pns();
+    pair.latency = Duration::from_millis(10);
+    let (client, server) = pair.connect_with(config);
+    pair.drive();
+    let samples = |pair: &mut Pair| {
+        let c = pair.client_conn_mut(client);
+        std::iter::from_fn(|| c.poll())
+            .filter(|event| matches!(event, Event::IdleRttSampled))
+            .count()
+    };
+    let low = pair.client_conn_mut(client).rtt();
+    // Earn a real delay excursion. The next request must wait until
+    // earlier native work has left both the packetizer and flight.
+    pair.latency = Duration::from_millis(30);
+    pair.client_conn_mut(client).ping();
+    pair.drive();
+    let swollen = pair.client_conn_mut(client).rtt();
+    assert!(swollen > low);
+    assert_eq!(samples(&mut pair), 0);
+    let issued = pair.client_conn_mut(client).stats().frame_tx.ping;
+    assert!(pair.client_conn_mut(client).request_idle_rtt());
+    assert!(!pair.client_conn_mut(client).request_idle_rtt());
+    pair.drive_client();
+    assert!(pair.client_conn_mut(client).bytes_in_flight() > 0);
+    assert!(!pair.client_conn_mut(client).request_idle_rtt());
+    pair.drive();
+    assert_eq!(
+        pair.client_conn_mut(client).stats().frame_tx.ping,
+        issued + 1
+    );
+    assert_eq!(samples(&mut pair), 1);
+    // A PING that confirms the delay cannot buy another one.
+    assert!(pair.client_conn_mut(client).rtt() >= swollen);
+    assert!(!pair.client_conn_mut(client).request_idle_rtt());
+
+    let stream = pair.client_streams(client).open(Dir::Uni).unwrap();
+    pair.client_send(client, stream).write(b"service").unwrap();
+    assert!(!pair.client_conn_mut(client).request_idle_rtt());
+    pair.drive();
+    assert_eq!(samples(&mut pair), 0);
+    let high = pair.client_conn_mut(client).rtt();
+    let streams = pair.server_conn_mut(server).stats().frame_rx.stream;
+    pair.latency = Duration::from_millis(10);
+    assert!(pair.client_conn_mut(client).request_idle_rtt());
+    pair.drive();
+    assert!(pair.client_conn_mut(client).rtt() < high);
+    assert!(pair.client_conn_mut(client).request_idle_rtt());
+    pair.drive();
+    assert_eq!(samples(&mut pair), 2);
+    assert_eq!(
+        pair.server_conn_mut(server).stats().frame_rx.stream,
+        streams
+    );
+    let now = pair.time;
+    pair.client_conn_mut(client)
+        .close(now, 0u32.into(), Bytes::new());
+    assert!(!pair.client_conn_mut(client).request_idle_rtt());
+}
+
+#[test]
+fn idle_rtt_request_yields_the_packet_to_a_full_datagram() {
+    let mut config = client_config_with_deterministic_pns();
+    Arc::get_mut(&mut config.transport)
+        .unwrap()
+        .mtu_discovery_config(None);
+    let mut pair = Pair::default_with_deterministic_pns();
+    pair.latency = Duration::from_millis(10);
+    let (client, server) = pair.connect_with(config);
+    pair.drive();
+    pair.latency = Duration::from_millis(30);
+    pair.client_conn_mut(client).ping();
+    pair.drive();
+    assert!(pair.client_conn_mut(client).rtt() > pair.client_conn_mut(client).min_rtt());
+
+    let max = pair.client_datagrams(client).max_size().unwrap();
+    let message = Bytes::from(vec![0; max]);
+    pair.client_datagrams(client)
+        .send(message.clone(), true)
+        .unwrap();
+    let before = pair.client_conn_mut(client).stats().udp_tx.datagrams;
+    let requested = pair.client_conn_mut(client).request_idle_rtt();
+    pair.drive();
+    assert_eq!(pair.server_datagrams(server).recv(), Some(message));
+    let after = pair.client_conn_mut(client).stats().udp_tx.datagrams;
+    assert_eq!(
+        after - before,
+        1,
+        "full datagram got an extra packet, requested={requested}"
+    );
+    assert!(!requested);
+    assert!(pair.client_conn_mut(client).request_idle_rtt());
+}

@@ -4868,3 +4868,73 @@ fn loss_expiry_reprices_both_roles_without_promoting_a_probe() {
     quic.candidate_rate_expires_at = Some(end);
     assert!(!wait(tcp, quic, end));
 }
+
+#[test]
+fn ecf_refreshes_only_observed_delay_without_changing_the_rejection() {
+    use crate::model::timing::{PathTiming, PeerTiming, TransportTiming};
+    let now = Instant::now();
+    let candidate = |underlay, srtt, rate, min: Option<u64>| {
+        let mut snapshot = PathSnapshot::new(PathId(1), underlay, srtt, mbps(rate));
+        let transport = TransportTiming::new(srtt, 0.0);
+        snapshot.set_timing(match underlay {
+            UnderlayProtocol::Udp => PathTiming::quic(transport),
+            UnderlayProtocol::Tcp => PathTiming::tcp(transport, PeerTiming::new(srtt, 0.0)),
+        });
+        BulkEcfPeer {
+            snapshot,
+            has_bulk_rate_evidence: true,
+            candidate_has_measured_rate: true,
+            candidate_rate_expires_at: None,
+            is_ready: true,
+            custody_outstanding_bytes: 0,
+            custody_progress_at: None,
+            custody_min_rtt: min.map(Duration::from_millis),
+        }
+    };
+    let mut reference = candidate(UnderlayProtocol::Tcp, 20.0, 100.0, Some(20));
+    reference.snapshot.id = PathId(0);
+    let price = |offer| {
+        bulk_ecf_candidate_decision(
+            offer,
+            64 * 1024,
+            &[reference],
+            64 * 1024,
+            TrafficClass::Throughput,
+            MuxLimits::default(),
+            now,
+        )
+    };
+    let mut delayed = candidate(UnderlayProtocol::Udp, 200.0, 100.0, Some(20));
+    let mut measured = price(delayed);
+    assert!(measured.suppressed && measured.refresh_idle_rtt);
+    let mut blocked = None;
+    BulkEcfSuppression::merge(&mut blocked, measured);
+    assert!(blocked.unwrap().refresh_idle_rtt);
+    measured.refresh_idle_rtt = false;
+    for min in [None, Some(0), Some(200)] {
+        assert_eq!(
+            price(candidate(UnderlayProtocol::Udp, 200.0, 100.0, min)),
+            measured
+        );
+    }
+    // The latency component alone cannot explain this rejection.
+    // Pricing those same loss rounds at minimum RTT can.
+    let mut recovery = delayed;
+    recovery.snapshot.loss_rate = 0.001;
+    recovery
+        .snapshot
+        .set_timing(PathTiming::quic(TransportTiming::new(200.0, 100.0)));
+    let costly = price(recovery);
+    assert!(costly.suppressed && costly.refresh_idle_rtt);
+    recovery.snapshot.loss_rate = 0.50;
+    let damaged = price(recovery);
+    assert!(damaged.suppressed && !damaged.refresh_idle_rtt);
+
+    delayed.snapshot.set_rtt_for_test(200.0);
+    assert_eq!(price(delayed), measured);
+    assert!(!price(candidate(UnderlayProtocol::Tcp, 200.0, 100.0, Some(20))).refresh_idle_rtt);
+    let slow = price(candidate(UnderlayProtocol::Udp, 200.0, 1.0, Some(20)));
+    assert!(slow.suppressed && !slow.refresh_idle_rtt);
+    let admitted = price(candidate(UnderlayProtocol::Udp, 30.0, 100.0, Some(20)));
+    assert!(!admitted.suppressed && !admitted.refresh_idle_rtt);
+}

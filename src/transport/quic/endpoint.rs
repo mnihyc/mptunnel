@@ -532,6 +532,10 @@ impl Connection {
         }
     }
 
+    pub(crate) async fn idle_rtt_sampled(&self) {
+        self.connection.idle_rtt_sampled().await;
+    }
+
     pub fn write_activity_notify(&self) -> Arc<Notify> {
         self.telemetry.write_activity_notify()
     }

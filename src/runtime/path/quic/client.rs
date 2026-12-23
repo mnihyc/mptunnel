@@ -11,7 +11,7 @@ use super::io::{
 use super::ip_tunnel::open_client_udp_ip_tunnel;
 #[cfg(feature = "lab-diagnostics")]
 use super::metrics::log_quic_ack_poll_diagnostics;
-use super::metrics::{quic_path_metrics_ack_interval, quic_path_metrics_poll_interval};
+use super::metrics::wait_for_quic_metrics;
 use crate::config::ClientSecurityConfig;
 #[cfg(feature = "lab-diagnostics")]
 use crate::lab_diagnostics::lab_diagnostic;
@@ -1536,19 +1536,13 @@ fn spawn_client_udp_path_metrics(
                     return;
                 }
             }
-            tokio::select! {
-                _ = tokio::time::sleep(quic_path_metrics_poll_interval(metrics)) => {}
-                _ = &mut activity_started => {
-                    // Wait up to one ACK interval unless the native rate
-                    // authority already published a new revision requiring an
-                    // immediate scheduling-shape refresh.
-                    tokio::select! {
-                        _ = tokio::time::sleep(quic_path_metrics_ack_interval(metrics)) => {}
-                        _ = authority_changed.changed() => {}
-                    }
-                }
-                _ = authority_changed.changed() => {}
-            }
+            wait_for_quic_metrics(
+                &connection,
+                &metrics,
+                activity_started,
+                authority_changed.changed(),
+            )
+            .await;
         }
     })
 }

@@ -486,6 +486,8 @@ impl BulkEcfPeer {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct BulkEcfDecision {
     pub(crate) suppressed: bool,
+    /// Repricing this offer at the native timing floor could erase the rejection.
+    pub(crate) refresh_idle_rtt: bool,
     /// Exact future wake instant at which continued silence on the faster
     /// reference would make this candidate admissible if no earlier structural
     /// change, backlog growth, or lifecycle event wakes the sender.
@@ -500,6 +502,7 @@ pub(crate) struct BulkEcfDecision {
 /// candidates withheld in one selection pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BulkEcfSuppression {
+    pub(crate) refresh_idle_rtt: bool,
     pub(crate) wake_deadline: Instant,
     /// Minimum staged backlog threshold across withheld candidates (`None` if
     /// no candidate can unblock via backlog growth within the reorder window).
@@ -513,6 +516,7 @@ impl BulkEcfSuppression {
         };
         match current {
             Some(existing) => {
+                existing.refresh_idle_rtt |= decision.refresh_idle_rtt;
                 existing.wake_deadline = existing.wake_deadline.min(deadline);
                 existing.unblock_backlog_bytes = match (
                     existing.unblock_backlog_bytes,
@@ -524,6 +528,7 @@ impl BulkEcfSuppression {
             }
             None => {
                 *current = Some(Self {
+                    refresh_idle_rtt: decision.refresh_idle_rtt,
                     wake_deadline: deadline,
                     unblock_backlog_bytes: decision.unblock_backlog_bytes,
                 });
@@ -665,21 +670,24 @@ pub(crate) fn bulk_ecf_candidate_decision<'a>(
     }
     let mut next_change = candidate.candidate_rate_expires_at;
     let priced = candidate.pricing_snapshot(now, &mut next_change);
-    let Some(candidate_eta_ms) = (if candidate.candidate_has_measured_rate {
-        ecf_marginal_completion_ms(priced, lane, candidate_payload_bytes)
-    } else {
-        // A path that can suppress another must price the same quantum
-        // in either role. Its floor cannot exceed its own marginal price,
-        // so every ready-to-ready suppression follows a strictly lower
-        // price. Only a non-reference probe needs protection against the
-        // apparent reduction in loss cost when its native budget clips q.
-        let floor_quantum = if candidate.has_bulk_rate_evidence {
-            candidate_payload_bytes
+    let price_offer = |priced| {
+        if candidate.candidate_has_measured_rate {
+            ecf_marginal_completion_ms(priced, lane, candidate_payload_bytes)
         } else {
-            reliable_bulk_carrier_feed_quantum_bytes(mux_limits).max(candidate_payload_bytes)
-        };
-        ecf_latency_floor_ms(priced, lane, floor_quantum)
-    }) else {
+            // A path that can suppress another must price the same quantum
+            // in either role. Its floor cannot exceed its own marginal price,
+            // so every ready-to-ready suppression follows a strictly lower
+            // price. Only a non-reference probe needs protection against the
+            // apparent reduction in loss cost when its native budget clips q.
+            let floor_quantum = if candidate.has_bulk_rate_evidence {
+                candidate_payload_bytes
+            } else {
+                reliable_bulk_carrier_feed_quantum_bytes(mux_limits).max(candidate_payload_bytes)
+            };
+            ecf_latency_floor_ms(priced, lane, floor_quantum)
+        }
+    };
+    let Some(candidate_eta_ms) = price_offer(priced) else {
         return BulkEcfDecision::default();
     };
     if !candidate_eta_ms.is_finite() {
@@ -906,8 +914,26 @@ pub(crate) fn bulk_ecf_candidate_decision<'a>(
     };
     let crossing_deadline = Some(deadline.max(min_wake));
 
+    // A withheld sender may deprive its own clock of feedback. Ask
+    // whether native timing alone could erase the rejection, holding the
+    // reference, backlog and *loss fraction* fixed. The same timing pair
+    // prices propagation and recovery. Remove candidate variation from
+    // both sides. The hypothetical floor never authorizes an assignment.
+    let refresh_idle_rtt = priced.underlay == crate::protocol::UnderlayProtocol::Udp
+        && candidate_timing.is_observed()
+        && candidate.custody_min_rtt.is_some_and(|minimum| {
+            let min_ms = minimum.as_secs_f64() * 1000.0;
+            if minimum.is_zero() || min_ms >= candidate_timing.srtt_ms() {
+                return false;
+            }
+            let mut floor = priced;
+            floor.set_timing(crate::model::timing::PathTiming::startup(min_ms, 0.0));
+            price_offer(floor)
+                .is_some_and(|eta| eta + candidate_timing.rttvar_ms().max(0.0) <= t_fast_now_ms)
+        });
     BulkEcfDecision {
         suppressed: true,
+        refresh_idle_rtt,
         crossing_deadline,
         unblock_backlog_bytes,
     }

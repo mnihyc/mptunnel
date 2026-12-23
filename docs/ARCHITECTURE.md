@@ -387,6 +387,15 @@ can remain the reference without being able to accept the next write.
 This forecast cannot increase a writer's grant or turn a repair into an
 original transmission.
 
+The same comparison can keep an idle QUIC writer waiting after
+its queue drains. If measured delay could change that decision, the
+withheld writer can request native timing after dropping the scheduling
+locks. One validated connection shares the request across all its streams.
+A PING uses normal QUIC service. Further requests without intervening
+STREAM traffic require a strictly improving smoothed RTT. The next
+native timing sample wakes the existing metrics reader, which checks
+the active path again. The sender still needs a real winning offer.
+
 The TCP actor counts committed `STREAM_DATA` payload, including copies, and
 appends a small existing path-proof token to each data transaction. Its matching
 ordered receipt confirms all preceding payload on that exact carrier. Data ACK

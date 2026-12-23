@@ -418,6 +418,10 @@ impl UdpPathConnection {
         self.connection.remote_address()
     }
 
+    pub(super) async fn idle_rtt_sampled(&self) {
+        self.connection.idle_rtt_sampled().await;
+    }
+
     pub(super) fn write_activity_notify(&self) -> Arc<tokio::sync::Notify> {
         self.connection.write_activity_notify()
     }

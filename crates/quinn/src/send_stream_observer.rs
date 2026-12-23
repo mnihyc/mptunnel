@@ -9,7 +9,7 @@ use thiserror::Error;
 
 use crate::connection::{ConnectionRef, PacketizationObserverCell, State};
 
-/// Read-only native progress for one established send-stream lifetime.
+/// Native progress for one established send-stream lifetime.
 ///
 /// Clones and independently created observers of the same native stream share
 /// one notification cell. Proto holds only its earliest armed end; after that
@@ -53,6 +53,18 @@ impl SendStreamObserver {
 
     fn cell(&self) -> &PacketizationObserverCell {
         self.cell.as_deref().expect("live observer holds a cell")
+    }
+
+    /// Ask the native path to refresh a withheld writer's RTT if idle.
+    /// No stream data is added. Only the native connection may schedule
+    /// the PING, shared by every stream on this path.
+    pub fn request_idle_rtt(&self) -> bool {
+        let mut state = self.conn.state.lock("request_idle_rtt");
+        if progress(&mut state, self.stream).is_err() || !state.inner.request_idle_rtt() {
+            return false;
+        }
+        state.wake();
+        true
     }
 
     /// Return one coherent native-stream snapshot, including adapter headers.

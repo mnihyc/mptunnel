@@ -1579,6 +1579,9 @@ fn claim_prepared_response_data_inner(
             registration.arm_ecf_suppression(suppression.unblock_backlog_bytes);
             wake.ensure_captured(&state, owner.binding(), identity, &outputs);
             drop(state);
+            if suppression.refresh_idle_rtt {
+                commitments.request_idle_rtt(identity);
+            }
             return PreparedOriginalClaim::Blocked(wake.into_ecf_suppressed_wait(
                 owner.binding(),
                 identity,
@@ -1954,6 +1957,9 @@ fn claim_prepared_response_data_inner(
                     d.min(suppression.wake_deadline)
                 }),
             );
+            if suppression.refresh_idle_rtt {
+                commitments.request_idle_rtt(identity);
+            }
             return PreparedOriginalClaim::Blocked(wake.into_ecf_suppressed_wait(
                 owner.binding(),
                 identity,

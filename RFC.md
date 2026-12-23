@@ -4190,6 +4190,43 @@ Native transmission and Product confirmation can each take multiple RTTs.
    ordinary wake sources. A suppressed regular offer does not authorize
    spilling onto a backup.
 
+   Withholding can leave a drained QUIC sender unable to refresh the
+   timing that caused the decision. For an observed QUIC offer with a
+   positive native minimum below the smoothed RTT, ask whether the same
+   offer could pass at the minimum with zero variation. Reprice the same
+   quantum including any loss cost and pipeline allowance. Hold the
+   measured rate inputs, loss fraction, reference set, follow-up bytes
+   and other margins fixed. Remove the candidate variation from the
+   margin as well. This lower-delay calculation authorizes only a
+   request for fresh timing. It MUST NOT place data, release credit,
+   change a deadline or substitute a new path measurement.
+
+   Only a writer entering its own suppressed wait can make this request.
+   Release Product ownership and the activation fence first. The exact
+   established send half asks its validated native path for a sample.
+   Decline on unsettled flight, queued STREAM work, pending retransmittable
+   frames in the application packet number space, a pending PING or
+   IMMEDIATE_ACK in that space, or no delay above the native minimum.
+   A due ACK alone cannot solicit timing feedback. It retains its ordinary
+   emission opportunity. Give pending validation frames and queued
+   DATAGRAMs precedence. The latter can fill an entire packet. The connection
+   coalesces requests across all streams. Schedule at most one native
+   PING at the current transmitted STREAM frame count, unless the
+   actual smoothed RTT has since fallen strictly below its value at the
+   previous request. A new native path or estimator reset clears the
+   request history. PINGs do not advance the STREAM count. Native loss
+   recovery, pacing, congestion and normal idle handling still apply.
+
+   After a request, the next native RTT observation wakes the existing
+   metrics reader once. This can be an observation from other traffic.
+   The reader resamples the current activation before publishing. The
+   wake itself supplies neither delivery nor rate proof. Reconsider
+   using actual evidence at the next ordinary scheduling opportunity.
+   There is no separate retry timer and no change to MPP PING or PONG.
+   RFC 9000 Section 19.2 defines the native PING and RFC 9002 Section 5
+   defines RTT sampling. The demand and coalescing rules here are MPP
+   policy.
+
 That rank and those guards remain advisory placement policy and neither shrink
 nor enlarge `W`, `P_i`, `E_i`, or shared receive credit. The exclusion of
 native fields from the typed Section 10.2 component constrains only a future

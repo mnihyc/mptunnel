@@ -1481,6 +1481,42 @@ impl Connection {
         self.spaces[self.highest_space].ping_pending = true;
     }
 
+    /// Request a congestion-controlled timing sample for a drained path.
+    ///
+    /// One shared request per STREAM activity. Without further activity,
+    /// only a strictly improving RTT can fund another sample. PINGs do
+    /// not advance STREAM activity. No timer or application work is armed.
+    pub fn request_idle_rtt(&mut self) -> bool {
+        if self.is_handshaking()
+            || self.is_closed()
+            || !self.path.validated
+            || self.path.in_flight.bytes != 0
+            || self.spaces[SpaceId::Data].can_send(&self.streams).other
+            || self.has_stream_or_path_work()
+            // Leave all the space to an already queued DATAGRAM. Its
+            // packet may fit exactly and elicits its own feedback.
+            || !self.datagrams.outgoing.is_empty()
+        {
+            return false;
+        }
+        let srtt = self.rtt();
+        let stream_frames = self.stats.frame_tx.stream;
+        if srtt <= self.min_rtt()
+            || self.path.idle_rtt_request.as_ref().is_some_and(|last| {
+                last.stream_frames == stream_frames && srtt >= last.srtt
+            })
+        {
+            return false;
+        }
+        self.path.idle_rtt_request = Some(paths::IdleRttRequest {
+            stream_frames,
+            srtt,
+            pending: true,
+        });
+        self.ping();
+        true
+    }
+
     /// Update traffic keys spontaneously
     ///
     /// This can be useful for testing key updates, as they otherwise only happen infrequently.
@@ -1891,6 +1927,14 @@ impl Connection {
                 };
                 let rtt = now.saturating_duration_since(current_sent);
                 self.path.rtt.update(ack_delay, rtt);
+                if self
+                    .path
+                    .idle_rtt_request
+                    .as_mut()
+                    .is_some_and(|request| mem::take(&mut request.pending))
+                {
+                    self.events.push_back(Event::IdleRttSampled);
+                }
                 if self.path.first_packet_after_rtt_sample.is_none() {
                     self.path.first_packet_after_rtt_sample =
                         Some((space, self.spaces[space].next_packet_number));
@@ -4296,6 +4340,10 @@ impl Connection {
     ///
     /// See also `self.space(SpaceId::Data).can_send()`
     fn can_send_1rtt(&self, now: Instant, max_size: usize) -> bool {
+        self.has_stream_or_path_work() || self.datagrams.outgoing.can_send_1rtt(now, max_size)
+    }
+
+    fn has_stream_or_path_work(&self) -> bool {
         self.streams.can_send_stream_data()
             || self.path.challenge_pending
             || self
@@ -4303,7 +4351,6 @@ impl Connection {
                 .as_ref()
                 .is_some_and(|(_, x)| x.challenge_pending)
             || !self.path_responses.is_empty()
-            || self.datagrams.outgoing.can_send_1rtt(now, max_size)
     }
 
     /// Update counters to account for a packet becoming acknowledged, lost, or abandoned
@@ -4652,6 +4699,9 @@ pub enum Event {
     /// The confirmed remote address changed after successful path validation.
     /// Read the latest observation with `Connection::validated_remote_address`.
     ValidatedRemoteAddressChanged,
+    /// The current path collected a timing sample after an idle RTT request.
+    /// This does not identify which frame elicited the acknowledgement.
+    IdleRttSampled,
     /// Stream events
     Stream(StreamEvent),
     /// One or more application datagrams have been received

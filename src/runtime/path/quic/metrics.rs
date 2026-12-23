@@ -94,6 +94,29 @@ impl QuicControllerPublicationCursor {
     }
 }
 
+/// The connection owns the timing request. Its next real sample can
+/// arrive much sooner than a poll scheduled from the previously busy
+/// queue. Only the metrics reader wakes. All scheduling still consumes
+/// the normal activation-checked publication.
+pub(super) async fn wait_for_quic_metrics(
+    connection: &UdpPathConnection,
+    metrics: &UdpPathMetrics,
+    activity: impl Future<Output = ()>,
+    authority: impl Future,
+) -> bool {
+    let cadence = async {
+        tokio::select! {
+            _ = tokio::time::sleep(quic_path_metrics_poll_interval(*metrics)) => {}
+            _ = activity => tokio::time::sleep(quic_path_metrics_ack_interval(*metrics)).await,
+        }
+    };
+    tokio::select! {
+        _ = connection.idle_rtt_sampled() => true,
+        _ = authority => false,
+        _ = cadence => false,
+    }
+}
+
 pub(super) async fn run_server_quic_path_metrics(
     context: ServerPathContext,
     path_registration: ServerCarrierPathRegistration,
@@ -115,6 +138,7 @@ pub(super) async fn run_server_quic_path_metrics(
     #[cfg(feature = "lab-diagnostics")]
     let mut last_metrics_poll_at = None;
     let write_activity = connection.write_activity_notify();
+    let mut timing_sampled = false;
     loop {
         let activity_started = write_activity.notified();
         tokio::pin!(activity_started);
@@ -181,7 +205,8 @@ pub(super) async fn run_server_quic_path_metrics(
             poll_elapsed,
         );
 
-        if quic_path_metrics_should_publish_local_sender(metrics, controller_state_changed)
+        if timing_sampled
+            || quic_path_metrics_should_publish_local_sender(metrics, controller_state_changed)
             || (previous_delivery_rate_sample.is_some() && delivery_rate_sample.is_none())
         {
             #[cfg(feature = "lab-diagnostics")]
@@ -223,20 +248,13 @@ pub(super) async fn run_server_quic_path_metrics(
                     delivery_rate_sample,
                 );
         }
-        tokio::select! {
-            _ = tokio::time::sleep(quic_path_metrics_poll_interval(metrics)) => {}
-            _ = &mut activity_started => {
-                // A write transition starts an ACK-clock sample; wait up to one
-                // ACK interval unless the native rate authority publishes a new
-                // revision (which requires an immediate cadence refresh so
-                // `scheduling_shape_snapshot` does not fail closed across `G`).
-                tokio::select! {
-                    _ = tokio::time::sleep(quic_path_metrics_ack_interval(metrics)) => {}
-                    _ = authority_changed.changed() => {}
-                }
-            }
-            _ = authority_changed.changed() => {}
-        }
+        timing_sampled = wait_for_quic_metrics(
+            &connection,
+            &metrics,
+            activity_started,
+            authority_changed.changed(),
+        )
+        .await;
     }
 }
 

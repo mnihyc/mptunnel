@@ -839,6 +839,13 @@ impl Connection {
         self.0.state.lock("local_ip").inner.local_ip()
     }
 
+    /// Wait for a path timing observation after an idle RTT request.
+    /// For a single metrics reader. Notifications coalesce. Read current
+    /// metrics on wake, as the active path may have changed.
+    pub async fn idle_rtt_sampled(&self) {
+        self.0.shared.idle_rtt_sampled.notified().await;
+    }
+
     /// Current best estimate of this connection's latency (round-trip-time)
     pub fn rtt(&self) -> Duration {
         self.0.state.lock("rtt").inner.rtt()
@@ -1363,6 +1370,7 @@ pub(crate) struct Shared {
     datagrams_unblocked: Notify,
     closed: Notify,
     validated_remote_changed: Notify,
+    idle_rtt_sampled: Notify,
     /// Number of live handles that can used to initiate or handle I/O; excludes the driver
     ref_count: AtomicUsize,
 }
@@ -1596,6 +1604,7 @@ impl State {
                 ValidatedRemoteAddressChanged => {
                     shared.validated_remote_changed.notify_waiters();
                 }
+                IdleRttSampled => shared.idle_rtt_sampled.notify_one(),
                 Stream(StreamEvent::Writable { id }) => wake_stream(id, &mut self.blocked_writers),
                 Stream(StreamEvent::PacketizationChanged { id }) => {
                     packetization_changed = true;

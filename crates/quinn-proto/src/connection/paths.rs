@@ -13,6 +13,13 @@ use crate::{congestion, packet::SpaceId, Duration, Instant, TransportConfig, TIM
 #[cfg(feature = "qlog")]
 use qlog::events::quic::MetricsUpdated;
 
+/// One coalesced measurement across all writers on the current path.
+pub(super) struct IdleRttRequest {
+    pub(super) stream_frames: u64,
+    pub(super) srtt: Duration,
+    pub(super) pending: bool,
+}
+
 /// Description of a particular network path
 pub(super) struct PathData {
     pub(super) remote: SocketAddr,
@@ -42,6 +49,8 @@ pub(super) struct PathData {
     /// Used in persistent congestion determination.
     pub(super) first_packet_after_rtt_sample: Option<(SpaceId, u64)>,
     pub(super) in_flight: InFlight,
+    /// STREAM activity and smoothed RTT at the last demand-driven PING.
+    pub(super) idle_rtt_request: Option<IdleRttRequest>,
     /// Number of the first packet sent on this path
     ///
     /// Used to determine whether a packet was sent on an earlier path. Insufficient to determine if
@@ -158,6 +167,7 @@ impl PathData {
                 ),
             first_packet_after_rtt_sample: None,
             in_flight: InFlight::new(),
+            idle_rtt_request: None,
             first_packet: None,
             #[cfg(feature = "qlog")]
             recovery_metrics: RecoveryMetrics::default(),
@@ -189,6 +199,7 @@ impl PathData {
             mtud: prev.mtud.clone(),
             first_packet_after_rtt_sample: prev.first_packet_after_rtt_sample,
             in_flight: InFlight::new(),
+            idle_rtt_request: None,
             first_packet: None,
             #[cfg(feature = "qlog")]
             recovery_metrics: prev.recovery_metrics.clone(),
@@ -350,6 +361,7 @@ impl PathData {
         controller_epoch: u64,
     ) {
         self.rtt = RttEstimator::new(config.initial_rtt);
+        self.idle_rtt_request = None;
         self.reordering = Reordering::default();
         self.congestion = congestion;
         self.controller_epoch = controller_epoch;
@@ -836,6 +848,11 @@ mod tests {
         let mut initial = path(&config, 0, now);
         initial.reordering.on_late_original(now + Duration::from_millis(100), now, Duration::from_millis(90));
         assert_eq!(initial.controller_epoch(), 0);
+        initial.idle_rtt_request = Some(super::IdleRttRequest {
+            stream_frames: 1,
+            srtt: initial.rtt.get(),
+            pending: true,
+        });
 
         let rebound = PathData::from_previous(
             "127.0.0.1:8443".parse().expect("rebound address"),
@@ -843,6 +860,7 @@ mod tests {
             1,
             now,
         );
+        assert!(rebound.idle_rtt_request.is_none());
         assert_eq!(controller(&rebound).lineage, controller(&initial).lineage);
         assert_eq!(controller(&rebound).epoch, controller(&initial).epoch);
         assert_eq!(rebound.controller_epoch(), initial.controller_epoch());
@@ -864,7 +882,10 @@ mod tests {
         assert_eq!(factory.builds.load(Ordering::Relaxed), 1);
 
         migrated.reordering.on_late_original(now + Duration::from_millis(100), now, Duration::from_millis(90));
+        assert!(migrated.idle_rtt_request.is_none());
+        migrated.idle_rtt_request = initial.idle_rtt_request.take();
         migrated.reset(now, &config, 3).expect("controller reset");
+        assert!(migrated.idle_rtt_request.is_none());
         assert!(migrated.reordering.packet_threshold_enabled());
         assert_eq!(controller(&migrated).lineage, controller(&initial).lineage);
         assert_eq!(controller(&migrated).epoch, controller(&initial).epoch + 2);

@@ -422,3 +422,16 @@ async fn send_stream_observer_fatal_socket_error_wakes_retained_waiter() {
         endpoint.close(0u32.into(), b"done");
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn idle_rtt_request_respects_the_observed_send_half() {
+    let (_endpoint, connection, _peer) = established().await;
+    let mut sender = connection.open_uni().await.unwrap();
+    let observer = connection.observe_send_stream(sender.id()).unwrap();
+    sender.reset(0u32.into()).unwrap();
+    assert!(observer.snapshot().is_err());
+    assert!(!observer.request_idle_rtt());
+    let count = Arc::new(WakeCount::default());
+    let mut pending = std::pin::pin!(connection.idle_rtt_sampled());
+    assert!(poll(pending.as_mut(), &count).is_pending());
+}

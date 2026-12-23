@@ -8777,6 +8777,7 @@ async fn request_claim_slices_cold_quic_to_1rtt_and_demotes_rejected_ready_ecf_p
     //    `product_mutation`, and clears any stale `ecf_wake_deadline`.
     let obs_slice = build_observation(limits, 0, None, 14_520);
     let mut ecf_suppression = Some(crate::model::admission::BulkEcfSuppression {
+        refresh_idle_rtt: false,
         wake_deadline: now + Duration::from_secs(10),
         unblock_backlog_bytes: Some(128 * 1024),
     });
@@ -8891,6 +8892,7 @@ async fn request_claim_slices_cold_quic_to_1rtt_and_demotes_rejected_ready_ecf_p
 
     let obs_for_tcp = build_observation(limits, 64 * 1024, tcp_service, 80 * 1024);
     let mut tcp_suppression = Some(crate::model::admission::BulkEcfSuppression {
+        refresh_idle_rtt: false,
         wake_deadline: now + Duration::from_secs(1),
         unblock_backlog_bytes: Some(128 * 1024),
     });

@@ -274,6 +274,7 @@ async fn live_test_controller_activation() -> quinn::congestion::ControllerActiv
 struct ForwardedCallbacks {
     sent_space: Option<quinn::congestion::SpaceId>,
     end_ack_space: Option<quinn::congestion::SpaceId>,
+    delayed_batches: Vec<(quinn::congestion::SpaceId, u64, Duration)>,
     lost_space: Option<quinn::congestion::SpaceId>,
     discarded: Vec<(u64, quinn::congestion::SpaceId)>,
     lost_retired: Vec<quinn::congestion::LostPacketTerminal>,
@@ -315,6 +316,22 @@ impl quinn::congestion::Controller for RecordingController {
         space: quinn::congestion::SpaceId,
     ) {
         self.0.lock().unwrap().end_ack_space = Some(space);
+    }
+
+    fn on_end_acks_with_delay(
+        &mut self,
+        _now: Instant,
+        _in_flight: u64,
+        _app_limited: bool,
+        largest: u64,
+        space: quinn::congestion::SpaceId,
+        delay: Duration,
+    ) {
+        self.0
+            .lock()
+            .unwrap()
+            .delayed_batches
+            .push((space, largest, delay));
     }
 
     fn on_packet_lost(
@@ -1271,6 +1288,31 @@ fn path_loss_compensation_and_startup_target_construct_initial_and_fresh_bbr3() 
     .expect("disabled-compensation instrumented controller");
     assert_eq!(disabled_controller.loss_compensation.ppm(), 0);
     assert_bbr3_loss_compensation(&disabled_controller, "loss_compensation_floor: 0.0");
+}
+
+#[test]
+fn instrumented_controller_preserves_the_received_ack_batch() {
+    let events = Arc::new(Mutex::new(ForwardedCallbacks::default()));
+    let mut controller = InstrumentedController::new(
+        Box::new(RecordingController(events.clone())),
+        Arc::new(QuicCarrierTelemetry::default()),
+    );
+    let sent = Instant::now();
+    let space = quinn::congestion::SpaceId::Data;
+    let delay = Duration::from_millis(18);
+    controller.accumulate_ack_telemetry(sent, 1200, false);
+    controller.on_end_acks_with_delay(
+        sent + Duration::from_millis(159),
+        0,
+        false,
+        17,
+        space,
+        delay,
+    );
+    assert_eq!(controller.snapshot().total_acked_bytes, 1200);
+    let events = events.lock().unwrap();
+    assert_eq!(events.delayed_batches, [(space, 17, delay)]);
+    assert!(events.end_ack_space.is_none(), "one ACK has one completion");
 }
 
 #[test]

@@ -795,6 +795,18 @@ impl InstrumentedController {
         })
     }
 
+    fn publish_ack_authority(&mut self) {
+        if let Some(rate) = self.advance_startup_authority() {
+            // P -> O is a structural authority change even when BBR's hidden
+            // numeric value equals one seen before readiness. Publish exactly
+            // once, then let ordinary changed-value detection resume in O.
+            self.last_valid_operational_rate_bps = Some(rate);
+            self.telemetry.publish_native_authority_change();
+        } else {
+            self.detect_native_operational_change();
+        }
+    }
+
     fn detect_native_operational_change(&mut self) {
         if !self.startup_authority.projects_native() {
             return;
@@ -1156,15 +1168,22 @@ impl quinn::congestion::Controller for InstrumentedController {
         self.finish_ack_telemetry(now, in_flight, app_limited);
         self.inner
             .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked, space);
-        if let Some(rate) = self.advance_startup_authority() {
-            // P -> O is a structural authority change even when BBR's hidden
-            // numeric value equals one seen before readiness. Publish exactly
-            // once, then let ordinary changed-value detection resume in O.
-            self.last_valid_operational_rate_bps = Some(rate);
-            self.telemetry.publish_native_authority_change();
-        } else {
-            self.detect_native_operational_change();
-        }
+        self.publish_ack_authority();
+    }
+
+    fn on_end_acks_with_delay(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest: u64,
+        space: quinn::congestion::SpaceId,
+        delay: Duration,
+    ) {
+        self.finish_ack_telemetry(now, in_flight, app_limited);
+        self.inner
+            .on_end_acks_with_delay(now, in_flight, app_limited, largest, space, delay);
+        self.publish_ack_authority();
     }
 
     fn on_congestion_event(

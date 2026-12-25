@@ -6901,6 +6901,24 @@ most recent three. The ordinary gain applies to that operational BDP.
 This local policy can reduce sensitivity to a single reordered fast sample
 on a variable-delay path. It can also increase queueing.
 
+A receiver can intentionally hold an ACK while awaiting the next
+packet. The hold can inflate a sparse observation used to size a
+subsequent busy flight. After handshake confirmation the reference
+sender may remove the reported ACK Delay from a low-flight sample
+in the Application Data space. Apply this only when the sample
+belongs to the exact largest acknowledged packet of a new largest
+ACK on the current path and controller. A different packet in the
+same ACK cannot borrow its delay (RFC 9000 Section 19.3).
+
+Use the transport's bound on the peer delay. As in RFC 9002
+Section 5.3, keep the full interval if subtraction would fall
+below the measured minimum. The controller needs its own raw
+minimum and a positive result. Without those observations the
+sample remains unchanged. This affects only the existing low-flight
+observation. It cannot change the voting population, the raw
+propagation measurement, the delivery-rate sample or the peer's
+ACK policy for this transaction.
+
 A Valid `QuinnBbr3NativeOperationalV1` adapter observation exports the
 controller's current gain-free **operational bandwidth component** `B_op`,
 specifically `min(max_bw, bw_shortterm)`, because that is the rate component

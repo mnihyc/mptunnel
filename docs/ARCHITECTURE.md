@@ -427,6 +427,13 @@ the TCP service minimum on this carrier. The larger normal flight
 comes with a longer propagation estimate. Unsent bytes still count
 as queued, and a nearer proxy cannot supply this service time.
 
+A QUIC peer can hold an acknowledgment while waiting for another
+packet. For the operating window, the sender can discount that
+reported delay from a sparse sample only when the ACK, packet,
+path and controller agree. The controller retains the raw minimum
+and delivery interval. The sender does not ask the receiver to
+change its ACK timing.
+
 On a fresh QUIC path the recovery estimator already has startup values.
 The active path reports whether it has acquired an RTT sample alongside
 those numbers. Timing comparisons requiring measured service must wait

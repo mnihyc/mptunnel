@@ -3732,6 +3732,35 @@ impl Controller for Bbr3 {
         }
     }
 
+    fn on_end_acks_with_delay(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest: u64,
+        space: SpaceId,
+        delay: Duration,
+    ) {
+        // RFC 9000 §19.3 attributes ACK Delay to the largest packet
+        // alone. A later packet in this ACK can be the rate sample
+        // even when an earlier one was the only low-flight observation.
+        if let Some(sample) = self
+            .inflight_rtt_ack_epoch
+            .as_mut()
+            .filter(|s| space == SpaceId::Data && s.space == space && s.packet_number == largest)
+        {
+            // Apply the RFC 9002 §5.3 minimum check to this controller's
+            // operational vote. Neither the raw RTT nor the delivery
+            // interval changes, even when the same packet owns both.
+            sample.rtt = sample
+                .rtt
+                .checked_sub(delay)
+                .filter(|net| !net.is_zero() && *net >= self.min_rtt)
+                .unwrap_or(sample.rtt);
+        }
+        self.on_end_acks(now, in_flight, app_limited, Some(largest), space);
+    }
+
     /// equivalent to GenerateRateSample <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-4.1.2.4>
     fn on_end_acks(
         &mut self,
@@ -6629,6 +6658,67 @@ mod test {
             })
             .max()
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn operating_ack_delay_belongs_only_to_the_exact_low_flight_sample() {
+        let ms = Duration::from_millis;
+        for (largest, space, hold, expected) in [
+            (5, SpaceId::Data, 18, 141),
+            (5, SpaceId::Data, 19, 140),
+            (5, SpaceId::Data, 20, 159), // below the observed minimum
+            (5, SpaceId::Data, 160, 159),
+            (5, SpaceId::Data, 0, 159),
+            (6, SpaceId::Data, 18, 159), // another packet owns the delay
+            (5, SpaceId::Handshake, 18, 159),
+        ] {
+            let at = Instant::now();
+            let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), 1200);
+            bbr.min_rtt = ms(140);
+            bbr.min_rtt_stamp = Some(at);
+            bbr.probe_rtt_min_delay = ms(140);
+            bbr.probe_rtt_min_stamp = Some(at);
+            let rtt = RttEstimator::new(ms(140));
+            let ack = at + ms(159);
+            bbr.on_packet_sent(at, 1200, 5, SpaceId::Data);
+            bbr.on_ack(ack, at, 1200, 5, SpaceId::Data, false, &rtt);
+            bbr.on_end_acks_with_delay(ack, 0, false, largest, space, ms(hold));
+            assert_eq!(bbr.inflight_rtt_filter.len(), 1);
+            assert_eq!(bbr.inflight_rtt_filter[0], ms(expected));
+            assert_eq!(bbr.min_rtt, ms(140));
+            assert_eq!(bbr.rs.unwrap().rtt, ms(159));
+        }
+    }
+
+    #[test]
+    fn operating_ack_delay_does_not_create_a_vote_or_replace_an_unknown_minimum() {
+        let at = Instant::now();
+        let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), 1200);
+        let rtt = RttEstimator::new(Duration::from_millis(100));
+        let ack = at + Duration::from_millis(150);
+        bbr.on_packet_sent(at, 1200, 1, SpaceId::Data);
+        bbr.on_ack(ack, at, 1200, 1, SpaceId::Data, false, &rtt);
+        bbr.on_end_acks_with_delay(ack, 0, false, 1, SpaceId::Data, Duration::from_millis(20));
+        assert_eq!(bbr.inflight_rtt_filter[0], ack - at);
+        assert!(bbr.inflight_rtt_ack_epoch.is_none());
+
+        // A real busy flight has no operational vote, even with ACK Delay.
+        bbr.state = BbrState::ProbeBw(ProbeBwSubstate::Cruise);
+        bbr.full_bw_reached = true;
+        bbr.inflight = 1200;
+        bbr.app_limited = 0;
+        bbr.on_packet_sent(ack, 1200, 2, SpaceId::Data);
+        let next = ack + Duration::from_millis(175);
+        bbr.on_ack(next, ack, 1200, 2, SpaceId::Data, false, &rtt);
+        bbr.on_end_acks_with_delay(
+            next,
+            1200,
+            false,
+            2,
+            SpaceId::Data,
+            Duration::from_millis(25),
+        );
+        assert_eq!(bbr.inflight_rtt_filter.len(), 1);
     }
 
     #[test]

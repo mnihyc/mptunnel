@@ -389,6 +389,22 @@ pub trait Controller: Send + Sync {
     ) {
     }
 
+    /// Complete a received ACK with the delay of its exact largest packet.
+    /// The transport supplies zero when the delay cannot be attributed to
+    /// that packet in the current path and controller. Other packets in
+    /// this batch cannot borrow the delay.
+    fn on_end_acks_with_delay(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest: u64,
+        space: SpaceId,
+        _delay: Duration,
+    ) {
+        self.on_end_acks(now, in_flight, app_limited, Some(largest), space);
+    }
+
     /// Packets were deemed lost or marked congested
     ///
     /// `in_persistent_congestion` indicates whether all packets sent within the persistent

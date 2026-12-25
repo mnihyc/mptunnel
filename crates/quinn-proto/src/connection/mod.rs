@@ -1903,13 +1903,34 @@ impl Connection {
             largest_current_live_ecn_acked,
         );
 
-        if let Some((largest_packet, _)) = largest_current_controller_acked {
-            self.path.congestion.on_end_acks(
+        let ack_delay =
+            if new_largest && largest_current_rtt_acked.is_some() && space == SpaceId::Data {
+                cmp::min(
+                    self.ack_frequency.peer_max_ack_delay,
+                    Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0),
+                )
+            } else {
+                Duration::ZERO
+            };
+        if let Some((largest, _)) = largest_current_controller_acked {
+            // The controller can still own packets from an earlier path.
+            // Attribute delay only after handshake confirmation, when the
+            // newly acknowledged largest packet also owns current-path RTT.
+            let owns_delay = largest == ack.largest
+                && largest_current_rtt_acked.is_some_and(|(pn, _)| pn == largest)
+                && self.state.is_established()
+                && self.spaces[SpaceId::Handshake].crypto.is_none();
+            self.path.congestion.on_end_acks_with_delay(
                 now,
                 self.path.in_flight.bytes,
                 self.app_limited,
-                Some(largest_packet),
+                largest,
                 space,
+                if owns_delay {
+                    ack_delay
+                } else {
+                    Duration::ZERO
+                },
             );
         }
         if mtu_updated {
@@ -1923,14 +1944,6 @@ impl Connection {
 
         if new_largest {
             if let Some((_, current_sent)) = largest_current_rtt_acked {
-                let ack_delay = if space != SpaceId::Data {
-                    Duration::from_micros(0)
-                } else {
-                    cmp::min(
-                        self.ack_frequency.peer_max_ack_delay,
-                        Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0),
-                    )
-                };
                 let rtt = now.saturating_duration_since(current_sent);
                 self.path.rtt.update(ack_delay, rtt);
                 if self

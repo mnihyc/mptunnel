@@ -4551,6 +4551,7 @@ fn preferred_address() {
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum ControllerTraceEvent {
+    Delay(SpaceId, u64, Duration),
     ApplicationReady,
     Discard {
         space: SpaceId,
@@ -4606,6 +4607,24 @@ impl Controller for ControllerTrace {
             packet_number,
             bytes,
         });
+    }
+
+    fn on_end_acks_with_delay(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest: u64,
+        space: SpaceId,
+        delay: Duration,
+    ) {
+        if !delay.is_zero() {
+            self.events
+                .lock()
+                .unwrap()
+                .push(ControllerTraceEvent::Delay(space, largest, delay));
+        }
+        self.on_end_acks(now, in_flight, app_limited, Some(largest), space);
     }
 
     fn on_end_acks(
@@ -4680,6 +4699,28 @@ fn traced_client_config(events: Arc<Mutex<Vec<ControllerTraceEvent>>>) -> Client
     let mut config = client_config();
     config.transport = Arc::new(transport);
     config
+}
+
+#[test]
+fn operating_ack_delay_reaches_the_matching_controller_batch() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut pair = Pair::default();
+    let (client, _) = pair.connect_with(traced_client_config(events.clone()));
+    pair.drive();
+    events.lock().unwrap().clear();
+
+    pair.client_conn_mut(client).ping();
+    pair.drive();
+    let seen = events.lock().unwrap();
+    let hold = Duration::from_millis(TransportParameters::default().max_ack_delay.into_inner());
+    assert!(
+        seen.windows(2).any(|entries| matches!(entries,
+            [ControllerTraceEvent::Delay(SpaceId::Data, n, delay),
+             ControllerTraceEvent::End { space: SpaceId::Data, largest_packet_number }]
+            if n == largest_packet_number && *delay == hold
+        )),
+        "expected the peer's actual delay on its own ACK, got {seen:?}"
+    );
 }
 
 #[test]

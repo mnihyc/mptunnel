@@ -17,11 +17,11 @@ use super::io::{
     stream_data_range_already_delivered, stream_terminal_fin_replay_required,
 };
 use super::lifecycle::{
-    ClientReliableReturnPlan, RecoveryFrontier, RecoveryPass, RelayAdditionalPathOpenResult,
-    begin_reliable_relay_attach_with_suppressions, cancel_pending_additional_path_opens,
-    matching_additional_path_open_pending, reliable_relay_can_send_pending_fin,
-    reliable_relay_disconnected_retry_delay, reliable_relay_lane_changed,
-    reliable_relay_product_stall_deadline,
+    ClientReliableReturnPlan, RecoveryFrontier, RecoveryOpportunity, RecoveryPass,
+    RelayAdditionalPathOpenResult, begin_reliable_relay_attach_with_suppressions,
+    cancel_pending_additional_path_opens, matching_additional_path_open_pending,
+    reliable_relay_can_send_pending_fin, reliable_relay_disconnected_retry_delay,
+    reliable_relay_lane_changed, reliable_relay_product_stall_deadline,
     reliable_relay_product_stall_preserves_attached_path_set,
     reliable_relay_product_stall_should_try_alternate_attach,
     reliable_relay_queued_send_blocked_for_retry, reliable_relay_receive_hole_reinjection_active,
@@ -2170,13 +2170,34 @@ where
                 // An outstanding request can still need another route
                 // when several attached members share a blocked link.
                 let request = recovery_pass.request_opportunity(
-                    super::lifecycle::unconfirmed_request(context, remotes, send_stream),
+                    super::lifecycle::unconfirmed_request(
+                        context,
+                        remotes,
+                        send_stream,
+                        sender_queue.data_bytes(),
+                    ),
                     admission_now,
                     path_snapshot,
                 );
-                let ordinary_watch = (stall_progress_anchor, ordinary_deadline);
-                let stall_deadline =
-                    request.map_or(ordinary_deadline, |(_, at)| at.min(ordinary_deadline));
+                // An eligible queued request can be the sole reason to
+                // wake. Its timer must not authorize an inactive response
+                // watch, even when the response's old time is in the past.
+                let ordinary_watch = (
+                    stall_progress_anchor,
+                    stall_watch_active.then_some(ordinary_deadline),
+                );
+                let stall_deadline = match request {
+                    Some(_)
+                        if recovery_pass
+                            .unserved(state.recovery.pending_additional_path_opens.is_empty()) =>
+                    {
+                        tokio::time::Instant::from_std(admission_now)
+                    }
+                    Some((_, at)) if !stall_watch_active => at,
+                    Some((_, at)) => at.min(ordinary_deadline),
+                    None => ordinary_deadline,
+                };
+                let stall_watch_active = stall_watch_active || request.is_some();
                 let retained_request_live_tail =
                     request_retained_frontier_candidate(send_stream, remotes);
                 let persistent_product_stall = state
@@ -3022,7 +3043,7 @@ where
                     remotes,
                     send_stream,
                     &state.recovery.path_open_suppressions,
-                    None,
+                    RecoveryOpportunity::Timed(None),
                     recovery_pass.at(RecoveryFrontier::Response(recv_stream.next_offset())),
                     &mut state.recovery.pending_additional_path_opens,
                     &additional_path_open_tx,
@@ -3103,18 +3124,13 @@ where
                     .filter(|attempt| *attempt >= ordinary_anchor);
                 let now = tokio::time::Instant::now().into_std();
                 let turn = recovery_pass.begin_stall(now, ordinary_deadline, ordinary_previous);
-                if !turn.ordinary_due && !turn.request_due {
+                let Some(opportunity)=recovery_pass.claim(&turn,state.recovery.pending_additional_path_opens.is_empty()) else {
                     continue;
-                }
+                };
                 #[cfg(feature = "lab-diagnostics")]
                 recovery_pass.log_request_opportunity(stream_id, &turn, now);
                 let persistent_product_stall_since = turn.superseded_before;
                 let persistent_product_stall = persistent_product_stall_since.is_some();
-                let frontier=if send_stream.reinjection_bytes()>0 {
-                    RecoveryFrontier::Request(send_stream.data_ack_frontier())
-                } else {
-                    RecoveryFrontier::Response(recv_stream.next_offset())
-                };
                 let queued_existing_tail_reinjection = turn.ordinary_due && sender.enqueue_tail_reinjection(
                     sender_queue,
                     context,
@@ -3151,8 +3167,8 @@ where
                         remotes,
                         send_stream,
                         &state.recovery.path_open_suppressions,
-                        persistent_product_stall_since,
-                        recovery_pass.at(frontier),
+                        opportunity,
+                        recovery_pass.for_stall(recv_stream.next_offset()),
                         &mut state.recovery.pending_additional_path_opens,
                         &additional_path_open_tx,
                     );

@@ -927,6 +927,7 @@ struct RequestSilence {
     since: Instant,
     opportunity: std::time::Duration,
     last_turn: Option<Instant>,
+    published: bool,
 }
 
 #[derive(Default)]
@@ -948,11 +949,16 @@ pub(super) fn unconfirmed_request(
     context: &ClientPathContext,
     remotes: &ReliableRelayRemoteSet,
     stream: &ReliableSendStream,
+    staged_bytes: usize,
 ) -> Option<(u64, u64)> {
     let count = remotes.accepted_path_count();
-    (count != 0
-        && count < context.tcp_paths.len() + context.udp_paths.len()
-        && stream.reinjection_bytes() > 0)
+    // With no retained frame, the ACK frontier is the next source byte.
+    // Once that byte has peer credit a full writer can block its first
+    // assignment. A later assignment of the same byte is not progress
+    // at the receiver and must preserve the observation.
+    let waiting =
+        stream.reinjection_bytes() > 0 || (staged_bytes > 0 && stream.send_credit_bytes() > 0);
+    (waiting && count != 0 && count < context.tcp_paths.len() + context.udp_paths.len())
         .then(|| (stream.data_ack_frontier(), remotes.membership_generation()))
 }
 
@@ -1000,6 +1006,7 @@ impl RecoveryPass {
                 since: now,
                 opportunity: peer_pto_from_snapshot(path),
                 last_turn: None,
+                published: false,
             });
         }
         let wait = self.waiting_request.as_ref()?;
@@ -1013,11 +1020,11 @@ impl RecoveryPass {
     pub(super) fn begin_stall(
         &mut self,
         now: Instant,
-        ordinary_deadline: tokio::time::Instant,
+        ordinary_deadline: Option<tokio::time::Instant>,
         ordinary_previous: Option<Instant>,
     ) -> StallTurn {
         let at = tokio::time::Instant::from_std(now);
-        let ordinary_due = at >= ordinary_deadline;
+        let ordinary_due = ordinary_deadline.is_some_and(|deadline| at >= deadline);
         let request = self
             .waiting_request
             .as_mut()
@@ -1037,7 +1044,33 @@ impl RecoveryPass {
     pub(super) fn opened(&mut self, now: Instant) {
         if let Some(wait) = &mut self.waiting_request {
             wait.last_turn = Some(now);
+            wait.published = true;
         }
+    }
+
+    /// The last recovery invitation disappeared without changing the user
+    /// frontier or the attached set. No provisional owner is still working.
+    pub(super) fn unserved(&self, pending_empty: bool) -> bool {
+        pending_empty && self.waiting_request.as_ref().is_some_and(|w| w.published)
+    }
+
+    pub(super) fn claim(
+        &mut self,
+        turn: &StallTurn,
+        pending_empty: bool,
+    ) -> Option<RecoveryOpportunity> {
+        let released = self.unserved(pending_empty);
+        if !turn.ordinary_due && !turn.request_due && !released {
+            return None;
+        }
+        if released && let Some(wait) = &mut self.waiting_request {
+            wait.published = false;
+        }
+        Some(if turn.ordinary_due || turn.request_due {
+            RecoveryOpportunity::Timed(turn.superseded_before)
+        } else {
+            RecoveryOpportunity::Unserved
+        })
     }
 
     #[cfg(feature = "lab-diagnostics")]
@@ -1066,6 +1099,19 @@ impl RecoveryPass {
         }
     }
 
+    /// A published opening also spends the outstanding request's opportunity
+    /// when the ordinary clock happened to wake first. Charge that same byte's
+    /// pass even while its first writer assignment is pending.
+    pub(super) fn for_stall(&mut self, response_offset: u64) -> &mut HashSet<RelayPathKey> {
+        let frontier = self
+            .waiting_request
+            .as_ref()
+            .map_or(RecoveryFrontier::Response(response_offset), |request| {
+                RecoveryFrontier::Request(request.frontier)
+            });
+        self.at(frontier)
+    }
+
     pub(super) fn at(&mut self, frontier: RecoveryFrontier) -> &mut HashSet<RelayPathKey> {
         let (pass, offset) = match frontier {
             RecoveryFrontier::Request(offset) => (&mut self.request, offset),
@@ -1092,6 +1138,29 @@ fn next_untried_path(
     next
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecoveryOpportunity {
+    /// A due clock can also begin the next finite pass.
+    Timed(Option<Instant>),
+    /// A returned invitation can reach only a different, untried slot.
+    Unserved,
+}
+
+impl RecoveryOpportunity {
+    fn select(
+        self,
+        candidates: &[RelayPathKey],
+        attempted: &mut HashSet<RelayPathKey>,
+    ) -> Option<RelayPathKey> {
+        match self {
+            Self::Timed(_) => {
+                next_untried_path(candidates, attempted).or_else(|| candidates.first().copied())
+            }
+            Self::Unserved => candidates.iter().copied().find(|k| !attempted.contains(k)),
+        }
+    }
+}
+
 /// Opens one more recovery path for a stalled stream. A pending open spawned
 /// at or before `superseded_before` has already outlived one complete stall
 /// interval without restoring progress; it keeps its own claim but no longer
@@ -1107,14 +1176,14 @@ pub(super) fn spawn_reliable_relay_recovery_path_open(
     remotes: &ReliableRelayRemoteSet,
     send_stream: &ReliableSendStream,
     path_open_suppressions: &ClientRelayPathOpenSuppressions,
-    superseded_before: Option<Instant>,
+    opportunity: RecoveryOpportunity,
     attempted: &mut HashSet<RelayPathKey>,
     pending: &mut HashMap<RelayPathKey, RelayAdditionalPathOpenTask>,
     result_tx: &mpsc::Sender<RelayAdditionalPathOpenResult>,
 ) -> bool {
-    let pending_open_holds_stream = pending.values().any(|task| {
-        superseded_before.is_none_or(|superseded_before| task.spawned_at > superseded_before)
-    });
+    let pending_open_holds_stream = pending.values().any(
+        |task| !matches!(opportunity,RecoveryOpportunity::Timed(Some(at)) if task.spawned_at<=at),
+    );
     if !reliable_relay_should_open_recovery_path(remotes) || pending_open_holds_stream {
         return false;
     }
@@ -1128,6 +1197,7 @@ pub(super) fn spawn_reliable_relay_recovery_path_open(
     );
     let Some(key) = reliable_relay_recovery_path_open_candidate(
         context,
+        opportunity,
         candidates,
         path_open_suppressions,
         pending,
@@ -1417,6 +1487,7 @@ fn reliable_relay_available_path_open_candidates(
 
 fn reliable_relay_recovery_path_open_candidate(
     context: &ClientPathContext,
+    opportunity: RecoveryOpportunity,
     candidates: Vec<RelayPathKey>,
     path_open_suppressions: &ClientRelayPathOpenSuppressions,
     pending: &HashMap<RelayPathKey, RelayAdditionalPathOpenTask>,
@@ -1424,7 +1495,7 @@ fn reliable_relay_recovery_path_open_candidate(
 ) -> Option<RelayPathKey> {
     let candidates =
         eligible_additional_opens(context, candidates, path_open_suppressions, pending);
-    next_untried_path(&candidates, attempted).or_else(|| candidates.first().copied())
+    opportunity.select(&candidates, attempted)
 }
 
 fn eligible_additional_opens(

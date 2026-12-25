@@ -1531,8 +1531,13 @@ CREATE inventory.
 
 When a stream has unconfirmed request data, at least one attachment and
 a configured slot outside the attached set, watch its first unconfirmed
-offset and the attached membership generation together. Several live
-members may share one service interruption. The first observation of
+offset and the attached membership generation together. Include the next
+original byte waiting in the sender queue when it already has peer credit.
+A first writer assignment of this same byte cannot restart the interval.
+An empty queue or unavailable peer credit cannot start this watch without
+a retained assignment. An unassigned byte has no repair or copy authority.
+
+Several live members may share one service interruption. The first observation of
 this pair fixes the current request peer PTO for its service interval.
 Continued local writes, later estimates, acknowledgments of a disjoint
 suffix and response traffic cannot renew it.
@@ -1544,6 +1549,10 @@ slots are attached. Use the earlier of this opportunity and the ordinary
 stall opportunity on one timer. A due request opportunity is consumed
 even if no route is currently eligible. A published stall opening also
 consumes the opportunity, with its time recorded after publication.
+Use the waiting request's attempted-slot set for such a shared opening
+even when the ordinary clock woke first. A separate response-hole turn
+continues to own its response frontier. A due request timer alone cannot
+activate an idle response timer.
 An earlier check that starts no opening MUST NOT move the other
 watch's unexpired deadline. If both watches mature together, a pending
 attempt old enough under either watch may be passed over. No earlier
@@ -1554,12 +1563,21 @@ permits looking for another member. Existing claims, retransmission
 authority and data credits are unchanged.
 
 During an interruption, a stream can seek one additional recovery
-attachment at each existing stall opportunity. Prefer the first
-currently eligible slot that has not had a turn for this stalled
+attachment at each existing stall opportunity. A request invitation
+can end without a new attachment. If all pending openings have settled
+and the same request offset and membership generation are still waiting,
+continue the current pass on a previously untried eligible slot. Consume
+this continuation once, even when no such slot remains. It MUST NOT clear
+the attempted set, cancel an unfinished operation or start another pass.
+A coincident due clock still permits just one attempt. A real publication
+owns its usual next interval.
+
+Prefer the first currently eligible slot that has not had a turn for this stalled
 frontier. Count a published attempt even if its provisional admission
 subsequently fails. Apply suppression and pending claims first. If
-all available candidates have had a turn, begin a new pass immediately
-from the same current order. An empty set grants no new attempt.
+all available candidates have had a turn, a timed opportunity begins
+a new pass immediately from the same current order. An empty set
+grants no new attempt.
 
 A new contiguous response frontier or a different outstanding request
 ACK frontier starts a new pass in that direction. An event in the opposite

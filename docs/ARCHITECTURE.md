@@ -188,17 +188,20 @@ For each direction:
    envelopes.
 
 When another carrier slot remains outside the attached set, the client
-watches the first unconfirmed request byte. Multiple live writers can
-share one congested link. Each new
-local write can show that the application is active even while the
-original byte makes no progress. The client preserves that byte's first
+watches the first unconfirmed request byte. This includes an original
+already covered by peer credit that is waiting for its first writer.
+Multiple live writers can share one congested link. Each new local
+write can show that the application is active even while the original
+byte makes no progress. The client preserves that byte's first
 service interval until its cumulative acknowledgment advances or the
 attachment set changes. The existing timer can then seek another
 writer. An earlier check that encounters a pending opening leaves the
-request's own retry time intact. The ordinary repair rules still decide
-whether to use a new attachment.
-An acknowledgment delayed by a busy return path can cause an extra
-attachment even if the request has already reached its destination.
+request's own retry time intact. If every attempt finishes without
+a new member while the same byte waits, the client can continue on a
+previously untried slot. It cannot immediately repeat an exhausted pass.
+The ordinary repair rules still govern sending a copy on a new
+attachment. A busy return path can delay an acknowledgment and
+cause an extra attachment even if the request has already arrived.
 
 Reinjection is not TCP retransmission or QUIC packet recovery. Native recovery
 continues below it. The range ledger avoids treating a second copy as new

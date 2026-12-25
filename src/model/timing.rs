@@ -368,6 +368,16 @@ impl DatagramResponsePrice {
         })
     }
 
+    /// One feedback opportunity for a check and one for the final
+    /// delivery, both inside the existing lifetime. A proof can favor
+    /// only a TCP candidate that could normally answer no later.
+    pub(crate) fn validation_budget(self, other: Self, remaining: Duration) -> Option<Duration> {
+        (!self.round.is_zero()
+            && self.round <= other.round
+            && self.opportunity.saturating_add(other.opportunity) < remaining)
+            .then_some(self.opportunity.min(other.opportunity))
+    }
+
     /// A peer may hold feedback for the full Product allowance on
     /// either route. Overlapping nominal feedback times cannot establish
     /// which one is earlier. Also require a complete service margin.

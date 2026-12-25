@@ -1177,6 +1177,13 @@ impl OwnedDatagramRoutes {
             .filter(|row| !row.failed && !row.token.is_retired())
             .and_then(|row| row.source.clone())
     }
+    /// A native payload can still hold this row after its association turn.
+    /// Control writes keep their existing arbitration with a waiting payload.
+    pub(super) fn owns_payload(&self, key: RelayPathKey) -> bool {
+        self.position(key)
+            .and_then(|position| self.rows.get(&position))
+            .is_some_and(|row| matches!(row.write_kind, Some(OwnedWriteKind::Payload(_))))
+    }
     pub(super) fn can_write(&self, token: &OwnedRouteToken) -> bool {
         self.is_current(token)
             && self

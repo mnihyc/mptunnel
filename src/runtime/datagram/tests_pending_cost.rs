@@ -150,6 +150,7 @@ fn cost_pending(origin: tokio::time::Instant, id: usize) -> PendingProductDatagr
         traffic_class: TrafficClass::RealtimeDatagram,
         expires_at: origin + Duration::from_secs(1 + (id % 4) as u64),
         retry_at: origin + Duration::from_millis(1 + (id % 8) as u64),
+        observation: RetryObservation::default(),
         attempted_paths: vec![RelayPathKey {
             underlay: UnderlayProtocol::Tcp,
             index: 0,

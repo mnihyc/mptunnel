@@ -123,7 +123,6 @@ impl ResponseLedger {
     pub(super) fn payload(&self) -> Option<&Bytes> {
         self.payload.as_ref()
     }
-    #[cfg(test)]
     pub(super) fn deadline(&self) -> Instant {
         self.deadline
     }
@@ -147,6 +146,20 @@ impl ResponseLedger {
             && now < self.deadline
             && self.possible_emissions() < MAX_POSSIBLE_EMISSIONS
     }
+    pub(super) fn unanswered_offer(
+        &self,
+    ) -> Option<(
+        crate::runtime::path::ServerDatagramResponseAttachmentKey,
+        Duration,
+    )> {
+        let first = self
+            .attempts
+            .iter()
+            .flatten()
+            .find(|attempt| attempt.offered)?;
+        Some((first.source.attachment_key(), first.opportunity))
+    }
+
     pub(super) fn ready(&self, now: Instant) -> bool {
         self.ready && self.opportunity_open(now)
     }

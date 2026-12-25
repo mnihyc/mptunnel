@@ -542,11 +542,19 @@ or attachment and cannot create, retain, replace, or close a carrier.
 
 Datagram failover keeps timing ownership below the carrier-neutral association.
 TCP and QUIC each derive a modeled pre-feedback response timeout from their own
-observations. If another ranked attempt remains, the association reserves it by
-ending the first attempt without feedback after one such timeout; the final
-attempt retains a three-timeout loss-tolerance budget. QUIC's attempted-path
-set and the TCP attachment opener both exclude the configured path already used
-by the request. The carrier-neutral association allocates one
+observations. After one such timeout without feedback, the association
+can offer an alternative without cancelling a queued original. The final attempt
+retains a three-timeout loss-tolerance budget.
+
+On a bound TCP attachment with an alternative, the first interval
+starts when the route takes the payload. The association can serve
+other work after this interval even while a native write remains
+outstanding. The writer keeps the payload charge and deadline, and
+its late receipt cannot publish a second completion. Each route owns
+one writer. A busy payload writer cannot admit another payload.
+
+Both transports exclude the configured path already used by the
+request. The carrier-neutral association allocates one
 `(session_id, flow_id, direction, datagram_id)` request identity before
 selection and preserves it for every carrier attempt. The server target worker
 owns an independent response-ID space and replay state. The server registry
@@ -572,6 +580,20 @@ settlement refunds a reservation. A still-Queued original survives alternative
 publication. A client flow can prepare one OPEN-only standby after its first
 payload handoff without replaying an acknowledged request or limiting later
 demand to two attachments.
+
+After a missed feedback opportunity, other datagrams on the same
+flow can use a different live member in that tier while an authenticated
+check is outstanding on the delayed TCP connection. The same rule
+applies to responses. No control exchange adds a payload attempt.
+The check ends on a confirming observation or its original deadline.
+Each pending datagram owns its wake interest. Waiting for the
+comparison reserves no writer capacity. Retiring the datagram
+cancels the interest.
+
+A continuing return flow can prepare one further live route of the
+same tier. This lets the server compare
+two available alternatives after the first emission. The response
+still has at most two possible payload emissions.
 
 Response rows keep constant copy state; negative native admission and Product
 slot waits are shared by exact source. Ready metadata retains no payload or

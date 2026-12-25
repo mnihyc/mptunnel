@@ -13,6 +13,58 @@ use std::time::{Duration, Instant};
 static NEXT_PATH_PROOF_ID: AtomicU64 = AtomicU64::new(1);
 const PATH_PROOF_TOKEN_BYTES: usize = 8;
 
+pub(in crate::runtime) type PeerConfirmation =
+    std::pin::Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
+
+/// An advisory observation window on one authenticated TCP FIFO.
+/// Cloning the value retains no queue slot, payload or physical owner.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::runtime) struct PeerProbeWindow {
+    pub(in crate::runtime) instance: crate::model::path::CarrierPathInstanceId,
+    pub(in crate::runtime) since: tokio::time::Instant,
+    pub(in crate::runtime) until: tokio::time::Instant,
+}
+
+impl PeerProbeWindow {
+    /// A paid datagram timed out on this FIFO. A real, later exchange
+    /// releases the advisory order. If its correlation is lost, the hint
+    /// cannot survive the original demand or the next heartbeat horizon.
+    pub(in crate::runtime) fn for_missed_feedback(
+        self,
+        deadline: tokio::time::Instant,
+        horizon: Duration,
+    ) -> Self {
+        Self {
+            until: self
+                .since
+                .checked_add(horizon)
+                .map_or(deadline, |t| t.min(deadline)),
+            ..self
+        }
+    }
+
+    pub(in crate::runtime) fn unanswered(
+        self,
+        sample: Option<super::peer_round_trip::PeerRoundTripObservation>,
+        now: tokio::time::Instant,
+    ) -> bool {
+        now < self.until && !self.confirmed(sample, now)
+    }
+
+    pub(in crate::runtime) fn confirmed(
+        self,
+        sample: Option<super::peer_round_trip::PeerRoundTripObservation>,
+        now: tokio::time::Instant,
+    ) -> bool {
+        sample.is_some_and(|s| {
+            s.observed_at <= now.into_std()
+                && s.observed_at
+                    .checked_sub(s.elapsed)
+                    .is_some_and(|t| t >= self.since.into_std())
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(in crate::runtime) struct PathProofObservation {
     pub(in crate::runtime) proof_id: u64,
@@ -168,7 +220,11 @@ pub(in crate::runtime) fn allocated_path_proof_data_frame(
     path_id: PathId,
     mux_limits: MuxLimits,
 ) -> Option<(u64, Frame)> {
-    let payload_bytes = path_proof_payload_bytes(mux_limits);
+    allocate_challenge(path_id, mux_limits.max_payload_bytes)
+}
+
+pub(super) fn allocate_challenge(path_id: PathId, max_bytes: usize) -> Option<(u64, Frame)> {
+    let payload_bytes = path_proof_payload_bytes(max_bytes);
     let proof_id = next_proof_id(&NEXT_PATH_PROOF_ID)?;
     let frame = Frame::PathProofData {
         path_id,
@@ -201,11 +257,9 @@ pub(in crate::runtime) fn enqueue_path_proof_frame(
     Ok(proof_id)
 }
 
-fn path_proof_payload_bytes(mux_limits: MuxLimits) -> usize {
+fn path_proof_payload_bytes(max_bytes: usize) -> usize {
     // Reachability validation is a challenge/response, not a capacity sample.
     // Eight bytes matches QUIC PATH_CHALLENGE while the authenticated carrier
     // continues to own MTU discovery, congestion control, and loss recovery.
-    PATH_PROOF_TOKEN_BYTES
-        .min(mux_limits.max_payload_bytes)
-        .max(1)
+    PATH_PROOF_TOKEN_BYTES.min(max_bytes).max(1)
 }

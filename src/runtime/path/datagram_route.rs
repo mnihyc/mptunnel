@@ -723,6 +723,7 @@ impl ServerDatagramResponseRoute {
                 expensive: authority.policy.expensive || status.policy.expensive,
             },
             timing: response_timing(authority, &status)?,
+            round_trip: status.peer_round_trip,
         })
     }
 
@@ -783,12 +784,42 @@ pub(in crate::runtime) struct ServerDatagramRouteSnapshot<'a> {
     eligibility_epoch: u64,
     pub(in crate::runtime) tier: crate::scheduler::PathTier,
     pub(in crate::runtime) timing: ServerDatagramResponseTiming,
+    pub(in crate::runtime) round_trip:
+        Option<crate::runtime::path::peer_round_trip::PeerRoundTripObservation>,
 }
 
 impl<'a> ServerDatagramRouteSnapshot<'a> {
     pub(in crate::runtime) fn route(&self) -> &'a ServerDatagramResponseRoute {
         self.route
     }
+    pub(in crate::runtime) fn service_confirmation(
+        &self,
+        probe: crate::runtime::path::proof::PeerProbeWindow,
+    ) -> Option<crate::runtime::path::proof::PeerConfirmation> {
+        let id = self.route.identity();
+        if id.underlay != UnderlayProtocol::Tcp || id.path_instance_id != probe.instance {
+            return None;
+        }
+        self.route.carrier.inner.commands.confirmation(probe)
+    }
+
+    pub(in crate::runtime) fn check_tcp_service(
+        &self,
+        max_payload: usize,
+        budget: std::time::Duration,
+    ) -> Option<crate::runtime::path::proof::PeerProbeWindow> {
+        let id = self.route.identity();
+        if id.underlay != UnderlayProtocol::Tcp {
+            return None;
+        }
+        self.route.carrier.inner.commands.check_tcp_service(
+            id.path_instance_id,
+            id.path_id,
+            max_payload,
+            budget,
+        )
+    }
+
     /// Produces a reservation from this exact route's private sender. A raw
     /// owned slot is accepted only after proving the same actual priority queue.
     pub(in crate::runtime) fn try_reserve_response(

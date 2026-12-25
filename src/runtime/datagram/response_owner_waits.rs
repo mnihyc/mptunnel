@@ -315,6 +315,7 @@ impl ResponseOwner {
             queue,
             native,
             structural,
+            ..
         } = route;
         drop(retirement);
         self.route_index.remove(&route.attachment_key());

@@ -29,12 +29,15 @@ pub(super) fn assert_pending_indexes(association: &DatagramClientAssociation) {
 }
 
 fn copy_pending(pending: &PendingProductDatagram) -> PendingProductDatagram {
+    // The policy oracle has no clock listeners to transfer.
+    assert!(matches!(pending.observation, RetryObservation::None));
     PendingProductDatagram {
         target: pending.target.clone(),
         payload: pending.payload.clone(),
         traffic_class: pending.traffic_class,
         expires_at: pending.expires_at,
         retry_at: pending.retry_at,
+        observation: RetryObservation::default(),
         attempted_paths: pending.attempted_paths.clone(),
         emissions: pending.emissions,
         custody: pending.custody.clone(),
@@ -167,6 +170,7 @@ async fn pending_indexes_match_scan_policy_through_replacement_eviction_ack_and_
                     traffic_class: TrafficClass::RealtimeDatagram,
                     expires_at: origin + Duration::from_millis(expiry_ms),
                     retry_at: origin + Duration::from_millis(retry_ms),
+                    observation: RetryObservation::default(),
                     attempted_paths: vec![path],
                     emissions,
                     custody: None,
@@ -256,6 +260,7 @@ async fn pending_retry_rescheduling_retains_one_index_key_and_expiry_parks_exhau
             traffic_class: TrafficClass::RealtimeDatagram,
             expires_at,
             retry_at: origin,
+            observation: RetryObservation::default(),
             attempted_paths: Vec::new(),
             emissions: MAX_DATAGRAM_EMISSIONS,
             custody: None,

@@ -45,7 +45,11 @@ impl ResponseOwner {
             .and_then(|value| value.checked_add(bytes))
             .ok_or(RuntimeError::Protocol("response cache accounting mismatch"))?;
         row.accounted = bytes;
-        let timer = row.ledger.next_wake();
+        let timer = row.ledger.next_wake().map(|t| {
+            row.check
+                .as_ref()
+                .map_or(t, |check| t.min(check.proof.until))
+        });
         if timer != row.timer {
             if let Some(old) = row.timer {
                 self.timers.remove(&(old, id));
@@ -65,6 +69,7 @@ impl ResponseOwner {
         row.version = row.version.checked_add(1).ok_or(RuntimeError::Protocol(
             "response witness identity exhausted",
         ))?;
+        row.check = None;
         row.cancel_links = !row.links.is_empty();
         row.cursor = CandidateCursor::default();
         row.membership.schedule();
@@ -105,7 +110,7 @@ impl ResponseOwner {
 
     pub(super) fn response_step(&mut self, id: Id) -> Result<(), RuntimeError> {
         let now = Instant::now();
-        let (settlements, altered, retirement) = {
+        let (settlements, altered, retirement, missed) = {
             let row = self.responses.get_mut(&id).expect("selected response");
             let before = (
                 row.ledger.possible_emissions(),
@@ -118,17 +123,67 @@ impl ResponseOwner {
                 row.ledger.opportunity_open(now),
                 row.ledger.payload().map(Bytes::len),
             );
-            (settlements, before != after, row.ledger.retired())
+            let missed = if !before.1 && after.1 && after.0 == 1 && self.routes.len() > 1 {
+                row.ledger.unanswered_offer()
+            } else {
+                None
+            };
+            (settlements, before != after, row.ledger.retired(), missed)
         };
         // Receipt extraction precedes every fresh native sample below. A wake's
         // cached cursor cannot clear evidence installed after that wake sampled.
         for settlement in settlements.into_iter().flatten() {
             self.settle_refusal(id, settlement)?;
         }
+        if let Some((attachment, opportunity)) = missed
+            && let Some(source) = self.route_index.get(&attachment)
+            && let Some(entry) = self.routes.get_mut(source)
+            && entry.route.identity().underlay == crate::protocol::UnderlayProtocol::Tcp
+            && let Ok(snapshot) = entry.route.observe()
+            && snapshot.timing.peer.is_observed()
+            && !entry
+                .awaiting
+                .is_some_and(|p| p.unanswered(snapshot.round_trip, now))
+            && let Some(proof) = snapshot.check_tcp_service(self.max_payload, opportunity)
+        {
+            entry.awaiting = Some(
+                proof
+                    .for_missed_feedback(self.responses[&id].ledger.deadline(), self.probe_horizon),
+            );
+        }
         if let Some(reason) = retirement {
             self.retire_response(id, reason)?;
         } else if altered {
             self.invalidate_response_witnesses(id)?;
+        }
+        // A paid attempt keeps its feedback clock. Only the choice of a
+        // second route waits for a check, never the active response owner.
+        if let Some(row) = self.responses.get_mut(&id)
+            && let Some(check) = &mut row.check
+            && check.ready(now, row.membership.handle().clone().into())
+        {
+            let check = row.check.take().unwrap();
+            let now = Instant::now();
+            let verified = self
+                .routes
+                .get(&check.tested)
+                .filter(|r| r.route.identity().path_instance_id == check.proof.instance)
+                .and_then(|r| r.route.observe().ok())
+                .is_some_and(|s| check.proof.confirmed(s.round_trip, now));
+            let preferred = if verified { check.tested } else { check.other };
+            row.cursor.after = None;
+            row.visit_first(preferred);
+            #[cfg(feature = "lab-diagnostics")]
+            crate::lab_diagnostics::lab_diagnostic(
+                "datagram_verification",
+                format_args!(
+                    "role_key=response id={} verified={} path={} cost_us={}",
+                    id,
+                    verified,
+                    check.tested,
+                    now.duration_since(check.proof.since).as_micros()
+                ),
+            );
         }
         self.sync_response(id)?;
         let cleanup = {
@@ -158,7 +213,15 @@ impl ResponseOwner {
             self.responses.remove(&id);
             return Ok(());
         }
-        if self.ack.is_some() || !row.ledger.ready(now) {
+        if row.check.is_some() || !row.ledger.ready(now) {
+            return Ok(());
+        }
+        if self.ack.is_some() {
+            // Timers can run while normal response turns are gated. A
+            // completed comparison may have consumed the only wake. Keep
+            // its exact key queued until ACK maintenance can retire it or
+            // selection can recheck the result.
+            row.membership.schedule();
             return Ok(());
         }
         if !row.cursor.active {
@@ -170,6 +233,8 @@ impl ResponseOwner {
                 preferred: true,
                 preferred_id: self.preferred,
                 started_epoch: self.epoch,
+                delayed: false,
+                fallback: false,
             };
         }
         // Visit one actual source. Rotating on an empty preference lets
@@ -190,7 +255,16 @@ impl ResponseOwner {
             Some(next)
         });
         let Some(route_id) = candidate else {
-            if let Some(next) = row.cursor.tier.next() {
+            if row.cursor.delayed && !row.cursor.fallback {
+                // All earlier choices refused. The unpaid members retain
+                // all rights before moving to a higher-cost policy tier.
+                row.cursor.fallback = true;
+                row.cursor.preferred = true;
+                row.cursor.after = None;
+                row.membership.schedule();
+            } else if let Some(next) = row.cursor.tier.next() {
+                row.cursor.delayed = false;
+                row.cursor.fallback = false;
                 row.cursor.tier = next;
                 row.cursor.preferred = true;
                 row.cursor.after = None;
@@ -270,10 +344,68 @@ impl ResponseOwner {
                 ));
             }
         };
+        if slot.is_none()
+            && !row.cursor.fallback
+            && route
+                .awaiting
+                .is_some_and(|check| check.unanswered(snapshot.round_trip, Instant::now()))
+        {
+            row.cursor.delayed = true;
+            return Ok(());
+        }
         // Only a new response's first preference visit can change the
         // order. A held slot, a replay and the ordinal fallback never do.
         let first = row.ledger.possible_emissions() == 0;
         let peer = snapshot.timing.peer;
+        if !first && !row.checked && !row.cursor.fallback && slot.is_none() && self.routes.len() > 2
+        {
+            row.checked = true;
+            // A single additional quote from the same frozen inventory.
+            // Inspect at most the ordinary candidate, the charged member
+            // and one other. The ordinary pass retains every fallback.
+            let contender = self
+                .routes
+                .range(..row.cursor.horizon)
+                .take(3)
+                .find(|(k, r)| {
+                    **k != route_id
+                        && r.route.member() != authority.member()
+                        && !row.ledger.has_attempted_member(r.route.member())
+                });
+            let remaining = row
+                .ledger
+                .deadline()
+                .saturating_duration_since(Instant::now());
+            if let Some((&other, entry)) = contender
+                && let Ok(b) = entry.route.observe()
+                && b.tier == tier
+                && !entry
+                    .awaiting
+                    .is_some_and(|p| p.unanswered(b.round_trip, Instant::now()))
+                && let Some((i, budget)) = super::super::policy::check_budget(
+                    (authority.identity().underlay, peer),
+                    (entry.route.identity().underlay, b.timing.peer),
+                    remaining,
+                )
+            {
+                let (tested, other, probe) = if i == 0 {
+                    (route_id, other, &snapshot)
+                } else {
+                    (other, route_id, &b)
+                };
+                if let Some(proof) = probe.check_tcp_service(self.max_payload, budget) {
+                    row.check = Some(Box::new(super::super::policy::RecoveryChoice {
+                        tested,
+                        other,
+                        proof,
+                        answer: probe.service_confirmation(proof),
+                    }));
+                    // Arm on this exact response's next cooperative turn.
+                    row.membership.schedule();
+                    return self.sync_response(id);
+                }
+            }
+        }
         let mut promote = false;
         let mut observed_price = None;
         if first

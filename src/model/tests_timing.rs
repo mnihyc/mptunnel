@@ -637,3 +637,37 @@ fn a_present_startup_pair_is_distinct_from_a_missing_owner_snapshot() {
         );
     }
 }
+
+#[test]
+fn checking_a_datagram_choice_leaves_one_complete_feedback_turn() {
+    let ms = Duration::from_millis;
+    let price = |r| DatagramResponsePrice::measured(PeerTiming::new(r, 0.)).unwrap();
+    let fast = price(40.);
+    let slow = price(140.);
+    // A close pair is still a real choice. A volatile earlier peer
+    // cannot spend more than the other peer's complete opportunity.
+    assert_eq!(
+        fast.validation_budget(slow, ms(1000)),
+        Some(fast.opportunity)
+    );
+    assert_eq!(
+        fast.validation_budget(price(55.), ms(1000)),
+        Some(fast.opportunity)
+    );
+    assert_eq!(
+        fast.validation_budget(fast, ms(1000)),
+        Some(fast.opportunity)
+    );
+    let volatile = DatagramResponsePrice::measured(PeerTiming::new(30., 100.)).unwrap();
+    assert_eq!(
+        volatile.validation_budget(fast, ms(1000)),
+        Some(fast.opportunity)
+    );
+    assert_eq!(slow.validation_budget(fast, ms(1000)), None);
+    let at = fast.opportunity + slow.opportunity;
+    assert_eq!(fast.validation_budget(slow, at), None);
+    assert_eq!(
+        fast.validation_budget(slow, at + ms(1)),
+        Some(fast.opportunity)
+    );
+}

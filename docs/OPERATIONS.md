@@ -1569,17 +1569,37 @@ such timeouts, capped by the original request TTL. Matching feedback ends
 request replay. The shared server forwards a retained request identity to its
 target at most once.
 
+With a choice of routes, a bound TCP writer can spend its feedback
+interval waiting for local service. Other datagrams can proceed on a
+different available writer while the first one finishes. The earlier
+write still consumes its original allowance until it settles.
+
 Each target response has an independent identity and deadline, using the
 server's session-retention duration from target receive. Later requests and
 reattachment do not extend it. The response owner can offer a second distinct
 configured member after one peer-timing opportunity, even without another
-request. It keeps a Queued original, prefers regular sources before backups,
+request. It keeps the queued original, prefers regular sources before backups,
 and allows at most two possible emissions. The client prepares one additional
 OPEN-only attachment after its first successful payload handoff; this costs
 control traffic and retained state even when unused, but does not replay the
-request. Copy limits do not imply independent physical links or guaranteed
+request. If more replies follow, the client can also prepare one
+further live member of the same tier. This gives the server a choice
+for the last attempt and costs another logical attachment. A single
+reply and its duplicates do not trigger this extra work.
+
+Copy limits do not imply independent physical links or guaranteed
 UDP delivery. Cache pressure, expiry and flow retirement can discard retained
 responses, and native acceptance cannot prove application delivery.
+
+A missed TCP feedback opportunity can leave that slot behind live
+alternatives of the same tier for subsequent datagrams on the flow.
+An authenticated exchange can restore its place. The slot remains
+available as a fallback. With two live alternatives a check before
+the last possible emission can avoid using two stopped paths.
+This check costs control traffic and can delay the first affected
+packet even when a sibling is healthy. A confirming reply lets the sender
+reconsider immediately. Silence leaves the deadline unchanged. The
+check cannot authorize another copy.
 
 A flow starts with its first successful reply route. A standby can take over
 new replies if both routes have observed peer timing, the same policy

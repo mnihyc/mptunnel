@@ -4,6 +4,64 @@ use crate::model::capacity::{DATAGRAM_RESPONSE_DEADLINE_MULTIPLIER, TRANSPORT_TI
 use crate::runtime::error::RuntimeError;
 use std::time::Duration;
 
+/// One of two already eligible alternatives can first demonstrate
+/// end-to-end service. This does not reserve a third payload transmission.
+pub(super) struct RecoveryChoice<K> {
+    pub(super) tested: K,
+    pub(super) other: K,
+    pub(super) proof: crate::runtime::path::proof::PeerProbeWindow,
+    pub(super) answer: Option<crate::runtime::path::proof::PeerConfirmation>,
+}
+
+impl<K> RecoveryChoice<K> {
+    /// An answer or the existing deadline permits the owner to recheck
+    /// its choices. Neither gives the waiter an emission reservation.
+    pub(super) fn ready(&mut self, now: tokio::time::Instant, waker: std::task::Waker) -> bool {
+        if now >= self.proof.until {
+            return true;
+        }
+        let Some(answer) = &mut self.answer else {
+            return false;
+        };
+        if answer
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&waker))
+            .is_pending()
+        {
+            return false;
+        }
+        self.answer = None;
+        true
+    }
+}
+
+pub(super) fn check_budget(
+    a: (
+        crate::protocol::UnderlayProtocol,
+        crate::model::timing::PeerTiming,
+    ),
+    b: (
+        crate::protocol::UnderlayProtocol,
+        crate::model::timing::PeerTiming,
+    ),
+    remaining: Duration,
+) -> Option<(usize, Duration)> {
+    use crate::model::timing::DatagramResponsePrice;
+    let left = DatagramResponsePrice::measured(a.1)?;
+    let right = DatagramResponsePrice::measured(b.1)?;
+    if a.0 == crate::protocol::UnderlayProtocol::Tcp
+        && let Some(wait) = left.validation_budget(right, remaining)
+    {
+        return Some((0, wait));
+    }
+    if b.0 == crate::protocol::UnderlayProtocol::Tcp
+        && let Some(wait) = right.validation_budget(left, remaining)
+    {
+        return Some((1, wait));
+    }
+    None
+}
+
 pub(in crate::runtime) fn datagram_feedback_retry_budget(
     feedback_timeout: Duration,
     ttl_ms: u32,

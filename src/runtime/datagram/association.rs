@@ -68,12 +68,31 @@ struct DatagramClientProductFlow {
     telemetry_counter: ProductFlowCounter,
 }
 
+/// The first ordered handoff and a later check of an alternative
+/// are different phases of the same retry, never simultaneous timers.
+#[derive(Default)]
+enum RetryObservation {
+    #[default]
+    None,
+    FirstTcp(crate::model::path::CarrierPathInstanceId),
+    Checking(Box<owned::RequestCheck>),
+}
+
+impl RetryObservation {
+    fn cancel_feedback_wait(&mut self) {
+        if matches!(self, Self::FirstTcp(_)) {
+            *self = Self::None
+        }
+    }
+}
+
 struct PendingProductDatagram {
     target: TargetAddr,
     payload: Bytes,
     traffic_class: TrafficClass,
     expires_at: tokio::time::Instant,
     retry_at: tokio::time::Instant,
+    observation: RetryObservation,
     attempted_paths: Vec<RelayPathKey>,
     emissions: usize,
     // Retained actor only: map and native job share one original charge.
@@ -403,6 +422,7 @@ impl DatagramClientAssociation {
                 traffic_class,
                 expires_at,
                 retry_at: expires_at,
+                observation: RetryObservation::default(),
                 attempted_paths: Vec::new(),
                 emissions: 0,
                 custody: None,
@@ -536,8 +556,8 @@ impl DatagramClientAssociation {
         }
         pending.emissions += 1;
         pending.attempted_paths.push(path);
-        // Never schedule another timer-driven attempt while the current call's
-        // result is unknown. Cancellation keeps the charge until expiry or feedback.
+        // A reservation alone grants no timer-driven retry. Only a native
+        // handoff can start a feedback opportunity. Cancellation keeps its charge.
         let mut send = DatagramPathSend {
             target: pending.target.clone(),
             flow_id: DatagramFlowId(pending_key.0),
@@ -987,6 +1007,8 @@ impl DatagramClientAssociation {
             // case, not a tuned cardinality cutoff. Drop old nodes first.
             self.pending_retries.clear();
             for pending in self.pending.values_mut() {
+                // A forced retry is not expiry of the first feedback wait.
+                pending.observation.cancel_feedback_wait();
                 pending.retry_at = now;
             }
             self.pending_retries = self.pending.keys().map(|key| (now, *key)).collect();
@@ -995,6 +1017,7 @@ impl DatagramClientAssociation {
             // identities and a second map lookup for every changed entry.
             for (pending_key, pending) in &mut self.pending {
                 if eligible(pending) {
+                    pending.observation.cancel_feedback_wait();
                     Self::set_pending_retry_entry(
                         &mut self.pending_retries,
                         *pending_key,
@@ -1622,6 +1645,7 @@ mod tests {
                 traffic_class: TrafficClass::RealtimeDatagram,
                 expires_at,
                 retry_at: expires_at,
+                observation: RetryObservation::default(),
                 attempted_paths: Vec::new(),
                 emissions: 0,
                 custody: None,

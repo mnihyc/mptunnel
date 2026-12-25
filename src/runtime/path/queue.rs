@@ -630,6 +630,7 @@ impl Drop for ReliablePathFrameReservation<'_> {
 
 #[derive(Debug, Default)]
 struct ReliablePathCommandQueueMetrics {
+    peer_probe: Mutex<Option<super::proof::PeerProbeWindow>>,
     pending_bytes: AtomicU64,
     writer_pending_bytes: AtomicU64,
     writer_boundary: Arc<ReliableWriterBoundary>,
@@ -2838,6 +2839,51 @@ impl ReliablePathCommandSender {
             );
         }
         result
+    }
+
+    pub(super) fn confirmation(
+        &self,
+        probe: super::proof::PeerProbeWindow,
+    ) -> Option<super::proof::PeerConfirmation> {
+        self.peer_timing
+            .as_ref()
+            .map(|timing| timing.confirmation(probe))
+    }
+
+    /// The physical queue coalesces overlapping last-attempt decisions
+    /// across all its flows. An occupied control queue creates no wait.
+    pub(in crate::runtime) fn check_tcp_service(
+        &self,
+        instance: CarrierPathInstanceId,
+        path_id: crate::protocol::PathId,
+        max_payload: usize,
+        budget: Duration,
+    ) -> Option<super::proof::PeerProbeWindow> {
+        let now = tokio::time::Instant::now();
+        let until = now.checked_add(budget)?;
+        let mut current = self.metrics.peer_probe.lock().expect("peer probe");
+        if let Some(window) = *current
+            && window.instance == instance
+            && now < window.until
+        {
+            return Some(super::proof::PeerProbeWindow {
+                until: window.until.min(until),
+                ..window
+            });
+        }
+        let (_, frame) = super::proof::allocate_challenge(path_id, max_payload)?;
+        let slot = self
+            .try_reserve_admitted_frame(frame, TrafficClass::Control)
+            .ok()?;
+        let window = super::proof::PeerProbeWindow {
+            instance,
+            since: now,
+            until,
+        };
+        *current = Some(window);
+        drop(current);
+        slot.commit();
+        Some(window)
     }
 
     pub(in crate::runtime) fn try_enqueue_admitted_frame(

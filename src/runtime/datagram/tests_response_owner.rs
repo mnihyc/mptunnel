@@ -1191,3 +1191,396 @@ async fn measured_response_requires_same_tier_and_two_current_observations() {
         assert_eq!(owner.responses[&1].ledger.possible_emissions(), 1, "{case}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn final_datagram_attempt_checks_service_only_if_there_is_a_real_choice() {
+    for (b_ms, c_ms, usage, expect_check) in [
+        (40.0, 140.0, PathUsage::Available, true),
+        (140.0, 40.0, PathUsage::Available, true),
+        (40.0, 60.0, PathUsage::Available, true),
+        (40.0, 40.0, PathUsage::Available, true),
+        (40.0, 140.0, PathUsage::Backup, false),
+        (40.0, 0.0, PathUsage::Available, false),
+    ] {
+        let scope = owner_scope();
+        let mut a = owner_route(&scope, 1, PathUsage::Available, 4);
+        let mut b = owner_route(&scope, 2, PathUsage::Available, 4);
+        let mut c = owner_route(&scope, 3, usage, 4);
+        let mut owner = ResponseOwner::new(scope.flow.clone(), MuxLimits::default());
+        let expiry = Instant::now() + OWNER_LIFETIME;
+        observe_route(&a, 30.0);
+        observe_route(&b, b_ms);
+        if c_ms > 0.0 {
+            observe_route(&c, c_ms);
+        }
+        admit_initial_response(&mut a, &mut owner, expiry).await;
+        owner.attach(b.route.clone()).unwrap();
+        owner.attach(c.route.clone()).unwrap();
+        owner_drain(&mut owner).await;
+        let due = owner.responses[&0].ledger.next_wake().unwrap();
+        tokio::time::advance(due.duration_since(Instant::now())).await;
+        owner_drain(&mut owner).await;
+        take_service_check(&mut a);
+        let mut last = if expect_check {
+            assert_eq!(owner.responses[&0].ledger.possible_emissions(), 1);
+            let (fast, slow) = if b_ms <= c_ms {
+                (&mut b, &mut c)
+            } else {
+                (&mut c, &mut b)
+            };
+            let queue = fast.queue.as_mut().unwrap();
+            let proof = try_recv_reliable_path_command(queue).expect("one proposal control");
+            assert!(matches!(
+                proof,
+                ReliablePathCommand::SendFrame(Frame::PathProofData { .. })
+            ));
+            queue.release_pending_command_bytes(reliable_path_command_pending_bytes(&proof));
+            owner_empty(fast);
+            owner_empty(slow);
+            let at = owner.responses[&0].timer.unwrap();
+            assert!(at > due && at < expiry);
+            tokio::time::advance(at.duration_since(Instant::now())).await;
+            owner_drain(&mut owner).await;
+            owner_empty(fast);
+            owner_take(slow, 0, expiry)
+        } else {
+            owner_empty(&mut c);
+            owner_take(&mut b, 0, expiry)
+        };
+        assert!(last.try_start(expiry));
+        last.admitted();
+        owner_drain(&mut owner).await;
+        assert_eq!(owner.responses[&0].ledger.possible_emissions(), 2);
+        owner_empty(&mut a);
+        owner_empty(&mut b);
+        owner_empty(&mut c);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expiring_check_keeps_its_turn_across_concurrent_ack_maintenance() {
+    for acked in [false, true] {
+        let scope = owner_scope();
+        let mut a = owner_route(&scope, 1, PathUsage::Available, 4);
+        let mut b = owner_route(&scope, 2, PathUsage::Available, 4);
+        let mut c = owner_route(&scope, 3, PathUsage::Available, 4);
+        observe_route(&a, 30.);
+        observe_route(&b, 40.);
+        observe_route(&c, 140.);
+        let mut owner = ResponseOwner::new(scope.flow.clone(), MuxLimits::default());
+        let expiry = Instant::now() + OWNER_LIFETIME;
+        admit_initial_response(&mut a, &mut owner, expiry).await;
+        owner.attach(b.route.clone()).unwrap();
+        owner.attach(c.route.clone()).unwrap();
+        owner_drain(&mut owner).await;
+        let due = owner.responses[&0].ledger.next_wake().unwrap();
+        tokio::time::advance(due.duration_since(Instant::now())).await;
+        owner_drain(&mut owner).await;
+        take_service_check(&mut a);
+        take_service_check(&mut b);
+        let at = owner.responses[&0].timer.unwrap();
+        assert!(at < expiry);
+        let ranges = if acked {
+            vec![OffsetRange { start: 0, end: 1 }]
+        } else {
+            Vec::new()
+        };
+        owner
+            .acknowledge(a.route.response_feedback_source(), ranges)
+            .unwrap();
+        tokio::time::advance(at.duration_since(Instant::now())).await;
+        assert!(owner_turn(&mut owner).await);
+        assert!(
+            owner.ack.is_some(),
+            "deadline was visited before ACK processing"
+        );
+        assert!(owner.responses[&0].check.is_none());
+        owner_empty(&mut b);
+        owner_empty(&mut c);
+        owner_drain(&mut owner).await;
+        assert!(owner.ack.is_none());
+        if acked {
+            owner_empty(&mut c);
+            assert!(!owner.responses.contains_key(&0));
+        } else {
+            let mut last = owner_try_take(&mut c, 0, expiry)
+                .expect("ACK gate consumed the only continuation of a settled comparison");
+            assert!(last.try_start(expiry));
+            last.admitted();
+            owner_drain(&mut owner).await;
+            assert_eq!(owner.responses[&0].ledger.possible_emissions(), 2);
+        }
+        owner_empty(&mut b);
+        owner_empty(&mut c);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn overlapping_final_choices_share_one_proof_and_receipt_cancels_the_wait() {
+    let scope = owner_scope();
+    let mut a = owner_route(&scope, 1, PathUsage::Available, 4);
+    let mut b = owner_route(&scope, 2, PathUsage::Available, 4);
+    let mut c = owner_route(&scope, 3, PathUsage::Available, 4);
+    let mut owner = ResponseOwner::new(scope.flow.clone(), MuxLimits::default());
+    let expiry = Instant::now() + OWNER_LIFETIME;
+    observe_route(&a, 30.0);
+    observe_route(&b, 40.0);
+    observe_route(&c, 140.0);
+    admit_initial_response(&mut a, &mut owner, expiry).await;
+    owner_insert(&mut owner, 1, expiry);
+    owner_drain(&mut owner).await;
+    let mut first = owner_take(&mut a, 1, expiry);
+    assert!(first.try_start(expiry));
+    first.admitted();
+    owner.attach(b.route.clone()).unwrap();
+    owner.attach(c.route.clone()).unwrap();
+    owner_drain(&mut owner).await;
+    let due = owner.responses[&0].ledger.next_wake().unwrap();
+    tokio::time::advance(due.duration_since(Instant::now())).await;
+    owner_drain(&mut owner).await;
+    let queue = b.queue.as_mut().unwrap();
+    let proof = try_recv_reliable_path_command(queue).unwrap();
+    assert!(matches!(
+        proof,
+        ReliablePathCommand::SendFrame(Frame::PathProofData { .. })
+    ));
+    queue.release_pending_command_bytes(reliable_path_command_pending_bytes(&proof));
+    owner_empty(&mut b);
+    owner_empty(&mut c);
+    let at = owner.responses[&0].timer.unwrap();
+    assert_eq!(owner.responses[&1].timer, Some(at));
+    owner
+        .acknowledge(
+            a.route.response_feedback_source(),
+            vec![OffsetRange { start: 0, end: 1 }],
+        )
+        .unwrap();
+    owner_drain(&mut owner).await;
+    assert!(!owner.responses.contains_key(&0));
+    // New publications retain their own opportunity while the first two wait.
+    owner_insert(&mut owner, 2, expiry);
+    owner_drain(&mut owner).await;
+    take_service_check(&mut a);
+    let mut fresh = owner_take(&mut b, 2, expiry);
+    assert!(fresh.try_start(expiry));
+    fresh.admitted();
+    owner
+        .acknowledge(
+            a.route.response_feedback_source(),
+            vec![OffsetRange { start: 2, end: 3 }],
+        )
+        .unwrap();
+    owner_drain(&mut owner).await;
+    tokio::time::advance(at.duration_since(Instant::now())).await;
+    owner_drain(&mut owner).await;
+    owner_empty(&mut a);
+    owner_empty(&mut b);
+    let mut remaining = owner_take(&mut c, 1, expiry);
+    assert!(remaining.try_start(expiry));
+    remaining.admitted();
+    owner_drain(&mut owner).await;
+    owner_empty(&mut c);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_to_a_response_check_schedules_the_surviving_choice_before_silence_expires() {
+    use crate::runtime::path::peer_round_trip::{PeerRoundTrip, PeerRoundTripSource};
+    let scope = owner_scope();
+    let mut a = owner_route(&scope, 1, PathUsage::Available, 4);
+    let mut c = owner_route(&scope, 3, PathUsage::Available, 4);
+    let clock = PeerRoundTrip::for_test(40., 100.);
+    let registration = owner_registration(&scope.port, 2, PathUsage::Available);
+    registration.bind_peer_timing(clock.clone());
+    let (commands, queue) = reliable_path_command_channels(4);
+    let commands = commands.with_peer_timing(clock.reader());
+    let carrier = scope
+        .port
+        .datagram_carrier_for_test(&registration, commands.clone());
+    let attachment = crate::runtime::path::ServerDatagramAttachmentLifetime::new();
+    let route = carrier.bind_flow(&scope.flow, &attachment).unwrap();
+    let mut b = OwnerRoute {
+        _registration: registration,
+        attachment: Some(attachment),
+        route,
+        _commands: commands,
+        queue: Some(queue),
+    };
+    let mut owner = ResponseOwner::new(scope.flow.clone(), MuxLimits::default());
+    let expiry = Instant::now() + OWNER_LIFETIME;
+    observe_route(&a, 30.);
+    observe_route(&c, 140.);
+    admit_initial_response(&mut a, &mut owner, expiry).await;
+    owner_insert(&mut owner, 1, expiry);
+    owner_drain(&mut owner).await;
+    let mut first = owner_take(&mut a, 1, expiry);
+    assert!(first.try_start(expiry));
+    first.admitted();
+    owner.attach(b.route.clone()).unwrap();
+    owner.attach(c.route.clone()).unwrap();
+    owner_drain(&mut owner).await;
+    let due = owner.responses[&0].ledger.next_wake().unwrap();
+    tokio::time::advance(due.duration_since(Instant::now())).await;
+    owner_drain(&mut owner).await;
+    take_service_check(&mut a);
+    take_service_check(&mut b);
+    owner_empty(&mut b);
+    let until = owner.responses[&1].timer.unwrap();
+    let ms = Duration::from_millis;
+    tokio::time::advance(ms(10)).await;
+    clock.record(
+        ms(20),
+        Instant::now().into_std(),
+        PeerRoundTripSource::Heartbeat,
+    );
+    owner_drain(&mut owner).await;
+    owner_empty(&mut b);
+    owner_empty(&mut c);
+    assert_eq!(
+        owner.responses[&1].timer,
+        Some(until),
+        "earlier unrelated service cannot move the deadline"
+    );
+    owner
+        .acknowledge(
+            a.route.response_feedback_source(),
+            vec![OffsetRange { start: 0, end: 1 }],
+        )
+        .unwrap();
+    owner_drain(&mut owner).await;
+    tokio::time::advance(ms(40)).await;
+    clock.record(
+        ms(40),
+        Instant::now().into_std(),
+        PeerRoundTripSource::PathProof,
+    );
+    owner_drain(&mut owner).await;
+    assert!(Instant::now() < until);
+    let mut admitted = owner_try_take(&mut b, 1, expiry)
+        .expect("positive TCP proof should wake a response before the silence deadline");
+    owner_empty(&mut b);
+    owner_empty(&mut c);
+    assert!(admitted.try_start(expiry));
+    admitted.admitted();
+    owner_drain(&mut owner).await;
+    assert_eq!(owner.responses[&1].ledger.possible_emissions(), 2);
+    assert!(!owner.responses.contains_key(&0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_attempt_uses_a_new_exchange_but_not_an_old_challenge_answer() {
+    use crate::runtime::path::peer_round_trip::{PeerRoundTrip, PeerRoundTripSource};
+    for prior in [false, true] {
+        let scope = owner_scope();
+        let mut a = owner_route(&scope, 1, PathUsage::Available, 4);
+        let mut b = owner_route(&scope, 2, PathUsage::Available, 4);
+        let mut c = owner_route(&scope, 3, PathUsage::Available, 4);
+        let mut owner = ResponseOwner::new(scope.flow.clone(), MuxLimits::default());
+        let expiry = Instant::now() + OWNER_LIFETIME;
+        observe_route(&a, 30.0);
+        let clock = PeerRoundTrip::for_test(40.0, 0.0);
+        b._registration.bind_peer_timing(clock.clone());
+        observe_route(&c, 140.0);
+        admit_initial_response(&mut a, &mut owner, expiry).await;
+        owner.attach(b.route.clone()).unwrap();
+        owner.attach(c.route.clone()).unwrap();
+        owner_drain(&mut owner).await;
+        let due = owner.responses[&0].ledger.next_wake().unwrap();
+        tokio::time::advance(due.duration_since(Instant::now())).await;
+        owner_drain(&mut owner).await;
+        take_service_check(&mut a);
+        let queue = b.queue.as_mut().unwrap();
+        let proof = try_recv_reliable_path_command(queue).unwrap();
+        assert!(matches!(
+            proof,
+            ReliablePathCommand::SendFrame(Frame::PathProofData { .. })
+        ));
+        queue.release_pending_command_bytes(reliable_path_command_pending_bytes(&proof));
+        let at = owner.responses[&0].timer.unwrap();
+        tokio::time::advance(at.duration_since(Instant::now())).await;
+        let elapsed = if prior {
+            at.duration_since(due) + Duration::from_millis(1)
+        } else {
+            Duration::from_millis(40)
+        };
+        clock.record(
+            elapsed,
+            Instant::now().into_std(),
+            PeerRoundTripSource::PathProof,
+        );
+        owner_drain(&mut owner).await;
+        let mut issued = if prior {
+            owner_empty(&mut b);
+            owner_take(&mut c, 0, expiry)
+        } else {
+            owner_empty(&mut c);
+            owner_take(&mut b, 0, expiry)
+        };
+        assert!(issued.try_start(expiry));
+        issued.admitted();
+        owner_drain(&mut owner).await;
+        assert_eq!(owner.responses[&0].ledger.possible_emissions(), 2);
+    }
+}
+
+fn take_service_check(r: &mut OwnerRoute) {
+    let queue = r.queue.as_mut().unwrap();
+    let command = try_recv_reliable_path_command(queue).expect("one carrier challenge");
+    assert!(matches!(
+        command,
+        ReliablePathCommand::SendFrame(Frame::PathProofData { .. })
+    ));
+    queue.release_pending_command_bytes(reliable_path_command_pending_bytes(&command));
+}
+
+#[tokio::test(start_paused = true)]
+async fn unanswered_first_route_retains_fallback_and_recovers_on_a_new_exchange() {
+    use crate::runtime::path::peer_round_trip::{PeerRoundTrip, PeerRoundTripSource};
+    for withdraw in [false, true] {
+        let scope = owner_scope();
+        let mut a = owner_route(&scope, 1, PathUsage::Available, 4);
+        let mut b = owner_route(&scope, 2, PathUsage::Available, 4);
+        let clock = PeerRoundTrip::for_test(40.0, 0.0);
+        a._registration.bind_peer_timing(clock.clone());
+        observe_route(&b, 60.0);
+        let mut owner = ResponseOwner::new(scope.flow.clone(), MuxLimits::default());
+        let expiry = Instant::now() + OWNER_LIFETIME;
+        admit_initial_response(&mut a, &mut owner, expiry).await;
+        owner.attach(b.route.clone()).unwrap();
+        owner_drain(&mut owner).await;
+        let due = owner.responses[&0].ledger.next_wake().unwrap();
+        tokio::time::advance(due.duration_since(Instant::now())).await;
+        owner_drain(&mut owner).await;
+        take_service_check(&mut a);
+        let mut second = owner_take(&mut b, 0, expiry);
+        assert!(second.try_start(expiry));
+        second.admitted();
+        owner_drain(&mut owner).await;
+        if withdraw {
+            drop(b.attachment.take())
+        }
+        owner_insert(&mut owner, 1, expiry);
+        owner_drain(&mut owner).await;
+        let mut next = if withdraw {
+            owner_take(&mut a, 1, expiry)
+        } else {
+            owner_empty(&mut a);
+            owner_take(&mut b, 1, expiry)
+        };
+        assert!(next.try_start(expiry));
+        next.admitted();
+        owner_drain(&mut owner).await;
+        tokio::time::advance(Duration::from_millis(40)).await;
+        clock.record(
+            Duration::from_millis(40),
+            Instant::now().into_std(),
+            PeerRoundTripSource::PathProof,
+        );
+        owner_insert(&mut owner, 2, expiry);
+        owner_drain(&mut owner).await;
+        let mut recovered = owner_take(&mut a, 2, expiry);
+        assert!(recovered.try_start(expiry));
+        recovered.admitted();
+        owner_drain(&mut owner).await;
+        owner_empty(&mut b);
+    }
+}

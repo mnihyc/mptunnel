@@ -3,6 +3,305 @@ use crate::protocol::OffsetRange;
 use crate::runtime::path::received::{InputInbox, PathFrameReceiver};
 use std::sync::atomic::Ordering;
 
+async fn multi_endpoint_owner() -> OwnedDatagramAssociation {
+    let security = crate::config::ClientSecurityConfig::for_test(
+        crate::config::SharedSecret::new(b"0123456789abcdef0123456789abcdef".to_vec()).unwrap(),
+    );
+    let context = ClientPathContext::new(
+        vec![
+            "tcp://127.0.0.1:16192?max-tcp-carriers=2&initial-srtt-s=0.02&initial-rate-mbps=100"
+                .parse()
+                .unwrap(),
+            "tcp://127.0.0.1:16193?max-tcp-carriers=1&initial-srtt-s=0.15&initial-rate-mbps=100"
+                .parse()
+                .unwrap(),
+        ],
+        security,
+        crate::performance::ResourceLimits::default(),
+    )
+    .unwrap();
+    let mut owner = OwnedDatagramAssociation::new(
+        DatagramClientAssociation::new(context).await.unwrap(),
+        TargetAddr::Ip("203.0.113.9:53".parse().unwrap()),
+    );
+    owner
+        .start(
+            Bytes::from_static(b"turn"),
+            Instant::now() + Duration::from_secs(10),
+            TrafficClass::RealtimeDatagram,
+        )
+        .unwrap();
+    owner
+}
+fn member(index: usize) -> RelayPathKey {
+    RelayPathKey {
+        underlay: UnderlayProtocol::Tcp,
+        index,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn standby_can_spread_without_using_topology_as_evidence_for_a_paid_retry() {
+    let mut owner = multi_endpoint_owner().await;
+    let active = owner.active.take().unwrap();
+    assert_eq!(active.candidates.front(), Some(&member(0)));
+    let (a, _input, _) = install(&mut owner, member(0), None);
+    owner.arm_standby(&a, TrafficClass::RealtimeDatagram);
+    assert!(owner.advance_standby());
+    let Standby::Preparing(ref prep) = owner.standby else {
+        panic!("standby")
+    };
+    assert_eq!(prep.candidates, VecDeque::from([member(1), member(2)]));
+    let key = active.key;
+    let original = owner
+        .core
+        .reserve_datagram_attempt(key, member(0), true)
+        .unwrap();
+    owner.core.settle_datagram_attempt(key, &Ok(()));
+    owner.core.schedule_pending_feedback(key, Duration::ZERO);
+    owner.begin_due_retry();
+    let retry = owner.active.as_ref().unwrap();
+    assert_eq!(retry.key, key);
+    assert_eq!(retry.expires_at, original.product_deadline);
+    assert_eq!(retry.candidates, VecDeque::from([member(2), member(1)]));
+    assert_eq!(owner.core.pending[&key].emissions, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ongoing_return_traffic_can_prepare_a_choice_without_granting_a_third_emission() {
+    use crate::model::path::{RelayPathInstance, next_carrier_path_instance_id};
+    let mut owner = multi_endpoint_owner().await;
+    let active = owner.active.take().unwrap();
+    let lane = TrafficClass::RealtimeDatagram;
+    for key in [member(0), member(1), member(2)] {
+        owner
+            .core
+            .context
+            .install_relay_path_instance_for_test(RelayPathInstance {
+                key,
+                path_instance_id: next_carrier_path_instance_id(),
+                attachment_id: 0,
+            });
+    }
+    let (a, _a_in, _) = install(&mut owner, member(0), None);
+    let (b, _b_in, _) = install(&mut owner, member(1), None);
+    let (c, _c_in, _) = install(&mut owner, member(2), None);
+    owner
+        .routes
+        .as_mut()
+        .unwrap()
+        .mark_controlled_route_unbound(member(2));
+    owner.arm_standby(&a, lane);
+    assert!(owner.advance_standby());
+    assert!(owner.advance_standby());
+    assert!(!owner.advance_standby());
+    let inbox = InputInbox::new(4, 256);
+    let flow = a.token.flow_id();
+    let expiry = Instant::now() + Duration::from_secs(10);
+    owner
+        .receive(a.clone(), data(&inbox, flow, 7, expiry))
+        .unwrap();
+    owner
+        .receive(b.clone(), data(&inbox, flow, 7, expiry))
+        .unwrap();
+    assert!(
+        !owner.advance_standby(),
+        "one answer and its duplicate are not continuous service"
+    );
+    assert!(!owner.routes.as_ref().unwrap().has_bound(member(2)));
+    owner
+        .receive(a.clone(), data(&inbox, flow, 8, expiry))
+        .unwrap();
+    assert!(
+        owner.advance_standby(),
+        "real return demand should reveal a further live choice"
+    );
+    assert!(owner.advance_standby());
+    assert!(owner.advance_standby());
+    let event = owner.routes.as_mut().unwrap().next_event().await;
+    assert!(
+        matches!(&event, OwnedRouteEvent::WriteFinished {kind: OwnedWriteKind::Bind, result:Ok(()),source,..}if source.token.same_incarnation(&c.token))
+    );
+    assert!(matches!(owner.route_event(event), OwnerEvent::Progress));
+    assert!(matches!(owner.standby, Standby::Complete));
+    assert!(owner.routes.as_ref().unwrap().has_bound(member(2)));
+    assert_eq!(owner.core.pending[&active.key].emissions, 0);
+    assert!(owner.core.pending[&active.key].attempted_paths.is_empty());
+    assert_eq!(
+        owner.core.pending[&active.key].expires_at,
+        active.expires_at
+    );
+    owner
+        .receive(b.clone(), data(&inbox, flow, 9, expiry))
+        .unwrap();
+    assert!(!owner.advance_standby(), "no periodic maintenance pass");
+}
+
+#[tokio::test(start_paused = true)]
+async fn continued_response_preparation_cannot_reopen_a_spent_member_or_cross_policy() {
+    use crate::model::path::{RelayPathInstance, next_carrier_path_instance_id};
+    let mut owner = multi_endpoint_owner().await;
+    owner.active = None;
+    let lane = TrafficClass::RealtimeDatagram;
+    for key in [member(0), member(1), member(2)] {
+        owner
+            .core
+            .context
+            .install_relay_path_instance_for_test(RelayPathInstance {
+                key,
+                path_instance_id: next_carrier_path_instance_id(),
+                attachment_id: 0,
+            });
+    }
+    let (a, _a_in, _) = install(&mut owner, member(0), None);
+    let (b, _b_in, _) = install(&mut owner, member(1), None);
+    owner.arm_standby(&a, lane);
+    assert!(owner.advance_standby());
+    assert!(owner.advance_standby());
+    let current = owner.ranked_candidates(64, 5000, lane, DatagramRoutePurpose::BindControl);
+    for reason in ["cold", "backup", "expensive", "eligible"] {
+        let mut choices = current.clone();
+        let other = choices.iter_mut().find(|c| c.key == member(2)).unwrap();
+        match reason {
+            "cold" => other.live_carrier = false,
+            "backup" => other.backup = true,
+            "expensive" => other.expensive = true,
+            _ => {}
+        }
+        owner.remaining_response_choices(member(0), member(1), &mut choices);
+        assert_eq!(choices.len(), usize::from(reason == "eligible"), "{reason}");
+    }
+    owner.routes.as_mut().unwrap().retire(&b.token);
+    let mut choices = current;
+    owner.remaining_response_choices(member(0), member(1), &mut choices);
+    assert!(choices.is_empty(), "an earlier alternative disappeared");
+    owner.begin_close();
+    assert!(!owner.advance_standby());
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_live_requests_leave_a_shared_wait_when_tcp_answers() {
+    use crate::model::path::{RelayPathInstance, next_carrier_path_instance_id};
+    use crate::runtime::datagram::policy::RecoveryChoice;
+    use crate::runtime::path::peer_round_trip::PeerRoundTripSource;
+    use crate::runtime::path::proof::PeerProbeWindow;
+    use futures::FutureExt;
+    for answered_before_poll in [false, true] {
+        let mut owner = multi_endpoint_owner().await;
+        let instances = [0, 1, 2].map(|i| RelayPathInstance {
+            key: member(i),
+            path_instance_id: next_carrier_path_instance_id(),
+            attachment_id: 0,
+        });
+        for i in instances {
+            owner.core.context.install_relay_path_instance_for_test(i);
+        }
+        let clock =
+            owner.core.context.health().lock().unwrap().tcp[1].set_peer_timing_for_test(40., 10.);
+        let since = Instant::now();
+        let ms = Duration::from_millis;
+        let proof = PeerProbeWindow {
+            instance: instances[1].path_instance_id,
+            since,
+            until: since + ms(500),
+        };
+        let watch = |owner: &mut OwnedDatagramAssociation| {
+            let active = owner.active.take().unwrap();
+            let key = active.key;
+            let _reservation = owner
+                .core
+                .reserve_datagram_attempt(key, member(0), true)
+                .unwrap();
+            owner.core.settle_datagram_attempt(key, &Ok(()));
+            owner.watch_check(
+                key,
+                RecoveryChoice {
+                    tested: member(1),
+                    other: member(2),
+                    proof,
+                    answer: owner.core.context.tcp_sessions[1].service_confirmation(proof),
+                },
+                active.expires_at,
+            );
+            key
+        };
+        // Resolve through the real client session handle. Giving the
+        // fixture its own reader would bypass the physical owner lookup.
+        let session = &owner.core.context.tcp_sessions[1];
+        assert!(
+            session.service_confirmation(proof).is_some(),
+            "a joined client must observe the published physical clock"
+        );
+        assert!(
+            session
+                .service_confirmation(PeerProbeWindow {
+                    instance: instances[0].path_instance_id,
+                    ..proof
+                })
+                .is_none()
+        );
+        let one = watch(&mut owner);
+        owner
+            .start(
+                Bytes::from_static(b"second"),
+                since + ms(5000),
+                TrafficClass::RealtimeDatagram,
+            )
+            .unwrap();
+        let two = watch(&mut owner);
+        if !answered_before_poll {
+            for _ in 0..2 {
+                assert!(matches!(owner.next_event().await, OwnerEvent::Progress));
+            }
+            assert!(owner.next_event().now_or_never().is_none());
+            tokio::time::advance(ms(5)).await;
+            clock.record(
+                ms(20),
+                Instant::now().into_std(),
+                PeerRoundTripSource::PathProof,
+            );
+            for _ in 0..2 {
+                assert!(matches!(owner.next_event().await, OwnerEvent::Progress));
+            }
+            assert_eq!(owner.core.pending[&two].retry_at, proof.until);
+            assert!(owner.next_event().now_or_never().is_none());
+        }
+        tokio::time::advance(ms(40)).await;
+        clock.record(
+            ms(40),
+            Instant::now().into_std(),
+            PeerRoundTripSource::Heartbeat,
+        );
+        owner.core.acknowledge_pending(
+            DatagramFlowId(one.0),
+            &[OffsetRange {
+                start: one.1,
+                end: one.1 + 1,
+            }],
+        );
+        assert_eq!(
+            owner.checks.upgrade().unwrap().len(),
+            1,
+            "ACK cancels just its queued comparison"
+        );
+        assert!(matches!(
+            owner.next_event().now_or_never(),
+            Some(OwnerEvent::Progress)
+        ));
+        assert_eq!(owner.core.pending[&two].retry_at, Instant::now());
+        assert_eq!(owner.core.pending[&two].emissions, 1);
+        owner.begin_due_retry();
+        let next = owner.active.as_ref().unwrap();
+        assert_eq!(next.key, two);
+        assert_eq!(next.candidates.front(), Some(&member(1)));
+        assert!(Instant::now() < proof.until);
+        assert!(
+            owner.checks.upgrade().is_none(),
+            "no permanent listener for this flow"
+        );
+    }
+}
+
 async fn owner() -> OwnedDatagramAssociation {
     let security = crate::config::ClientSecurityConfig::for_test(
         crate::config::SharedSecret::new(b"0123456789abcdef0123456789abcdef".to_vec()).unwrap(),
@@ -246,6 +545,240 @@ async fn actor_original_decode_deadline_prevents_late_completion_and_feedback() 
     assert!(owner.response_ids.is_empty());
 }
 
+async fn start_held_payload(
+    owner: &mut OwnedDatagramAssociation,
+    source: &OwnedRouteSource,
+) -> Duration {
+    let expires = owner.active.as_ref().unwrap().expires_at;
+    let ttl = datagram_remaining_ttl_ms(expires);
+    let response = source.evidence.as_ref().unwrap().response_timeout(
+        &owner.core.context,
+        source.token.key().index,
+        ttl,
+    );
+    assert!(matches!(owner.next_event().await, OwnerEvent::Progress));
+    assert!(matches!(owner.next_event().await, OwnerEvent::Progress));
+    let mut waiting = Box::pin(owner.next_event());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    datagram_feedback_retry_budget(response, ttl, true)
+}
+
+fn confirm_request(owner: &mut OwnedDatagramAssociation, source: &OwnedRouteSource, key: Key) {
+    owner
+        .control_frame(
+            source,
+            Frame::DatagramFeedback {
+                flow_id: DatagramFlowId(key.0),
+                received: vec![OffsetRange {
+                    start: key.1,
+                    end: key.1 + 1,
+                }],
+            },
+        )
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn bound_writer_keeps_custody_while_another_writer_can_serve_the_flow() {
+    let mut owner = multi_endpoint_owner().await;
+    let (release, released) = tokio::sync::oneshot::channel();
+    let (a, _a_in, _) = install(&mut owner, member(0), Some(released));
+    let (b, _b_in, _) = install(&mut owner, member(2), None);
+    let key = owner.active.as_ref().unwrap().key;
+    let lease = Arc::downgrade(owner.core.pending[&key].custody.as_ref().unwrap());
+    let wait = start_held_payload(&mut owner, &a).await;
+    let cutoff = Instant::now() + wait;
+    assert!(owner.advance().is_none());
+    let expired = tokio::time::timeout(wait + Duration::from_millis(5), async {
+        loop {
+            match owner.next_event().await {
+                OwnerEvent::RequestFinished(Ok(DatagramClientSendOutcome::EmissionUncertain)) => {
+                    break;
+                }
+                OwnerEvent::Progress => {}
+                _ => panic!("a silent writer cannot report success or kill the flow"),
+            }
+        }
+    })
+    .await;
+    assert!(
+        expired.is_ok(),
+        "an unfinished flush blocked the association past its feedback opportunity"
+    );
+    assert!(Instant::now() >= cutoff);
+    assert_eq!(owner.core.pending[&key].emissions, 1);
+    owner.begin_due_retry();
+    assert_eq!(owner.active.as_ref().unwrap().key, key);
+    assert!(matches!(owner.advance(), Some(OwnerEvent::Progress)));
+    assert_eq!(
+        owner.core.pending[&key].attempted_paths,
+        vec![member(0), member(2)]
+    );
+    assert!(matches!(owner.advance(), Some(OwnerEvent::Progress)));
+    assert!(matches!(owner.next_event().await, OwnerEvent::Progress));
+    assert!(owner.can_start());
+    assert_eq!(owner.core.pending[&key].emissions, MAX_DATAGRAM_EMISSIONS);
+    confirm_request(&mut owner, &b, key);
+    assert!(
+        lease.upgrade().is_some(),
+        "unsettled native attempt still owns the original charge"
+    );
+    assert!(owner.core.pending.is_empty());
+
+    owner
+        .start(
+            Bytes::from_static(b"second"),
+            Instant::now() + Duration::from_secs(10),
+            TrafficClass::RealtimeDatagram,
+        )
+        .unwrap();
+    owner.initial_candidates_for_test(vec![member(0), member(2)]);
+    let next = owner.active.as_ref().unwrap().key;
+    assert!(matches!(owner.advance(), Some(OwnerEvent::Progress)));
+    assert_eq!(owner.core.pending[&next].attempted_paths, vec![member(2)]);
+    release.send(()).unwrap();
+    let late = owner.routes.as_mut().unwrap().next_event().await;
+    assert!(matches!(owner.route_event(late), OwnerEvent::Progress));
+    assert_eq!(owner.active.as_ref().unwrap().key, next);
+    assert!(
+        lease.upgrade().is_none(),
+        "late receipt must free the last holder"
+    );
+    assert!(!owner.core.pending.contains_key(&key));
+    let timeout = a
+        .evidence
+        .as_ref()
+        .unwrap()
+        .response_timeout(&owner.core.context, 0, 10_000);
+    confirm_request(&mut owner, &a, key);
+    assert_eq!(
+        a.evidence
+            .as_ref()
+            .unwrap()
+            .response_timeout(&owner.core.context, 0, 10_000),
+        timeout,
+        "the late first completion cannot restore an ambiguous RTT sample"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn overlapping_writes_keep_the_same_emission_limit_and_refund_only_definite_refusal() {
+    let mut owner = multi_endpoint_owner().await;
+    let (release, released) = tokio::sync::oneshot::channel();
+    let (a, _a_in, _) = install(&mut owner, member(0), Some(released));
+    let (second, other) = tokio::sync::oneshot::channel();
+    let (b, _b_in, _) = install(&mut owner, member(2), Some(other));
+    let key = owner.active.as_ref().unwrap().key;
+    let wait = start_held_payload(&mut owner, &a).await;
+    tokio::time::advance(wait).await;
+    assert!(matches!(
+        owner.advance(),
+        Some(OwnerEvent::RequestFinished(Ok(
+            DatagramClientSendOutcome::EmissionUncertain
+        )))
+    ));
+    owner.begin_due_retry();
+    let wait = start_held_payload(&mut owner, &b).await;
+    tokio::time::advance(wait).await;
+    assert!(matches!(owner.advance(), Some(OwnerEvent::Progress)));
+    owner.begin_due_retry();
+    assert!(owner.can_start());
+    assert_eq!(owner.core.pending[&key].emissions, MAX_DATAGRAM_EMISSIONS);
+    assert_eq!(
+        owner.core.pending[&key].attempted_paths,
+        vec![member(0), member(2)]
+    );
+    assert_eq!(
+        owner.core.pending[&key].retry_at,
+        owner.core.pending[&key].expires_at
+    );
+
+    for (done, error, remaining) in [
+        (
+            release,
+            DatagramPathSendError::EmissionUncertain(RuntimeError::PathOpenTimedOut),
+            2,
+        ),
+        (second, DatagramPathSendError::Timeout, 1),
+    ] {
+        done.send(()).unwrap();
+        let mut receipt = owner.routes.as_mut().unwrap().next_event().await;
+        let OwnedRouteEvent::WriteFinished { result, .. } = &mut receipt else {
+            panic!("native receipt")
+        };
+        *result = Err(error);
+        assert!(matches!(owner.route_event(receipt), OwnerEvent::Progress));
+        assert_eq!(owner.core.pending[&key].emissions, remaining);
+        assert!(
+            owner.current(&a) && owner.current(&b),
+            "operation deadlines have no carrier authority"
+        );
+    }
+    owner.begin_due_retry();
+    let retry = owner
+        .active
+        .as_ref()
+        .expect("definite refusal freed a charge");
+    assert_eq!(retry.key, key);
+    assert_eq!(retry.candidates, VecDeque::from([member(1)]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn prior_ack_or_flow_retirement_stops_replay_while_the_bound_writer_is_busy() {
+    for confirmed in [false, true] {
+        let mut owner = multi_endpoint_owner().await;
+        let (release, released) = tokio::sync::oneshot::channel();
+        let (a, _a_in, _) = install(&mut owner, member(0), Some(released));
+        let key = owner.active.as_ref().unwrap().key;
+        let wait = start_held_payload(&mut owner, &a).await;
+        if confirmed {
+            confirm_request(&mut owner, &a, key);
+            assert!(matches!(
+                owner.advance(),
+                Some(OwnerEvent::RequestFinished(Ok(
+                    DatagramClientSendOutcome::Submitted
+                )))
+            ));
+            release.send(()).unwrap();
+            assert!(matches!(owner.next_event().await, OwnerEvent::Progress));
+        } else {
+            owner.begin_close();
+            assert!(release.send(()).is_err());
+        }
+        tokio::time::advance(wait).await;
+        owner.begin_due_retry();
+        assert!(owner.active.is_none());
+        assert!(owner.core.pending.is_empty());
+        assert!(owner.core.next_retry_deadline().is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cold_or_single_attempt_keeps_its_original_settlement_wait() {
+    for cold in [false, true] {
+        let mut owner = if cold {
+            multi_endpoint_owner().await
+        } else {
+            owner().await
+        };
+        let (release, released) = tokio::sync::oneshot::channel();
+        let (mut a, _a_in, _) = install(&mut owner, member(0), Some(released));
+        if cold {
+            let routes = owner.routes.as_mut().unwrap();
+            routes.mark_controlled_route_unbound(member(0));
+            a = routes.source(member(0)).unwrap();
+        }
+        let wait = start_held_payload(&mut owner, &a).await;
+        tokio::time::advance(wait).await;
+        assert!(owner.advance().is_none());
+        release.send(()).unwrap();
+        assert!(matches!(
+            owner.next_event().await,
+            OwnerEvent::RequestFinished(Ok(DatagramClientSendOutcome::Submitted))
+        ));
+    }
+}
+
 #[tokio::test]
 async fn actor_payload_budget_stays_charged_after_ack_until_controlled_native_receipt() {
     let mut owner = owner().await;
@@ -282,7 +815,7 @@ async fn actor_payload_budget_stays_charged_after_ack_until_controlled_native_re
     assert!(owner.core.pending_retries.is_empty());
     assert!(
         lease.upgrade().is_some(),
-        "native and attempt still retain original charge"
+        "native writer still retains the original charge"
     );
     release.send(()).unwrap();
     loop {
@@ -1213,4 +1746,109 @@ async fn actor_coalesces_burst_response_feedback_after_idle_immediate_first_pack
         "promoted feedback must flush immediately once route becomes writable"
     );
     assert!(owner.controls[&pos].feedback.ranges().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn unanswered_service_can_reorder_only_the_live_tier_of_its_exact_tcp_flow() {
+    use crate::model::path::{RelayPathInstance, next_carrier_path_instance_id};
+    use crate::protocol::PathUsage;
+    use crate::runtime::path::proof::PeerProbeWindow;
+    let mut owner = multi_endpoint_owner().await;
+    owner.active = None;
+    let instances = [0, 1, 2].map(|index| RelayPathInstance {
+        key: member(index),
+        path_instance_id: next_carrier_path_instance_id(),
+        attachment_id: 0,
+    });
+    for item in instances {
+        owner
+            .core
+            .context
+            .install_relay_path_instance_for_test(item);
+    }
+    let lane = TrafficClass::RealtimeDatagram;
+    let before = owner.ranked(128, 5000, lane);
+    assert_eq!(before.len(), 3);
+    let primary = before[0];
+    let other = before[1];
+    let costlier = before[2];
+    let instance = instances[primary.index];
+    let now = Instant::now();
+    let interval = Duration::from_secs(1);
+    let pending = PeerProbeWindow {
+        instance: instance.path_instance_id,
+        since: now,
+        until: now + interval,
+    };
+    owner.unanswered.insert(primary.index, pending);
+    assert_eq!(
+        owner.ranked(128, 5000, lane),
+        VecDeque::from([other, costlier, primary])
+    );
+    assert!(owner.core.context.update_relay_path_usage_for_test(
+        instances[costlier.index],
+        1,
+        PathUsage::Backup
+    ));
+    assert_eq!(
+        owner.ranked(128, 5000, lane),
+        VecDeque::from([other, primary, costlier])
+    );
+    assert!(owner.core.context.update_relay_path_usage_for_test(
+        instances[other.index],
+        1,
+        PathUsage::Backup
+    ));
+    assert_eq!(owner.ranked(128, 5000, lane)[0], primary);
+    tokio::time::advance(interval).await;
+    let _ = owner.ranked(128, 5000, lane);
+    assert!(owner.unanswered.is_empty());
+    let now = Instant::now();
+    owner.unanswered.insert(
+        primary.index,
+        PeerProbeWindow {
+            since: now,
+            until: now + interval,
+            ..pending
+        },
+    );
+    owner
+        .core
+        .context
+        .install_relay_path_instance_for_test(RelayPathInstance {
+            path_instance_id: next_carrier_path_instance_id(),
+            ..instance
+        });
+    let _ = owner.ranked(128, 5000, lane);
+    assert!(
+        owner.unanswered.is_empty(),
+        "no evidence crosses a carrier replacement"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn forced_reselection_has_no_unanswered_timer_authority() {
+    let mut owner = multi_endpoint_owner().await;
+    let pending = owner.active.take().unwrap().key;
+    let handoff = owner
+        .core
+        .reserve_datagram_attempt(pending, member(0), true)
+        .unwrap();
+    owner.core.settle_datagram_attempt(pending, &Ok(()));
+    owner.core.pending.get_mut(&pending).unwrap().observation =
+        RetryObservation::FirstTcp(crate::model::path::next_carrier_path_instance_id());
+    owner
+        .core
+        .schedule_pending_feedback(pending, Duration::from_secs(1));
+    owner
+        .core
+        .schedule_reinjection_after_path_failure(member(0));
+    let entry = &owner.core.pending[&pending];
+    assert!(matches!(entry.observation, RetryObservation::None));
+    assert_eq!(entry.emissions, 1);
+    assert_eq!(entry.expires_at, handoff.product_deadline);
+    assert_eq!(
+        owner.core.next_due_pending_key(Instant::now()),
+        Some(pending)
+    );
 }

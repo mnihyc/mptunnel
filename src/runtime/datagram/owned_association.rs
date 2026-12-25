@@ -9,12 +9,22 @@ use crate::runtime::datagram::owned_routes::{
     OwnedWriteKind,
 };
 use crate::runtime::path::received::{ReceivedDatagram as DecodedDatagram, ReceivedPathFrame};
+use crate::runtime::ready_queue::{ReadyKey, ReadyMembership, ReadyQueue};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 type Key = (u64, u64);
+
+/// This metadata lives only as long as the pending identity. Its
+/// membership cancels synchronously on ACK, expiry, eviction or teardown.
+pub(super) struct RequestCheck {
+    choice: crate::runtime::datagram::policy::RecoveryChoice<RelayPathKey>,
+    membership: ReadyMembership<Key>,
+    _ready: Arc<ReadyQueue<Key>>,
+}
+
 pub(in crate::runtime) enum OwnerEvent {
     Progress,
     RequestFinished(Result<DatagramClientSendOutcome, RuntimeError>),
@@ -22,8 +32,9 @@ pub(in crate::runtime) enum OwnerEvent {
 }
 struct Attempt {
     token: OwnedRouteToken,
-    send: Option<DatagramPathSend>,
-    custody: Arc<DatagramPayloadLease>,
+    // Reservation transfers intact to the row. Only the logical wait stays here.
+    send: Option<(DatagramPathSend, Arc<DatagramPayloadLease>)>,
+    feedback_by: Option<Instant>,
 }
 struct Active {
     key: Key,
@@ -46,6 +57,7 @@ enum Standby {
 struct Preparation {
     flow: DatagramFlowId,
     origin: RelayPathKey,
+    fallback: Option<RelayPathKey>,
     traffic: TrafficClass,
     ranked: bool,
     codec: crate::protocol::codec::CodecLimits,
@@ -79,9 +91,13 @@ pub(in crate::runtime) struct OwnedDatagramAssociation {
     target: TargetAddr,
     budget: DatagramPayloadBudget,
     active: Option<Active>,
+    // No queue allocation or polling outside outstanding comparisons.
+    checks: std::sync::Weak<ReadyQueue<Key>>,
     standby: Standby,
     #[cfg(test)]
     standby_disabled_for_test: bool,
+    // Only missed service in this flow, keyed by configured TCP slot.
+    unanswered: BTreeMap<usize, crate::runtime::path::proof::PeerProbeWindow>,
     controls: BTreeMap<(u8, usize), Controls>,
     control_cursor: Option<(u8, usize)>,
     responses: BTreeMap<u64, Delivery>,
@@ -104,9 +120,11 @@ impl OwnedDatagramAssociation {
             target,
             budget,
             active: None,
+            checks: Default::default(),
             standby: Standby::Dormant,
             #[cfg(test)]
             standby_disabled_for_test: false,
+            unanswered: BTreeMap::new(),
             controls: BTreeMap::new(),
             control_cursor: None,
             responses: BTreeMap::new(),
@@ -132,26 +150,100 @@ impl OwnedDatagramAssociation {
         traffic: TrafficClass,
         purpose: DatagramRoutePurpose,
     ) -> VecDeque<RelayPathKey> {
-        let routes = &self.routes;
-        self.core
-            .ranked_underlay_candidates_for_purpose(
-                bytes,
-                ttl,
-                traffic,
-                Some(&|index| {
-                    routes.as_ref().is_some_and(|r| {
-                        r.has_open(RelayPathKey {
-                            underlay: UnderlayProtocol::Udp,
-                            index,
-                        })
-                    })
-                }),
-                purpose,
-            )
+        self.ranked_candidates(bytes, ttl, traffic, purpose)
             .into_iter()
             .map(|c| c.key)
             .collect()
     }
+    fn ranked_candidates(
+        &mut self,
+        bytes: usize,
+        ttl: u32,
+        traffic: TrafficClass,
+        purpose: DatagramRoutePurpose,
+    ) -> Vec<DatagramUnderlayCandidate> {
+        let routes = &self.routes;
+        let mut choices = self.core.ranked_underlay_candidates_for_purpose(
+            bytes,
+            ttl,
+            traffic,
+            Some(&|index| {
+                routes.as_ref().is_some_and(|r| {
+                    r.has_open(RelayPathKey {
+                        underlay: UnderlayProtocol::Udp,
+                        index,
+                    })
+                })
+            }),
+            purpose,
+        );
+        if matches!(purpose, DatagramRoutePurpose::Payload) && !self.unanswered.is_empty() {
+            let now = Instant::now();
+            let health = self
+                .core
+                .context
+                .health()
+                .lock()
+                .expect("client path health lock");
+            self.unanswered.retain(|&index, check| {
+                health
+                    .path_record(RelayPathKey {
+                        underlay: UnderlayProtocol::Tcp,
+                        index,
+                    })
+                    .is_some_and(|p| {
+                        p.path_instance_id() == Some(check.instance)
+                            && check.unanswered(p.last_peer_round_trip(), now)
+                    })
+            });
+            drop(health);
+            if !self.unanswered.is_empty() {
+                choices
+                    .sort_by_key(|c| (c.backup, c.expensive, !c.live_carrier, self.delayed(c.key)));
+            }
+        }
+        choices
+    }
+
+    fn delayed(&self, path: RelayPathKey) -> bool {
+        path.underlay == UnderlayProtocol::Tcp && self.unanswered.contains_key(&path.index)
+    }
+
+    fn check_unpaid_tcp(
+        &mut self,
+        path: RelayPathKey,
+        id: crate::model::path::CarrierPathInstanceId,
+        expires_at: Instant,
+    ) {
+        let now = Instant::now();
+        if path.underlay != UnderlayProtocol::Tcp
+            || self
+                .unanswered
+                .get(&path.index)
+                .is_some_and(|q| q.instance == id && now < q.until)
+        {
+            return;
+        }
+        let ctx = &self.core.context;
+        let Some(snapshot) = ctx.reliable_path_snapshot(path) else {
+            return;
+        };
+        let Some(price) =
+            crate::model::timing::DatagramResponsePrice::measured(snapshot.peer_timing())
+        else {
+            return;
+        };
+        if let Some(window) = ctx.tcp_sessions[path.index].check_peer_service(id, price.opportunity)
+        {
+            let limit = ctx
+                .mux_limits
+                .tcp_path_heartbeat_interval
+                .saturating_add(ctx.mux_limits.tcp_path_heartbeat_timeout);
+            self.unanswered
+                .insert(path.index, window.for_missed_feedback(expires_at, limit));
+        }
+    }
+
     /// At most one incoming request is selected outside the original ingress
     /// mailbox. Returning a result here starts no borrowing native operation.
     pub(in crate::runtime) fn start(
@@ -176,6 +268,7 @@ impl OwnedDatagramAssociation {
                 .expect("existing owned Product lease");
             self.routes = None;
             self.standby = Standby::Dormant;
+            self.unanswered.clear();
             self.clear_received();
             self.controls.clear();
             self.core.product_flows[0]._session_product_flow = Some(lease);
@@ -205,6 +298,7 @@ impl OwnedDatagramAssociation {
                 traffic_class: traffic,
                 expires_at,
                 retry_at: expires_at,
+                observation: RetryObservation::default(),
                 attempted_paths: Vec::new(),
                 emissions: 0,
                 custody: None,
@@ -228,6 +322,141 @@ impl OwnedDatagramAssociation {
         });
         Ok(None)
     }
+    /// Evaluate only the two highest-ranked unattempted alternatives. This
+    /// check is optional and cannot change live/cold or operator tiers.
+    fn verify_alternative(
+        &mut self,
+        key: Key,
+        choices: &mut [DatagramUnderlayCandidate],
+        expires: Instant,
+        observation: RetryObservation,
+    ) -> bool {
+        use crate::runtime::datagram::policy::{RecoveryChoice, check_budget};
+        let [a, b, ..] = choices else { return false };
+        if self.delayed(a.key) || self.delayed(b.key) {
+            return false;
+        }
+        if !a.live_carrier || !b.live_carrier || (a.backup, a.expensive) != (b.backup, b.expensive)
+        {
+            return false;
+        }
+        let now = Instant::now();
+        if let RetryObservation::Checking(pending) = observation {
+            let check = pending.choice;
+            let pair = [a.key, b.key];
+            if !pair.contains(&check.tested) || !pair.contains(&check.other) {
+                return false;
+            }
+            let health = self
+                .core
+                .context
+                .health()
+                .lock()
+                .expect("client path health lock");
+            let Some(record) = health.path_record(check.tested).filter(|record| {
+                record.path_instance_id() == Some(check.proof.instance)
+                    && record.can_open_on_current_carrier(now.into_std())
+            }) else {
+                return false;
+            };
+            let confirmed = check.proof.confirmed(record.last_peer_round_trip(), now);
+            if !confirmed && now < check.proof.until {
+                // An independent route failure can force ordinary selection.
+                return false;
+            }
+            let preferred = if confirmed { check.tested } else { check.other };
+            if preferred == b.key {
+                choices.swap(0, 1)
+            }
+            #[cfg(feature = "lab-diagnostics")]
+            crate::lab_diagnostics::lab_diagnostic(
+                "datagram_verification",
+                format_args!(
+                    "role_key=request id={} verified={} path={} cost_us={}",
+                    key.1,
+                    confirmed,
+                    check.tested.index,
+                    now.duration_since(check.proof.since).as_micros()
+                ),
+            );
+            return false;
+        }
+        let remaining = expires.saturating_duration_since(now);
+        let Some(left) = self.core.context.reliable_path_snapshot(a.key) else {
+            return false;
+        };
+        let Some(right) = self.core.context.reliable_path_snapshot(b.key) else {
+            return false;
+        };
+        let Some((i, budget)) = check_budget(
+            (a.key.underlay, left.peer_timing()),
+            (b.key.underlay, right.peer_timing()),
+            remaining,
+        ) else {
+            return false;
+        };
+        let (tested, other) = if i == 0 {
+            (a.key, b.key)
+        } else {
+            (b.key, a.key)
+        };
+        let Some(handle) = self.core.context.tcp_sessions.get(tested.index) else {
+            return false;
+        };
+        let Some(id) = handle.connection_instance_id() else {
+            return false;
+        };
+        let Some(proof) = handle.check_peer_service(id, budget) else {
+            return false;
+        };
+        let choice = RecoveryChoice {
+            tested,
+            other,
+            proof,
+            answer: handle.service_confirmation(proof),
+        };
+        self.watch_check(key, choice, expires);
+        true
+    }
+
+    fn watch_check(
+        &mut self,
+        key: Key,
+        choice: crate::runtime::datagram::policy::RecoveryChoice<RelayPathKey>,
+        expires: Instant,
+    ) {
+        let ready = self.checks.upgrade().unwrap_or_else(|| {
+            let queue = Arc::new(ReadyQueue::default());
+            self.checks = Arc::downgrade(&queue);
+            queue
+        });
+        let until = choice.proof.until.min(expires);
+        self.core
+            .pending
+            .get_mut(&key)
+            .expect("retained replay")
+            .observation = RetryObservation::Checking(Box::new(RequestCheck {
+            choice,
+            membership: ready.insert(key),
+            _ready: ready,
+        }));
+        self.core.set_pending_retry_at(key, until);
+    }
+
+    fn check_step(&mut self, key: Arc<ReadyKey<Key>>) -> OwnerEvent {
+        let now = Instant::now();
+        if let Some(entry) = self.core.pending.get_mut(&key.key())
+            && let RetryObservation::Checking(check) = &mut entry.observation
+            && check.membership.matches(&key)
+            && now < entry.expires_at
+            && now < entry.retry_at
+            && check.choice.ready(now, key.clone().into())
+        {
+            self.core.set_pending_retry_at(key.key(), now);
+        }
+        OwnerEvent::Progress
+    }
+
     fn begin_due_retry(&mut self) {
         if !self.can_start() {
             return;
@@ -237,7 +466,12 @@ impl OwnedDatagramAssociation {
         let Some(key) = self.core.next_due_pending_key(now) else {
             return;
         };
-        let pending = &self.core.pending[&key];
+        let pending = self
+            .core
+            .pending
+            .get_mut(&key)
+            .expect("selected retained replay");
+        let observation = std::mem::take(&mut pending.observation);
         let (expires_at, bytes, traffic, attempted, possible) = (
             pending.expires_at,
             pending.payload.len(),
@@ -249,11 +483,23 @@ impl OwnedDatagramAssociation {
         if self.core.pending[&key].emissions >= MAX_DATAGRAM_EMISSIONS {
             return;
         }
-        let candidates = self
-            .ranked(bytes, datagram_remaining_ttl_ms(expires_at), traffic)
-            .into_iter()
-            .filter(|key| !attempted.contains(key))
-            .collect();
+        if possible
+            && let RetryObservation::FirstTcp(id) = observation
+            && let Some(&path) = attempted.last()
+        {
+            self.check_unpaid_tcp(path, id, expires_at);
+        }
+        let mut choices = self.ranked_candidates(
+            bytes,
+            datagram_remaining_ttl_ms(expires_at),
+            traffic,
+            DatagramRoutePurpose::Payload,
+        );
+        choices.retain(|c| !attempted.contains(&c.key));
+        if possible && self.verify_alternative(key, &mut choices, expires_at, observation) {
+            return;
+        }
+        let candidates = choices.into_iter().map(|c| c.key).collect();
         self.active = Some(Active {
             key,
             initial: false,
@@ -304,12 +550,56 @@ impl OwnedDatagramAssociation {
         }
         self.finish(result)
     }
+    fn feedback_wait(
+        context: &ClientPathContext,
+        source: &OwnedRouteSource,
+        expires: Instant,
+        first: bool,
+    ) -> Duration {
+        let ttl = datagram_remaining_ttl_ms(expires);
+        let wait = source
+            .evidence
+            .as_ref()
+            .map(|e| e.response_timeout(context, source.token.key().index, ttl))
+            .unwrap_or(Duration::from_millis(u64::from(ttl)));
+        if first {
+            datagram_feedback_retry_budget(wait, ttl, true)
+        } else {
+            wait
+        }
+    }
+
+    /// The native route still owns the job, its charge and its terminal
+    /// receipt. A missed opportunity releases only the association turn.
+    fn release_turn(&mut self, deadline: Instant) -> Option<OwnerEvent> {
+        let active = self.active.as_ref()?;
+        if active.acknowledged {
+            return Some(self.finish(Ok(DatagramClientSendOutcome::Submitted)));
+        }
+        let now = Instant::now();
+        if now < deadline {
+            return None;
+        }
+        let key = active.key;
+        if self
+            .core
+            .pending
+            .get(&key)
+            .is_some_and(|p| p.emissions < MAX_DATAGRAM_EMISSIONS)
+        {
+            self.core.set_pending_retry_at(key, now);
+        }
+        Some(self.finish(Ok(DatagramClientSendOutcome::EmissionUncertain)))
+    }
+
     /// One scheduler transition, not a loop over arbitrary configured slots.
     fn advance(&mut self) -> Option<OwnerEvent> {
         self.core.prune_pending(Instant::now());
         let active = self.active.as_ref()?;
         if let Some(attempt) = &active.attempt {
-            attempt.send.as_ref()?; // Started writer owns it when absent.
+            if attempt.send.is_none() {
+                return self.release_turn(attempt.feedback_by?);
+            }
             if active.acknowledged
                 || !self.core.pending.contains_key(&active.key)
                 || active.expires_at <= Instant::now()
@@ -327,27 +617,43 @@ impl OwnedDatagramAssociation {
             if !routes.can_write(&attempt.token) {
                 return None;
             }
-            let attempt = self.active.as_mut().unwrap().attempt.as_mut().unwrap();
-            let send = attempt.send.take().unwrap();
+            let active = self.active.as_mut().unwrap();
+            let attempt = active.attempt.as_mut().unwrap();
+            let (send, custody) = attempt.send.take().unwrap();
+            let path = attempt.token.key();
+            // The feedback sample includes local serialization. Give a bound
+            // TCP payload that same opportunity starting at handoff. A cold
+            // OPEN and a sole first attempt keep their native settlement wait.
+            if path.underlay == UnderlayProtocol::Tcp
+                && (send.has_unattempted_alternative || !active.initial)
+                && let Some(source) = routes.source(path)
+                && source.evidence.as_ref().is_some_and(|e| e.is_bound())
+            {
+                let wait = Self::feedback_wait(
+                    &self.core.context,
+                    &source,
+                    send.product_deadline,
+                    active.initial,
+                );
+                attempt.feedback_by = Some((Instant::now() + wait).min(send.product_deadline));
+            }
             if !send.allow_rtt_sample {
                 routes.invalidate_sample(send.flow_id, send.datagram_id);
             }
             if let Some(control) = self.controls.get_mut(&Self::position(attempt.token.key())) {
                 control.control_was_last = false;
             }
-            let work = OwnedRouteWrite::Payload {
-                send,
-                custody: attempt.custody.clone(),
-            };
+            let work = OwnedRouteWrite::Payload { send, custody };
             match routes.start_write(&attempt.token, work) {
                 Ok(()) => {}
                 Err(crate::runtime::datagram::owned_routes::StartOwnedRouteWriteError::Busy(
                     work,
                 )) => {
-                    let OwnedRouteWrite::Payload { send, .. } = work else {
+                    let OwnedRouteWrite::Payload { send, custody } = work else {
                         unreachable!()
                     };
-                    attempt.send = Some(send);
+                    attempt.send = Some((send, custody));
+                    attempt.feedback_by = None;
                     return None;
                 }
                 Err(error) => {
@@ -373,9 +679,24 @@ impl OwnedDatagramAssociation {
         {
             return Some(self.exhausted());
         }
-        let Some(path) = self.active.as_mut().unwrap().candidates.pop_front() else {
+        if active.candidates.is_empty() {
             return Some(self.exhausted());
-        };
+        }
+        // Never queue a new reservation behind an unsettled payload if
+        // another candidate can take it. When all are busy, a row owns
+        // the next wake. No attempts, deadlines or charges are spent here.
+        let routes = self.routes.as_ref().expect("owned flow");
+        let index = active
+            .candidates
+            .iter()
+            .position(|&path| !routes.owns_payload(path))?;
+        let path = self
+            .active
+            .as_mut()
+            .unwrap()
+            .candidates
+            .remove(index)
+            .unwrap();
         let active = self.active.as_ref().unwrap();
         let key = active.key;
         let Some(send) =
@@ -403,8 +724,8 @@ impl OwnedDatagramAssociation {
             Ok(token) => {
                 self.active.as_mut().unwrap().attempt = Some(Attempt {
                     token,
-                    send: Some(send),
-                    custody,
+                    send: Some((send, custody)),
+                    feedback_by: None,
                 })
             }
             Err(error) => {
@@ -476,6 +797,7 @@ impl OwnedDatagramAssociation {
         self.standby = Standby::Preparing(Preparation {
             flow,
             origin,
+            fallback: None,
             traffic,
             ranked: false,
             codec,
@@ -484,6 +806,59 @@ impl OwnedDatagramAssociation {
             attempt: None,
         });
     }
+    fn standby_bound(&mut self, path: RelayPathKey) {
+        if let Standby::Preparing(prep) = &mut self.standby
+            && prep.fallback.is_none()
+            && !prep.candidates.is_empty()
+        {
+            // Keep only the untried portion of this finite pass. A single
+            // response needs no further preparation or timer.
+            prep.fallback = Some(path);
+            prep.attempt = None;
+            prep.ranked = false;
+        } else {
+            self.standby = Standby::Complete;
+        }
+    }
+
+    /// The first standby gives a returning packet an alternative. After
+    /// one paid emission, a choice between uncharged routes needs one more
+    /// live member in the same tier. Never spend a payload on preparation.
+    fn remaining_response_choices(
+        &self,
+        origin: RelayPathKey,
+        fallback: RelayPathKey,
+        choices: &mut Vec<DatagramUnderlayCandidate>,
+    ) {
+        let routes = self.routes.as_ref().expect("owned flow");
+        let tier = |key| {
+            choices
+                .iter()
+                .find(|c| c.key == key && c.live_carrier)
+                .filter(|_| routes.has_bound(key))
+                .map(|c| (c.backup, c.expensive))
+        };
+        let Some(tier) = tier(origin).filter(|t| Some(*t) == tier(fallback)) else {
+            choices.clear();
+            return;
+        };
+        let Standby::Preparing(prep) = &self.standby else {
+            unreachable!()
+        };
+        choices.retain(|c| {
+            c.live_carrier
+                && (c.backup, c.expensive) == tier
+                && c.key != origin
+                && c.key != fallback
+        });
+        if choices.iter().any(|c| routes.has_bound(c.key)) {
+            choices.clear();
+            return;
+        }
+        let remaining: std::collections::HashSet<_> = prep.candidates.iter().copied().collect();
+        choices.retain(|c| remaining.contains(&c.key));
+    }
+
     /// One background setup transition. No payload reservation, data replay,
     /// Product flow allocation or per-packet task belongs to preparation.
     fn advance_standby(&mut self) -> bool {
@@ -524,7 +899,12 @@ impl OwnedDatagramAssociation {
             return true;
         }
         if !prep.ranked {
-            let (origin, traffic) = (prep.origin, prep.traffic);
+            // Only a distinct fresh response following an earlier one
+            // demonstrates continuing demand. Duplicates cannot advance it.
+            if prep.fallback.is_some() && self.next_response_order <= 1 {
+                return false;
+            }
+            let (origin, traffic, fallback) = (prep.origin, prep.traffic, prep.fallback);
             // Use the actual OPEN producer with the successful source codec.
             // Its encoded size is work for ranking, never an estimate of the
             // unknown reverse payload. Each candidate still validates OPEN
@@ -557,9 +937,24 @@ impl OwnedDatagramAssociation {
                 .tcp_path_heartbeat_timeout
                 .max(self.core.context.mux_limits.quic_path_idle_timeout);
             let ttl = u32::try_from(lifetime.as_millis()).unwrap_or(u32::MAX);
-            let candidates = self
-                .ranked_for_purpose(bytes, ttl, traffic, DatagramRoutePurpose::BindControl)
+            let mut candidates =
+                self.ranked_candidates(bytes, ttl, traffic, DatagramRoutePurpose::BindControl);
+            if let Some(bound) = fallback {
+                self.remaining_response_choices(origin, bound, &mut candidates);
+            }
+            // Spread the OPEN-only standby within its operator and live tier.
+            let ordinal = self.core.context.relay_path_config_ordinal(origin);
+            candidates.sort_by_key(|c| {
+                (
+                    c.backup,
+                    c.expensive,
+                    !c.live_carrier,
+                    c.key.underlay == origin.underlay && c.stable_order.1 == ordinal,
+                )
+            });
+            let candidates = candidates
                 .into_iter()
+                .map(|c| c.key)
                 .filter(|key| *key != origin)
                 .collect();
             if let Standby::Preparing(prep) = &mut self.standby {
@@ -575,7 +970,7 @@ impl OwnedDatagramAssociation {
                 .as_mut()
                 .expect("retained flow owns preparation");
             if !attempt.started && routes.has_bound(attempt.token.key()) {
-                self.standby = Standby::Complete;
+                self.standby_bound(attempt.token.key());
                 return true;
             }
             if !routes.is_usable(&attempt.token) {
@@ -640,7 +1035,7 @@ impl OwnedDatagramAssociation {
         let has_alternative = !prep.candidates.is_empty();
         let routes = self.routes.as_ref().expect("retained flow");
         if routes.has_bound(path) {
-            self.standby = Standby::Complete;
+            self.standby_bound(path);
             return true;
         }
         let now = Instant::now();
@@ -826,6 +1221,9 @@ impl OwnedDatagramAssociation {
             return;
         }
         let key = source.token.key();
+        if key.underlay == UnderlayProtocol::Tcp {
+            self.unanswered.remove(&key.index);
+        }
         let disposition = client_udp_error_disposition(error);
         self.routes
             .as_mut()
@@ -970,7 +1368,7 @@ impl OwnedDatagramAssociation {
                             if usable {
                                 self.core.mark_flow_attached(source.token.flow_id());
                                 if matching {
-                                    self.standby = Standby::Complete;
+                                    self.standby_bound(source.token.key());
                                 }
                             } else {
                                 // OPEN completion cannot resurrect the reader
@@ -1044,22 +1442,34 @@ impl OwnedDatagramAssociation {
                             })
                     });
                     if matches {
-                        self.active.as_mut().unwrap().attempt = None;
+                        let turn = self.active.as_mut().unwrap().attempt.take().unwrap();
                         match result {
                             Ok(()) => {
                                 let active = self.active.as_ref().unwrap();
-                                let ttl = datagram_remaining_ttl_ms(active.expires_at);
-                                let wait = source
-                                    .evidence
-                                    .as_ref()
-                                    .map(|e| e.response_timeout(&self.core.context, key.index, ttl))
-                                    .unwrap_or(Duration::from_millis(u64::from(ttl)));
-                                let wait = if active.initial {
-                                    datagram_feedback_retry_budget(wait, ttl, true)
+                                if active.initial
+                                    && key.underlay == UnderlayProtocol::Tcp
+                                    && let Some(entry) = self.core.pending.get_mut(&pending_key)
+                                {
+                                    entry.observation = RetryObservation::FirstTcp(source.instance);
+                                }
+                                if let Some(deadline) = turn.feedback_by {
+                                    if self
+                                        .core
+                                        .pending
+                                        .get(&pending_key)
+                                        .is_some_and(|p| p.emissions < MAX_DATAGRAM_EMISSIONS)
+                                    {
+                                        self.core.set_pending_retry_at(pending_key, deadline);
+                                    }
                                 } else {
-                                    wait
-                                };
-                                self.core.schedule_pending_feedback(pending_key, wait);
+                                    let wait = Self::feedback_wait(
+                                        &self.core.context,
+                                        &source,
+                                        active.expires_at,
+                                        active.initial,
+                                    );
+                                    self.core.schedule_pending_feedback(pending_key, wait);
+                                }
                                 if writer_retired
                                     && self.routes.as_ref().unwrap().can_retire(&source.token)
                                 {
@@ -1111,8 +1521,39 @@ impl OwnedDatagramAssociation {
                                 active.last_error = Some(source_error);
                             }
                         }
-                    } else if writer_retired {
-                        self.route_failed(&source, &RuntimeError::ReliablePathRetired);
+                    } else {
+                        // The logical operation already finished. A late
+                        // success cannot re-enable a now ambiguous RTT or
+                        // complete the edge again. Its exact row still owns
+                        // failure and any definite refund above.
+                        if let Some(evidence) = &source.evidence {
+                            evidence.invalidate(source.token.flow_id(), id);
+                        }
+                        if result.as_ref().is_err_and(|e| !e.may_have_emitted())
+                            && self.core.pending.get(&pending_key).is_some_and(|p| {
+                                p.attempted_paths.last() == Some(&key)
+                                    && p.expires_at > Instant::now()
+                            })
+                        {
+                            // Only the most recent attempt can reopen its
+                            // unspent turn. Never accelerate a later owner.
+                            self.core.set_pending_retry_at(pending_key, Instant::now());
+                        }
+                        if let Err(error) = result
+                            && !matches!(error, DatagramPathSendError::NotAdmitted(_))
+                        {
+                            let error = datagram_path_send_error_into_runtime(error, 0);
+                            if client_udp_error_disposition(&error)
+                                == ClientUdpErrorDisposition::Session
+                            {
+                                return OwnerEvent::Terminal(error);
+                            }
+                            if writer_retired || !matches!(error, RuntimeError::PathOpenTimedOut) {
+                                self.route_failed(&source, &error);
+                            }
+                        } else if writer_retired {
+                            self.route_failed(&source, &RuntimeError::ReliablePathRetired);
+                        }
                     }
                     if writer_retired && self.routes.as_ref().unwrap().can_retire(&source.token) {
                         self.routes.as_mut().unwrap().retire(&source.token);
@@ -1452,10 +1893,9 @@ impl OwnedDatagramAssociation {
                 return OwnerEvent::Progress;
             }
         }
-        let retry = if self.active.is_none() {
-            self.core.next_retry_deadline()
-        } else {
-            None
+        let retry = match &self.active {
+            Some(active) => active.attempt.as_ref().and_then(|a| a.feedback_by),
+            None => self.core.next_retry_deadline(),
         };
         let response = self
             .response_expirations
@@ -1495,8 +1935,14 @@ impl OwnedDatagramAssociation {
         let deadline = deadline.unwrap_or_else(Instant::now);
         if let Some(routes) = &mut self.routes {
             routes.set_reply_slot_busy(self.selected_pong.is_some());
+            let checks = self.checks.upgrade();
             tokio::select! {
                 event=routes.next_event()=>self.route_event(event),
+                key=std::future::poll_fn(|cx| {
+                    let Some(q)=checks.as_ref() else {return std::task::Poll::Pending};
+                    q.register(cx.waker());
+                    q.pop().map_or(std::task::Poll::Pending,std::task::Poll::Ready)
+                }),if checks.is_some()=>self.check_step(key),
                 _=tokio::time::sleep_until(deadline),if has_timer=>OwnerEvent::Progress,
             }
         } else {

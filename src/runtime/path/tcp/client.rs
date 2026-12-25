@@ -1055,6 +1055,54 @@ impl ClientTcpPathSessionHandle {
         fifo.busy_exchange_ms(since, now)
     }
 
+    pub(in crate::runtime) fn service_confirmation(
+        &self,
+        probe: crate::runtime::path::proof::PeerProbeWindow,
+    ) -> Option<crate::runtime::path::proof::PeerConfirmation> {
+        Some(
+            self.current_peer_clock(probe.instance)?
+                .reader()
+                .confirmation(probe),
+        )
+    }
+
+    /// The client slot's channels predate authentication. The ready
+    /// carrier publishes the clock in path state, independently of any
+    /// stream attachment that later receives its own reader capability.
+    fn current_peer_clock(
+        &self,
+        carrier: CarrierPathInstanceId,
+    ) -> Option<Arc<crate::runtime::path::peer_round_trip::PeerRoundTrip>> {
+        self.runtime
+            .state
+            .health()
+            .lock()
+            .expect("client path health lock")
+            .path_record(RelayPathKey {
+                underlay: crate::protocol::UnderlayProtocol::Tcp,
+                index: self.runtime.path_index,
+            })
+            .filter(|record| record.path_instance_id() == Some(carrier))
+            .and_then(|record| record.peer_timing.clone())
+    }
+
+    pub(in crate::runtime) fn check_peer_service(
+        &self,
+        id: CarrierPathInstanceId,
+        budget: Duration,
+    ) -> Option<crate::runtime::path::proof::PeerProbeWindow> {
+        let (slot, active) = self.current_ready_session_slot()?;
+        if active != id.as_u64() {
+            return None;
+        }
+        slot.commands.check_tcp_service(
+            id,
+            slot.path_id,
+            self.runtime.mux_limits.max_payload_bytes,
+            budget,
+        )
+    }
+
     fn current_ready_session_slot(&self) -> Option<(ClientTcpPathSessionSlot, u64)> {
         let member = self.member.lock().expect("TCP carrier member lock");
         let current = member

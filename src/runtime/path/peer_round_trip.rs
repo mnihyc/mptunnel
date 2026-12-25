@@ -112,6 +112,27 @@ impl PeerRoundTripReader {
         Some(id.wrapping_add(seq.wrapping_mul(2)).wrapping_add(phase))
     }
 
+    /// A positive ordered exchange can settle a question before its
+    /// silence deadline. This waiter owns no transport or timer. Observe
+    /// after registration, including an answer to a shared earlier check.
+    pub(super) fn confirmation(
+        &self,
+        probe: super::proof::PeerProbeWindow,
+    ) -> super::proof::PeerConfirmation {
+        let clock = self.0.clone();
+        Box::pin(async move {
+            loop {
+                let changed = clock.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if probe.confirmed(clock.last(), tokio::time::Instant::now()) {
+                    return;
+                }
+                changed.await;
+            }
+        })
+    }
+
     /// Arm before inspecting the current sample. The consumer revalidates
     /// its own clock after arming and never inherits a timing value here.
     pub(super) fn changed(&self) -> impl Future<Output = ()> + Send + 'static + use<> {

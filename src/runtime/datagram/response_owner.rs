@@ -107,6 +107,8 @@ enum ResponsePrice {
 }
 
 struct ResponseRow {
+    check: Option<Box<super::policy::RecoveryChoice<Id>>>,
+    checked: bool,
     comparison: Option<ResponseComparison>,
     membership: ReadyMembership<Work>,
     ledger: ResponseLedger,
@@ -127,8 +129,11 @@ struct CandidateCursor {
     preferred: bool,
     preferred_id: Option<Id>,
     started_epoch: Id,
+    delayed: bool,
+    fallback: bool,
 }
 struct RouteRow {
+    awaiting: Option<crate::runtime::path::proof::PeerProbeWindow>,
     retirement: ReadyMembership<RetirementWork>,
     route: ServerDatagramResponseRoute,
     queue: Id,
@@ -203,6 +208,8 @@ pub(super) struct ResponseOwner {
     compared_through: Option<Id>,
     response_bytes: usize,
     max_entries: usize,
+    max_payload: usize,
+    probe_horizon: std::time::Duration,
     max_bytes: usize,
     response_horizon: Option<Id>,
     maintenance_turn: usize,
@@ -245,6 +252,10 @@ impl ResponseOwner {
             compared_through: None,
             response_bytes: 0,
             max_entries: limits.max_datagram_response_cache_entries.max(1),
+            max_payload: limits.max_payload_bytes,
+            probe_horizon: limits
+                .tcp_path_heartbeat_interval
+                .saturating_add(limits.tcp_path_heartbeat_timeout),
             max_bytes: limits.max_datagram_queue_bytes,
             response_horizon: None,
             maintenance_turn: 0,
@@ -448,6 +459,7 @@ impl ResponseOwner {
         self.routes.insert(
             id,
             RouteRow {
+                awaiting: None,
                 retirement,
                 route,
                 queue,
@@ -483,6 +495,8 @@ impl ResponseOwner {
         self.responses.insert(
             id.0,
             ResponseRow {
+                check: None,
+                checked: false,
                 comparison,
                 membership,
                 ledger: ResponseLedger::owned(self.flow.clone(), id, payload, deadline),

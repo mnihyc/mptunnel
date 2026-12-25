@@ -6245,6 +6245,64 @@ modeled response timeout derived from that carrier. It may then retry on the
 alternative while the original absolute TTL remains. Reopening the same
 configured carrier is not an alternative.
 
+For a request on an already bound TCP writer, start the modeled
+feedback opportunity at transfer to that writer when another choice
+remains. Local serialization can consume this interval. At expiry,
+the association can select another eligible writer while the exact
+native operation still owns its payload, original deadline and
+reservation. The same separation allows later requests to proceed
+when a retry is awaiting settlement. A row still publishing an earlier
+payload is unavailable for another handoff until its receipt. Keep
+such rows as fallbacks. If every choice is occupied, wait for a real
+writer event or the existing expiry.
+
+An incomplete publication can report only uncertainty unless matching
+feedback has arrived. A late outcome MUST settle its own charge, MUST
+NOT revive a retired request or complete the logical handoff twice,
+and MUST NOT authorize an ambiguous RTT sample. The local wait alone
+cannot qualify a path or declare a failure. A first OPEN still owns
+its acquisition wait. A sole initial attempt keeps its native wait.
+
+When the first feedback opportunity on TCP expires, a flow may ask
+that same FIFO for an authenticated peer exchange. While unanswered,
+consider other live members of the same operator tier first for later
+payloads in this direction. Preserve ordinary fallback within the tier.
+Clear this preference at a qualifying exchange on the same instance,
+replacement, expiry of the triggering datagram, or one heartbeat
+interval plus its timeout, whichever comes first. This cannot mark
+the carrier failed or prevent another flow from using it. Apply the
+same rule at the owner of reverse responses.
+
+Overlapping checks on the same physical TCP queue may share one
+`PATH_PROOF_DATA` challenge. An authenticated exchange covers a check
+only if it began at or after its start. Control admission is optional.
+Missing capacity does not start a check. The receiver records real
+proofs normally. A check owns no payload, data credit or extra
+transmission and has no independent retry loop.
+
+When two unattempted live alternatives in one tier remain, the last
+possible emission can wait for an ordered peer check. Use only actual
+measured peer timing. The TCP member must have a nominal round no
+longer than its competitor. Preserve the existing order on a tie between
+two TCP members. Spend at most the smaller feedback opportunity on the
+check and leave the larger opportunity for service. The first emission keeps
+its own feedback clock. An answered check can move the tested member ahead
+of the other. Otherwise try the other first. Preserve every fallback,
+the neutral first-attempt preference, the original lifetime and ordinary
+admission checks. A held queue slot cannot be used to wait for this
+comparison. The one available alternative needs no comparison.
+
+The check deadline bounds the wait without a reply. A confirming
+exchange on that FIFO may resolve the choice sooner. Register before
+rechecking the latest observation so that a shared reply arriving
+before registration still counts.
+The exchange must have started on the same physical instance
+at or after the check began. An unrelated notification
+MUST NOT move the deadline. The pending request or response owns
+its wake interest through cancellation, expiry or selection.
+On either wake, revalidate current membership, tier, prior expenditure,
+feedback and lifetime before another native attempt.
+
 The only or final attempt may wait three modeled response timeouts, capped by
 the absolute TTL. TCP and QUIC derive their response estimates independently.
 After matching request feedback, no further request attempt is permitted.
@@ -6338,10 +6396,18 @@ first publication on the measured alternative can replace that exact
 live preference. A retry or a held capacity slot cannot replace a live
 preference. If retirement cleared it, the next successful publication
 establishes a preference even on a retry or a held slot.
+The final-attempt check in Section 15.3.1 applies here as well. The
+response owner can compare the current uncharged choice with one other
+source in the same tier of the frozen inventory. Inspect at most the
+first three entries for that quote, allowing for the charged member,
+the current member and one competitor. This limit applies only to
+additional observation. It MUST NOT limit the ordinary candidate pass.
+
 Every published response keeps its original deadline, attempt history
 and existing feedback interval. No additional emission is authorized.
-One quote per target response bounds the extra work even with many
-members. A shorter route can remain undiscovered until its turn.
+One quote for a new target response bounds the extra work for its first
+publication even with many members. A shorter route can remain
+undiscovered until its turn.
 
 An absent preference consumes no route visit. With no preference the
 same service turn considers the first stable route in the current tier.
@@ -6352,7 +6418,10 @@ real attempt or pass exhaustion. Every step still yields to ordinary
 deadline, source, feedback and retirement arbitration.
 This avoids rotating an older ready response behind a newer response
 merely because a preference appeared between turns. Each turn still
-visits at most one source. Datagrams remain unordered. A real queue or
+offers a payload to at most one source. It may also observe a competitor
+or resolve an outstanding service check. A tier with unanswered service
+may be revisited once for fallback before continuing to a more expensive
+tier. Datagrams remain unordered. A real queue or
 transport refusal need not delay an independent eligible datagram.
 
 The pass freezes its admitted-inventory horizon and preserves progress across
@@ -6399,6 +6468,25 @@ exact source. It uses a finite candidate pass and existing native, acquisition
 and retained-flow limits, not a periodic setup loop. A successful existing
 alternative satisfies preparation; the allowance is not a total-two limit on
 attachments required by later payload demand.
+
+For this OPEN-only standby, prefer a different configured endpoint
+within the same live or setup class and operator tier. This can leave
+a return route available when several slots on the same service stall.
+Different endpoints do not establish independent failure.
+
+After a second distinct reverse datagram demonstrates continued
+return traffic, the requester can finish that pass with one further
+OPEN-only attachment. The first standby provides a fallback. With
+one paid emission, a choice between two unattempted options needs
+one additional attachment. A single answer and its duplicates cannot
+trigger this continuation. It requires no further application request.
+
+Revalidate the original member and first standby as bound and live
+in one operator tier. If no other such attachment already exists,
+consider only currently live members of that same tier remaining in
+the original pass. A demanded opening can satisfy preparation.
+Neither failure nor membership change restarts the pass. There is
+no additional payload reservation and no timer to refill inventory.
 
 Preparation MUST NOT resend an acknowledged request, reserve a payload token,
 renew a detached-flow retention epoch or prevent response service while it

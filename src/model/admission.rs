@@ -672,7 +672,12 @@ pub(crate) fn bulk_ecf_candidate_decision<'a>(
     let priced = candidate.pricing_snapshot(now, &mut next_change);
     let price_offer = |priced| {
         if candidate.candidate_has_measured_rate {
-            ecf_marginal_completion_ms(priced, lane, candidate_payload_bytes)
+            ecf_marginal_completion_ms(
+                priced,
+                lane,
+                candidate_payload_bytes,
+                candidate.custody_min_rtt,
+            )
         } else {
             // A path that can suppress another must price the same quantum
             // in either role. Its floor cannot exceed its own marginal price,
@@ -759,6 +764,7 @@ pub(crate) fn bulk_ecf_candidate_decision<'a>(
             peer.pricing_snapshot(now, &mut next_change),
             lane,
             candidate_payload_bytes,
+            peer.custody_min_rtt,
         ) else {
             continue;
         };

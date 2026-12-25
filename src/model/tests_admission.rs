@@ -3289,6 +3289,109 @@ fn ecf_unmeasured_faster_peer_never_suppresses_ready_candidate_during_large_back
     );
 }
 
+fn longer_tcp_round() -> PathSnapshot {
+    use crate::model::timing::{PathTiming, PeerTiming};
+    let mut path = PathSnapshot::new(PathId(0), UnderlayProtocol::Tcp, 5., mbps(8.));
+    path.set_timing(PathTiming::tcp(
+        path.transport_timing(),
+        PeerTiming::new(100., 20.).with_round_support_ms(650.),
+    ));
+    path.data_level_bytes_in_flight = 600_000;
+    path.tcp_peer_unconfirmed_bytes = Some(600_000);
+    path
+}
+
+#[test]
+fn a_longer_tcp_round_accounts_for_propagation_physical_flight_and_real_queues() {
+    let ms = Duration::from_millis;
+    let eta = |p, m| {
+        crate::scheduler::ecf_marginal_completion_ms(p, TrafficClass::Throughput, 1000, m).unwrap()
+    };
+    let mut p = longer_tcp_round();
+    let sample = p.peer_timing();
+    // At one MB/s, 600 kB is a normal flight on a 600 ms path.
+    // 100 ms of history would price 475 kB as excess queue.
+    assert_eq!(eta(p, None), 546.);
+    assert_eq!(eta(p, Some(ms(50))), 546.);
+    assert_eq!(eta(p, Some(ms(600))), 321.);
+    assert_eq!(eta(p, Some(ms(800))), 346.); // capped by measured support
+    // Four active shares with the same per-flow and carrier occupancy.
+    p.active_flows = 4;
+    p.delivery_rate_bps = mbps(32.);
+    p.tcp_peer_unconfirmed_bytes = Some(2_400_000);
+    assert_eq!(eta(p, Some(ms(600))), 321.);
+    p.data_level_queue_bytes = 100_000;
+    p.queue_bytes = 200_000;
+    assert_eq!(eta(p, Some(ms(600))), 421.); // max(100,50) ms, never hidden
+    p.queue_bytes = 600_000;
+    assert_eq!(eta(p, Some(ms(600))), 471.);
+    assert_eq!(p.peer_timing(), sample);
+    p.state = crate::scheduler::PathState::Suspect;
+    assert_eq!(eta(p, Some(ms(600))), eta(p, None));
+    let prior = PathSnapshot::new(PathId(1), UnderlayProtocol::Tcp, 10., mbps(8.));
+    assert_eq!(eta(prior, Some(ms(600))), eta(prior, None));
+    let mut quic = p;
+    quic.state = crate::scheduler::PathState::Active;
+    quic.underlay = UnderlayProtocol::Udp;
+    assert_eq!(eta(quic, Some(ms(600))), eta(quic, None));
+}
+
+#[test]
+fn real_pipeline_delay_cannot_withhold_a_ready_measured_member_as_queued_work() {
+    let ms = Duration::from_millis;
+    let now = Instant::now();
+    let peer = |snapshot, minimum| BulkEcfPeer {
+        snapshot,
+        has_bulk_rate_evidence: true,
+        candidate_has_measured_rate: true,
+        candidate_rate_expires_at: Some(now + ms(1000)),
+        is_ready: true,
+        custody_outstanding_bytes: 0,
+        custody_progress_at: None,
+        custody_min_rtt: minimum,
+    };
+    let other = [
+        peer(
+            PathSnapshot::new(PathId(1), UnderlayProtocol::Tcp, 100., mbps(80.)),
+            Some(ms(100)),
+        ),
+        peer(
+            PathSnapshot::new(PathId(2), UnderlayProtocol::Udp, 140., mbps(80.)),
+            Some(ms(140)),
+        ),
+    ];
+    let price = |candidate| {
+        bulk_ecf_candidate_decision(
+            candidate,
+            1000,
+            &other,
+            16 * 1024 * 1024,
+            TrafficClass::Throughput,
+            MuxLimits::default(),
+            now,
+        )
+    };
+    assert!(price(peer(longer_tcp_round(), None)).suppressed);
+    let supported = peer(longer_tcp_round(), Some(ms(600)));
+    assert!(!price(supported).suppressed);
+    let mut queued = supported;
+    queued.snapshot.data_level_queue_bytes = 600_000;
+    assert!(price(queued).suppressed, "a real queue can still lose");
+    let tied = bulk_ecf_candidate_decision(
+        supported,
+        1000,
+        &[supported],
+        1000,
+        TrafficClass::Throughput,
+        MuxLimits::default(),
+        now,
+    );
+    assert!(
+        !tied.suppressed,
+        "equal marginal prices cannot suppress each other"
+    );
+}
+
 #[test]
 fn ecf_marginal_completion_ms_shared_carrier_does_not_fabricate_queue_delay() {
     // 100 Mbps / 50 ms shared carrier holding 1 full carrier BDP (625 KB) across 4 active bulk flows.
@@ -3298,8 +3401,9 @@ fn ecf_marginal_completion_ms_shared_carrier_does_not_fabricate_queue_delay() {
     shared.bytes_in_flight = 625_000;
     shared.data_level_bytes_in_flight = 156_250; // 1/4 of carrier BDP = 1 flow BDP
 
-    let eta = crate::scheduler::ecf_marginal_completion_ms(shared, TrafficClass::Throughput, 1024)
-        .expect("finite marginal ETA");
+    let eta =
+        crate::scheduler::ecf_marginal_completion_ms(shared, TrafficClass::Throughput, 1024, None)
+            .expect("finite marginal ETA");
     // Expected: owd (25 ms) + 1 KiB / 25 Mbps (0.33 ms) ≈ 25.33 ms — NOT 25 + 150 ms fabricated queue!
     assert!(
         eta < 30.0,
@@ -3545,9 +3649,13 @@ fn ecf_per_flow_goodput_shared_carrier_and_interactive_penalty_and_symmetric_hys
     shared_pfg.active_flows = 4;
     shared_pfg.bytes_in_flight = 625_000;
     shared_pfg.data_level_bytes_in_flight = 156_250;
-    let pfg_eta =
-        crate::scheduler::ecf_marginal_completion_ms(shared_pfg, TrafficClass::Throughput, 1024)
-            .expect("finite PerFlowGoodput marginal ETA");
+    let pfg_eta = crate::scheduler::ecf_marginal_completion_ms(
+        shared_pfg,
+        TrafficClass::Throughput,
+        1024,
+        None,
+    )
+    .expect("finite PerFlowGoodput marginal ETA");
     assert!(
         pfg_eta < 30.0,
         "PerFlowGoodput shared carrier at 1 carrier BDP must not fabricate (K-1)*SRTT queue delay: got {pfg_eta:.2}ms"

@@ -207,6 +207,7 @@ pub(super) fn ecf_marginal_completion_ms(
     path: CompletionPath<'_>,
     lane: TrafficClass,
     payload_bytes: usize,
+    custody_min_rtt: Option<std::time::Duration>,
 ) -> Option<f64> {
     let mut eta_ms = ecf_latency_floor_ms(path, lane, payload_bytes)?;
     let flow_rate = effective_path_rate_bps(path, lane).max(1.0);
@@ -214,7 +215,22 @@ pub(super) fn ecf_marginal_completion_ms(
     if !srtt_ms.is_finite() || !flow_rate.is_finite() {
         return None;
     }
-    let srtt_s = srtt_ms.max(1.0) / 1000.0;
+    // A genuine increase in propagation time can leave a normal flight
+    // above the smoothed BDP. Price the longer round only to the extent
+    // supported by both the MPP clock and the exact TCP service minimum.
+    // Charge that same propagation in the floor, even on an empty pipe.
+    let smoothed = srtt_ms.max(1.0);
+    let service_ms = match (path.underlay(), custody_min_rtt) {
+        (UnderlayProtocol::Tcp, Some(minimum)) if path.state() == PathState::Active => smoothed
+            .max(
+                path.timing()
+                    .round_basis_ms()
+                    .min(minimum.as_secs_f64() * 1000.0),
+            ),
+        _ => smoothed,
+    };
+    eta_ms += (service_ms - smoothed) / 2.0;
+    let service_s = service_ms / 1000.0;
     let carrier_work = path
         .queue_bytes()
         .saturating_add(path.bytes_in_flight())
@@ -226,7 +242,7 @@ pub(super) fn ecf_marginal_completion_ms(
     // PEER_SUSTAINED_PIPE_GAIN and BBR's ProbeBW gain) is expected pipelining,
     // not standing congestion queue; only backlog above 1.25x BDP delays the
     // marginal quantum on equal-RTT clean links.
-    let flow_bdp_bytes = ((flow_rate / 8.0) * srtt_s).ceil() as u64;
+    let flow_bdp_bytes = ((flow_rate / 8.0) * service_s).ceil() as u64;
     let flow_pipe_bytes = flow_bdp_bytes.saturating_mul(5) / 4;
     let flow_excess_bytes = path
         .data_level_queue_bytes()
@@ -248,7 +264,7 @@ pub(super) fn ecf_marginal_completion_ms(
     if !carrier_rate.is_finite() {
         return None;
     }
-    let carrier_bdp_bytes = ((carrier_rate / 8.0) * srtt_s).ceil() as u64;
+    let carrier_bdp_bytes = ((carrier_rate / 8.0) * service_s).ceil() as u64;
     let carrier_pipe_bytes = carrier_bdp_bytes.saturating_mul(5) / 4;
     let carrier_excess_bytes = path
         .queue_bytes()

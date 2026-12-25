@@ -77,8 +77,9 @@ pub(crate) fn ecf_marginal_completion_ms(
     path: PathSnapshot,
     lane: TrafficClass,
     payload_bytes: usize,
+    custody_min_rtt: Option<std::time::Duration>,
 ) -> Option<f64> {
-    policy::ecf_marginal_completion_ms(path.completion(), lane, payload_bytes)
+    policy::ecf_marginal_completion_ms(path.completion(), lane, payload_bytes, custody_min_rtt)
 }
 
 #[inline]

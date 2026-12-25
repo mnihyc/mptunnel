@@ -363,8 +363,10 @@ fn measured_head_service(
     if progress > now || end <= now {
         return None;
     }
+    // A head race asks whether an extra copy can win. It retains the
+    // ordinary paired price without the sustained placement allowance.
     let estimate =
-        scheduler::ecf_marginal_completion_ms(snapshot, TrafficClass::Throughput, bytes)?;
+        scheduler::ecf_marginal_completion_ms(snapshot, TrafficClass::Throughput, bytes, None)?;
     Some((Duration::try_from_secs_f64(estimate / 1_000.0).ok()?, end))
 }
 

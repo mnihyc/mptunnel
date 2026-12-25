@@ -420,6 +420,13 @@ can remain the reference without being able to accept the next write.
 This forecast cannot increase a writer's grant or turn a repair into an
 original transmission.
 
+A longer measured TCP service can put a normal flight above its
+smoothed bandwidth-delay product. To price marginal bulk placement,
+take account of the increase supported by both the MPP exchanges and
+the TCP service minimum on this carrier. The larger normal flight
+comes with a longer propagation estimate. Unsent bytes still count
+as queued, and a nearer proxy cannot supply this service time.
+
 On a fresh QUIC path the recovery estimator already has startup values.
 The active path reports whether it has acquired an RTT sample alongside
 those numbers. Timing comparisons requiring measured service must wait

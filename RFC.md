@@ -4262,6 +4262,22 @@ Native transmission and Product confirmation can each take multiple RTTs.
    a 1.25 BDP pipeline allowance to the floor, accounting separately for the
    physical carrier rate and the flow's share of that rate.
 
+   On an active measured TCP service, a sustained increase can also
+   put an ordinary flight above the smoothed BDP. For this marginal
+   price only, let `M` be the carrier's authenticated minimum service
+   RTT from its TCP prefix measurements. Let `B` be the peer interval
+   supported for the reported-hole threshold in Section 15.2, before
+   its multiplier. Use `max(SRTT, min(M, B))` for both pipeline
+   allowances and for the propagation term in the marginal price.
+   Without either observation use SRTT. Keep the existing floors
+   for actual queued bytes and the same measured rate authorities.
+   The same comparison applies to the ready offer and its references.
+
+   A short native TCP hop cannot supply either observation. This
+   calculation MUST NOT revise the paired estimator, variation, any
+   loss or wake clock, the scheduling horizon, rate qualification or
+   the optional price of a copy racing the ordered head.
+
    A candidate with sustained fresh TCP service uses this marginal price.
    QUIC uses it after native startup when qualified with fresh bulk evidence,
    or when a fresh non-app-limited observation has room for a service quantum

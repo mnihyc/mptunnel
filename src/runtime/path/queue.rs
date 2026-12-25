@@ -2470,6 +2470,14 @@ impl ReliablePathCommandSender {
     }
 
     #[cfg(test)]
+    pub(in crate::runtime) fn occupy_control_slots_for_test(&self) -> impl Sized + '_ {
+        self.control
+            .try_reserve_many(self.control.max_capacity())
+            .unwrap()
+            .collect::<Vec<_>>()
+    }
+
+    #[cfg(test)]
     pub(in crate::runtime) fn control_queue_len_for_test(&self) -> usize {
         self.control
             .max_capacity()

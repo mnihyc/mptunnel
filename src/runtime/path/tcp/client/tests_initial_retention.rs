@@ -821,3 +821,155 @@ async fn busy_peer_receipt_prices_both_new_exchanges_on_only_its_live_instance()
     set_timing();
     check(0);
 }
+
+async fn open_through_initial_probes(
+    mut peer: Peer,
+    index: usize,
+) -> (Peer, usize, StreamId, StreamReturnPlan) {
+    loop {
+        match peer.read_frame().await.unwrap() {
+            Frame::OpenStream {
+                stream_id,
+                return_plan,
+                ..
+            } => {
+                assert!(
+                    matches!(peer.read_frame().await.unwrap(),Frame::StreamMaxData{stream_id:id,..} if id==stream_id)
+                );
+                return (peer, index, stream_id, return_plan);
+            }
+            Frame::PathMetrics { .. } | Frame::Pong { .. } => {}
+            Frame::PathProofData {
+                path_id,
+                proof_id,
+                payload,
+            } => {
+                peer.write_frame(&Frame::PathProofAck {
+                    path_id,
+                    proof_id,
+                    payload_bytes: payload.len() as u32,
+                })
+                .await
+                .unwrap();
+                peer.flush().await.unwrap();
+            }
+            Frame::Ping { nonce } => {
+                peer.write_frame(&Frame::Pong { nonce }).await.unwrap();
+                peer.flush().await.unwrap();
+            }
+            other => panic!("unexpected enrollment frame {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn unavailable_sole_grant_channel_can_only_enroll_a_noncreating_sibling() {
+    use crate::protocol::StreamAttachmentPhase;
+    let Fixture { context, peers } = Fixture::new().await;
+    let mut submissions = FuturesUnordered::new();
+    for (index, peer) in peers.into_iter().enumerate() {
+        submissions.push(open_through_initial_probes(peer, index));
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let opening = open_remote_stream_until(
+        &context,
+        TargetAddr::Ip(([127, 0, 0, 1], 80).into()),
+        TrafficClass::Latency,
+        deadline,
+    );
+    tokio::pin!(opening);
+    let (mut original,first,id,plan)=tokio::time::timeout(PEER_GUARD,async{
+        tokio::select!{ value=submissions.next()=>value.unwrap(), _=&mut opening=>panic!("no admission yet") }
+    }).await.unwrap();
+    assert_eq!(plan.phase, StreamAttachmentPhase::Create);
+    grant(&mut original, id, 0).await;
+    tokio::time::timeout(PEER_GUARD, routed(&mut original, 1560))
+        .await
+        .unwrap();
+    // Keep the accepted first FIFO alive but stop serving every frame on it.
+    let (mut other,second,other_id,mut other_plan)=tokio::time::timeout(PEER_GUARD,async{
+        tokio::select! {value=submissions.next()=>value.unwrap(),_=&mut opening=>panic!("zero never wins")}
+    }).await.expect("a pending target grant needs a working delivery route");
+    assert_ne!(first, second);
+    assert_eq!(id, other_id);
+    assert_eq!(other_plan.phase, StreamAttachmentPhase::Startup);
+    assert_ne!(other_plan.candidate_ordinal, plan.candidate_ordinal);
+    other_plan.phase = plan.phase;
+    other_plan.candidate_ordinal = plan.candidate_ordinal;
+    assert_eq!(other_plan, plan);
+    grant(&mut other, id, 0).await;
+    tokio::time::timeout(PEER_GUARD, routed(&mut other, 1561))
+        .await
+        .unwrap();
+    assert!(
+        opening.as_mut().now_or_never().is_none(),
+        "two zero grants are still zero"
+    );
+    grant(&mut other, id, context.mux_limits.max_stream_window_bytes).await;
+    let opened = tokio::time::timeout(PEER_GUARD, &mut opening)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(opened.path_index(), second);
+    opened.retire_uncommitted();
+    tokio::time::timeout(PEER_GUARD, async {
+        tokio::join!(detached(&mut original, id), detached(&mut other, id))
+    })
+    .await
+    .unwrap();
+    settle_actors(&context).await;
+}
+
+#[tokio::test]
+async fn busy_authenticated_command_queue_cannot_hide_a_free_sibling() {
+    let Fixture { context, mut peers } = Fixture::new().await;
+    let other = peers.pop().unwrap();
+    let mut primary = peers.pop().unwrap();
+    let (writer, _) = context.tcp_sessions[0]
+        .current_ready_session_slot()
+        .unwrap();
+    {
+        let mut h = context.state.health().lock().unwrap();
+        h.tcp[0].set_peer_timing_for_test(40.0, 5.0);
+        h.tcp[1].set_peer_timing_for_test(200.0, 25.0);
+    }
+    let slots = writer.commands.occupy_control_slots_for_test();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let opening = open_remote_stream_until(
+        &context,
+        TargetAddr::Ip(([127, 0, 0, 1], 80).into()),
+        TrafficClass::Latency,
+        deadline,
+    );
+    tokio::pin!(opening);
+    assert!(opening.as_mut().now_or_never().is_none());
+    assert_eq!(context.reliable_selection_passes_for_test(), 1);
+    let mut submission = Box::pin(submitted_peer(other, 1));
+    let competing = async {
+        tokio::select! { result=&mut submission=>result, _=&mut opening=>panic!("cannot be accepted without a remote reply") }
+    };
+    // One bootstrap opportunity exceeds this measured live exchange.
+    // The full setup allowance for an actual cold session is longer.
+    let allowance = crate::model::timing::default_transport_pto();
+    let (mut second, _, id, _) = tokio::time::timeout(allowance, competing)
+        .await
+        .expect("an occupied writer must leave the other live actor usable");
+    assert_eq!(context.reliable_selection_passes_for_test(), 2);
+    grant(&mut second, id, context.mux_limits.max_stream_window_bytes).await;
+    let opened = tokio::time::timeout(PEER_GUARD, &mut opening)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(opened.path_index(), 1);
+    drop(slots);
+    // A control claim which never entered the original mpsc channel must
+    // publish neither a late OPEN nor DETACH after the winner is elected.
+    tokio::time::timeout(PEER_GUARD, routed(&mut primary, 1571))
+        .await
+        .unwrap();
+    opened.retire_uncommitted();
+    tokio::time::timeout(PEER_GUARD, detached(&mut second, id))
+        .await
+        .unwrap();
+    settle_actors(&context).await;
+}

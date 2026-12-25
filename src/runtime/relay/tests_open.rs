@@ -1611,3 +1611,65 @@ fn opening_diagnostics_use_the_codec_width_at_the_exact_boundary() {
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn delivery_watch_uses_measured_service_after_admission_and_preserves_cold_setup() {
+    use crate::model::timing::{PeerTiming, default_transport_pto};
+    use crate::protocol::SessionId;
+    use crate::runtime::path::InitialOpenAcquisition;
+    let context = ClientPathContext::new(
+        [
+            "tcp://127.0.0.1:11131?max-tcp-carriers=1",
+            "tcp://127.0.0.1:11132?max-tcp-carriers=1",
+        ]
+        .into_iter()
+        .map(|s| s.parse::<PathSpec>().unwrap())
+        .collect(),
+        security(),
+        ResourceLimits::default(),
+    )
+    .unwrap();
+    let member = RelayPathInstance {
+        key: RelayPathKey {
+            underlay: UnderlayProtocol::Tcp,
+            index: 0,
+        },
+        path_instance_id: next_carrier_path_instance_id(),
+        attachment_id: 0,
+    };
+    context.install_relay_path_instance_for_test(member);
+    context.health().lock().unwrap().tcp[0].set_peer_timing_for_test(40.0, 5.0);
+    // The test clock uses real Instant for the measurement and Tokio for
+    // opening. Place admission after the measurement on both clocks.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let start = tokio::time::Instant::now();
+    let prior = default_transport_pto();
+    let measured = PeerTiming::new(40.0, 5.0).pto();
+    let deadline = start + prior * 5;
+    let owner = InitialOpenAcquisition::new(SessionId(1107), StreamId(11), deadline, 2);
+    let primary = owner
+        .launch_handle()
+        .begin(0, member.key, prior * 3, prior, true, None)
+        .unwrap()
+        .unwrap();
+    let backend = primary.begin_backend().unwrap();
+    backend.bind(member.path_instance_id).unwrap();
+    assert_eq!(backend.deadline().unwrap(), start + prior * 3);
+    backend.submitted().unwrap();
+    assert_eq!(backend.admission().unwrap(), deadline);
+    let mut watch = GrantDelivery::default();
+    let Some(GrantOpportunity::CheckAt(due)) = watch.next(&context, &owner, deadline) else {
+        panic!("observe the admitted channel")
+    };
+    assert_eq!(due, start + measured);
+    assert!(due < start + prior);
+    tokio::time::advance(measured).await;
+    // The fixture has timing but no actual writer. Failed proof admission
+    // cannot advance the frozen candidate pass or start a new CREATE.
+    assert!(
+        matches!(watch.next(&context,&owner,deadline),Some(GrantOpportunity::CheckAt(t)) if t>due)
+    );
+    assert!(owner.admission_blocks_entry());
+    assert_eq!(backend.deadline().unwrap(), deadline);
+    assert_eq!(primary.timing().unwrap(), (start + prior * 3, prior * 3));
+}

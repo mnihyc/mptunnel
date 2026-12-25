@@ -1148,3 +1148,254 @@ async fn backend_retries_keep_the_frozen_create_identity() {
         assert!(owner.has_admission());
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_missed_service_check_can_only_authorize_enrollment() {
+    let (setup, p) = phase_budgets();
+    let start = Instant::now();
+    let logical = start + setup * 4;
+    let owner = InitialOpenAcquisition::new(SessionId(1302), StreamId(24), logical, 3);
+    let old_creation = owner.launch_handle();
+    let initial = owner
+        .launch_handle()
+        .begin(0, key(0), setup, p, true, None)
+        .unwrap()
+        .unwrap();
+    let first = initial.begin_backend().unwrap();
+    first.bind(next_carrier_path_instance_id()).unwrap();
+    first.submitted().unwrap();
+    first.admission().unwrap();
+    let wait = owner.sole_grant_wait().unwrap();
+    let check = crate::runtime::path::proof::PeerProbeWindow {
+        instance: wait.carrier,
+        since: wait.admitted,
+        until: wait.admitted + p,
+    };
+
+    assert!(owner.admission_blocks_entry());
+    assert!(!owner.cover_unconfirmed_delivery(&wait, check));
+    tokio::time::advance(p).await;
+    assert!(!owner.cover_unconfirmed_delivery(
+        &wait,
+        crate::runtime::path::proof::PeerProbeWindow {
+            since: wait.admitted - Duration::from_nanos(1),
+            ..check
+        }
+    ));
+    assert!(!owner.cover_unconfirmed_delivery(
+        &wait,
+        crate::runtime::path::proof::PeerProbeWindow {
+            instance: next_carrier_path_instance_id(),
+            ..check
+        }
+    ));
+    assert!(owner.cover_unconfirmed_delivery(&wait, check));
+    assert!(owner.has_admission());
+    assert!(owner.sole_grant_wait().is_none());
+    assert!(!owner.admission_blocks_entry());
+    assert_eq!(first.deadline().unwrap(), logical);
+    assert!(
+        old_creation
+            .begin(1, key(1), setup, p, true, None)
+            .unwrap()
+            .is_none()
+    );
+    let launch = owner.launch_handle();
+    assert!(launch.is_enrollment());
+    let other = launch
+        .begin(1, key(1), setup, p, true, None)
+        .unwrap()
+        .unwrap()
+        .begin_backend()
+        .unwrap();
+    other.bind(next_carrier_path_instance_id()).unwrap();
+    other.submitted().unwrap();
+    let stale = owner.launch_handle();
+    assert!(stale.is_enrollment());
+    other.admission().unwrap();
+    assert!(owner.admission_blocks_entry());
+    assert!(owner.sole_grant_wait().is_none());
+    assert!(
+        stale
+            .begin(2, key(2), setup, p, false, Some(1))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(first.deadline().unwrap(), logical);
+    assert_eq!(other.deadline().unwrap(), logical);
+    owner.settle(1);
+    let still_enrolling = owner.launch_handle();
+    assert!(still_enrolling.is_enrollment());
+    owner.settle(0);
+    assert!(!owner.has_admission());
+    assert!(
+        still_enrolling
+            .begin(2, key(2), setup, p, false, None)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn delivery_recovery_dies_with_the_exact_admitted_backend() {
+    let (setup, p) = phase_budgets();
+    let owner =
+        InitialOpenAcquisition::new(SessionId(1303), StreamId(25), Instant::now() + setup * 3, 2);
+    let first = owner
+        .launch_handle()
+        .begin(0, key(0), setup, p, true, None)
+        .unwrap()
+        .unwrap()
+        .begin_backend()
+        .unwrap();
+    first.bind(next_carrier_path_instance_id()).unwrap();
+    first.submitted().unwrap();
+    first.admission().unwrap();
+    let wait = owner.sole_grant_wait().unwrap();
+    let check = crate::runtime::path::proof::PeerProbeWindow {
+        instance: wait.carrier,
+        since: wait.admitted,
+        until: wait.admitted + p,
+    };
+
+    tokio::time::advance(p).await;
+    owner.settle(0);
+    assert!(!owner.cover_unconfirmed_delivery(&wait, check));
+    assert!(owner.sole_grant_wait().is_none());
+    assert!(!owner.launch_handle().is_enrollment());
+}
+
+#[tokio::test(start_paused = true)]
+async fn measured_command_opportunity_never_grants_a_partial_writer_more_time() {
+    for bind_first in [false, true] {
+        for complete in [false, true] {
+            for competitor in [false, true] {
+                let (setup, p) = phase_budgets();
+                let start = Instant::now();
+                let logical = start + setup * 3;
+                let owner = InitialOpenAcquisition::new(SessionId(1300), StreamId(22), logical, 2);
+                let id = next_carrier_path_instance_id();
+                let slot = crate::runtime::stream::ReliableRelayReturnCandidate {
+                    key: key(0),
+                    path_instance_id: Some(id),
+                    ordinal: 0,
+                };
+                let attempt = owner
+                    .launch_handle()
+                    .begin_candidate(slot, setup, p, true, None)
+                    .unwrap()
+                    .unwrap();
+                let clock = PeerRoundTrip::for_test(40.0, 5.0);
+                let first = attempt.begin_tcp_backend(id, Some(&clock)).unwrap();
+                let interval = PeerTiming::new(40.0, 5.0).pto();
+                assert_eq!(owner.decision_deadline(0), Some(start + interval));
+                if bind_first {
+                    first.bind(id).unwrap()
+                }
+                tokio::time::advance(interval).await;
+                assert_eq!(first.deadline().unwrap(), start + setup);
+                assert!(!owner.expire_unsubmitted(0));
+                if competitor {
+                    assert!(
+                        owner
+                            .launch_handle()
+                            .begin(1, key(1), setup, p, false, Some(0))
+                            .unwrap()
+                            .is_some()
+                    );
+                } else {
+                    assert!(!owner.exhaust_successors(0))
+                }
+                assert_eq!(first.deadline().unwrap(), start + setup);
+                if complete {
+                    if !bind_first {
+                        first.bind(id).unwrap()
+                    }
+                    first.submitted_tcp(id, &clock).unwrap();
+                    assert_eq!(first.deadline().unwrap(), logical);
+                }
+                tokio::time::advance(setup).await;
+                if complete {
+                    assert_eq!(first.admission().unwrap(), logical)
+                } else {
+                    assert_eq!(first.deadline().unwrap(), start + setup);
+                    assert!(first.submitted_tcp(id, &clock).is_err());
+                    assert!(first.admission().is_err());
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn renewal_removes_an_earlier_warm_queue_decision_until_current_service() {
+    let (setup, p) = phase_budgets();
+    let start = Instant::now();
+    let owner = InitialOpenAcquisition::new(SessionId(1301), StreamId(23), start + setup * 3, 2);
+    let id = next_carrier_path_instance_id();
+    let slot = crate::runtime::stream::ReliableRelayReturnCandidate {
+        key: key(0),
+        path_instance_id: Some(id),
+        ordinal: 0,
+    };
+    let attempt = owner
+        .launch_handle()
+        .begin_candidate(slot, setup, p, true, None)
+        .unwrap()
+        .unwrap();
+    let clock = PeerRoundTrip::for_test(40.0, 5.0);
+    let first = attempt.begin_tcp_backend(id, Some(&clock)).unwrap();
+    tokio::time::advance(PeerTiming::new(40.0, 5.0).pto()).await;
+    let prepared = owner.launch_handle();
+    let fresh = attempt.begin_tcp_backend(id, None).unwrap();
+    assert_eq!(owner.decision_deadline(0), Some(start + setup));
+    assert!(first.bind(id).is_err());
+    assert!(
+        prepared
+            .begin(1, key(1), setup, p, false, Some(0))
+            .unwrap()
+            .is_none()
+    );
+    fresh.bind(id).unwrap();
+    fresh.submitted_tcp(id, &clock).unwrap();
+    let due = owner.decision_deadline(0).unwrap();
+    assert!(due > Instant::now() && due < start + setup);
+}
+
+#[tokio::test(start_paused = true)]
+async fn delivery_silence_cannot_follow_an_ordinal_into_a_new_backend() {
+    let (setup, p) = phase_budgets();
+    let owner =
+        InitialOpenAcquisition::new(SessionId(1304), StreamId(26), Instant::now() + setup * 3, 2);
+    let primary = owner
+        .launch_handle()
+        .begin(0, key(0), setup, p, true, None)
+        .unwrap()
+        .unwrap();
+    let first = primary.begin_backend().unwrap();
+    first.bind(next_carrier_path_instance_id()).unwrap();
+    first.submitted().unwrap();
+    first.admission().unwrap();
+    let wait = owner.sole_grant_wait().unwrap();
+    let check = crate::runtime::path::proof::PeerProbeWindow {
+        instance: wait.carrier,
+        since: wait.admitted,
+        until: wait.admitted + p,
+    };
+
+    tokio::time::advance(p).await;
+    assert!(owner.cover_unconfirmed_delivery(&wait, check));
+    let prepared = owner.launch_handle();
+    let next = primary.begin_backend().unwrap();
+    next.bind(next_carrier_path_instance_id()).unwrap();
+    next.submitted().unwrap();
+    next.admission().unwrap();
+    assert!(owner.admission_blocks_entry());
+    assert!(!owner.cover_unconfirmed_delivery(&wait, check));
+    assert!(
+        prepared
+            .begin(1, key(1), setup, p, false, None)
+            .unwrap()
+            .is_none()
+    );
+}

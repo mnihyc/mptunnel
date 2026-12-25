@@ -468,6 +468,13 @@ impl ClientPathHealthRecord {
         })
     }
 
+    pub(in crate::runtime) fn authenticated_exchange_at(
+        &self,
+        now: Instant,
+    ) -> Option<(PeerRoundTripObservation, crate::model::timing::PeerTiming)> {
+        self.peer_timing.as_ref()?.fresh_exchange_at(now)
+    }
+
     pub(in crate::runtime) fn last_peer_round_trip(&self) -> Option<PeerRoundTripObservation> {
         self.peer_timing
             .as_ref()

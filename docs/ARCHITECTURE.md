@@ -127,6 +127,18 @@ server retains one opening identity and one target task. Target success
 publishes one retained nonzero grant to every live attachment. A later
 attachment receives zero first and then inherits the retained grant.
 
+A new request can wait in a live TCP actor's queue behind a busy
+writer. The client can try a different elected carrier after one
+measured peer opportunity there. The first operation keeps its
+original setup deadline through the complete flush.
+
+After admission, the target can be ready but its positive grant
+can be stuck on the opening channel. With no other available
+attachment, the client can check that TCP channel independently of
+target setup. An unanswered check allows another delivery path to
+join the same stream. The new attachment cannot start another target
+connection. The client still needs positive credit to succeed.
+
 `PATH_STATUS` carries a sequenced, directional `PathUsage` value:
 
 - `Available`: the receiver permits ordinary use in that direction.

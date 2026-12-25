@@ -25,7 +25,10 @@ enum Phase {
     Setup,
     Submitted,
     DecisionDue,
-    Admitted,
+    Admitted(Instant),
+    // Still admitted under T. Only noncreating enrollment can cover a
+    // missing service witness, and a new generation starts in Setup.
+    GrantUnconfirmed,
     Expired,
     Settled,
 }
@@ -37,8 +40,11 @@ struct Slot {
     expected: Option<CarrierPathInstanceId>,
     // Immutable setup/unretained S, also inherited by later backend generations.
     nominal: Instant,
-    // Monotone alternative-start D; Setup and exhausted alternatives mask it.
+    // Monotone alternative-start D until admission.
     decision: Instant,
+    // One generation's measured wait for the already joined TCP actor.
+    // This can authorize a competitor, never extend or expire setup.
+    live_offer: Option<Instant>,
     budget: Duration,
     admission_budget: Duration,
     may_start_successor: bool,
@@ -98,10 +104,40 @@ impl Slot {
     }
 }
 
+/// One admitted TCP channel, with no second first-MAX receipt.
+pub(in crate::runtime) struct GrantWait {
+    pub(in crate::runtime) ordinal: u8,
+    pub(in crate::runtime) key: RelayPathKey,
+    pub(in crate::runtime) carrier: CarrierPathInstanceId,
+    pub(in crate::runtime) admitted: Instant,
+    pub(in crate::runtime) prior: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NextLaunch {
+    Create,
+    Enroll,
+    Wait,
+}
+
 struct State {
     closed: bool,
     admission_epoch: u64,
     slots: Vec<Option<Slot>>,
+}
+
+impl State {
+    fn next_launch(&self) -> NextLaunch {
+        let mut action = NextLaunch::Create;
+        for slot in self.slots.iter().flatten() {
+            match slot.phase {
+                Phase::Admitted(_) => return NextLaunch::Wait,
+                Phase::GrantUnconfirmed => action = NextLaunch::Enroll,
+                _ => {}
+            }
+        }
+        action
+    }
 }
 
 struct Inner {
@@ -199,7 +235,9 @@ impl Inner {
                 slot.terminal_deadline.expect("terminal initial deadline")
             }
             Phase::DecisionDue => self.deadline,
-            Phase::Submitted | Phase::Admitted if slot.retained => self.deadline,
+            Phase::Submitted | Phase::Admitted(_) | Phase::GrantUnconfirmed if slot.retained => {
+                self.deadline
+            }
             Phase::Submitted if slot.may_start_successor => slot.decision,
             _ => slot.nominal,
         }
@@ -231,11 +269,7 @@ impl InitialOpenAcquisition {
         InitialOpenLaunch {
             inner: Arc::downgrade(&self.0),
             admission_epoch: state.admission_epoch,
-            admitted_at_decision: state
-                .slots
-                .iter()
-                .flatten()
-                .any(|slot| slot.phase == Phase::Admitted),
+            mode: state.next_launch(),
         }
     }
 
@@ -252,6 +286,9 @@ impl InitialOpenAcquisition {
             .get(usize::from(ordinal))
             .and_then(Option::as_ref)
             .and_then(|slot| match slot.phase {
+                Phase::Setup if slot.may_start_successor => {
+                    Some(slot.live_offer.unwrap_or(slot.nominal))
+                }
                 Phase::Setup => Some(slot.nominal),
                 Phase::Submitted | Phase::DecisionDue if !slot.retained => {
                     Some(if slot.may_start_successor {
@@ -265,15 +302,84 @@ impl InitialOpenAcquisition {
             })
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) fn has_admission(&self) -> bool {
         self.0
             .state
             .lock()
             .expect("initial open lock")
+            .next_launch()
+            != NextLaunch::Create
+    }
+
+    pub(in crate::runtime) fn admission_blocks_entry(&self) -> bool {
+        self.0
+            .state
+            .lock()
+            .expect("initial open lock")
+            .next_launch()
+            == NextLaunch::Wait
+    }
+
+    pub(in crate::runtime) fn sole_grant_wait(&self) -> Option<GrantWait> {
+        let state = self.0.state.lock().expect("initial open lock");
+        if state.admission_epoch != 1 {
+            return None;
+        }
+        state.slots.iter().enumerate().find_map(|(index, slot)| {
+            let slot = slot.as_ref()?;
+            let Phase::Admitted(admitted) = slot.phase else {
+                return None;
+            };
+            if slot.key.underlay != crate::protocol::UnderlayProtocol::Tcp {
+                return None;
+            }
+            Some(GrantWait {
+                ordinal: index as u8,
+                key: slot.key,
+                carrier: slot.carrier?,
+                admitted,
+                prior: slot.admission_budget,
+            })
+        })
+    }
+
+    /// The original remains admitted under T. Only a noncreating enrollment
+    /// may enter, and the next actual first MAX immediately fences it again.
+    pub(in crate::runtime) fn cover_unconfirmed_delivery(
+        &self,
+        wait: &GrantWait,
+        probe: super::proof::PeerProbeWindow,
+    ) -> bool {
+        let mut state = self.0.state.lock().expect("initial open lock");
+        let now = Instant::now();
+        if state.closed
+            || now >= self.0.deadline
+            || probe.instance != wait.carrier
+            || probe.since < wait.admitted
+            || probe.until <= probe.since
+            || now < probe.until
+            || state.admission_epoch != 1
+        {
+            return false;
+        }
+        let Some(slot) = state
             .slots
-            .iter()
-            .flatten()
-            .any(|slot| slot.phase == Phase::Admitted)
+            .get_mut(usize::from(wait.ordinal))
+            .and_then(Option::as_mut)
+            .filter(|s| {
+                s.phase == Phase::Admitted(wait.admitted)
+                    && s.carrier == Some(wait.carrier)
+                    && s.key == wait.key
+            })
+        else {
+            return false;
+        };
+        let observation = slot.observation(wait.ordinal, "grant_unconfirmed");
+        slot.phase = Phase::GrantUnconfirmed;
+        drop(state);
+        self.0.event(observation);
+        true
     }
 
     pub(in crate::runtime) fn expire_unsubmitted(&self, ordinal: u8) -> bool {
@@ -312,8 +418,10 @@ impl InitialOpenAcquisition {
             .slots
             .get_mut(usize::from(ordinal))
             .and_then(Option::as_mut)
-            && !matches!(slot.phase, Phase::Settled | Phase::Admitted)
-        {
+            && !matches!(
+                slot.phase,
+                Phase::Settled | Phase::Admitted(_) | Phase::GrantUnconfirmed
+            ) {
             let fully_submitted = matches!(slot.phase, Phase::Submitted | Phase::DecisionDue);
             slot.may_start_successor = false;
             if fully_submitted {
@@ -420,10 +528,14 @@ impl Drop for InitialOpenAcquisition {
 pub(in crate::runtime) struct InitialOpenLaunch {
     inner: Weak<Inner>,
     admission_epoch: u64,
-    admitted_at_decision: bool,
+    mode: NextLaunch,
 }
 
 impl InitialOpenLaunch {
+    pub(in crate::runtime) fn is_enrollment(&self) -> bool {
+        self.mode == NextLaunch::Enroll
+    }
+
     #[cfg(test)]
     pub(in crate::runtime) fn begin(
         &self,
@@ -469,14 +581,12 @@ impl InitialOpenLaunch {
             ordinal,
             path_instance_id: expected,
         } = candidate;
-        let live_admission = state
-            .slots
-            .iter()
-            .flatten()
-            .any(|slot| slot.phase == Phase::Admitted);
-        let intervening_admission = predecessor.is_some()
-            && (self.admitted_at_decision || state.admission_epoch != self.admission_epoch);
-        if live_admission || intervening_admission {
+        let mode = state.next_launch();
+        #[cfg(feature = "lab-diagnostics")]
+        let live_admission = mode != NextLaunch::Create;
+        let intervening_admission = (predecessor.is_some() || self.is_enrollment())
+            && state.admission_epoch != self.admission_epoch;
+        if mode == NextLaunch::Wait || mode != self.mode || intervening_admission {
             // Any actual first MAX since this nominal decision fences its
             // prepared successor, including a retained publisher that settled
             // before this future's first poll. A new decision can retry.
@@ -522,6 +632,15 @@ impl InitialOpenLaunch {
             if slot.phase == Phase::DecisionDue {
                 slot.retain_until_logical_deadline();
                 previous_observation = Some(slot.observation(previous, "retained"));
+            } else if slot.phase == Phase::Setup
+                && slot.may_start_successor
+                && slot.live_offer.is_some_and(|at| now >= at)
+            {
+                // Publication to the actor can still be waiting for queue
+                // space or for an earlier flush. It owns S, not T. Only
+                // full submission can promote it to retained service.
+                slot.may_start_successor = false;
+                previous_observation = Some(slot.observation(previous, "competitor_entered"));
             } else if matches!(slot.phase, Phase::Setup | Phase::Submitted) {
                 // A new backend can re-enter Setup before S while a nominal
                 // successor is only prepared. Revalidate full submission at
@@ -540,6 +659,7 @@ impl InitialOpenLaunch {
             expected,
             nominal,
             decision: nominal,
+            live_offer: None,
             budget,
             admission_budget,
             may_start_successor,
@@ -660,6 +780,22 @@ impl InitialOpenAttempt {
     }
 
     pub(in crate::runtime) fn begin_backend(&self) -> Result<InitialOpenBackend, RuntimeError> {
+        self.start_backend(None)
+    }
+
+    pub(super) fn begin_tcp_backend(
+        &self,
+        carrier: CarrierPathInstanceId,
+        clock: Option<&PeerRoundTrip>,
+    ) -> Result<InitialOpenBackend, RuntimeError> {
+        let offer = clock.and_then(tcp_opportunity).map(|p| (carrier, p));
+        self.start_backend(offer)
+    }
+
+    fn start_backend(
+        &self,
+        offer: Option<(CarrierPathInstanceId, Duration)>,
+    ) -> Result<InitialOpenBackend, RuntimeError> {
         let inner = self
             .inner
             .upgrade()
@@ -682,7 +818,19 @@ impl InitialOpenAttempt {
             .ok_or(RuntimeError::Protocol(
                 "initial backend generation exhausted",
             ))?;
-        let deadline_changed = slot.phase != Phase::Setup;
+        let live_offer = offer.and_then(|(id, interval)| {
+            if !slot.may_start_successor
+                || slot.expected != Some(id)
+                || slot.key.underlay != crate::protocol::UnderlayProtocol::Tcp
+            {
+                return None;
+            }
+            Instant::now()
+                .checked_add(interval.min(slot.admission_budget))
+                .filter(|&at| at < slot.nominal)
+        });
+        let deadline_changed = slot.phase != Phase::Setup || slot.live_offer != live_offer;
+        slot.live_offer = live_offer;
         slot.carrier = None;
         slot.phase = Phase::Setup;
         slot.terminal_deadline = None;
@@ -696,6 +844,17 @@ impl InitialOpenAttempt {
             generation,
         })
     }
+}
+
+fn tcp_opportunity(clock: &PeerRoundTrip) -> Option<Duration> {
+    clock
+        .fresh_exchange_at(std::time::Instant::now())
+        .map(|(sample, paired)| {
+            // Use the same first-observation variation as the peer
+            // estimator on a newly recovered carrier.
+            let r = sample.elapsed.as_secs_f64() * 1000.0;
+            paired.pto().min(PeerTiming::new(r, r / 2.0).pto())
+        })
 }
 
 impl InitialOpenBackend {
@@ -766,15 +925,7 @@ impl InitialOpenBackend {
         carrier: CarrierPathInstanceId,
         clock: &PeerRoundTrip,
     ) -> Result<(), RuntimeError> {
-        let bound = clock
-            .fresh_exchange_at(std::time::Instant::now())
-            .map(|(sample, paired)| {
-                // Keep the opportunity consistent with a newly recovered
-                // carrier. Use the same first-observation variation as the
-                // peer estimator, without restarting it or extending a grant.
-                let r = sample.elapsed.as_secs_f64() * 1000.0;
-                paired.pto().min(PeerTiming::new(r, r / 2.0).pto())
-            });
+        let bound = tcp_opportunity(clock);
         self.record_submission(Some((carrier, bound)))
     }
 
@@ -805,6 +956,9 @@ impl InitialOpenBackend {
             // retained to T. A later backend cannot restart D, and Setup masks
             // retention until another full submission completes.
             if slot.may_start_successor {
+                if let Some(at) = slot.live_offer.take() {
+                    slot.decision = slot.decision.min(at);
+                }
                 slot.decision = now
                     .checked_add(allowance)
                     .map_or(slot.decision, |deadline| slot.decision.min(deadline));
@@ -833,7 +987,7 @@ impl InitialOpenBackend {
                 .ok_or(RuntimeError::Protocol(
                     "initial admission observation exhausted",
                 ))?;
-            slot.phase = Phase::Admitted;
+            slot.phase = Phase::Admitted(now);
             // An actual first MAX proves that the remote peer accepted this
             // fully submitted open. Give its target-credit wait the existing
             // logical T even if coordinator work crossed its nominal S.

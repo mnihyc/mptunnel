@@ -350,7 +350,13 @@ impl ClientTcpPathSessionHandle {
             let commands = session.commands.for_new_attachment(stream_id);
             let (response_tx, response_rx) = oneshot::channel();
             let attempt_id = next_client_tcp_open_attempt_id();
-            let initial_backend = initial.map(|initial| initial.begin_backend()).transpose()?;
+            let initial_backend = if let Some(initial) = initial {
+                let carrier = CarrierPathInstanceId::from_raw(observed_carrier_instance);
+                let clock = self.current_peer_clock(carrier);
+                Some(initial.begin_tcp_backend(carrier, clock.as_deref())?)
+            } else {
+                None
+            };
             let wait_for_deadline = || async {
                 tokio::time::sleep_until(open_deadlines.live).await;
                 if !self.session_slot_is_current(session.path_id) {

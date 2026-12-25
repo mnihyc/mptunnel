@@ -714,6 +714,75 @@ async fn open_initial_candidate(
     }
 }
 
+/// The sole admission is real even when its positive grant cannot get
+/// through. Check the carrier separately from the target. No blocked caller
+/// keeps a permit or a standalone task while awaiting the observation.
+#[derive(Default)]
+struct GrantDelivery {
+    check_at: Option<tokio::time::Instant>,
+    probe: Option<crate::runtime::path::proof::PeerProbeWindow>,
+}
+
+enum GrantOpportunity {
+    Enroll,
+    CheckAt(tokio::time::Instant),
+}
+
+impl GrantDelivery {
+    fn next(
+        &mut self,
+        context: &ClientPathContext,
+        acquisition: &crate::runtime::path::InitialOpenAcquisition,
+        deadline: tokio::time::Instant,
+    ) -> Option<GrantOpportunity> {
+        let wait = acquisition.sole_grant_wait()?;
+        let now = tokio::time::Instant::now();
+        if let Some(at) = self.check_at.filter(|at| *at > now) {
+            return Some(GrantOpportunity::CheckAt(at));
+        }
+
+        // Cold setup has completed. Observe inactivity of the actual
+        // admitted peer. A later exchange on that FIFO can answer the
+        // question without another challenge.
+        let exchange = {
+            let health = context.health().lock().expect("client path health lock");
+            health
+                .path_record(wait.key)
+                .filter(|r| r.path_instance_id() == Some(wait.carrier))?
+                .authenticated_exchange_at(now.into_std())
+        };
+        if let Some(probe) = self.probe.take()
+            && !probe.confirmed(exchange.map(|e| e.0), now)
+            && acquisition.cover_unconfirmed_delivery(&wait, probe)
+        {
+            return Some(GrantOpportunity::Enroll);
+        }
+
+        let (anchor, interval) = exchange
+            .map_or((wait.admitted, wait.prior), |(sample, timing)| {
+                (wait.admitted.max(sample.observed_at.into()), timing.pto())
+            });
+        let due = anchor.checked_add(interval)?;
+        let next = if now < due {
+            due.min(deadline)
+        } else {
+            let until = now.checked_add(interval)?;
+            if until >= deadline {
+                return None;
+            }
+            self.probe = context
+                .tcp_sessions
+                .get(wait.key.index)?
+                .check_peer_service(wait.carrier, interval);
+            // No control slot means no observation. Keep the existing
+            // operation and its terminal deadline, even on a busy peer.
+            self.probe.map_or(until, |p| p.until)
+        };
+        self.check_at = Some(next);
+        Some(GrantOpportunity::CheckAt(next.min(deadline)))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn open_submitted_initial_candidates(
     context: &ClientPathContext,
@@ -748,6 +817,7 @@ async fn open_submitted_initial_candidates(
     let mut ready: Option<InitialCandidateCompletion> = None;
     let mut frontier = None;
     let mut next_position = 0;
+    let mut grant_delivery = GrantDelivery::default();
     let mut failed_ordinals = Vec::new();
     let mut last_retryable_error = None;
 
@@ -847,9 +917,23 @@ async fn open_submitted_initial_candidates(
             return Ok(opened.with_startup(startup_plan, ordinal, failed_ordinals));
         }
 
+        let grant_at = if next_position < candidates.len() && running.len() == 1 {
+            match grant_delivery.next(context, &acquisition, deadline) {
+                Some(GrantOpportunity::Enroll) => {
+                    // A renewed backend still owns setup. Only the exact
+                    // service check can release this frontier.
+                    frontier = None;
+                    continue;
+                }
+                Some(GrantOpportunity::CheckAt(at)) => Some(at),
+                None => None,
+            }
+        } else {
+            None
+        };
         let decision = frontier.and_then(|ordinal| acquisition.decision_deadline(ordinal));
         let due = decision.is_some_and(|at| at <= tokio::time::Instant::now());
-        if !acquisition.has_admission() && (frontier.is_none() || due) {
+        if !acquisition.admission_blocks_entry() && (frontier.is_none() || due) {
             if due
                 && let Some(previous) = frontier
                 && acquisition.expire_unsubmitted(previous)
@@ -886,7 +970,11 @@ async fn open_submitted_initial_candidates(
                 running.push(open_initial_candidate(
                     context,
                     attempt,
-                    base_spec.for_creation_ordinal(candidate.ordinal),
+                    if launch.is_enrollment() {
+                        base_spec.for_startup_ordinal(candidate.ordinal)
+                    } else {
+                        base_spec.for_creation_ordinal(candidate.ordinal)
+                    },
                     lane,
                     candidate,
                     position,
@@ -910,8 +998,8 @@ async fn open_submitted_initial_candidates(
             );
         }
 
-        let decision = if acquisition.has_admission() {
-            None
+        let decision = if acquisition.admission_blocks_entry() {
+            grant_at
         } else {
             frontier.and_then(|ordinal| acquisition.decision_deadline(ordinal))
         };

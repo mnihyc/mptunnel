@@ -1340,9 +1340,12 @@ Excluded slots retain ordinary attachment and recovery eligibility.
 ### 8.1 Open and attachment
 
 `OPEN_STREAM(stream_id, target, demand, return_plan)` has no permanent carrier
-role. Only a `CREATE` open may create absent stream state. Before observing
-initial acceptance, the requester uses `CREATE` for its initial open attempts.
-After acceptance, it MUST use `STARTUP` for further frozen-round enrollment
+role. Only a `CREATE` open may create absent stream state. The requester
+uses `CREATE` for initial attempts. Admission at zero credit leaves
+the logical open pending. The grant check below can authorize
+a noncreating `STARTUP` enrollment during that wait. After positive
+credit wins the logical open, the requester MUST use `STARTUP`
+for further frozen-round enrollment
 or `ORDINARY` for other attachments, never `CREATE`. A later open with the same
 `StreamId` adds an attachment only when the target and initial demand hint
 exactly match the original values and its return-plan fields are valid for the
@@ -1429,7 +1432,7 @@ state to `Finalized` with one immutable retained-ordinal set.
 
 Until a multipath plan is finalized, the responder admits fresh unique
 response offsets only below `h`. Data ACK does not refill this one-shot prefix.
-Once initial `CREATE` acceptance establishes the logical stream, the reference
+Once a live opening attempt wins positive credit, the reference
 requester closes all never-started startup candidates immediately so that
 `STREAM_RETURN_PLAN_FINAL` carrying the accepted opening ordinal can be
 published ahead of the first request `STREAM_DATA`. This avoids waiting
@@ -1768,6 +1771,26 @@ clock or substitute a native socket RTT for the MPP exchange.
 This only advances the opportunity to try a successor. It does not shorten
 `S_i`, expire the submitted operation, or declare the carrier failed.
 
+A live TCP command can wait behind another operation on the same
+writer before either local frame has been written. When the elected
+physical identity, the ready command actor and a fresh authenticated
+TCP peer clock agree, the reference requester takes a second decision
+time when it asks that actor for a control slot. The interval
+includes waiting for space in the queue. Use the same capped peer
+interval as for a completed TCP flush. Only an untried alternative
+can use this opportunity.
+
+The local decision belongs to that generation alone. Before full submission
+the original MUST retain its setup deadline even if a competitor enters
+or every remaining candidate refuses. The requester MUST NOT cancel a
+partial write, extend it beyond `S_i`, or infer an emission from this
+decision. A renewed backend loses this local decision. At full submission
+retain the earlier of this decision and the ordinary contracted `D_i`.
+If the competitor already entered or the inventory was exhausted, a
+complete submission before `S_i` obtains the same retention under `T`
+as any other fully submitted attempt. The original framing actor owns
+any necessary ordered retirement after a competitor wins.
+
 Only the exact current generation and bound carrier may publish this complete
 submission. Repeated or stale callbacks MUST NOT restart or extend the decision.
 A later backend generation inherits both immutable `S_i` and already contracted
@@ -1793,12 +1816,15 @@ backend generation.
 When the next frozen candidate actually enters its open operation, the exact
 submitted predecessor may continue under `T`. Merely reserving a candidate or
 preparing an unpolled future does not extend the predecessor. A prepared launch
-MUST revalidate current full submission; renewed setup fences that preparation
-without consuming its ordinal or retaining its load lease. If finite reservation
-traversal finds no available successor, or all prepared successors fail before
-actual entry, the coordinator MUST consume the early decision and retain the
-exact fully submitted backend under the original `T`. It MUST NOT cancel that
-work at `D_i` or `S_i`, repeatedly select the consumed decision, reopen a settled
+MUST revalidate the current complete submission or a due current-generation
+live TCP command opportunity. A renewed setup with neither condition fences
+that preparation without consuming its ordinal or retaining its load lease.
+
+If no successor is available after finite traversal or all prepared
+successors fail before entry, the coordinator MUST consume the early
+decision. A fully submitted backend retains its original `T`. The
+coordinator MUST NOT cancel that work at `D_i` or `S_i`, select the
+consumed decision again, reopen a settled
 or expired attempt, or create another logical stream. Incomplete submission
 retains `S_i`, even after alternatives are exhausted. Retention authorizes waiting
 for the existing native operation; it does not authorize fresh setup or native
@@ -1811,8 +1837,35 @@ stream-scoped acquisition owner. A nominal decision observes the operation-wide
 admission sequence before reserving or constructing its successor. Any first
 MAX between that observation and actual successor entry fences that prepared
 launch, even if a retained publisher has already settled. A live admitted owner
-also suppresses new timer-driven acquisition. Positive credit still decides
-logical success.
+suppresses further timer-driven `CREATE` attempts. Positive credit still
+decides logical success.
+
+When the sole remaining attempt is the first admitted one and is on
+TCP, the reference requester may check delivery of the pending grant.
+Measure one current MPP peer PTO from admission or a later authenticated
+peer observation on the same physical carrier. Without current timing,
+use the frozen `P_i`. If target credit is still unavailable and the
+frozen inventory has another candidate, ask that TCP FIFO for an
+authenticated exchange. Give this check a peer PTO inside the original
+logical deadline. A newer exchange can supply the observation. A missing
+control slot leaves admission unchanged and permits another check after
+one interval. Only an admitted challenge started since admission with
+no timely peer reply can authorize a different delivery channel.
+This observation says nothing about the progress of the target.
+
+In that case resume the remaining frozen order with **noncreating**
+`STARTUP` enrollments. Retain the same logical owner, stream ID, demand,
+target, plan and absolute reverse credit. Enforce the usual setup,
+submission and decision bounds on each subsequent attempt. The
+first admitted owner remains live under `T`. It can still win. A
+second admission, even at zero, fences further timed enrollment.
+An expired check cannot follow a backend replacement. A newly prepared
+attempt MUST revalidate the permitted phase at actual entry. A change
+of phase cannot turn its invitation into a `CREATE`. Concrete attachment
+failure and authenticated terminal outcomes retain their ordinary authority.
+An idle target can incur control traffic. A delayed or dropped proof can
+cause extra enrollment and retirement work without an earlier grant.
+
 An authenticated first MAX from the exact still-live, fully submitted backend
 MUST retain that backend under `T`, including when it arrives after `S_i` before
 the coordinator resolves a Due decision. Actual peer admission supersedes the

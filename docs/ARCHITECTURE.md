@@ -244,8 +244,13 @@ Only an explicitly scoped Data ACK can establish a missing interval.
 Unscoped positives can fill an existing hole. They reveal nothing about
 omitted offsets. Exact path failure permits immediate bounded recovery.
 When a scoped report proves the omission, both senders can compare
-alternate delivery at 5/4 of the TCP peer SRTT or 9/8 of the QUIC peer
-SRTT from the exact assignment. A fragmented report proves nothing
+alternate delivery from the exact assignment. TCP uses 5/4 of the
+larger of the smoothed peer RTT and the delay supported by two
+successive measurement rounds. Overlapping replies describe a single
+round. Its shortest interval limits how much additional time this
+round can support. One burst of delayed replies can affect the
+smoothed estimate without imposing the entire pause on a subsequent
+hole. QUIC uses 9/8 of its peer SRTT. A fragmented report proves nothing
 outside its scope. Ordinary recovery during ACK silence has a separate
 fallback clock based on that owner's RTO or PTO.
 

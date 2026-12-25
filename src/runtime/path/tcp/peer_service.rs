@@ -50,6 +50,25 @@ pub(super) struct TcpPrefixReceipt {
     pub(super) unloaded_rtt: Option<Duration>,
 }
 
+impl TcpPrefixReceipt {
+    // The marker has already settled its own physical prefix. Only an
+    // unloaded transaction can also supply peer timing. No challenge or
+    // Product qualification is awarded here.
+    pub(super) fn publish_timing(
+        self,
+        clock: &super::super::peer_round_trip::PeerRoundTrip,
+        observed_at: Instant,
+    ) {
+        if let Some(rtt) = self.unloaded_rtt {
+            clock.record(
+                rtt,
+                observed_at,
+                super::super::peer_round_trip::PeerRoundTripSource::PathProof,
+            );
+        }
+    }
+}
+
 struct Marker {
     id: u64,
     path: PathId,

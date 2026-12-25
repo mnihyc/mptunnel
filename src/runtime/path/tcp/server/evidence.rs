@@ -465,13 +465,13 @@ impl ServerTcpEvidenceState {
         path_id: PathId,
         proof_id: u64,
         payload_bytes: u32,
-    ) {
-        if self
+        now: Instant,
+    ) -> Option<super::super::peer_service::TcpPrefixReceipt> {
+        if let Some(receipt) = self
             .peer_service
-            .acknowledge(path_id, proof_id, payload_bytes, Instant::now())
-            .is_some()
+            .acknowledge(path_id, proof_id, payload_bytes, now)
         {
-            return;
+            return Some(receipt);
         }
         if let Some(observation) = self
             .path_proofs
@@ -483,6 +483,7 @@ impl ServerTcpEvidenceState {
                 .reliable_streams
                 .record_path_proof_success(path_registration, observation);
         }
+        None
     }
 
     pub(in crate::runtime::path::tcp) fn handle_request_capacity_data(

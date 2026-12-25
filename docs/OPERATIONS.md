@@ -1081,8 +1081,8 @@ variation belongs to the native/reported carrier timing, not the MPP sample.
 Neither the carrier RTT nor a configured prior substitutes for a missing link
 measurement; sorting uses only observed link RTT.
 
-On a client TCP carrier, a matching proof for a request write can also
-supply the link RTT when the write started with no earlier unconfirmed
+In either direction, a matching TCP prefix proof can also supply
+the link RTT when the write started with no earlier unconfirmed
 payload and covered at most one service quantum. The proof belongs to
 that physical carrier. A later receipt for queued work can confirm bytes
 without supplying another unloaded timing sample.
@@ -1321,9 +1321,13 @@ message priority over older unexpired data.
 Each heartbeat/keep-alive interval is a maximum idle delay, renewed within
 80%--100% of that interval. TCP also uses that cadence for an authenticated peer
 round-trip sample during traffic; the server starts with a readiness-time probe.
-Peer timing includes carrier queueing and protocol service, not application
-target work. Samples expire for scheduling after interval plus timeout; native
-TCP updates cannot refresh them. Both TCP endpoints independently monitor received
+Peer timing includes carrier queueing and protocol service. Several
+exchanges can overlap on one TCP connection. The dashboard can show
+a more recent individual sample than the one used to update the
+smoothed round trip. Replies that were already in flight at the
+last update do not give that interval additional weight. Samples
+expire for scheduling after the interval plus timeout. Native TCP
+updates cannot refresh them. Both TCP endpoints independently monitor received
 authenticated activity on each carrier. Local writes and traffic on another
 carrier do not keep it alive. A TCP heartbeat has one fixed send-and-reply budget,
 including waiting for a busy writer; other traffic cannot extend an outstanding
@@ -1519,10 +1523,14 @@ immediate bounded copy, preferring measured survivors but using any eligible
 live survivor when necessary. A scoped Data ACK can establish holes only
 inside its declared range. An unscoped positive range can fill an existing
 hole. For an explicit gap either sender can compare alternate service at
-5/4 of TCP peer SRTT or 9/8 of QUIC peer SRTT. Without a reported gap
-the ordinary fallback uses the original owner's RTO or PTO. Exact
-ordered custody can
-withhold an unnecessary repair while a live carrier is making progress.
+5/4 of TCP peer SRTT or 9/8 of QUIC peer SRTT. When two successive
+TCP measurement rounds both show a larger delay, use the smaller of
+the two round minima in place of SRTT for this check. A single burst
+of replies can include many measurements from one interruption.
+
+Without a reported gap the ordinary fallback uses the original
+owner's RTO or PTO. Proof of ordered progress on a live carrier can
+withhold an unnecessary repair.
 The local TCP ACK on a terminating proxy cannot prove remote delivery.
 
 At the first missing byte explicitly reported by the receiver, a prepared

@@ -75,7 +75,9 @@ impl TransportTiming {
 pub(crate) struct PeerTiming {
     srtt_ms: f64,
     rttvar_ms: f64,
-    observed: bool,
+    // A prior has no observation. Only a delay supported by two
+    // independent peer rounds can add protection above the SRTT.
+    observed_round_ms: Option<f64>,
 }
 
 impl PeerTiming {
@@ -83,20 +85,30 @@ impl PeerTiming {
         Self {
             srtt_ms,
             rttvar_ms,
-            observed: true,
+            observed_round_ms: Some(srtt_ms),
         }
     }
-
     pub(crate) const fn prior(srtt_ms: f64, rttvar_ms: f64) -> Self {
         Self {
             srtt_ms,
             rttvar_ms,
-            observed: false,
+            observed_round_ms: None,
         }
     }
 
     pub(crate) const fn is_observed(self) -> bool {
-        self.observed
+        self.observed_round_ms.is_some()
+    }
+
+    pub(crate) fn with_round_support_ms(self, supported: f64) -> Self {
+        Self {
+            observed_round_ms: self.observed_round_ms.map(|_| self.srtt_ms.max(supported)),
+            ..self
+        }
+    }
+
+    pub(crate) fn round_basis_ms(self) -> f64 {
+        self.observed_round_ms.unwrap_or(self.srtt_ms)
     }
 
     pub(crate) const fn srtt_ms(self) -> f64 {
@@ -134,10 +146,10 @@ impl PathTiming {
     pub(crate) const fn quic(transport: TransportTiming) -> Self {
         Self {
             transport,
-            peer: PeerTiming {
-                srtt_ms: transport.srtt_ms,
-                rttvar_ms: transport.rttvar_ms,
-                observed: transport.is_observed(),
+            peer: if transport.is_observed() {
+                PeerTiming::new(transport.srtt_ms, transport.rttvar_ms)
+            } else {
+                PeerTiming::prior(transport.srtt_ms, transport.rttvar_ms)
             },
         }
     }
@@ -457,7 +469,10 @@ pub(crate) fn reliable_data_ack_loss_delay(
         UnderlayProtocol::Tcp => 5.0 / 4.0,
         UnderlayProtocol::Udp => 9.0 / 8.0,
     };
-    let delay_ms = (path.peer_timing().srtt_ms().max(1.0) * multiplier).max(1.0);
+    // As in RFC 9002 §6.1.2, protect reordering using the larger
+    // delay. Only the MPP observation owner can establish a sustained
+    // rise across split TCP. The fallback stays independent.
+    let delay_ms = (path.peer_timing().round_basis_ms().max(1.0) * multiplier).max(1.0);
     delay_ms
         .is_finite()
         .then(|| Duration::from_secs_f64(delay_ms / 1000.0))

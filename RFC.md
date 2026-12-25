@@ -2739,13 +2739,28 @@ when both numbers equal the startup pair. A restored estimator retains
 its own observation history.
 
 TCP peer SRTT and RTT variation form one estimator: the first sample initializes
-SRTT to the sample and variation to half that sample; subsequent samples use the
-RFC 6298 paired updates (alpha 1/8, beta 1/4, variation using the previous SRTT).
-The first steady heartbeat or PathProof replaces the readiness bootstrap rather
-than retaining admission delay in steady timing. After one configured heartbeat
-interval plus its timeout without a sample, ranking uses the startup prior and
-the next accepted exchange restarts the estimator. The last diagnostic sample
-keeps its original observation time and source even when stale. Peer timing does
+SRTT to the sample and variation to half that sample. Subsequent
+rounds use the RFC 6298 paired update (alpha 1/8, beta 1/4, variation
+using the previous SRTT). Multiple connections can elicit overlapping
+exchanges on a single FIFO. A burst of replies can describe one delay.
+As discussed in RFC 6298 Section 3 and RFC 7323 Section 4.2, giving each
+reply a full update would shorten the estimator's history.
+
+The reference estimator takes one update from the first valid exchange
+that began at or after the completion used for its preceding update.
+A later reply that was already in flight cannot advance this boundary.
+Record the latest actual measurement, observation time and source even
+when the pair remains unchanged. Process every individual proof and
+receipt under its existing identity.
+
+The first steady heartbeat or path proof replaces the readiness
+estimate so admission delay does not affect steady timing. After one
+configured heartbeat interval plus its timeout without a sample,
+ranking uses the startup prior and
+the next accepted exchange restarts the estimator. Also restart the
+pair when its last contributing exchange has aged beyond that same
+horizon. The last diagnostic sample keeps its original observation
+time and source even when stale. Peer timing does
 not change immutable Product assignment epochs, ownership, credit or native
 write admission. Product delivery-rate epochs freeze their existing three-PTO
 freshness horizon using peer timing; native rate epochs retain native timing.
@@ -4814,14 +4829,17 @@ receipt interval provenance. Eviction discards measurement detail, never byte
 custody. An authenticated receipt with unusable timing still confirms bytes;
 it MUST NOT fabricate a timing sample.
 
-The client can also time an ordered peer exchange on the same carrier
-from a matched proof for a request write that began with the account
+Either TCP sender can also time an ordered peer exchange on the same
+carrier from a matched proof for a write that began with the account
 empty and covered at most one service quantum. The send and receipt
 instants belong to that proof. A later write cannot borrow this scope.
-A positive interval enters the existing paired peer estimator once.
+A positive interval supplies one observation to the physical peer
+clock under the same overlapping-exchange rule.
 Preceding unconfirmed bytes, a larger transaction or invalid timing
-supply no such observation. This timing grants no challenge success,
-Product credit, rate qualification or additional peer-prefix settlement.
+supply no such observation. Like any later ordered exchange, a
+qualifying observation can resolve a local check of the FIFO.
+It cannot acknowledge a different proof ID, complete a heartbeat,
+grant Product credit, qualify a rate or settle another prefix.
 It does not replace a native RTT.
 
 The actor estimates payload service as sampled bytes divided by the larger of
@@ -5008,8 +5026,31 @@ Data-ACK threshold, and `fallback_at_j` is that epoch plus the MPP recovery
 interval. The aggregate candidate clocks are the maximum corresponding
 absolute deadlines, as specified below. The thresholds are:
 
-- `5/4 * SRTT` for TCP; or
-- `9/8 * SRTT` for QUIC;
+- For TCP use `5/4 * max(SRTT, supported)`. The support comes from
+  measured MPP exchanges on this exact carrier. Without current
+  measurements use the startup SRTT.
+- For QUIC use `9/8 * SRTT`.
+
+During a sustained increase in delay the paired estimate can lag.
+As in the time threshold of RFC 9002 Section 6.1.2, taking the larger
+value protects against premature repair during that change. A
+single delayed MPP challenge can also describe a pause that has
+already ended. Only an independent exchange can corroborate an
+additional delay.
+
+Use the same causal rounds as the paired estimator. Keep the
+shortest actual interval within each round. The supported interval
+is the smaller of the two consecutive round minima. Initialize
+support to the first measurement when the estimator starts or
+restarts. An overlapping return can shorten the current minimum,
+but cannot raise support or spend another estimator update. The
+first isolated rise therefore affects the ordinary pair without
+renewing a full interruption as the price of a later hole. This
+can cause extra copies before a sustained change is confirmed.
+
+TCP socket feedback can terminate at a nearer relay and MUST NOT
+supply this observation. This rule does not change the separately
+computed fallback or move a retained deadline later.
 
 For a candidate extent, let `loss_at` be the maximum applicable `loss_at_j`
 and `fallback_at` the maximum applicable `fallback_at_j`. If any participating

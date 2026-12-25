@@ -102,6 +102,8 @@ pub(in crate::runtime::path::tcp) struct ServerTcpPathAdmission {
     pub(in crate::runtime::path::tcp) native_terminal:
         Option<tokio::sync::oneshot::Receiver<EncryptedFramedTransportError>>,
     pub(in crate::runtime::path::tcp) heartbeat: Arc<TcpCarrierHeartbeat>,
+    pub(in crate::runtime::path::tcp) peer_timing:
+        Arc<crate::runtime::path::peer_round_trip::PeerRoundTrip>,
     pub(in crate::runtime::path::tcp) commands_tx: ReliablePathCommandSender,
     pub(in crate::runtime::path::tcp) commands_rx: ReliablePathCommandReceivers,
     pub(in crate::runtime::path::tcp) evidence: ServerTcpEvidenceState,
@@ -122,6 +124,7 @@ pub(in crate::runtime::path::tcp) struct ServerTcpPathSession {
     path_frames: PathFrameReceiver<EncryptedFramedTransportError>,
     native_terminal: Option<tokio::sync::oneshot::Receiver<EncryptedFramedTransportError>>,
     heartbeat: Arc<TcpCarrierHeartbeat>,
+    peer_timing: Arc<crate::runtime::path::peer_round_trip::PeerRoundTrip>,
     deferred_input: Option<ReceivedPathFrame>,
     writer: ServerTcpWriter,
     peer_status: PeerStatusCarrier,
@@ -161,6 +164,7 @@ impl ServerTcpPathSession {
             path_frames: admission.path_frames,
             native_terminal: admission.native_terminal,
             heartbeat: admission.heartbeat,
+            peer_timing: admission.peer_timing,
             deferred_input: None,
             writer: admission.writer,
             peer_status: admission.peer_status,
@@ -904,18 +908,23 @@ impl ServerTcpPathSession {
                 proof_id,
                 payload_bytes,
             } if proof_path_id == self.path_id && self.state == ServerTcpCarrierState::Active => {
-                self.evidence.handle_path_proof_ack(
+                let now = std::time::Instant::now();
+                let receipt = self.evidence.handle_path_proof_ack(
                     &self.context,
                     &self.path_registration,
                     self.path_id,
                     proof_id,
                     payload_bytes,
+                    now,
                 );
                 self.commands_tx.publish_tcp_peer_service(
                     self.path_registration.path_instance_id(),
                     self.evidence.peer_service.snapshot(),
                     self.evidence.peer_service.custody(),
                 );
+                if let Some(receipt) = receipt {
+                    receipt.publish_timing(&self.peer_timing, now);
+                }
                 Ok(ServerTcpFrameDisposition::Continue)
             }
             Frame::PathCapacityData {

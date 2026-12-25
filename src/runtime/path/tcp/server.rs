@@ -333,6 +333,7 @@ pub(in crate::runtime) async fn handle_server_path_with_authentication_slot(
         path_frames,
         native_terminal: Some(native_terminal),
         heartbeat,
+        peer_timing,
         commands_tx,
         commands_rx,
         evidence,

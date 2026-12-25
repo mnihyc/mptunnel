@@ -225,14 +225,21 @@ async fn temporal_wait_responds_to_the_assignment_clock_and_ignores_sibling_read
     use crate::runtime::path::peer_round_trip::PeerRoundTripSource;
 
     let mut f = fixture(4, false, 1, TrafficClass::Throughput, true);
+    // Make the exchange boundary independent of wall time spent in the
+    // fixture. Both arrivals have the same RTT. Only the second began
+    // at or after the last round ended.
+    let rtt = Duration::from_millis(20);
+    let independent = Instant::now();
+    let previous = independent - rtt;
+    let overlap = previous + rtt / 2;
     let owner = f
         .owner
         .binding()
-        .set_output_peer_timing_for_test(f.original, 100.0, 12.5);
+        .set_output_peer_timing_at_for_test(f.original, 100.0, 12.5, previous);
     let peer = f
         .owner
         .binding()
-        .set_output_peer_timing_for_test(f.copy, 100.0, 12.5);
+        .set_output_peer_timing_at_for_test(f.copy, 100.0, 12.5, previous);
     let reg = registration(&f.owner, f.selected);
     let mut receiver = f.receivers[f.selected].take().unwrap();
     pending(claim(&f.owner, &reg, &mut receiver));
@@ -247,20 +254,31 @@ async fn temporal_wait_responds_to_the_assignment_clock_and_ignores_sibling_read
         .writer_ready_boundary(sibling.path_instance_id)
         .unwrap();
     assert!(turn.try_consume());
-    peer.record(
-        Duration::from_millis(20),
-        Instant::now(),
-        PeerRoundTripSource::Heartbeat,
-    );
+    peer.record(rtt, independent, PeerRoundTripSource::Heartbeat);
+    assert_eq!(peer.timing_at(independent).unwrap().srtt_ms(), 90.0);
     assert!(
         wait.as_mut().now_or_never().is_none(),
         "another writer cannot shorten the owner's fallback"
     );
-    owner.record(
-        Duration::from_millis(20),
-        Instant::now(),
-        PeerRoundTripSource::Heartbeat,
+    owner.record(rtt, overlap, PeerRoundTripSource::Heartbeat);
+    assert_eq!(owner.timing_at(overlap).unwrap().srtt_ms(), 100.0);
+    assert!(
+        wait.as_mut().now_or_never().is_some(),
+        "a fresh observation wakes the exact owner even on overlap"
     );
+    let before = f.owner.lock().prepared.refusal_hits;
+    let PreparedOriginalClaim::Blocked(mut wait) = claim(&f.owner, &reg, &mut receiver) else {
+        panic!("overlap has not shortened the assignment");
+    };
+    assert_eq!(
+        f.owner.lock().prepared.refusal_hits,
+        before + 1,
+        "an unchanged assignment clock still supports the proof"
+    );
+    assert!(wait.as_mut().now_or_never().is_none());
+
+    owner.record(rtt, independent, PeerRoundTripSource::Heartbeat);
+    assert_eq!(owner.timing_at(independent).unwrap().srtt_ms(), 90.0);
     assert!(
         wait.as_mut().now_or_never().is_some(),
         "an exact peer observation may tighten the assignment"

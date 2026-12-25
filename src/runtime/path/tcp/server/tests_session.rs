@@ -362,6 +362,70 @@ async fn server_tcp_observed_ingress_captures_the_real_carrier_socket_peer() {
     assert_eq!(ingress.path_instance_id(), registration.path_instance_id());
 }
 
+#[tokio::test]
+async fn only_an_unloaded_server_prefix_updates_the_issuing_physical_clock() {
+    let path = PathId(4);
+    let (mut owner, _reader, _commands, _frames, _relay) =
+        server_tcp_test_session(SessionId(734), path).await;
+    let clock = owner.peer_timing.clone();
+    owner.path_registration.bind_peer_timing(clock.clone());
+    owner.commands_tx = owner.commands_tx.clone().with_peer_timing(clock.reader());
+    let initial = clock.last();
+    let mut write = |offset| {
+        let now = std::time::Instant::now();
+        let service = &mut owner.evidence.peer_service;
+        service.record_written(
+            &Frame::StreamData {
+                stream_id: crate::protocol::StreamId(0),
+                offset,
+                payload: bytes::Bytes::from_static(b"single"),
+            },
+            now,
+        );
+        let Frame::PathProofData {
+            proof_id, payload, ..
+        } = service.marker_for_write(path, now).unwrap().unwrap()
+        else {
+            panic!("marker")
+        };
+        let ack = Frame::PathProofAck {
+            path_id: path,
+            proof_id,
+            payload_bytes: payload.len() as u32,
+        };
+        (ack, now)
+    };
+    let (first, start) = write(0);
+    let (busy, _) = write(6);
+    let mut wrong = first.clone();
+    if let Frame::PathProofAck { payload_bytes, .. } = &mut wrong {
+        *payload_bytes += 1;
+    }
+    owner.handle_frame(wrong).await.unwrap();
+    assert_eq!(
+        clock.last(),
+        initial,
+        "wrong payload cannot authorize timing"
+    );
+    owner.handle_frame(first.clone()).await.unwrap();
+    let paid = clock.last().unwrap();
+    assert_ne!(
+        Some(paid),
+        initial,
+        "valid unloaded reply must reach the server peer clock"
+    );
+    assert_eq!(paid.observed_at.duration_since(start), paid.elapsed);
+    assert_eq!(owner.evidence.peer_service.custody().delivered_bytes, 6);
+    owner.handle_frame(busy).await.unwrap();
+    owner.handle_frame(first).await.unwrap();
+    assert_eq!(owner.evidence.peer_service.custody().delivered_bytes, 12);
+    assert_eq!(
+        clock.last(),
+        Some(paid),
+        "queued or duplicate receipts cannot sample"
+    );
+}
+
 async fn server_tcp_test_session(
     session_id: SessionId,
     path_id: PathId,
@@ -525,6 +589,7 @@ async fn server_tcp_test_session_with_socket_setup(
             path_frames,
             native_terminal: None,
             heartbeat,
+            peer_timing: crate::runtime::path::peer_round_trip::PeerRoundTrip::for_test(40.0, 5.0),
             commands_tx,
             commands_rx,
             evidence,

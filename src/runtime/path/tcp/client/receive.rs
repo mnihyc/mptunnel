@@ -11,7 +11,6 @@ use super::stream::{
 };
 use crate::protocol::{Frame, StreamId, UnderlayProtocol};
 use crate::runtime::error::RuntimeError;
-use crate::runtime::path::peer_round_trip::PeerRoundTripSource;
 use crate::runtime::path::proof::path_proof_ack_frame;
 use crate::runtime::path::received::ReceivedPathFrame;
 use crate::runtime::recent_ids::RecentIdCache;
@@ -134,15 +133,7 @@ pub(in crate::runtime::path::tcp) async fn handle_client_tcp_path_frame(
                         connection.peer_service.custody(),
                     );
                 }
-                // A separated request can be the only fresh exchange on a
-                // recovered carrier. Preserve its timing without granting
-                // path validation, Product qualification or another receipt.
-                if let Some(rtt) = receipt.unloaded_rtt {
-                    connection
-                        .carrier
-                        .peer_timing
-                        .record(rtt, now, PeerRoundTripSource::PathProof);
-                }
+                receipt.publish_timing(&connection.carrier.peer_timing, now);
                 return Ok(());
             }
             if let Some(observation) =

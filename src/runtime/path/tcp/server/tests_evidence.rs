@@ -358,12 +358,17 @@ fn path_proof_ack_validates_without_overwriting_native_metrics() {
         _ => unreachable!("path proof allocator returned another frame"),
     };
     evidence.record_sent_frame(&proof);
-    evidence.handle_path_proof_ack(
+    let receipt = evidence.handle_path_proof_ack(
         &context,
         &registration,
         path_id,
         proof_id,
         u32::try_from(payload_bytes).expect("test proof size"),
+        std::time::Instant::now(),
+    );
+    assert!(
+        receipt.is_none(),
+        "challenge did not settle a service prefix"
     );
 
     let after = context

@@ -292,6 +292,17 @@ impl ResponseStreamBinding {
         srtt_ms: f64,
         rttvar_ms: f64,
     ) -> std::sync::Arc<crate::runtime::path::peer_round_trip::PeerRoundTrip> {
+        self.set_output_peer_timing_at_for_test(key, srtt_ms, rttvar_ms, std::time::Instant::now())
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn set_output_peer_timing_at_for_test(
+        &self,
+        key: CarrierPathKey,
+        srtt_ms: f64,
+        rttvar_ms: f64,
+        observed_at: std::time::Instant,
+    ) -> std::sync::Arc<crate::runtime::path::peer_round_trip::PeerRoundTrip> {
         let mut outputs = self
             .outputs
             .lock()
@@ -302,8 +313,11 @@ impl ResponseStreamBinding {
             .iter_mut()
             .find(|entry| entry.key == key)
             .expect("test output");
-        let timing =
-            crate::runtime::path::peer_round_trip::PeerRoundTrip::for_test(srtt_ms, rttvar_ms);
+        let timing = crate::runtime::path::peer_round_trip::PeerRoundTrip::for_test_at(
+            srtt_ms,
+            rttvar_ms,
+            observed_at,
+        );
         entry.commands = entry.commands.clone().with_peer_timing(timing.reader());
         timing
     }
